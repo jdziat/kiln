@@ -61,3 +61,20 @@ Verification checks both the completion fence and ERT state 4, synchronizes
 the output buffer, and compares every byte against a repeating 0..255 input
 pattern. The output starts filled with 0xcd. This proves data movement for
 this artifact, not general model inference or coverage of other AMD NPUs.
+
+## GPU compute dispatch
+
+Observed on 2026-10-11, Linux `7.0.0-30-generic`, Ryzen AI Max+ 395, Radeon
+8060S (PCI `1002:1586`, 40 CU).
+
+`tests/gpu_dispatch.c` runs a hand-written GFX11 wave32 shader over 100003
+elements and checks every result plus an out-of-bounds guard. `tests/gpu_kernel.c`
+compiles `tests/kernels/vadd.cl` with clang and `ld.lld` into an AMDHSA code
+object, loads it with `amdoss_gpu_code_object_load`, launches it with
+`amdoss_gpu_launch_kernel`, and checks all 100003 results.
+`tests/gpu_multi_kernel.c` loads a two-kernel object, launches each kernel, and
+checks both. All eight tests passed, and the GPU tests ran repeatedly without
+amdgpu faults or queue resets.
+
+This proves compute dispatch and code-object loading on this GFX11 GPU. It does
+not prove scratch memory, non-GFX11 support, or automatic kernarg construction.

@@ -27,10 +27,46 @@ target_link_libraries(amdoss-gpu-smoke PRIVATE amdoss_gpu)
 add_executable(amdoss-gpu-dispatch-test tests/gpu_dispatch.c)
 target_link_libraries(amdoss-gpu-dispatch-test PRIVATE amdoss_gpu)
 
+# Build a real AMDHSA code object from OpenCL C for the GPU kernel test.
+find_program(CLANG_EXECUTABLE NAMES clang-18 clang-17 clang)
+find_program(LLD_EXECUTABLE NAMES ld.lld-18 ld.lld-17 ld.lld)
+if(CLANG_EXECUTABLE AND LLD_EXECUTABLE)
+    set(KERNEL_OBJ ${CMAKE_CURRENT_BINARY_DIR}/vadd.o)
+    set(KERNEL_CO ${CMAKE_CURRENT_BINARY_DIR}/vadd.co)
+    set(PAIR_OBJ ${CMAKE_CURRENT_BINARY_DIR}/pair.o)
+    set(PAIR_CO ${CMAKE_CURRENT_BINARY_DIR}/pair.co)
+    add_custom_command(OUTPUT ${KERNEL_CO}
+        COMMAND ${CLANG_EXECUTABLE} -x cl -cl-std=CL2.0 -target amdgcn-amd-amdhsa
+                -mcpu=gfx1151 -nogpulib -O2 -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/vadd.cl
+                -o ${KERNEL_OBJ}
+        COMMAND ${LLD_EXECUTABLE} -shared -o ${KERNEL_CO} ${KERNEL_OBJ}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/vadd.cl
+        COMMENT "Compiling OpenCL kernel to an AMDHSA code object")
+    add_custom_command(OUTPUT ${PAIR_CO}
+        COMMAND ${CLANG_EXECUTABLE} -x cl -cl-std=CL2.0 -target amdgcn-amd-amdhsa
+                -mcpu=gfx1151 -nogpulib -O2 -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/pair.cl
+                -o ${PAIR_OBJ}
+        COMMAND ${LLD_EXECUTABLE} -shared -o ${PAIR_CO} ${PAIR_OBJ}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/pair.cl
+        COMMENT "Compiling multi-kernel OpenCL code object")
+    add_custom_target(amdoss-kernel-code DEPENDS ${KERNEL_CO} ${PAIR_CO})
+    add_executable(amdoss-gpu-kernel-test tests/gpu_kernel.c)
+    add_dependencies(amdoss-gpu-kernel-test amdoss-kernel-code)
+    target_link_libraries(amdoss-gpu-kernel-test PRIVATE amdoss_gpu)
+    add_executable(amdoss-gpu-multi-kernel-test tests/gpu_multi_kernel.c)
+    add_dependencies(amdoss-gpu-multi-kernel-test amdoss-kernel-code)
+    target_link_libraries(amdoss-gpu-multi-kernel-test PRIVATE amdoss_gpu)
+endif()
+
 enable_testing()
 add_test(NAME npu-smoke COMMAND amdoss-npu-smoke)
 add_test(NAME gpu-smoke COMMAND amdoss-gpu-smoke)
 add_test(NAME gpu-dispatch COMMAND amdoss-gpu-dispatch-test)
+if(TARGET amdoss-gpu-kernel-test)
+    add_test(NAME gpu-kernel COMMAND amdoss-gpu-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/vadd.co)
+    add_test(NAME gpu-multi-kernel COMMAND amdoss-gpu-multi-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/pair.co)
+    set_tests_properties(gpu-kernel gpu-multi-kernel PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 add_executable(amdoss-npu-config-test tests/npu_config.c)
 target_include_directories(amdoss-npu-config-test PRIVATE include)
 target_compile_options(amdoss-npu-config-test PRIVATE -Wall -Wextra -Wpedantic -Werror)

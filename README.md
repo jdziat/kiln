@@ -71,8 +71,16 @@ Every GPU buffer gets a fixed GPU virtual address, returned by
 code on compute ring 0: it programs the compute registers through PM4
 `SET_SH_REG` packets, passes up to 16 dwords of user data in SGPRs, launches
 with `DISPATCH_DIRECT`, and waits for the fence. Shaders can be assembled with
-`llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1151`. It does not yet load
-HSA code objects, set up scratch memory, or run on non-GFX11 GPUs.
+`llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1151`.
+
+`amdoss_gpu_code_object_load` also loads a compiled AMDHSA code object (clang
+`-target amdgcn-amd-amdhsa` plus `ld.lld -shared`) without linking any HSA
+runtime: it parses the ELF sections and the 64-byte kernel descriptors, copies
+the code and read-only data into GPU memory, and applies the object's
+relocations. `amdoss_gpu_launch_kernel` then launches a named kernel with a
+packed kernarg segment, which is copied into a GTT buffer and passed to the
+shader in the first user SGPR pair. It does not yet set up scratch memory or
+run on non-GFX11 GPUs, and requires the caller to assemble the kernarg bytes.
 
 ## License
 

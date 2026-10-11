@@ -96,6 +96,49 @@ struct amdoss_gpu_dispatch {
  * whose graphics IP is not GFX11, and -EIO if the shader hung the queue. */
 int amdoss_gpu_dispatch(amdoss_gpu *gpu, const struct amdoss_gpu_dispatch *dispatch);
 
+/* A loaded AMDHSA code object (the output of clang + ld.lld for
+ * amdgcn-amd-amdhsa). It owns GPU memory holding the kernel code and its
+ * read-only data, plus the kernel descriptors parsed from the object. */
+typedef struct amdoss_gpu_code_object amdoss_gpu_code_object;
+
+struct amdoss_gpu_kernel_info {
+    char name[64];
+    uint64_t code_offset;         /* byte offset of the entry point in the object */
+    uint64_t kernarg_size;        /* bytes of the kernarg segment */
+    uint32_t group_segment_size;  /* LDS bytes */
+    uint32_t private_segment_size;
+    uint32_t vgpr_count;
+    uint32_t sgpr_count;
+    uint32_t wavefront_size;
+};
+
+/* Load a code object from memory. The loader requires a GFX11 target and
+ * returns -ENOTSUP otherwise. The buffer keeps a copy of the object image, so
+ * 'image' may be freed by the caller afterwards. */
+int amdoss_gpu_code_object_load(amdoss_gpu *gpu, const void *image, uint64_t size,
+                                amdoss_gpu_code_object **out_object);
+void amdoss_gpu_code_object_free(amdoss_gpu_code_object *object);
+int amdoss_gpu_code_object_kernel_count(const amdoss_gpu_code_object *object);
+int amdoss_gpu_code_object_kernel_info(const amdoss_gpu_code_object *object, int index,
+                                       struct amdoss_gpu_kernel_info *out_info);
+int amdoss_gpu_code_object_find_kernel(const amdoss_gpu_code_object *object, const char *name);
+
+struct amdoss_gpu_kernel {
+    int kernel_index;
+    uint32_t workgroup_size[3];
+    uint32_t grid_workgroups[3];
+    const void *kernarg;           /* packed kernarg segment, kernarg_size bytes */
+    amdoss_gpu_buffer *const *buffers;
+    uint32_t buffer_count;
+};
+
+/* Launch a kernel from a loaded code object on compute ring 0 and wait for it
+ * to finish. kernarg is copied into a driver-owned buffer, so it may be freed
+ * after the call returns. Every buffer the kernel reads or writes must be
+ * listed. */
+int amdoss_gpu_launch_kernel(amdoss_gpu *gpu, const amdoss_gpu_code_object *object,
+                             const struct amdoss_gpu_kernel *kernel);
+
 #ifdef __cplusplus
 }
 #endif

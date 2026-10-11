@@ -1,0 +1,84 @@
+/* SPDX-License-Identifier: MIT */
+/* Loads a compiled AMDHSA code object, launches "vadd" over 100003 elements
+ * and checks every result and the out-of-bounds guard. */
+#include <amdoss/gpu.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define COUNT 100003u
+
+int main(int argc, char **argv) {
+    if (argc != 2) { fprintf(stderr, "usage: %s code-object\n", argv[0]); return 2; }
+    FILE *f = fopen(argv[1], "rb");
+    if (!f) { perror("open code object"); return 2; }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    void *image = malloc((size_t)size);
+    if (!image || fread(image, 1, (size_t)size, f) != (size_t)size) return 2;
+    fclose(f);
+
+    amdoss_gpu *gpu = NULL;
+    amdoss_gpu_code_object *object = NULL;
+    amdoss_gpu_buffer *a = NULL, *b = NULL, *c = NULL;
+    void *map = NULL;
+    int r = amdoss_gpu_open(NULL, &gpu);
+    if (r) return r == -ENOENT || r == -EACCES || r == -ENODEV ? 77 : 1;
+    if ((r = amdoss_gpu_code_object_load(gpu, image, (uint64_t)size, &object))) goto fail;
+    free(image); image = NULL;
+
+    int index = amdoss_gpu_code_object_find_kernel(object, "vadd");
+    if (index < 0) { r = index; goto fail; }
+    struct amdoss_gpu_kernel_info info;
+    if ((r = amdoss_gpu_code_object_kernel_info(object, index, &info))) goto fail;
+    if (info.kernarg_size != 28 || info.wavefront_size != 32 || info.vgpr_count == 0) {
+        fprintf(stderr, "unexpected kernel info: kernarg %llu wave %u vgpr %u\n",
+                (unsigned long long)info.kernarg_size, info.wavefront_size, info.vgpr_count);
+        r = -EIO; goto fail;
+    }
+
+    const uint64_t bytes = COUNT * sizeof(uint32_t);
+    if ((r = amdoss_gpu_buffer_alloc(gpu, bytes, AMDOSS_GPU_HEAP_GTT, &a)) ||
+        (r = amdoss_gpu_buffer_alloc(gpu, bytes, AMDOSS_GPU_HEAP_GTT, &b)) ||
+        (r = amdoss_gpu_buffer_alloc(gpu, bytes + 4, AMDOSS_GPU_HEAP_VRAM, &c))) goto fail;
+    if ((r = amdoss_gpu_buffer_map(a, &map))) goto fail;
+    for (uint32_t i = 0; i < COUNT; ++i) ((uint32_t *)map)[i] = i * 7u + 1u;
+    if ((r = amdoss_gpu_buffer_unmap(a)) || (r = amdoss_gpu_buffer_map(b, &map))) goto fail;
+    for (uint32_t i = 0; i < COUNT; ++i) ((uint32_t *)map)[i] = 0x20000000u - i;
+    if ((r = amdoss_gpu_buffer_unmap(b)) || (r = amdoss_gpu_buffer_map(c, &map))) goto fail;
+    memset(map, 0xcd, bytes + 4);
+    if ((r = amdoss_gpu_buffer_unmap(c))) goto fail;
+
+    uint64_t pa = amdoss_gpu_buffer_address(a), pb = amdoss_gpu_buffer_address(b);
+    uint64_t pc = amdoss_gpu_buffer_address(c);
+    struct { uint64_t a, b, c; uint32_t n; } kernarg = { pa, pb, pc, COUNT };
+    amdoss_gpu_buffer *buffers[] = { a, b, c };
+    struct amdoss_gpu_kernel kernel = {
+        .kernel_index = index, .workgroup_size = { 64, 1, 1 },
+        .grid_workgroups = { (COUNT + 63) / 64, 1, 1 }, .kernarg = &kernarg,
+        .buffers = buffers, .buffer_count = 3 };
+    if ((r = amdoss_gpu_launch_kernel(gpu, object, &kernel))) goto fail;
+    if ((r = amdoss_gpu_buffer_map(c, &map))) goto fail;
+    for (uint32_t i = 0; i < COUNT; ++i) {
+        uint32_t want = i * 7u + 1u + 0x20000000u - i;
+        if (((uint32_t *)map)[i] != want) {
+            fprintf(stderr, "c[%u] = 0x%08x, want 0x%08x\n", i, ((uint32_t *)map)[i], want);
+            r = -EIO; goto fail;
+        }
+    }
+    if (((uint32_t *)map)[COUNT] != 0xcdcdcdcdu) { r = -EIO; goto fail; }
+    if ((r = amdoss_gpu_buffer_unmap(c))) goto fail;
+    printf("PASS: launched compiled kernel '%s' over %u elements\n", info.name, COUNT);
+
+    amdoss_gpu_code_object_free(object); amdoss_gpu_buffer_free(c);
+    amdoss_gpu_buffer_free(b); amdoss_gpu_buffer_free(a); amdoss_gpu_close(gpu);
+    return 0;
+fail:
+    fprintf(stderr, "gpu kernel failed: %d\n", r);
+    free(image); amdoss_gpu_code_object_free(object); amdoss_gpu_buffer_free(c);
+    amdoss_gpu_buffer_free(b); amdoss_gpu_buffer_free(a); amdoss_gpu_close(gpu);
+    return 1;
+}

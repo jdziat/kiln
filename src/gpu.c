@@ -349,6 +349,454 @@ int amdoss_gpu_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset
     return 0;
 }
 
+
+/* ---- AMDHSA code object loader ---------------------------------------- */
+
+/* Minimal ELF64 definitions, so the loader has no libelf dependency. */
+#define ELF_E_MACHINE_AMDGPU 0xe0u
+#define ELF_AMDGPU_MACH_MASK 0xffu
+#define ELF_SHT_PROGBITS 1u
+#define ELF_SHT_NOBITS 8u
+#define ELF_SHF_ALLOC 2u
+#define ELF_STT_FUNC 2u
+#define ELF_STT_OBJECT 1u
+
+struct elf64_header {
+    unsigned char ident[16];
+    uint16_t type, machine;
+    uint32_t version;
+    uint64_t entry;
+    uint64_t phoff, shoff;
+    uint32_t flags;
+    uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
+};
+
+struct elf64_section {
+    uint32_t name;
+    uint32_t type;
+    uint64_t flags, addr, offset, size;
+    uint32_t link, info;
+    uint64_t addralign, entsize;
+};
+
+struct elf64_symbol {
+    uint32_t name;
+    unsigned char info, other;
+    uint16_t shndx;
+    uint64_t value, size;
+};
+
+struct elf64_rela {
+    uint64_t offset;
+    uint64_t info;
+    int64_t addend;
+};
+
+#define ELF_R_AMDGPU_RELATIVE64 13u
+#define ELF_R_AMDGPU_ABS64 3u
+#define ELF_R_AMDGPU_ABS32_LO 1u
+#define ELF_R_AMDGPU_ABS32_HI 2u
+#define ELF_R_AMDGPU_ABS32 6u
+#define ELF_R_AMDGPU_REL32 4u
+#define ELF_R_AMDGPU_REL32_LO 10u
+#define ELF_R_AMDGPU_REL32_HI 11u
+
+/* AMDHSA kernel descriptor, 64 bytes, from LLVM's AMDHSAKernelDescriptor.h. */
+struct amdhsa_kernel_descriptor {
+    uint32_t group_segment_fixed_size;
+    uint32_t private_segment_fixed_size;
+    uint32_t kernarg_size;
+    uint8_t reserved0[4];
+    int64_t kernel_code_entry_byte_offset;
+    uint8_t reserved1[20];
+    uint32_t compute_pgm_rsrc3;
+    uint32_t compute_pgm_rsrc1;
+    uint32_t compute_pgm_rsrc2;
+    uint16_t kernel_code_properties;
+    uint16_t reserved2[3];
+};
+_Static_assert(sizeof(struct amdhsa_kernel_descriptor) == 64, "kernel descriptor layout");
+
+struct amdoss_gpu_kernel_impl {
+    char name[64];
+    uint64_t entry_offset;
+    uint64_t kernarg_size;
+    uint32_t group_segment_size;
+    uint32_t private_segment_size;
+    uint32_t compute_pgm_rsrc1;
+    uint32_t compute_pgm_rsrc2;
+    uint32_t compute_pgm_rsrc3;
+    uint32_t wavefront_size;
+};
+
+struct amdoss_gpu_code_object {
+    amdoss_gpu *gpu;
+    amdoss_gpu_buffer *buffer;   /* holds every allocated section */
+    uint32_t kernel_count;
+    struct amdoss_gpu_kernel_impl *kernels;
+};
+
+static uint16_t read_le16(const unsigned char *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+static uint32_t read_le32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t read_le64(const unsigned char *p) {
+    return (uint64_t)read_le32(p) | ((uint64_t)read_le32(p + 4) << 32);
+}
+static int range_ok(uint64_t offset, uint64_t length, uint64_t total) {
+    return offset <= total && length <= total - offset;
+}
+
+static uint32_t descriptor_sgpr_count(uint32_t rsrc1) {
+    return (((rsrc1 >> 6) & 0xf) + 1) * 8;
+}
+static uint32_t descriptor_vgpr_count(uint32_t rsrc1) {
+    return ((rsrc1 & 0x3f) + 1) * 8;
+}
+
+int amdoss_gpu_code_object_load(amdoss_gpu *gpu, const void *image, uint64_t size,
+                                amdoss_gpu_code_object **out_object) {
+    if (out_object) *out_object = NULL;
+    if (check_gpu(gpu) || !image || !out_object || size < sizeof(struct elf64_header))
+        return -EINVAL;
+    const unsigned char *base = image;
+    const struct elf64_header *eh = (const struct elf64_header *)image;
+    if (eh->ident[0] != 0x7f || eh->ident[1] != 'E' || eh->ident[2] != 'L' ||
+        eh->ident[3] != 'F' || eh->ident[4] != 2 || eh->ident[5] != 1 ||
+        read_le16((const unsigned char *)&eh->machine) != ELF_E_MACHINE_AMDGPU)
+        return -EINVAL;
+    uint32_t mach = read_le32((const unsigned char *)&eh->flags) & ELF_AMDGPU_MACH_MASK;
+    /* GFX11 family targets only; the PM4 encoder below is GFX11 specific. */
+    if (!((mach >= 0x41 && mach <= 0x47) || mach == 0x4a)) return -ENOTSUP;
+
+    uint64_t shoff = read_le64((const unsigned char *)&eh->shoff);
+    uint16_t shnum = read_le16((const unsigned char *)&eh->shnum);
+    uint16_t shentsize = read_le16((const unsigned char *)&eh->shentsize);
+    if (!shnum || shentsize < sizeof(struct elf64_section) ||
+        !range_ok(shoff, (uint64_t)shnum * shentsize, size)) return -EINVAL;
+    const unsigned char *sections = base + shoff;
+
+    /* Sections keep their ELF virtual addresses inside the buffer. The buffer
+     * is page aligned, so a section at a 256-byte-aligned vaddr (every code
+     * object's .text) also lands 256-byte aligned, which GFX11 requires for
+     * the kernel entry point. */
+    uint64_t vaddr_max = 0;
+    for (uint16_t i = 0; i < shnum; ++i) {
+        const unsigned char *sp = sections + (uint64_t)i * shentsize;
+        uint32_t type = read_le32(sp + 4);
+        uint64_t flags = read_le64(sp + 8), addr = read_le64(sp + 16);
+        uint64_t sec_size = read_le64(sp + 32);
+        if (!(flags & ELF_SHF_ALLOC) || (type != ELF_SHT_PROGBITS && type != ELF_SHT_NOBITS))
+            continue;
+        if (addr + sec_size > vaddr_max) vaddr_max = addr + sec_size;
+    }
+    if (!vaddr_max) return -EINVAL;
+    uint64_t image_size = vaddr_max;
+    if (image_size > (1u << 28)) return -E2BIG;
+
+    struct amdoss_gpu_code_object *object = calloc(1, sizeof(*object));
+    if (!object) return -ENOMEM;
+    object->gpu = gpu;
+    void *map = NULL;
+    int r = amdoss_gpu_buffer_alloc(gpu, image_size, AMDOSS_GPU_HEAP_GTT, &object->buffer);
+    if (r) goto fail;
+    r = amdoss_gpu_buffer_map(object->buffer, &map);
+    if (r) goto fail;
+    memset(map, 0, image_size);
+
+    /* Copy each allocatable section and record the kernel descriptors. */
+    uint32_t kernel_capacity = 0;
+    for (uint16_t i = 0; i < shnum; ++i) {
+        const unsigned char *sp = sections + (uint64_t)i * shentsize;
+        uint32_t type = read_le32(sp + 4);
+        uint64_t flags = read_le64(sp + 8), addr = read_le64(sp + 16);
+        uint64_t offset = read_le64(sp + 24), sec_size = read_le64(sp + 32);
+        if (!(flags & ELF_SHF_ALLOC) || (type != ELF_SHT_PROGBITS && type != ELF_SHT_NOBITS))
+            continue;
+        if (type == ELF_SHT_PROGBITS) {
+            if (!range_ok(offset, sec_size, size) || addr + sec_size > image_size) {
+                r = -EINVAL; goto fail;
+            }
+            memcpy((unsigned char *)map + addr, base + offset, sec_size);
+        }
+        /* Kernel descriptors live in a PROGBITS section in 64-byte strides. */
+        for (uint64_t kd_off = 0; type == ELF_SHT_PROGBITS &&
+             kd_off + sizeof(struct amdhsa_kernel_descriptor) <= sec_size; kd_off += 64) {
+            const struct amdhsa_kernel_descriptor *kd =
+                (const struct amdhsa_kernel_descriptor *)(base + offset + kd_off);
+            /* The entry offset is relative to the descriptor's own address. */
+            uint64_t kd_address = addr + kd_off;
+            int64_t entry = (int64_t)kd_address +
+                (int64_t)read_le64((const unsigned char *)&kd->kernel_code_entry_byte_offset);
+            int reserved_clear = 1;
+            for (int b = 0; b < 4; ++b) if (kd->reserved0[b]) reserved_clear = 0;
+            for (int b = 0; b < 20; ++b) if (kd->reserved1[b]) reserved_clear = 0;
+            for (int b = 0; b < 6; ++b) if (((const unsigned char *)&kd->reserved2)[b]) reserved_clear = 0;
+            /* A real descriptor points at code inside the allocatable image. */
+            if (reserved_clear && entry > 0 && (uint64_t)entry < vaddr_max) {
+                if (object->kernel_count == kernel_capacity) {
+                    uint32_t next = kernel_capacity ? kernel_capacity * 2 : 4;
+                    void *grown = realloc(object->kernels, next * sizeof(*object->kernels));
+                    if (!grown) { r = -ENOMEM; goto fail; }
+                    object->kernels = grown;
+                    kernel_capacity = next;
+                }
+                struct amdoss_gpu_kernel_impl *k = &object->kernels[object->kernel_count++];
+                memset(k, 0, sizeof(*k));
+                k->entry_offset = (uint64_t)entry;
+                k->kernarg_size = read_le32((const unsigned char *)&kd->kernarg_size);
+                k->group_segment_size = read_le32((const unsigned char *)&kd->group_segment_fixed_size);
+                k->private_segment_size = read_le32((const unsigned char *)&kd->private_segment_fixed_size);
+                k->compute_pgm_rsrc1 = read_le32((const unsigned char *)&kd->compute_pgm_rsrc1);
+                k->compute_pgm_rsrc2 = read_le32((const unsigned char *)&kd->compute_pgm_rsrc2);
+                k->compute_pgm_rsrc3 = read_le32((const unsigned char *)&kd->compute_pgm_rsrc3);
+                uint16_t props = read_le16((const unsigned char *)&kd->kernel_code_properties);
+                k->wavefront_size = (props & (1u << 10)) ? 32 : 64;
+            }
+        }
+    }
+    if (!object->kernel_count) { r = -ENOENT; goto fail; }
+
+    /* Recover kernel names from the ".kd" symbols. The descriptor sections and
+     * their symbols are both emitted in kernel order, so the Nth .kd symbol
+     * names the Nth descriptor found above. */
+    uint32_t name_index = 0;
+    for (uint16_t i = 0; i < shnum && name_index < object->kernel_count; ++i) {
+        const unsigned char *sp = sections + (uint64_t)i * shentsize;
+        if (read_le32(sp + 4) != 2 /* SHT_SYMTAB, not the dynamic table */) continue;
+        uint64_t offset = read_le64(sp + 24), sym_size = read_le64(sp + 32);
+        uint64_t entsize = read_le64(sp + 56);
+        uint32_t link = read_le32(sp + 40);
+        if (link >= shnum || entsize < sizeof(struct elf64_symbol) ||
+            !range_ok(offset, sym_size, size)) continue;
+        const unsigned char *strsp = sections + (uint64_t)link * shentsize;
+        uint64_t str_off = read_le64(strsp + 24), str_size = read_le64(strsp + 32);
+        if (!range_ok(str_off, str_size, size)) continue;
+        const char *strtab = (const char *)(base + str_off);
+        for (uint64_t o = 0; o + entsize <= sym_size && name_index < object->kernel_count; o += entsize) {
+            const unsigned char *sym = base + offset + o;
+            uint32_t name_off = read_le32(sym);
+            if (name_off >= str_size) continue;
+            const char *symbol_name = strtab + name_off;
+            size_t name_len = strnlen(symbol_name, str_size - name_off);
+            if (name_len < 3 || strcmp(symbol_name + name_len - 3, ".kd")) continue;
+            snprintf(object->kernels[name_index].name, sizeof(object->kernels[name_index].name),
+                     "%.*s", (int)(name_len - 3), symbol_name);
+            name_index++;
+        }
+    }
+    if (name_index != object->kernel_count) { r = -EINVAL; goto fail; }
+
+    /* Apply the absolute/relative relocations lld may have emitted. */
+    for (uint16_t i = 0; i < shnum; ++i) {
+        const unsigned char *sp = sections + (uint64_t)i * shentsize;
+        if (read_le32(sp + 4) != 4 /* SHT_RELA */) continue;
+        uint64_t offset = read_le64(sp + 24), rela_size = read_le64(sp + 32);
+        uint64_t entsize = read_le64(sp + 56);
+        if (entsize < sizeof(struct elf64_rela) || !range_ok(offset, rela_size, size)) {
+            r = -EINVAL; goto fail;
+        }
+        for (uint64_t o = 0; o + entsize <= rela_size; o += entsize) {
+            const struct elf64_rela *rel = (const struct elf64_rela *)(base + offset + o);
+            uint64_t at = read_le64((const unsigned char *)&rel->offset);
+            uint32_t kind = (uint32_t)(read_le64((const unsigned char *)&rel->info) & 0xffffffffu);
+            int64_t addend = (int64_t)read_le64((const unsigned char *)&rel->addend);
+            if (at >= vaddr_max) continue;
+            unsigned char *slot = (unsigned char *)map + at;
+            uint64_t gpu_address = amdoss_gpu_buffer_address(object->buffer) + at;
+            switch (kind) {
+            case ELF_R_AMDGPU_RELATIVE64: case ELF_R_AMDGPU_ABS64:
+                if (at + 8 > image_size) { r = -EINVAL; goto fail; }
+                {
+                    uint64_t value = (uint64_t)addend + (kind == ELF_R_AMDGPU_ABS64 ? gpu_address : 0);
+                    for (int b = 0; b < 8; ++b) slot[b] = (unsigned char)(value >> (8 * b));
+                }
+                break;
+            case ELF_R_AMDGPU_ABS32_LO: case ELF_R_AMDGPU_ABS32:
+                if (at + 4 > image_size) { r = -EINVAL; goto fail; }
+                {
+                    uint32_t value = (uint32_t)((uint64_t)addend + gpu_address);
+                    for (int b = 0; b < 4; ++b) slot[b] = (unsigned char)(value >> (8 * b));
+                }
+                break;
+            case ELF_R_AMDGPU_ABS32_HI:
+                if (at + 4 > image_size) { r = -EINVAL; goto fail; }
+                {
+                    uint32_t value = (uint32_t)(((uint64_t)addend + gpu_address) >> 32);
+                    for (int b = 0; b < 4; ++b) slot[b] = (unsigned char)(value >> (8 * b));
+                }
+                break;
+            case ELF_R_AMDGPU_REL32: case ELF_R_AMDGPU_REL32_LO: case ELF_R_AMDGPU_REL32_HI:
+                if (at + 4 > image_size) { r = -EINVAL; goto fail; }
+                {
+                    int64_t delta = addend;
+                    if (kind == ELF_R_AMDGPU_REL32)
+                        delta = addend - (int64_t)(gpu_address + 4);
+                    uint32_t value = (uint32_t)delta;
+                    for (int b = 0; b < 4; ++b) slot[b] = (unsigned char)(value >> (8 * b));
+                }
+                break;
+            default:
+                r = -ENOTSUP; goto fail;
+            }
+        }
+    }
+
+    r = amdoss_gpu_buffer_unmap(object->buffer);
+    if (r) goto fail;
+    *out_object = object;
+    return 0;
+fail:
+    if (map) (void)amdoss_gpu_buffer_unmap(object->buffer);
+    if (object->buffer) amdoss_gpu_buffer_free(object->buffer);
+    free(object->kernels);
+    free(object);
+    return r;
+}
+
+void amdoss_gpu_code_object_free(amdoss_gpu_code_object *object) {
+    if (!object) return;
+    amdoss_gpu_buffer_free(object->buffer);
+    free(object->kernels);
+    free(object);
+}
+
+int amdoss_gpu_code_object_kernel_count(const amdoss_gpu_code_object *object) {
+    return object ? (int)object->kernel_count : -EINVAL;
+}
+
+int amdoss_gpu_code_object_kernel_info(const amdoss_gpu_code_object *object, int index,
+                                       struct amdoss_gpu_kernel_info *out_info) {
+    if (!object || !out_info || index < 0 || (uint32_t)index >= object->kernel_count)
+        return -EINVAL;
+    const struct amdoss_gpu_kernel_impl *k = &object->kernels[index];
+    memset(out_info, 0, sizeof(*out_info));
+    snprintf(out_info->name, sizeof(out_info->name), "%s", k->name);
+    out_info->code_offset = k->entry_offset;
+    out_info->kernarg_size = k->kernarg_size;
+    out_info->group_segment_size = k->group_segment_size;
+    out_info->private_segment_size = k->private_segment_size;
+    out_info->vgpr_count = descriptor_vgpr_count(k->compute_pgm_rsrc1);
+    out_info->sgpr_count = descriptor_sgpr_count(k->compute_pgm_rsrc1);
+    out_info->wavefront_size = k->wavefront_size;
+    return 0;
+}
+
+int amdoss_gpu_code_object_find_kernel(const amdoss_gpu_code_object *object, const char *name) {
+    if (!object || !name) return -EINVAL;
+    for (uint32_t i = 0; i < object->kernel_count; ++i)
+        if (!strcmp(object->kernels[i].name, name)) return (int)i;
+    return -ENOENT;
+}
+
+/* Shared PM4 preamble for a GFX11 compute dispatch: program START/threads,
+ * program counter, resource registers, resource limits and user SGPRs. */
+static uint32_t emit_compute_preamble(uint32_t *words, uint64_t pc,
+                                      uint32_t rsrc1, uint32_t rsrc2, uint32_t rsrc3,
+                                      const uint32_t workgroup_size[3],
+                                      const uint32_t grid_workgroups[3],
+                                      const uint32_t *user_data, uint32_t user_data_count) {
+    uint32_t tidig = workgroup_size[2] > 1 ? 2 : workgroup_size[1] > 1 ? 1 : 0;
+    rsrc2 &= ~(0x1fu << 1);
+    rsrc2 |= GFX11_PGM_RSRC2_USER_SGPR(user_data_count);
+    rsrc2 &= ~(7u << 7);
+    rsrc2 |= GFX11_PGM_RSRC2_TGID_EN(0);
+    if (grid_workgroups[1] > 1 || grid_workgroups[2] > 1) rsrc2 |= GFX11_PGM_RSRC2_TGID_EN(1);
+    if (grid_workgroups[2] > 1) rsrc2 |= GFX11_PGM_RSRC2_TGID_EN(2);
+    rsrc2 &= ~(3u << 11);
+    rsrc2 |= GFX11_PGM_RSRC2_TIDIG_COMP_CNT(tidig);
+
+    uint32_t n = 0;
+    words[n++] = PM4_TYPE3(PM4_SET_SH_REG, 7);
+    words[n++] = PM4_SH_REG(GFX11_COMPUTE_START_X);
+    words[n++] = 0; words[n++] = 0; words[n++] = 0;
+    for (int i = 0; i < 3; ++i) words[n++] = workgroup_size[i];
+    words[n++] = PM4_TYPE3(PM4_SET_SH_REG, 3);
+    words[n++] = PM4_SH_REG(GFX11_COMPUTE_PGM_LO);
+    words[n++] = (uint32_t)(pc >> 8);
+    words[n++] = (uint32_t)(pc >> 40);
+    words[n++] = PM4_TYPE3(PM4_SET_SH_REG, 3);
+    words[n++] = PM4_SH_REG(GFX11_COMPUTE_PGM_RSRC1);
+    words[n++] = rsrc1;
+    words[n++] = rsrc2;
+    words[n++] = PM4_TYPE3(PM4_SET_SH_REG, 7);
+    words[n++] = PM4_SH_REG(GFX11_COMPUTE_RESOURCE_LIMITS);
+    words[n++] = 0; words[n++] = UINT32_MAX; words[n++] = UINT32_MAX;
+    words[n++] = 0; words[n++] = UINT32_MAX; words[n++] = UINT32_MAX;
+    words[n++] = PM4_TYPE3(PM4_SET_SH_REG, 2);
+    words[n++] = PM4_SH_REG(GFX11_COMPUTE_PGM_RSRC3);
+    words[n++] = rsrc3;
+    if (user_data_count) {
+        words[n++] = PM4_TYPE3(PM4_SET_SH_REG, 1 + user_data_count);
+        words[n++] = PM4_SH_REG(GFX11_COMPUTE_USER_DATA_0);
+        memcpy(words + n, user_data, user_data_count * sizeof(uint32_t));
+        n += user_data_count;
+    }
+    words[n++] = PM4_TYPE3(PM4_DISPATCH_DIRECT, 4);
+    for (int i = 0; i < 3; ++i) words[n++] = grid_workgroups[i];
+    uint32_t initiator = GFX11_DISPATCH_COMPUTE_SHADER_EN | GFX11_DISPATCH_FORCE_START_AT_000 |
+        GFX11_DISPATCH_ORDER_MODE | GFX11_DISPATCH_CS_W32_EN;
+    words[n++] = initiator;
+    return n;
+}
+
+int amdoss_gpu_launch_kernel(amdoss_gpu *gpu, const amdoss_gpu_code_object *object,
+                             const struct amdoss_gpu_kernel *kernel) {
+    if (check_gpu(gpu) || !object || object->gpu != gpu || !kernel ||
+        kernel->kernel_index < 0 || (uint32_t)kernel->kernel_index >= object->kernel_count ||
+        !kernel->kernarg || kernel->buffer_count > 64 ||
+        (kernel->buffer_count && !kernel->buffers)) return -EINVAL;
+    const struct amdoss_gpu_kernel_impl *k = &object->kernels[kernel->kernel_index];
+    if (!k->entry_offset || k->entry_offset % 256 || k->entry_offset >= object->buffer->size)
+        return -EINVAL;
+
+    /* Copy the packed kernarg segment into its own GTT buffer; the shader reads
+     * it through the kernarg pointer passed in the first user SGPR pair. */
+    uint64_t kernarg_size = k->kernarg_size ? k->kernarg_size : 8;
+    amdoss_gpu_buffer *kernarg = NULL;
+    void *kernarg_map = NULL;
+    int r = amdoss_gpu_buffer_alloc(gpu, (kernarg_size + AMDOSS_GPU_PAGE_SIZE - 1) &
+                                    ~(uint64_t)(AMDOSS_GPU_PAGE_SIZE - 1),
+                                    AMDOSS_GPU_HEAP_GTT, &kernarg);
+    if (r) return r;
+    r = amdoss_gpu_buffer_map(kernarg, &kernarg_map);
+    if (r) { amdoss_gpu_buffer_free(kernarg); return r; }
+    memset(kernarg_map, 0, kernarg_size);
+    memcpy(kernarg_map, kernel->kernarg, kernarg_size);
+    r = amdoss_gpu_buffer_unmap(kernarg);
+    if (r) { amdoss_gpu_buffer_free(kernarg); return r; }
+
+    uint64_t kernarg_address = amdoss_gpu_buffer_address(kernarg);
+    uint32_t user_data[2] = { (uint32_t)kernarg_address, (uint32_t)(kernarg_address >> 32) };
+    amdoss_gpu_buffer *buffers[66];
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < kernel->buffer_count; ++i) {
+        if (!kernel->buffers[i] || kernel->buffers[i]->gpu != gpu) {
+            amdoss_gpu_buffer_free(kernarg);
+            return -EINVAL;
+        }
+        buffers[count++] = kernel->buffers[i];
+    }
+    buffers[count++] = kernarg;
+    struct amdoss_gpu_dispatch dispatch = {
+        .code = object->buffer,
+        .code_offset = k->entry_offset,
+        .vgpr_count = descriptor_vgpr_count(k->compute_pgm_rsrc1),
+        .lds_bytes = k->group_segment_size,
+        .user_data = user_data,
+        .user_data_count = 2,
+        .workgroup_size = { kernel->workgroup_size[0], kernel->workgroup_size[1],
+                            kernel->workgroup_size[2] },
+        .grid_workgroups = { kernel->grid_workgroups[0], kernel->grid_workgroups[1],
+                             kernel->grid_workgroups[2] },
+        .buffers = buffers,
+        .buffer_count = count,
+    };
+    r = amdoss_gpu_dispatch(gpu, &dispatch);
+    amdoss_gpu_buffer_free(kernarg);
+    return r;
+}
+
 int amdoss_gpu_dispatch(amdoss_gpu *gpu, const struct amdoss_gpu_dispatch *d) {
     if (check_gpu(gpu) || !d || !d->code || d->code->gpu != gpu || d->code_offset % 256 ||
         d->code_offset >= d->code->size || !d->vgpr_count || d->vgpr_count > 256 ||
@@ -367,47 +815,12 @@ int amdoss_gpu_dispatch(amdoss_gpu *gpu, const struct amdoss_gpu_dispatch *d) {
     if (ip.hw_ip_version_major != 11 || !(ip.available_rings & 1)) return -ENOTSUP;
 
     uint64_t pc = d->code->va.address + d->code_offset;
-    uint32_t tidig = d->workgroup_size[2] > 1 ? 2 : d->workgroup_size[1] > 1 ? 1 : 0;
     uint32_t rsrc1 = ((d->vgpr_count + 7) / 8 - 1) | GFX11_PGM_RSRC1_FLOAT_DENORMS | GFX11_PGM_RSRC1_MEM_ORDERED;
-    uint32_t rsrc2 = GFX11_PGM_RSRC2_USER_SGPR(d->user_data_count) |
-        GFX11_PGM_RSRC2_TGID_EN(0) | GFX11_PGM_RSRC2_TIDIG_COMP_CNT(tidig) |
-        GFX11_PGM_RSRC2_LDS_SIZE((d->lds_bytes + GFX11_LDS_GRANULE - 1) / GFX11_LDS_GRANULE);
-    if (d->grid_workgroups[1] > 1 || d->grid_workgroups[2] > 1) rsrc2 |= GFX11_PGM_RSRC2_TGID_EN(1);
-    if (d->grid_workgroups[2] > 1) rsrc2 |= GFX11_PGM_RSRC2_TGID_EN(2);
+    uint32_t rsrc2 = GFX11_PGM_RSRC2_LDS_SIZE((d->lds_bytes + GFX11_LDS_GRANULE - 1) / GFX11_LDS_GRANULE);
 
-    uint32_t words[64], n = 0;
-    /* START_X..Z, then NUM_THREAD_X..Z. */
-    words[n++] = PM4_TYPE3(PM4_SET_SH_REG, 7);
-    words[n++] = PM4_SH_REG(GFX11_COMPUTE_START_X);
-    words[n++] = 0; words[n++] = 0; words[n++] = 0;
-    for (int i = 0; i < 3; ++i) words[n++] = d->workgroup_size[i];
-    words[n++] = PM4_TYPE3(PM4_SET_SH_REG, 3);
-    words[n++] = PM4_SH_REG(GFX11_COMPUTE_PGM_LO);
-    words[n++] = (uint32_t)(pc >> 8);
-    words[n++] = (uint32_t)(pc >> 40);
-    words[n++] = PM4_TYPE3(PM4_SET_SH_REG, 3);
-    words[n++] = PM4_SH_REG(GFX11_COMPUTE_PGM_RSRC1);
-    words[n++] = rsrc1;
-    words[n++] = rsrc2;
-    /* RESOURCE_LIMITS, STATIC_THREAD_MGMT_SE0/1, TMPRING_SIZE (no scratch),
-     * STATIC_THREAD_MGMT_SE2/3: allow every CU, no wave limits. */
-    words[n++] = PM4_TYPE3(PM4_SET_SH_REG, 7);
-    words[n++] = PM4_SH_REG(GFX11_COMPUTE_RESOURCE_LIMITS);
-    words[n++] = 0; words[n++] = UINT32_MAX; words[n++] = UINT32_MAX;
-    words[n++] = 0; words[n++] = UINT32_MAX; words[n++] = UINT32_MAX;
-    words[n++] = PM4_TYPE3(PM4_SET_SH_REG, 2);
-    words[n++] = PM4_SH_REG(GFX11_COMPUTE_PGM_RSRC3);
-    words[n++] = 0;
-    if (d->user_data_count) {
-        words[n++] = PM4_TYPE3(PM4_SET_SH_REG, 1 + d->user_data_count);
-        words[n++] = PM4_SH_REG(GFX11_COMPUTE_USER_DATA_0);
-        memcpy(words + n, d->user_data, d->user_data_count * sizeof(uint32_t));
-        n += d->user_data_count;
-    }
-    words[n++] = PM4_TYPE3(PM4_DISPATCH_DIRECT, 4);
-    for (int i = 0; i < 3; ++i) words[n++] = d->grid_workgroups[i];
-    words[n++] = GFX11_DISPATCH_COMPUTE_SHADER_EN | GFX11_DISPATCH_FORCE_START_AT_000 |
-        GFX11_DISPATCH_ORDER_MODE | GFX11_DISPATCH_CS_W32_EN;
+    uint32_t words[64];
+    uint32_t n = emit_compute_preamble(words, pc, rsrc1, rsrc2, 0, d->workgroup_size,
+                                       d->grid_workgroups, d->user_data, d->user_data_count);
 
     amdoss_gpu_buffer *resources[65];
     uint32_t count = 0;
