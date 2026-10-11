@@ -76,5 +76,10 @@ object, loads it with `amdoss_gpu_code_object_load`, launches it with
 checks both. All eight tests passed, and the GPU tests ran repeatedly without
 amdgpu faults or queue resets.
 
-This proves compute dispatch and code-object loading on this GFX11 GPU. It does
-not prove scratch memory, non-GFX11 support, or automatic kernarg construction.
+`tests/gpu_scratch_guard.c` loads a kernel compiled at `-O0` that spills into
+scratch memory and checks that the launcher returns `-ENOTSUP` rather than
+running it with an unprogrammed scratch buffer. All nine tests passed.
+
+This proves compute dispatch, code-object loading, and the scratch guard on
+this GFX11 GPU. It does not prove scratch execution, non-GFX11 support, or
+automatic kernarg construction.

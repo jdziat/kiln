@@ -413,7 +413,8 @@ struct amdhsa_kernel_descriptor {
     uint32_t compute_pgm_rsrc1;
     uint32_t compute_pgm_rsrc2;
     uint16_t kernel_code_properties;
-    uint16_t reserved2[3];
+    uint16_t kernarg_preload;   /* length in low 7 bits, offset in next 9 */
+    uint8_t reserved3[4];
 };
 _Static_assert(sizeof(struct amdhsa_kernel_descriptor) == 64, "kernel descriptor layout");
 
@@ -427,6 +428,8 @@ struct amdoss_gpu_kernel_impl {
     uint32_t compute_pgm_rsrc2;
     uint32_t compute_pgm_rsrc3;
     uint32_t wavefront_size;
+    uint16_t kernel_code_properties;
+    uint16_t kernarg_preload;
 };
 
 struct amdoss_gpu_code_object {
@@ -531,7 +534,7 @@ int amdoss_gpu_code_object_load(amdoss_gpu *gpu, const void *image, uint64_t siz
             int reserved_clear = 1;
             for (int b = 0; b < 4; ++b) if (kd->reserved0[b]) reserved_clear = 0;
             for (int b = 0; b < 20; ++b) if (kd->reserved1[b]) reserved_clear = 0;
-            for (int b = 0; b < 6; ++b) if (((const unsigned char *)&kd->reserved2)[b]) reserved_clear = 0;
+            for (int b = 0; b < 4; ++b) if (kd->reserved3[b]) reserved_clear = 0;
             /* A real descriptor points at code inside the allocatable image. */
             if (reserved_clear && entry > 0 && (uint64_t)entry < vaddr_max) {
                 if (object->kernel_count == kernel_capacity) {
@@ -550,8 +553,9 @@ int amdoss_gpu_code_object_load(amdoss_gpu *gpu, const void *image, uint64_t siz
                 k->compute_pgm_rsrc1 = read_le32((const unsigned char *)&kd->compute_pgm_rsrc1);
                 k->compute_pgm_rsrc2 = read_le32((const unsigned char *)&kd->compute_pgm_rsrc2);
                 k->compute_pgm_rsrc3 = read_le32((const unsigned char *)&kd->compute_pgm_rsrc3);
-                uint16_t props = read_le16((const unsigned char *)&kd->kernel_code_properties);
-                k->wavefront_size = (props & (1u << 10)) ? 32 : 64;
+                k->kernel_code_properties = read_le16((const unsigned char *)&kd->kernel_code_properties);
+                k->kernarg_preload = read_le16((const unsigned char *)&kd->kernarg_preload);
+                k->wavefront_size = (k->kernel_code_properties & (1u << 10)) ? 32 : 64;
             }
         }
     }
@@ -749,6 +753,12 @@ int amdoss_gpu_launch_kernel(amdoss_gpu *gpu, const amdoss_gpu_code_object *obje
     const struct amdoss_gpu_kernel_impl *k = &object->kernels[kernel->kernel_index];
     if (!k->entry_offset || k->entry_offset % 256 || k->entry_offset >= object->buffer->size)
         return -EINVAL;
+    /* Only a plain kernarg pointer is supplied. Refuse descriptors that ask
+     * for other system SGPRs or for a preloaded kernarg, which this launcher
+     * does not program, instead of running them with a wrong register map. */
+    if (k->private_segment_size || k->group_segment_size || k->kernarg_preload ||
+        (k->kernel_code_properties & 0x7fu) != (1u << 3))
+        return -ENOTSUP;
 
     /* Copy the packed kernarg segment into its own GTT buffer; the shader reads
      * it through the kernarg pointer passed in the first user SGPR pair. */
