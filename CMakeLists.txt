@@ -58,7 +58,16 @@ if(CLANG_EXECUTABLE AND LLD_EXECUTABLE)
         COMMAND ${LLD_EXECUTABLE} -shared -o ${SCRATCH_CO} ${SCRATCH_OBJ}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/scratch.cl
         COMMENT "Compiling scratch-using OpenCL kernel")
-    add_custom_target(amdoss-kernel-code DEPENDS ${KERNEL_CO} ${PAIR_CO} ${SCRATCH_CO})
+    set(LOCAL_OBJ ${CMAKE_CURRENT_BINARY_DIR}/local.o)
+    set(LOCAL_CO ${CMAKE_CURRENT_BINARY_DIR}/local.co)
+    add_custom_command(OUTPUT ${LOCAL_CO}
+        COMMAND ${CLANG_EXECUTABLE} -x cl -cl-std=CL2.0 -target amdgcn-amd-amdhsa
+                -mcpu=gfx1151 -nogpulib -O2 -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/local.cl
+                -o ${LOCAL_OBJ}
+        COMMAND ${LLD_EXECUTABLE} -shared -o ${LOCAL_CO} ${LOCAL_OBJ}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/local.cl
+        COMMENT "Compiling LDS-using OpenCL kernel")
+    add_custom_target(amdoss-kernel-code DEPENDS ${KERNEL_CO} ${PAIR_CO} ${SCRATCH_CO} ${LOCAL_CO})
     add_executable(amdoss-gpu-kernel-test tests/gpu_kernel.c)
     add_dependencies(amdoss-gpu-kernel-test amdoss-kernel-code)
     target_link_libraries(amdoss-gpu-kernel-test PRIVATE amdoss_gpu)
@@ -68,6 +77,9 @@ if(CLANG_EXECUTABLE AND LLD_EXECUTABLE)
     add_executable(amdoss-gpu-scratch-test tests/gpu_scratch_guard.c)
     add_dependencies(amdoss-gpu-scratch-test amdoss-kernel-code)
     target_link_libraries(amdoss-gpu-scratch-test PRIVATE amdoss_gpu)
+    add_executable(amdoss-gpu-local-test tests/gpu_local.c)
+    add_dependencies(amdoss-gpu-local-test amdoss-kernel-code)
+    target_link_libraries(amdoss-gpu-local-test PRIVATE amdoss_gpu)
 endif()
 
 enable_testing()
@@ -78,7 +90,8 @@ if(TARGET amdoss-gpu-kernel-test)
     add_test(NAME gpu-kernel COMMAND amdoss-gpu-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/vadd.co)
     add_test(NAME gpu-multi-kernel COMMAND amdoss-gpu-multi-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/pair.co)
     add_test(NAME gpu-scratch-guard COMMAND amdoss-gpu-scratch-test ${CMAKE_CURRENT_BINARY_DIR}/scratch.co)
-    set_tests_properties(gpu-kernel gpu-multi-kernel gpu-scratch-guard PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME gpu-local-kernel COMMAND amdoss-gpu-local-test ${CMAKE_CURRENT_BINARY_DIR}/local.co)
+    set_tests_properties(gpu-kernel gpu-multi-kernel gpu-scratch-guard gpu-local-kernel PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 add_executable(amdoss-npu-config-test tests/npu_config.c)
 target_include_directories(amdoss-npu-config-test PRIVATE include)

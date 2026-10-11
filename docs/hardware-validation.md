@@ -76,13 +76,16 @@ object, loads it with `amdoss_gpu_code_object_load`, launches it with
 checks both. Both tests build the kernarg segment from the code object's
 `NT_AMDGPU_METADATA` note through `amdoss_gpu_kernel_pack_kernarg`, and check
 that the recovered argument kinds, offsets, and sizes match the `.cl` source.
-All nine tests passed, and the GPU tests ran repeatedly without amdgpu faults
-or queue resets.
+`tests/gpu_local.c` loads `tests/kernels/local.cl`, a kernel with an LDS array
+and a by-value argument, and dispatches it over 16 workgroups; the loader
+reports the non-zero group segment size and the launcher programs it as
+`COMPUTE_PGM_RSRC2.LDS_SIZE`. All ten tests passed, and the GPU tests ran
+repeatedly without amdgpu faults or queue resets.
 
 `tests/gpu_scratch_guard.c` loads a kernel compiled at `-O0` that spills into
 scratch memory and checks that the launcher returns `-ENOTSUP` rather than
 hanging the compute queue: the amdgpu compute CS path does not program the
-queue-level scratch base. All nine tests passed.
+queue-level scratch base. All ten tests passed.
 
 This proves compute dispatch, code-object loading, and the scratch guard on
 this GFX11 GPU, and automatic kernarg construction for kernels with global
