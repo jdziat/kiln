@@ -22,7 +22,8 @@ The NPU smoke test opens `/dev/accel/accel0`, verifies the kernel-driver
 identity, queries AIE/firmware resources, allocates, maps, synchronizes and
 releases an AMDXDNA shared-memory buffer, then creates and destroys a hardware
 context. It never submits a model or changes power mode. The GPU test opens a
-render node and allocates, maps, writes, unmaps and releases a GTT buffer.
+render node, allocates GTT buffers, and verifies an actual SDMA 6.0 copy
+between them.
 Access requires permission to the render/accel nodes (usually membership in
 `render`).
 
@@ -31,9 +32,9 @@ Access requires permission to the render/accel nodes (usually membership in
 The NPU API includes direct buffer-object and hardware-context management plus
 the public EXEC_CMD submission ABI. A valid command buffer is model-specific;
 produce it with an open compiler such as MLIR-AIE or XRT tooling. The GPU API
-adds device discovery, allocation and mapping. `amdoss_gpu_sdma_copy` validates
-arguments but returns `-ENOTSUP` until an SDMA command stream and fence path
-are validated for the target ASIC; mapped GTT buffers can be CPU-copied today.
+adds device discovery, allocation, mapping, and a fenced SDMA 6.0 linear copy
+path for the current Strix Halo GPU. It rejects other SDMA packet ABIs rather
+than submit an incompatible command stream.
 
 ## License
 

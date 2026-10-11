@@ -53,9 +53,9 @@ int amdoss_gpu_buffer_unmap(amdoss_gpu_buffer *buffer);
 void amdoss_gpu_buffer_free(amdoss_gpu_buffer *buffer);
 uint64_t amdoss_gpu_buffer_size(const amdoss_gpu_buffer *buffer);
 
-/* SDMA submission is intentionally unavailable until command encoding is
- * validated for this kernel/ASIC combination. It currently returns -ENOTSUP.
- * Callers can use mapped GTT buffers for CPU copies. */
+/* Submit a synchronous, non-overlapping SDMA 6.0 linear copy. The current
+ * Strix Halo implementation accepts up to 4 MiB per call and returns
+ * -ENOTSUP on a device whose DMA packet ABI is not SDMA 6.0. */
 int amdoss_gpu_sdma_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset,
                          amdoss_gpu_buffer *src, uint64_t src_offset, uint64_t bytes);
 
