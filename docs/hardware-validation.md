@@ -84,3 +84,22 @@ queue-level scratch base. All nine tests passed.
 This proves compute dispatch, code-object loading, and the scratch guard on
 this GFX11 GPU. It does not prove scratch execution, non-GFX11 support, or
 automatic kernarg construction.
+
+## NPU compute
+
+Observed on 2026-10-11, Ryzen AI Max+ 395 (XDNA2, npu2).
+
+The MLIR-AIE `vector_scalar_add` example was built for npu2 with `NPU2=1` and
+its instruction stream generated with `--aie-generate-npu-insts`. Running it
+through `examples/npu_vector_add.py` and the amdoss NPU library produced:
+
+```text
+Submitted sequence 0
+PASS: NPU cores added 1 to all 1024 elements
+```
+
+The script resolves the design's two DDR address patches, configures one CU,
+submits an ERT_START_NPU command with a two-buffer register map, waits for the
+fence, checks ERT state 4, and compares every output element against input + 1.
+This proves the AIE cores execute a compiled compute design through the
+library; it does not prove general model inference.

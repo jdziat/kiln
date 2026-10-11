@@ -109,3 +109,23 @@ DMA addresses, configures a CU, submits an ERT_START_NPU command, waits for its
 fence, checks ERT completion, and compares all 16 MiB against the input. It is
 an artifact-specific demonstration, not a general model loader. A timeout
 still tears down the context before releasing its buffers.
+
+## NPU compute example
+
+`examples/npu_vector_add.py` runs the MLIR-AIE `vector_scalar_add` design on
+the AIE cores rather than the DMA engines: each core reads 32-element tiles,
+adds 1 and writes them back, and the script checks every computed value.
+
+```sh
+cd /path/to/mlir-aie/programming_examples/basic/vector_scalar_add
+NPU2=1 make build/final.xclbin
+aiecc.py --aie-generate-npu-insts --npu-insts-name=vsa_insts.bin \
+    --no-compile-host --no-xchesscc --no-xbridge build/aie.mlir
+python3 /path/to/amd-npu-oss/examples/npu_vector_add.py \
+    /path/to/amd-npu-oss/build/libamdoss_npu.so \
+    build/aie.mlir.prj/main.pdi build/vsa_insts.bin
+```
+
+Unlike the passthrough example this takes any npu2 design whose runtime
+sequence has two buffer arguments, resolves its DDR patches through the
+library, and verifies computed output instead of a byte-for-byte copy.
