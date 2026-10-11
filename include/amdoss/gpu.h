@@ -88,6 +88,11 @@ struct amdoss_gpu_dispatch {
      * keeps it resident for the dispatch. */
     amdoss_gpu_buffer *const *buffers;
     uint32_t buffer_count;         /* 0..64 */
+    /* Optional overrides used by the code-object launcher. When zero, the
+     * dispatch derives the compute registers itself. */
+    uint32_t compute_pgm_rsrc2;
+    uint32_t compute_pgm_rsrc3;
+    uint32_t wavefront_size;       /* 0, 32 or 64; 0 selects 32 */
 };
 
 /* Run one dispatch on compute ring 0 and wait for it to finish. Caches are

@@ -699,7 +699,8 @@ static uint32_t emit_compute_preamble(uint32_t *words, uint64_t pc,
                                       uint32_t rsrc1, uint32_t rsrc2, uint32_t rsrc3,
                                       const uint32_t workgroup_size[3],
                                       const uint32_t grid_workgroups[3],
-                                      const uint32_t *user_data, uint32_t user_data_count) {
+                                      const uint32_t *user_data, uint32_t user_data_count,
+                                      uint32_t wavefront_size) {
     uint32_t tidig = workgroup_size[2] > 1 ? 2 : workgroup_size[1] > 1 ? 1 : 0;
     rsrc2 &= ~(0x1fu << 1);
     rsrc2 |= GFX11_PGM_RSRC2_USER_SGPR(user_data_count);
@@ -739,7 +740,8 @@ static uint32_t emit_compute_preamble(uint32_t *words, uint64_t pc,
     words[n++] = PM4_TYPE3(PM4_DISPATCH_DIRECT, 4);
     for (int i = 0; i < 3; ++i) words[n++] = grid_workgroups[i];
     uint32_t initiator = GFX11_DISPATCH_COMPUTE_SHADER_EN | GFX11_DISPATCH_FORCE_START_AT_000 |
-        GFX11_DISPATCH_ORDER_MODE | GFX11_DISPATCH_CS_W32_EN;
+        GFX11_DISPATCH_ORDER_MODE;
+    if (wavefront_size != 64) initiator |= GFX11_DISPATCH_CS_W32_EN;
     words[n++] = initiator;
     return n;
 }
@@ -753,15 +755,15 @@ int amdoss_gpu_launch_kernel(amdoss_gpu *gpu, const amdoss_gpu_code_object *obje
     const struct amdoss_gpu_kernel_impl *k = &object->kernels[kernel->kernel_index];
     if (!k->entry_offset || k->entry_offset % 256 || k->entry_offset >= object->buffer->size)
         return -EINVAL;
-    /* Only a plain kernarg pointer is supplied. Refuse descriptors that ask
-     * for other system SGPRs or for a preloaded kernarg, which this launcher
-     * does not program, instead of running them with a wrong register map. */
-    if (k->private_segment_size || k->group_segment_size || k->kernarg_preload ||
-        (k->kernel_code_properties & 0x7fu) != (1u << 3))
+    /* Scratch memory needs a queue-level scratch base that the amdgpu
+     * compute CS path does not program, and private segment buffers and
+     * preloaded kernargs need state this launcher does not build. Refuse
+     * these instead of hanging the queue or using a wrong register map. */
+    if (k->private_segment_size || (k->kernel_code_properties & (1u << 0)) ||
+        k->kernarg_preload)
         return -ENOTSUP;
 
-    /* Copy the packed kernarg segment into its own GTT buffer; the shader reads
-     * it through the kernarg pointer passed in the first user SGPR pair. */
+    /* Packed kernarg segment in its own GTT buffer. */
     uint64_t kernarg_size = k->kernarg_size ? k->kernarg_size : 8;
     amdoss_gpu_buffer *kernarg = NULL;
     void *kernarg_map = NULL;
@@ -777,30 +779,50 @@ int amdoss_gpu_launch_kernel(amdoss_gpu *gpu, const amdoss_gpu_code_object *obje
     if (r) { amdoss_gpu_buffer_free(kernarg); return r; }
 
     uint64_t kernarg_address = amdoss_gpu_buffer_address(kernarg);
-    uint32_t user_data[2] = { (uint32_t)kernarg_address, (uint32_t)(kernarg_address >> 32) };
-    amdoss_gpu_buffer *buffers[66];
+    /* AMDHSA system SGPR order: dispatch ptr, queue ptr, kernarg ptr, dispatch
+     * id, flat scratch init, private segment size. The AQL-only dispatch and
+     * queue pointers are not dereferenced by compute shaders. */
+    uint32_t user_data[8];
     uint32_t count = 0;
+    uint16_t props = k->kernel_code_properties;
+    if (props & (1u << 1)) { user_data[count++] = 0; user_data[count++] = 0; }
+    if (props & (1u << 2)) { user_data[count++] = 0; user_data[count++] = 0; }
+    if (props & (1u << 3)) {
+        user_data[count++] = (uint32_t)kernarg_address;
+        user_data[count++] = (uint32_t)(kernarg_address >> 32);
+    }
+    if (props & (1u << 4)) { user_data[count++] = 0; user_data[count++] = 0; }
+    if (props & (1u << 5)) { user_data[count++] = 0; user_data[count++] = 0; }
+    if (props & (1u << 6)) user_data[count++] = 0;
+    if (!(props & (1u << 3)) || count > 8) {
+        amdoss_gpu_buffer_free(kernarg); return -ENOTSUP;
+    }
+
+    amdoss_gpu_buffer *buffers[66];
+    uint32_t nbuf = 0;
     for (uint32_t i = 0; i < kernel->buffer_count; ++i) {
         if (!kernel->buffers[i] || kernel->buffers[i]->gpu != gpu) {
-            amdoss_gpu_buffer_free(kernarg);
-            return -EINVAL;
+            amdoss_gpu_buffer_free(kernarg); return -EINVAL;
         }
-        buffers[count++] = kernel->buffers[i];
+        buffers[nbuf++] = kernel->buffers[i];
     }
-    buffers[count++] = kernarg;
+    buffers[nbuf++] = kernarg;
     struct amdoss_gpu_dispatch dispatch = {
         .code = object->buffer,
         .code_offset = k->entry_offset,
         .vgpr_count = descriptor_vgpr_count(k->compute_pgm_rsrc1),
         .lds_bytes = k->group_segment_size,
         .user_data = user_data,
-        .user_data_count = 2,
+        .user_data_count = count,
         .workgroup_size = { kernel->workgroup_size[0], kernel->workgroup_size[1],
                             kernel->workgroup_size[2] },
         .grid_workgroups = { kernel->grid_workgroups[0], kernel->grid_workgroups[1],
                              kernel->grid_workgroups[2] },
         .buffers = buffers,
-        .buffer_count = count,
+        .buffer_count = nbuf,
+        .compute_pgm_rsrc2 = k->compute_pgm_rsrc2,
+        .compute_pgm_rsrc3 = k->compute_pgm_rsrc3,
+        .wavefront_size = k->wavefront_size,
     };
     r = amdoss_gpu_dispatch(gpu, &dispatch);
     amdoss_gpu_buffer_free(kernarg);
@@ -826,11 +848,15 @@ int amdoss_gpu_dispatch(amdoss_gpu *gpu, const struct amdoss_gpu_dispatch *d) {
 
     uint64_t pc = d->code->va.address + d->code_offset;
     uint32_t rsrc1 = ((d->vgpr_count + 7) / 8 - 1) | GFX11_PGM_RSRC1_FLOAT_DENORMS | GFX11_PGM_RSRC1_MEM_ORDERED;
-    uint32_t rsrc2 = GFX11_PGM_RSRC2_LDS_SIZE((d->lds_bytes + GFX11_LDS_GRANULE - 1) / GFX11_LDS_GRANULE);
+    uint32_t rsrc2 = d->compute_pgm_rsrc2;
+    rsrc2 &= ~(0x1ffu << 15);
+    rsrc2 |= GFX11_PGM_RSRC2_LDS_SIZE((d->lds_bytes + GFX11_LDS_GRANULE - 1) / GFX11_LDS_GRANULE);
+    uint32_t rsrc3 = d->compute_pgm_rsrc3;
 
     uint32_t words[64];
-    uint32_t n = emit_compute_preamble(words, pc, rsrc1, rsrc2, 0, d->workgroup_size,
-                                       d->grid_workgroups, d->user_data, d->user_data_count);
+    uint32_t n = emit_compute_preamble(words, pc, rsrc1, rsrc2, rsrc3, d->workgroup_size,
+                                       d->grid_workgroups, d->user_data, d->user_data_count,
+                                       d->wavefront_size);
 
     amdoss_gpu_buffer *resources[65];
     uint32_t count = 0;

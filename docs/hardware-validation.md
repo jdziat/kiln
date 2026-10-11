@@ -78,7 +78,8 @@ amdgpu faults or queue resets.
 
 `tests/gpu_scratch_guard.c` loads a kernel compiled at `-O0` that spills into
 scratch memory and checks that the launcher returns `-ENOTSUP` rather than
-running it with an unprogrammed scratch buffer. All nine tests passed.
+hanging the compute queue: the amdgpu compute CS path does not program the
+queue-level scratch base. All nine tests passed.
 
 This proves compute dispatch, code-object loading, and the scratch guard on
 this GFX11 GPU. It does not prove scratch execution, non-GFX11 support, or
