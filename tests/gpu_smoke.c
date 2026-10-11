@@ -6,7 +6,8 @@
 
 int main(void) {
     amdoss_gpu *gpu = NULL;
-    amdoss_gpu_buffer *bo = NULL, *copy = NULL, *vram = NULL; void *map = NULL;
+    const uint64_t bulk_size = 8 * 1024 * 1024;
+    amdoss_gpu_buffer *bo = NULL, *copy = NULL, *vram = NULL, *bulk = NULL, *bulk_copy = NULL; void *map = NULL;
     int r = amdoss_gpu_open(NULL, &gpu);
     if (r) {
         fprintf(stderr, "amdoss_gpu_open: %d\n", r);
@@ -32,6 +33,21 @@ int main(void) {
         if (((uint8_t *)map)[i] != 0xa5) { r = -EIO; goto fail; }
     }
     if ((r = amdoss_gpu_buffer_unmap(copy))) goto fail;
+    /* amdoss_gpu_copy splits this into two 4 MiB SDMA submissions. */
+    if ((r = amdoss_gpu_buffer_alloc(gpu, bulk_size, AMDOSS_GPU_HEAP_GTT, &bulk)) ||
+        (r = amdoss_gpu_buffer_map(bulk, &map))) goto fail;
+    for (uint64_t i = 0; i < bulk_size; ++i) ((uint8_t *)map)[i] = (uint8_t)i;
+    if ((r = amdoss_gpu_buffer_unmap(bulk))) goto fail;
+    if ((r = amdoss_gpu_buffer_alloc(gpu, bulk_size, AMDOSS_GPU_HEAP_GTT, &bulk_copy))) goto fail;
+    r = amdoss_gpu_copy(gpu, bulk_copy, 0, bulk, 0, bulk_size);
+    if (r) { fprintf(stderr, "bulk copy: %d\n", r); goto fail; }
+    if ((r = amdoss_gpu_buffer_map(bulk_copy, &map))) goto fail;
+    for (uint64_t i = 0; i < bulk_size; ++i) {
+        if (((uint8_t *)map)[i] != (uint8_t)i) { fprintf(stderr, "bulk mismatch at %llu: %u\n", (unsigned long long)i, ((uint8_t *)map)[i]); r = -EIO; goto fail; }
+    }
+    if ((r = amdoss_gpu_buffer_unmap(bulk_copy))) goto fail;
+    if ((r = amdoss_gpu_copy(gpu, bulk, 0, bulk, 0, 0)) ||
+        (r = amdoss_gpu_copy(gpu, bulk, 2048, bulk, 0, 4096)) != -EINVAL) { r = -EIO; goto fail; }
     /* Exercise SDMA across the CPU-visible GTT and the APU's VRAM domain. */
     if ((r = amdoss_gpu_buffer_map(copy, &map))) goto fail;
     memset(map, 0xcd, 4096);
@@ -47,8 +63,8 @@ int main(void) {
     printf("AMD PCI %04x:%04x, ASIC %04x, %u CU, GTT %llu MiB\n", id.pci_vendor_id,
            id.pci_device_id, id.asic_id, id.compute_units,
            (unsigned long long)(memory.gtt_total / (1024 * 1024)));
-    amdoss_gpu_buffer_free(vram); amdoss_gpu_buffer_free(copy); amdoss_gpu_buffer_free(bo); amdoss_gpu_close(gpu); return 0;
+    amdoss_gpu_buffer_free(bulk_copy); amdoss_gpu_buffer_free(bulk); amdoss_gpu_buffer_free(vram); amdoss_gpu_buffer_free(copy); amdoss_gpu_buffer_free(bo); amdoss_gpu_close(gpu); return 0;
 fail:
     fprintf(stderr, "gpu smoke failed: %d\n", r);
-    amdoss_gpu_buffer_free(vram); amdoss_gpu_buffer_free(copy); amdoss_gpu_buffer_free(bo); amdoss_gpu_close(gpu); return 1;
+    amdoss_gpu_buffer_free(bulk_copy); amdoss_gpu_buffer_free(bulk); amdoss_gpu_buffer_free(vram); amdoss_gpu_buffer_free(copy); amdoss_gpu_buffer_free(bo); amdoss_gpu_close(gpu); return 1;
 }

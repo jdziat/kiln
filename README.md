@@ -57,7 +57,8 @@ instruction and argument buffers alive until completion. This helper encodes
 the packet; it does not resolve transaction DDR patches or validate compiled
 instructions. Its packet layout has ABI tests and has completed the passthrough workload. The GPU API
 adds device discovery, allocation, mapping, and a fenced SDMA 6.0 linear copy
-path for the current Strix Halo GPU. It rejects other SDMA packet ABIs rather
+path for the current Strix Halo GPU. `amdoss_gpu_copy` chunks larger ranges
+into the hardware's 4 MiB packets. It rejects other SDMA packet ABIs rather
 than submit an incompatible command stream.
 
 ## License

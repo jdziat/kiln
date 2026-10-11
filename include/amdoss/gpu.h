@@ -61,6 +61,11 @@ uint64_t amdoss_gpu_buffer_size(const amdoss_gpu_buffer *buffer);
  * -ENOTSUP on a device whose DMA packet ABI is not SDMA 6.0. */
 int amdoss_gpu_sdma_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset,
                          amdoss_gpu_buffer *src, uint64_t src_offset, uint64_t bytes);
+/* Copy an arbitrary non-overlapping range by issuing the required SDMA 6.0
+ * packets. This is synchronous and preserves the same device restrictions as
+ * amdoss_gpu_sdma_copy. */
+int amdoss_gpu_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset,
+                    amdoss_gpu_buffer *src, uint64_t src_offset, uint64_t bytes);
 
 #ifdef __cplusplus
 }

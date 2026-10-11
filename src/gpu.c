@@ -288,3 +288,21 @@ done:
     unmap_gpu_va(&dst_va); unmap_gpu_va(&src_va);
     return r;
 }
+
+int amdoss_gpu_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset,
+                    amdoss_gpu_buffer *src, uint64_t src_offset, uint64_t bytes) {
+    if (check_gpu(gpu) || !dst || !src || dst->gpu != gpu || src->gpu != gpu ||
+        dst_offset > dst->size || src_offset > src->size || bytes > dst->size - dst_offset ||
+        bytes > src->size - src_offset) return -EINVAL;
+    if (src == dst && src_offset < dst_offset + bytes && dst_offset < src_offset + bytes)
+        return -EINVAL;
+    while (bytes) {
+        uint64_t chunk = bytes > 0x400000 ? 0x400000 : bytes;
+        int r = amdoss_gpu_sdma_copy(gpu, dst, dst_offset, src, src_offset, chunk);
+        if (r) return r;
+        dst_offset += chunk;
+        src_offset += chunk;
+        bytes -= chunk;
+    }
+    return 0;
+}
