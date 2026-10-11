@@ -2,6 +2,7 @@
 #include <amdoss/gpu.h>
 
 #include <amdgpu.h>
+#include <xf86drm.h>
 #include <drm/amdgpu_drm.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -42,13 +43,22 @@ static uint32_t pci_device_id_for_fd(int fd) {
     return sscanf(text, "%x", &value) == 1 ? value : 0;
 }
 
-int amdoss_gpu_open(const char *path, amdoss_gpu **out_gpu) {
-    if (!out_gpu) return -EINVAL;
-    *out_gpu = NULL;
+static int open_gpu_node(const char *path, amdoss_gpu **out_gpu) {
     amdoss_gpu *gpu = calloc(1, sizeof(*gpu));
     if (!gpu) return -ENOMEM;
-    gpu->fd = open(path ? path : "/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    gpu->fd = open(path, O_RDWR | O_CLOEXEC);
     if (gpu->fd < 0) { int e = -errno; free(gpu); return e; }
+    drmVersionPtr version = drmGetVersion(gpu->fd);
+    if (!version) {
+        int error = errno ? -errno : -ENODEV;
+        close(gpu->fd);
+        free(gpu);
+        return error;
+    }
+    int compatible = version->name_len == 6 &&
+                     version->name && !memcmp(version->name, "amdgpu", 6);
+    drmFreeVersion(version);
+    if (!compatible) { close(gpu->fd); free(gpu); return -ENODEV; }
     uint32_t major = 0, minor = 0;
     int r = result(amdgpu_device_initialize(gpu->fd, &major, &minor, &gpu->device));
     if (r) { close(gpu->fd); free(gpu); return r; }
@@ -67,6 +77,34 @@ int amdoss_gpu_open(const char *path, amdoss_gpu **out_gpu) {
     gpu->identity.max_engine_clock_hz = info.max_engine_clk * 1000;
     *out_gpu = gpu;
     return 0;
+}
+
+int amdoss_gpu_open(const char *path, amdoss_gpu **out_gpu) {
+    if (!out_gpu) return -EINVAL;
+    *out_gpu = NULL;
+    if (path) return open_gpu_node(path, out_gpu);
+
+    int capacity = drmGetDevices2(0, NULL, 0);
+    if (capacity < 0) return capacity;
+    if (!capacity) return -ENODEV;
+    drmDevicePtr *devices = calloc((size_t)capacity, sizeof(*devices));
+    if (!devices) return -ENOMEM;
+    int count = drmGetDevices2(0, devices, capacity);
+    if (count < 0) { free(devices); return count; }
+    int rc = -ENODEV;
+    for (int i = 0; i < count; ++i) {
+        drmDevicePtr device = devices[i];
+        if (device->bustype != DRM_BUS_PCI || !device->deviceinfo.pci ||
+            device->deviceinfo.pci->vendor_id != 0x1002 ||
+            !(device->available_nodes & (1 << DRM_NODE_RENDER))) continue;
+        int candidate = open_gpu_node(device->nodes[DRM_NODE_RENDER], out_gpu);
+        if (!candidate) { rc = 0; break; }
+        /* Preserve useful access/initialization errors over unrelated nodes. */
+        if (candidate != -ENODEV && candidate != -ENOTTY) rc = candidate;
+    }
+    drmFreeDevices(devices, count);
+    free(devices);
+    return rc;
 }
 
 void amdoss_gpu_close(amdoss_gpu *gpu) {

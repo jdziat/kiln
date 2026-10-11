@@ -38,7 +38,10 @@ struct amdoss_gpu_memory {
     uint64_t gtt_used;
 };
 
-/* path may be NULL to use /dev/dri/renderD128. Render nodes need no DRM master. */
+/* NULL selects a usable AMD PCI render node discovered by libdrm. An explicit
+ * path selects that device only; the kernel driver must identify as amdgpu.
+ * Render nodes need no DRM master. Selection order is libdrm's enumeration
+ * order; use an explicit path when choosing among multiple AMD GPUs. */
 int amdoss_gpu_open(const char *path, amdoss_gpu **out_gpu);
 /* Free all buffers before closing their owning device. Calls on the same
  * device/buffer require caller-side synchronization. */
