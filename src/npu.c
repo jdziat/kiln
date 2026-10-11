@@ -1,0 +1,392 @@
+/* SPDX-License-Identifier: MIT */
+#define _GNU_SOURCE
+#include "amdoss/npu.h"
+#include "amdoss/uapi/amdxdna_accel.h"
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <time.h>
+#include <unistd.h>
+
+struct npu_context {
+  uint32_t handle, syncobj;
+  struct npu_context *next;
+};
+struct amdoss_npu {
+  int fd;
+  char node[128];
+  struct amdoss_npu_buffer *buffers, *heap;
+  struct npu_context *contexts;
+};
+struct amdoss_npu_buffer {
+  amdoss_npu *npu;
+  struct amdoss_npu_buffer *next;
+  uint32_t handle;
+  enum amdoss_npu_buffer_type type;
+  size_t size;
+  uint64_t address;
+  void *map;
+  int owns_mapping;
+};
+
+static int call_ioctl(int fd, unsigned long request, void *arg)
+{
+  int rc;
+  do { rc = ioctl(fd, request, arg); } while (rc < 0 && errno == EINTR);
+  return rc < 0 ? -errno : 0;
+}
+
+static int info_query(int fd, uint32_t param, void *buffer, uint32_t size)
+{
+  struct amdxdna_drm_get_info query = {
+    .param = param, .buffer_size = size, .buffer = (uintptr_t)buffer,
+  };
+  return call_ioctl(fd, DRM_IOCTL_AMDXDNA_GET_INFO, &query);
+}
+
+static int open_node(amdoss_npu **out, const char *path)
+{
+  if (strlen(path) >= sizeof((*out)->node))
+    return -ENAMETOOLONG;
+  int fd = open(path, O_RDWR | O_CLOEXEC);
+  if (fd < 0)
+    return -errno;
+  char name[32] = {0};
+  struct drm_version version = {.name = name, .name_len = sizeof(name)};
+  int rc = call_ioctl(fd, DRM_IOCTL_VERSION, &version);
+  if (!rc && ((version.name_len != 7 || memcmp(name, "amdxdna", 7)) &&
+              (version.name_len != 20 || memcmp(name, "amdxdna_accel_driver", 20))))
+    rc = -ENODEV;
+  if (rc) {
+    close(fd);
+    return rc;
+  }
+  amdoss_npu *npu = calloc(1, sizeof(*npu));
+  if (!npu) {
+    close(fd);
+    return -ENOMEM;
+  }
+  npu->fd = fd;
+  strcpy(npu->node, path);
+  *out = npu;
+  return 0;
+}
+
+int amdoss_npu_open(amdoss_npu **out, const char *node)
+{
+  if (!out)
+    return -EINVAL;
+  *out = NULL;
+  if (node)
+    return open_node(out, node);
+  DIR *directory = opendir("/dev/accel");
+  if (!directory)
+    return -errno;
+  int result = -ENODEV;
+  struct dirent *entry;
+  while ((entry = readdir(directory))) {
+    if (strncmp(entry->d_name, "accel", 5) || !entry->d_name[5] ||
+        strspn(entry->d_name + 5, "0123456789") != strlen(entry->d_name + 5))
+      continue;
+    char path[sizeof((*out)->node)];
+    if (snprintf(path, sizeof(path), "/dev/accel/%s", entry->d_name) >= (int)sizeof(path))
+      continue;
+    int rc = open_node(out, path);
+    if (!rc) {
+      result = 0;
+      break;
+    }
+    if (rc != -ENODEV && rc != -ENOTTY)
+      result = rc;
+  }
+  closedir(directory);
+  return result;
+}
+
+static void pci_info(const amdoss_npu *npu, struct amdoss_npu_info *out)
+{
+  struct stat st;
+  char path[PATH_MAX], resolved[PATH_MAX];
+  if (fstat(npu->fd, &st))
+    return;
+  snprintf(path, sizeof(path), "/sys/dev/char/%u:%u/device", major(st.st_rdev), minor(st.st_rdev));
+  if (!realpath(path, resolved))
+    return;
+  const char *slot = strrchr(resolved, '/');
+  if (slot && strlen(slot + 1) < sizeof(out->pci_slot))
+    strcpy(out->pci_slot, slot + 1);
+  if (snprintf(path, sizeof(path), "%s/device", resolved) >= (int)sizeof(path))
+    return;
+  FILE *file = fopen(path, "r");
+  unsigned value;
+  if (file) {
+    if (fscanf(file, "%x", &value) == 1)
+      out->pci_device = (uint16_t)value;
+    fclose(file);
+  }
+}
+
+int amdoss_npu_info(const amdoss_npu *npu, struct amdoss_npu_info *out)
+{
+  if (!npu || !out)
+    return -EINVAL;
+  memset(out, 0, sizeof(*out));
+  struct amdxdna_drm_query_aie_metadata meta = {0};
+  struct amdxdna_drm_query_firmware_version fw = {0};
+  struct amdxdna_drm_get_resource_info resources = {0};
+  struct amdxdna_drm_get_power_mode power = {0};
+  int rc = info_query(npu->fd, DRM_AMDXDNA_QUERY_AIE_METADATA, &meta, sizeof(meta));
+  if (rc) return rc;
+  rc = info_query(npu->fd, DRM_AMDXDNA_QUERY_FIRMWARE_VERSION, &fw, sizeof(fw));
+  if (rc) return rc;
+  rc = info_query(npu->fd, DRM_AMDXDNA_QUERY_RESOURCE_INFO, &resources, sizeof(resources));
+  if (rc) return rc;
+  rc = info_query(npu->fd, DRM_AMDXDNA_GET_POWER_MODE, &power, sizeof(power));
+  if (rc) return rc;
+  strcpy(out->node, npu->node);
+  pci_info(npu, out);
+  out->aie_cols = meta.cols;
+  out->aie_rows = meta.rows;
+  out->aie_major = meta.version.major;
+  out->aie_minor = meta.version.minor;
+  out->firmware_major = fw.major;
+  out->firmware_minor = fw.minor;
+  out->firmware_patch = fw.patch;
+  out->firmware_build = fw.build;
+  out->clock_max_mhz = resources.npu_clk_max;
+  out->tops_max = resources.npu_tops_max;
+  out->task_max = resources.npu_task_max;
+  out->tops_current = resources.npu_tops_curr;
+  out->task_current = resources.npu_task_curr;
+  out->power_mode = power.power_mode;
+  return 0;
+}
+
+int amdoss_npu_set_power_mode(amdoss_npu *npu, enum amdoss_npu_power_mode mode)
+{
+  if (!npu || mode < AMDOSS_NPU_POWER_DEFAULT || mode > AMDOSS_NPU_POWER_TURBO)
+    return -EINVAL;
+  struct amdxdna_drm_set_power_mode power = {.power_mode = mode};
+  struct amdxdna_drm_set_state state = {
+    .param = DRM_AMDXDNA_SET_POWER_MODE,
+    .buffer_size = sizeof(power), .buffer = (uintptr_t)&power,
+  };
+  return call_ioctl(npu->fd, DRM_IOCTL_AMDXDNA_SET_STATE, &state);
+}
+
+static void close_bo(int fd, uint32_t handle)
+{
+  struct drm_gem_close close_arg = {.handle = handle};
+  (void)call_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &close_arg);
+}
+
+static int ensure_heap(amdoss_npu *npu)
+{
+  if (npu->heap)
+    return 0;
+  return amdoss_npu_buffer_create(npu, 64U << 20, AMDOSS_NPU_BUFFER_DEVICE_HEAP, &npu->heap);
+}
+
+int amdoss_npu_buffer_create(amdoss_npu *npu, size_t size,
+                            enum amdoss_npu_buffer_type type, amdoss_npu_buffer **out)
+{
+  if (!out)
+    return -EINVAL;
+  *out = NULL;
+  if (!npu || !size || type < AMDOSS_NPU_BUFFER_SHMEM || type > AMDOSS_NPU_BUFFER_COMMAND)
+    return -EINVAL;
+  if (type == AMDOSS_NPU_BUFFER_DEVICE_HEAP && npu->heap)
+    return -EEXIST;
+  if (type == AMDOSS_NPU_BUFFER_DEVICE) {
+    int rc = ensure_heap(npu);
+    if (rc) return rc;
+  }
+  amdoss_npu_buffer *bo = calloc(1, sizeof(*bo));
+  if (!bo)
+    return -ENOMEM;
+  struct amdxdna_drm_create_bo create = {.size = size, .type = type};
+  int rc = call_ioctl(npu->fd, DRM_IOCTL_AMDXDNA_CREATE_BO, &create);
+  if (rc) { free(bo); return rc; }
+  struct amdxdna_drm_get_bo_info info = {.handle = create.handle};
+  rc = call_ioctl(npu->fd, DRM_IOCTL_AMDXDNA_GET_BO_INFO, &info);
+  if (rc) goto fail;
+  if (info.vaddr && info.vaddr != UINT64_MAX) {
+    bo->map = (void *)(uintptr_t)info.vaddr;
+  } else {
+    bo->map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, npu->fd, info.map_offset);
+    if (bo->map == MAP_FAILED) { rc = -errno; goto fail; }
+    bo->owns_mapping = 1;
+  }
+  bo->npu = npu;
+  bo->handle = create.handle;
+  bo->type = type;
+  bo->size = size;
+  bo->address = info.xdna_addr;
+  bo->next = npu->buffers;
+  npu->buffers = bo;
+  if (type == AMDOSS_NPU_BUFFER_DEVICE_HEAP)
+    npu->heap = bo;
+  *out = bo;
+  return 0;
+fail:
+  close_bo(npu->fd, create.handle);
+  free(bo);
+  return rc;
+}
+
+void amdoss_npu_buffer_destroy(amdoss_npu_buffer *bo)
+{
+  if (!bo)
+    return;
+  amdoss_npu *npu = bo->npu;
+  /* The KMQ heap backs every device BO and context; retain it until close. */
+  if (bo == npu->heap)
+    return;
+  amdoss_npu_buffer **link = &npu->buffers;
+  while (*link != bo)
+    link = &(*link)->next;
+  *link = bo->next;
+  if (bo->owns_mapping)
+    munmap(bo->map, bo->size);
+  close_bo(npu->fd, bo->handle);
+  free(bo);
+}
+
+void *amdoss_npu_buffer_map(amdoss_npu_buffer *bo) { return bo ? bo->map : NULL; }
+size_t amdoss_npu_buffer_size(const amdoss_npu_buffer *bo) { return bo ? bo->size : 0; }
+uint64_t amdoss_npu_buffer_device_address(const amdoss_npu_buffer *bo) { return bo ? bo->address : 0; }
+uint32_t amdoss_npu_buffer_handle(const amdoss_npu_buffer *bo) { return bo ? bo->handle : 0; }
+
+int amdoss_npu_buffer_sync(amdoss_npu_buffer *bo, int from_device, size_t offset, size_t size)
+{
+  if (!bo || (from_device != 0 && from_device != 1) || offset > bo->size || size > bo->size - offset)
+    return -EINVAL;
+  struct amdxdna_drm_sync_bo sync = {
+    .handle = bo->handle, .direction = from_device,
+    .offset = offset, .size = size,
+  };
+  return call_ioctl(bo->npu->fd, DRM_IOCTL_AMDXDNA_SYNC_BO, &sync);
+}
+
+static struct npu_context **find_context(amdoss_npu *npu, uint32_t handle)
+{
+  struct npu_context **link = &npu->contexts;
+  while (*link && (*link)->handle != handle)
+    link = &(*link)->next;
+  return link;
+}
+
+int amdoss_npu_context_create(amdoss_npu *npu, uint32_t columns, uint32_t ops, uint32_t *out)
+{
+  if (!out)
+    return -EINVAL;
+  *out = 0;
+  if (!npu || !columns)
+    return -EINVAL;
+  struct amdxdna_drm_query_aie_metadata meta = {0};
+  int rc = info_query(npu->fd, DRM_AMDXDNA_QUERY_AIE_METADATA, &meta, sizeof(meta));
+  if (rc) return rc;
+  if (columns > meta.cols || !meta.core.row_count)
+    return -EINVAL;
+  rc = ensure_heap(npu);
+  if (rc) return rc;
+  struct npu_context *context = calloc(1, sizeof(*context));
+  if (!context) return -ENOMEM;
+  struct amdxdna_qos_info qos = {
+    .priority = AMDXDNA_QOS_NORMAL_PRIORITY,
+    .user_start_col = USER_START_COL_NOT_REQUESTED,
+  };
+  struct amdxdna_drm_create_hwctx create = {
+    .qos_p = (uintptr_t)&qos, .max_opc = ops,
+    .num_tiles = columns * meta.core.row_count,
+  };
+  rc = call_ioctl(npu->fd, DRM_IOCTL_AMDXDNA_CREATE_HWCTX, &create);
+  if (rc) { free(context); return rc; }
+  context->handle = create.handle;
+  context->syncobj = create.syncobj_handle;
+  context->next = npu->contexts;
+  npu->contexts = context;
+  *out = create.handle;
+  return 0;
+}
+
+int amdoss_npu_context_destroy(amdoss_npu *npu, uint32_t handle)
+{
+  if (!npu || !handle)
+    return -EINVAL;
+  struct npu_context **link = find_context(npu, handle);
+  if (!*link) return -ENOENT;
+  struct npu_context *context = *link;
+  struct amdxdna_drm_destroy_hwctx destroy = {.handle = handle};
+  int rc = call_ioctl(npu->fd, DRM_IOCTL_AMDXDNA_DESTROY_HWCTX, &destroy);
+  if (rc) return rc;
+  struct drm_syncobj_destroy sync = {.handle = context->syncobj};
+  if (sync.handle)
+    rc = call_ioctl(npu->fd, DRM_IOCTL_SYNCOBJ_DESTROY, &sync);
+  *link = context->next;
+  free(context);
+  return rc;
+}
+
+int amdoss_npu_submit(amdoss_npu *npu, uint32_t context, uint32_t command,
+                     const uint32_t *args, size_t count, uint64_t *seq)
+{
+  if (!npu || !context || !command || count > UINT32_MAX || (count && !args) || !seq)
+    return -EINVAL;
+  if (!*find_context(npu, context)) return -ENOENT;
+  struct amdxdna_drm_exec_cmd submit = {
+    .hwctx = context, .type = AMDXDNA_CMD_SUBMIT_EXEC_BUF,
+    .cmd_handles = command, .args = (uintptr_t)args,
+    .cmd_count = 1, .arg_count = count,
+  };
+  int rc = call_ioctl(npu->fd, DRM_IOCTL_AMDXDNA_EXEC_CMD, &submit);
+  if (!rc) *seq = submit.seq;
+  return rc;
+}
+
+int amdoss_npu_wait(amdoss_npu *npu, uint32_t context, uint64_t sequence, uint32_t timeout_ms)
+{
+  if (!npu || !context)
+    return -EINVAL;
+  struct npu_context *ctx = *find_context(npu, context);
+  if (!ctx) return -ENOENT;
+  if (!ctx->syncobj) return -EOPNOTSUPP;
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now)) return -errno;
+  struct drm_syncobj_timeline_wait wait = {
+    .handles = (uintptr_t)&ctx->syncobj, .points = (uintptr_t)&sequence,
+    .timeout_nsec = timeout_ms == UINT32_MAX ? INT64_MAX :
+      (int64_t)now.tv_sec * 1000000000 + now.tv_nsec + (int64_t)timeout_ms * 1000000,
+    .count_handles = 1, .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+  };
+  return call_ioctl(npu->fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &wait);
+}
+
+void amdoss_npu_close(amdoss_npu *npu)
+{
+  if (!npu) return;
+  while (npu->contexts) {
+    struct npu_context *context = npu->contexts;
+    if (amdoss_npu_context_destroy(npu, context->handle) && npu->contexts == context) {
+      npu->contexts = context->next;
+      free(context);
+    }
+  }
+  amdoss_npu_buffer *heap = npu->heap;
+  for (amdoss_npu_buffer *bo = npu->buffers, *next; bo; bo = next) {
+    next = bo->next;
+    if (bo != heap) amdoss_npu_buffer_destroy(bo);
+  }
+  npu->heap = NULL;
+  amdoss_npu_buffer_destroy(heap);
+  close(npu->fd);
+  free(npu);
+}

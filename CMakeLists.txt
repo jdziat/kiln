@@ -1,0 +1,31 @@
+cmake_minimum_required(VERSION 3.20)
+project(amdoss VERSION 0.1.0 LANGUAGES C)
+
+include(GNUInstallDirs)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(DRM_AMDGPU REQUIRED IMPORTED_TARGET libdrm_amdgpu)
+add_library(amdoss_npu src/npu.c)
+add_library(amdoss::npu ALIAS amdoss_npu)
+target_include_directories(amdoss_npu PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_compile_features(amdoss_npu PUBLIC c_std_11)
+target_compile_options(amdoss_npu PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+add_library(amdoss_gpu src/gpu.c)
+add_library(amdoss::gpu ALIAS amdoss_gpu)
+target_include_directories(amdoss_gpu PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(amdoss_gpu PUBLIC PkgConfig::DRM_AMDGPU)
+target_compile_features(amdoss_gpu PUBLIC c_std_11)
+target_compile_options(amdoss_gpu PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+add_executable(amdoss-npu-smoke tests/npu_smoke.c)
+target_link_libraries(amdoss-npu-smoke PRIVATE amdoss_npu)
+add_executable(amdoss-gpu-smoke tests/gpu_smoke.c)
+target_link_libraries(amdoss-gpu-smoke PRIVATE amdoss_gpu)
+
+enable_testing()
+add_test(NAME npu-smoke COMMAND amdoss-npu-smoke)
+add_test(NAME gpu-smoke COMMAND amdoss-gpu-smoke)
+
+install(TARGETS amdoss_npu amdoss_gpu EXPORT amdossTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(EXPORT amdossTargets NAMESPACE amdoss:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/amdoss)
