@@ -4,7 +4,9 @@ project(amdoss VERSION 0.1.0 LANGUAGES C)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(DRM_AMDGPU REQUIRED IMPORTED_TARGET libdrm_amdgpu)
+# libdrm_amdgpu declares libdrm as a private dependency, so a static link
+# (the default here) needs it listed explicitly.
+pkg_check_modules(DRM_AMDGPU REQUIRED IMPORTED_TARGET libdrm_amdgpu libdrm)
 add_library(amdoss_npu src/npu.c)
 add_library(amdoss::npu ALIAS amdoss_npu)
 set_target_properties(amdoss_npu PROPERTIES EXPORT_NAME npu)
