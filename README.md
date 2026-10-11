@@ -78,9 +78,12 @@ with `DISPATCH_DIRECT`, and waits for the fence. Shaders can be assembled with
 runtime: it parses the ELF sections and the 64-byte kernel descriptors, copies
 the code and read-only data into GPU memory, and applies the object's
 relocations. `amdoss_gpu_launch_kernel` then launches a named kernel with a
-packed kernarg segment, which is copied into a GTT buffer and passed to the
-shader in the first user SGPR pair. It does not yet set up scratch memory or
-run on non-GFX11 GPUs, and requires the caller to assemble the kernarg bytes.
+kernarg segment, which is copied into a GTT buffer and passed to the shader in
+the first user SGPR pair. `amdoss_gpu_code_object_kernel_arg_info` recovers the
+formal parameters from the object's `NT_AMDGPU_METADATA` note, so
+`amdoss_gpu_kernel_pack_kernarg` can build the segment from global-buffer and
+by-value arguments instead of a hand-assembled byte layout. It does not yet
+set up scratch memory or run on non-GFX11 GPUs.
 The launcher follows the AMDHSA system-SGPR order for the dispatch and queue
 pointers, dispatch id, flat-scratch init and private segment size, and uses the
 kernel's own `COMPUTE_PGM_RSRC1/2/3` and wavefront size. Kernels whose

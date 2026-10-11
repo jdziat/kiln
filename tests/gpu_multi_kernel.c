@@ -17,11 +17,19 @@ static int launch_fill(amdoss_gpu *gpu, amdoss_gpu_code_object *object, const ch
     int r = amdoss_gpu_code_object_kernel_info(object, index, &info);
     if (r) return r;
     if (info.kernarg_size != 8) return -EIO;
-    uint64_t pc = amdoss_gpu_buffer_address(c);
+    if (amdoss_gpu_code_object_kernel_arg_count(object, index) != 1) return -EIO;
+    struct amdoss_gpu_kernel_arg arg;
+    if ((r = amdoss_gpu_code_object_kernel_arg_info(object, index, 0, &arg))) return r;
+    if (arg.kind != AMDOSS_GPU_ARG_GLOBAL_BUFFER || arg.offset != 0 || arg.size != 8)
+        return -EIO;
+    unsigned char kernarg[8];
+    struct amdoss_gpu_kernel_arg_value value = { .buffer = c };
+    if ((r = amdoss_gpu_kernel_pack_kernarg(object, index, &value, 1, kernarg, sizeof(kernarg))))
+        return r;
     amdoss_gpu_buffer *buffers[] = { c };
     struct amdoss_gpu_kernel kernel = {
         .kernel_index = index, .workgroup_size = { 64, 1, 1 },
-        .grid_workgroups = { COUNT / 64, 1, 1 }, .kernarg = &pc,
+        .grid_workgroups = { COUNT / 64, 1, 1 }, .kernarg = kernarg,
         .buffers = buffers, .buffer_count = 1 };
     if ((r = amdoss_gpu_launch_kernel(gpu, object, &kernel))) return r;
     void *map = NULL;

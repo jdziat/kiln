@@ -73,8 +73,11 @@ compiles `tests/kernels/vadd.cl` with clang and `ld.lld` into an AMDHSA code
 object, loads it with `amdoss_gpu_code_object_load`, launches it with
 `amdoss_gpu_launch_kernel`, and checks all 100003 results.
 `tests/gpu_multi_kernel.c` loads a two-kernel object, launches each kernel, and
-checks both. All eight tests passed, and the GPU tests ran repeatedly without
-amdgpu faults or queue resets.
+checks both. Both tests build the kernarg segment from the code object's
+`NT_AMDGPU_METADATA` note through `amdoss_gpu_kernel_pack_kernarg`, and check
+that the recovered argument kinds, offsets, and sizes match the `.cl` source.
+All nine tests passed, and the GPU tests ran repeatedly without amdgpu faults
+or queue resets.
 
 `tests/gpu_scratch_guard.c` loads a kernel compiled at `-O0` that spills into
 scratch memory and checks that the launcher returns `-ENOTSUP` rather than
@@ -82,8 +85,9 @@ hanging the compute queue: the amdgpu compute CS path does not program the
 queue-level scratch base. All nine tests passed.
 
 This proves compute dispatch, code-object loading, and the scratch guard on
-this GFX11 GPU. It does not prove scratch execution, non-GFX11 support, or
-automatic kernarg construction.
+this GFX11 GPU, and automatic kernarg construction for kernels with global
+buffer and by-value arguments. It does not prove scratch execution or
+non-GFX11 support.
 
 ## NPU compute
 

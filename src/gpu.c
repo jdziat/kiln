@@ -358,6 +358,8 @@ int amdoss_gpu_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset
 #define ELF_SHT_PROGBITS 1u
 #define ELF_SHT_NOBITS 8u
 #define ELF_SHF_ALLOC 2u
+#define ELF_SHT_NOTE 7u
+#define ELF_NOTE_AMDGPU_METADATA 0x20u
 #define ELF_STT_FUNC 2u
 #define ELF_STT_OBJECT 1u
 
@@ -430,6 +432,8 @@ struct amdoss_gpu_kernel_impl {
     uint32_t wavefront_size;
     uint16_t kernel_code_properties;
     uint16_t kernarg_preload;
+    struct amdoss_gpu_kernel_arg *args;   /* metadata formal parameters, may be NULL */
+    uint32_t arg_count;
 };
 
 struct amdoss_gpu_code_object {
@@ -455,6 +459,276 @@ static uint32_t descriptor_sgpr_count(uint32_t rsrc1) {
 }
 static uint32_t descriptor_vgpr_count(uint32_t rsrc1) {
     return ((rsrc1 & 0x3f) + 1) * 8;
+}
+
+/* Minimal MessagePack reader for the NT_AMDGPU_METADATA note. The note is a
+ * small self-describing map; we only navigate it by key, so there is no need
+ * to allocate or to support every wire type. */
+struct mp_reader {
+    const unsigned char *p;
+    const unsigned char *end;
+    int bad;
+};
+
+static uint64_t mp_be(const unsigned char *p, unsigned n) {
+    uint64_t v = 0;
+    for (unsigned i = 0; i < n; ++i) v = (v << 8) | p[i];
+    return v;
+}
+
+static int mp_need(struct mp_reader *r, uint64_t n) {
+    if (r->bad || n > (uint64_t)(r->end - r->p)) { r->bad = 1; return 0; }
+    return 1;
+}
+
+/* Returns the length of a map or array header and advances past it, or -1 on
+ * a mismatched or malformed value. */
+static int64_t mp_container(struct mp_reader *r, int is_map) {
+    if (!mp_need(r, 1)) return -1;
+    unsigned char b = *r->p++;
+    int64_t n = -1;
+    if (is_map && (b & 0xf0) == 0x80) n = b & 0x0f;
+    else if (!is_map && (b & 0xf0) == 0x90) n = b & 0x0f;
+    else if (is_map && b == 0xde) { if (!mp_need(r, 2)) return -1; n = (int64_t)mp_be(r->p, 2); r->p += 2; }
+    else if (is_map && b == 0xdf) { if (!mp_need(r, 4)) return -1; n = (int64_t)mp_be(r->p, 4); r->p += 4; }
+    else if (!is_map && b == 0xdc) { if (!mp_need(r, 2)) return -1; n = (int64_t)mp_be(r->p, 2); r->p += 2; }
+    else if (!is_map && b == 0xdd) { if (!mp_need(r, 4)) return -1; n = (int64_t)mp_be(r->p, 4); r->p += 4; }
+    else r->bad = 1;
+    return n;
+}
+
+static int mp_uint(struct mp_reader *r, uint64_t *out) {
+    if (!mp_need(r, 1)) return -1;
+    unsigned char b = *r->p++;
+    if (b <= 0x7f) { *out = b; return 0; }
+    unsigned n = 0;
+    switch (b) {
+    case 0xcc: n = 1; break;
+    case 0xcd: n = 2; break;
+    case 0xce: n = 4; break;
+    case 0xcf: n = 8; break;
+    default: r->bad = 1; return -1;
+    }
+    if (!mp_need(r, n)) return -1;
+    *out = mp_be(r->p, n);
+    r->p += n;
+    return 0;
+}
+
+static int mp_str(struct mp_reader *r, const unsigned char **out, uint64_t *len) {
+    if (!mp_need(r, 1)) return -1;
+    unsigned char b = *r->p++;
+    uint64_t n = 0;
+    if ((b & 0xe0) == 0xa0) n = b & 0x1f;
+    else if (b == 0xd9) { if (!mp_need(r, 1)) return -1; n = *r->p++; }
+    else if (b == 0xda) { if (!mp_need(r, 2)) return -1; n = mp_be(r->p, 2); r->p += 2; }
+    else if (b == 0xdb) { if (!mp_need(r, 4)) return -1; n = mp_be(r->p, 4); r->p += 4; }
+    else { r->bad = 1; return -1; }
+    if (!mp_need(r, n)) return -1;
+    *out = r->p;
+    *len = n;
+    r->p += n;
+    return 0;
+}
+
+static int mp_bool(struct mp_reader *r, int *out) {
+    if (!mp_need(r, 1)) return -1;
+    unsigned char b = *r->p++;
+    if (b == 0xc2) { *out = 0; return 0; }
+    if (b == 0xc3) { *out = 1; return 0; }
+    r->bad = 1;
+    return -1;
+}
+
+/* Advance past one complete value of any supported type. */
+static int mp_skip(struct mp_reader *r);
+
+static int mp_skip_container(struct mp_reader *r, int64_t n, int is_map) {
+    int64_t count = is_map ? n * 2 : n;
+    for (int64_t i = 0; i < count; ++i)
+        if (mp_skip(r)) return -1;
+    return 0;
+}
+
+static int mp_skip(struct mp_reader *r) {
+    if (!mp_need(r, 1)) return -1;
+    unsigned char b = *r->p;
+    if (b <= 0x7f || b >= 0xe0) { r->p++; return 0; }
+    if ((b & 0xf0) == 0x80) { r->p++; return mp_skip_container(r, b & 0x0f, 1); }
+    if ((b & 0xf0) == 0x90) { r->p++; return mp_skip_container(r, b & 0x0f, 0); }
+    if ((b & 0xe0) == 0xa0) { r->p++; if (!mp_need(r, b & 0x1f)) return -1; r->p += b & 0x1f; return 0; }
+    switch (b) {
+    case 0xc0: case 0xc2: case 0xc3: r->p++; return 0;
+    case 0xcc: case 0xd0: r->p++; if (!mp_need(r, 1)) return -1; r->p += 1; return 0;
+    case 0xcd: case 0xd1: r->p++; if (!mp_need(r, 2)) return -1; r->p += 2; return 0;
+    case 0xce: case 0xd2: case 0xca: r->p++; if (!mp_need(r, 4)) return -1; r->p += 4; return 0;
+    case 0xcf: case 0xd3: case 0xcb: r->p++; if (!mp_need(r, 8)) return -1; r->p += 8; return 0;
+    case 0xc4: case 0xd9: { r->p++; if (!mp_need(r, 1)) return -1; uint64_t n = *r->p++; if (!mp_need(r, n)) return -1; r->p += n; return 0; }
+    case 0xc5: case 0xda: { r->p++; if (!mp_need(r, 2)) return -1; uint64_t n = mp_be(r->p, 2); r->p += 2; if (!mp_need(r, n)) return -1; r->p += n; return 0; }
+    case 0xc6: case 0xdb: { r->p++; if (!mp_need(r, 4)) return -1; uint64_t n = mp_be(r->p, 4); r->p += 4; if (!mp_need(r, n)) return -1; r->p += n; return 0; }
+    case 0xdc: case 0xde: { r->p++; if (!mp_need(r, 2)) return -1; uint64_t n = mp_be(r->p, 2); r->p += 2; return mp_skip_container(r, (int64_t)n, b == 0xde); }
+    case 0xdd: case 0xdf: { r->p++; if (!mp_need(r, 4)) return -1; uint64_t n = mp_be(r->p, 4); r->p += 4; return mp_skip_container(r, (int64_t)n, b == 0xdf); }
+    case 0xd4: case 0xd5: case 0xd6: case 0xd7: case 0xd8: {
+        unsigned extra = 1u << (b - 0xd4);
+        r->p++; if (!mp_need(r, 1 + extra)) return -1; r->p += 1 + extra; return 0;
+    }
+    default: r->bad = 1; return -1;
+    }
+}
+
+static uint32_t arg_kind_from_str(const unsigned char *s, uint64_t n) {
+    static const struct { const char *name; uint32_t kind; } kinds[] = {
+        { "by_value", AMDOSS_GPU_ARG_BY_VALUE },
+        { "global_buffer", AMDOSS_GPU_ARG_GLOBAL_BUFFER },
+        { "dynamic_shared_pointer", AMDOSS_GPU_ARG_LOCAL_BUFFER },
+        { "local_buffer", AMDOSS_GPU_ARG_LOCAL_BUFFER },
+    };
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
+        size_t wl = strlen(kinds[i].name);
+        if (n == wl && !memcmp(s, kinds[i].name, wl)) return kinds[i].kind;
+    }
+    return AMDOSS_GPU_ARG_OTHER;
+}
+
+/* AMDHSA address-space names, from the AMDHSA metadata spec. */
+static uint32_t address_space_from_str(const unsigned char *s, uint64_t n) {
+    static const struct { const char *name; uint32_t space; } spaces[] = {
+        { "private", 0 }, { "global", 1 }, { "constant", 2 },
+        { "local", 3 }, { "generic", 4 },
+    };
+    for (size_t i = 0; i < sizeof(spaces) / sizeof(spaces[0]); ++i) {
+        size_t wl = strlen(spaces[i].name);
+        if (n == wl && !memcmp(s, spaces[i].name, wl)) return spaces[i].space;
+    }
+    return 0;
+}
+
+/* Walk the metadata note and attach the formal parameters of each named
+ * kernel. Unknown keys and types are skipped, so a newer compiler that adds
+ * fields still loads. */
+static void parse_metadata_args(amdoss_gpu_code_object *object, const unsigned char *note,
+                                uint64_t note_size) {
+    struct mp_reader r = { note, note + note_size, 0 };
+    int64_t fields = mp_container(&r, 1);
+    if (fields < 0) return;
+    const unsigned char *kernels = NULL;
+    uint64_t kernels_size = 0;
+    for (int64_t i = 0; i < fields && !r.bad; ++i) {
+        const unsigned char *key = NULL;
+        uint64_t key_len = 0;
+        if (mp_str(&r, &key, &key_len)) return;
+        int is_kernels = key_len == strlen("amdhsa.kernels") &&
+                         !memcmp(key, "amdhsa.kernels", key_len);
+        if (is_kernels) kernels = r.p;
+        if (mp_skip(&r)) return;
+        if (is_kernels) kernels_size = (uint64_t)(r.p - kernels);
+    }
+    if (!kernels || r.bad) return;
+
+    struct mp_reader ka = { kernels, kernels + kernels_size, 0 };
+    int64_t count = mp_container(&ka, 0);
+    if (count < 0) return;
+    for (int64_t ki = 0; ki < count && !ka.bad; ++ki) {
+        const unsigned char *kernel_start = ka.p;
+        int64_t kfields = mp_container(&ka, 1);
+        if (kfields < 0) return;
+        const unsigned char *kernel_end = NULL;
+
+        /* First pass: find the name and the arg array for this kernel. */
+        const unsigned char *args = NULL;
+        uint64_t args_size = 0;
+        struct mp_reader scan = ka;
+        char name[64] = { 0 };
+        for (int64_t f = 0; f < kfields; ++f) {
+            const unsigned char *key = NULL;
+            uint64_t key_len = 0;
+            if (mp_str(&scan, &key, &key_len)) goto next_kernel;
+            if (key_len == 5 && !memcmp(key, ".name", 5)) {
+                const unsigned char *s = NULL;
+                uint64_t n = 0;
+                if (mp_str(&scan, &s, &n)) goto next_kernel;
+                uint64_t copy = n < sizeof(name) - 1 ? n : sizeof(name) - 1;
+                memcpy(name, s, copy);
+            } else if (key_len == 5 && !memcmp(key, ".args", 5)) {
+                args = scan.p;
+                if (mp_skip(&scan)) { args = NULL; }
+                else args_size = (uint64_t)(scan.p - args);
+            } else {
+                mp_skip(&scan);
+            }
+            if (scan.bad) break;
+        }
+        kernel_end = scan.p;
+
+        if (name[0]) {
+            int index = -1;
+            for (uint32_t i = 0; i < object->kernel_count; ++i)
+                if (!strcmp(object->kernels[i].name, name)) { index = (int)i; break; }
+            if (index >= 0 && args && args_size) {
+                struct mp_reader ar = { args, args + args_size, 0 };
+                int64_t nargs = mp_container(&ar, 0);
+                if (nargs > 0) {
+                    struct amdoss_gpu_kernel_arg *parsed =
+                        calloc((size_t)nargs, sizeof(*parsed));
+                    if (parsed) {
+                        int ok = 1;
+                        for (int64_t ai = 0; ai < nargs && !ar.bad; ++ai) {
+                            int64_t afields = mp_container(&ar, 1);
+                            if (afields < 0) { ok = 0; break; }
+                            struct amdoss_gpu_kernel_arg arg;
+                            memset(&arg, 0, sizeof(arg));
+                            for (int64_t f = 0; f < afields; ++f) {
+                                const unsigned char *key = NULL;
+                                uint64_t key_len = 0;
+                                if (mp_str(&ar, &key, &key_len)) { ok = 0; break; }
+                                if (key_len == 7 && !memcmp(key, ".offset", 7)) {
+                                    uint64_t v;
+                                    if (mp_uint(&ar, &v)) { ok = 0; break; }
+                                    arg.offset = (uint32_t)v;
+                                } else if (key_len == 5 && !memcmp(key, ".size", 5)) {
+                                    uint64_t v;
+                                    if (mp_uint(&ar, &v)) { ok = 0; break; }
+                                    arg.size = (uint32_t)v;
+                                } else if (key_len == 11 && !memcmp(key, ".value_kind", 11)) {
+                                    const unsigned char *s = NULL;
+                                    uint64_t n = 0;
+                                    if (mp_str(&ar, &s, &n)) { ok = 0; break; }
+                                    arg.kind = arg_kind_from_str(s, n);
+                                } else if (key_len == 14 && !memcmp(key, ".address_space", 14)) {
+                                    const unsigned char *s = NULL;
+                                    uint64_t n = 0;
+                                    if (mp_str(&ar, &s, &n)) { ok = 0; break; }
+                                    arg.address_space = address_space_from_str(s, n);
+                                } else if (key_len == 9 && !memcmp(key, ".is_const", 9)) {
+                                    int b;
+                                    if (mp_bool(&ar, &b)) { ok = 0; break; }
+                                    arg.is_const = (uint32_t)b;
+                                } else if (mp_skip(&ar)) { ok = 0; break; }
+                            }
+                            if (!ok) break;
+                            if (!arg.kind) arg.kind = AMDOSS_GPU_ARG_OTHER;
+                            parsed[ai] = arg;
+                        }
+                        if (ok && !ar.bad) {
+                            struct amdoss_gpu_kernel_impl *k = &object->kernels[index];
+                            free(k->args);
+                            k->args = parsed;
+                            k->arg_count = (uint32_t)nargs;
+                            parsed = NULL;
+                        }
+                        free(parsed);
+                    }
+                }
+            }
+        }
+
+        ka.p = kernel_end;
+        if (ka.bad) break;
+        continue;
+next_kernel:
+        (void)kernel_start;
+        return;
+    }
 }
 
 int amdoss_gpu_code_object_load(amdoss_gpu *gpu, const void *image, uint64_t size,
@@ -509,11 +783,32 @@ int amdoss_gpu_code_object_load(amdoss_gpu *gpu, const void *image, uint64_t siz
 
     /* Copy each allocatable section and record the kernel descriptors. */
     uint32_t kernel_capacity = 0;
+    const unsigned char *metadata = NULL;
+    uint64_t metadata_size = 0;
     for (uint16_t i = 0; i < shnum; ++i) {
         const unsigned char *sp = sections + (uint64_t)i * shentsize;
         uint32_t type = read_le32(sp + 4);
         uint64_t flags = read_le64(sp + 8), addr = read_le64(sp + 16);
         uint64_t offset = read_le64(sp + 24), sec_size = read_le64(sp + 32);
+        if (type == ELF_SHT_NOTE && range_ok(offset, sec_size, size)) {
+            const unsigned char *np = base + offset;
+            uint64_t no = 0;
+            while (no + 12 <= sec_size) {
+                uint32_t namesz = read_le32(np + no);
+                uint32_t descsz = read_le32(np + no + 4);
+                uint32_t ntype = read_le32(np + no + 8);
+                uint64_t name_start = no + 12;
+                uint64_t desc_start = name_start + ((namesz + 3u) & ~3u);
+                uint64_t next = desc_start + ((descsz + 3u) & ~3u);
+                if (next > sec_size) break;
+                if (ntype == ELF_NOTE_AMDGPU_METADATA && namesz >= 6 &&
+                    !memcmp(np + name_start, "AMDGPU", 6)) {
+                    metadata = np + desc_start;
+                    metadata_size = descsz;
+                }
+                no = next;
+            }
+        }
         if (!(flags & ELF_SHF_ALLOC) || (type != ELF_SHT_PROGBITS && type != ELF_SHT_NOBITS))
             continue;
         if (type == ELF_SHT_PROGBITS) {
@@ -591,6 +886,10 @@ int amdoss_gpu_code_object_load(amdoss_gpu *gpu, const void *image, uint64_t siz
     }
     if (name_index != object->kernel_count) { r = -EINVAL; goto fail; }
 
+    /* The metadata note names each kernel, so parse it after descriptor
+     * discovery and name recovery have populated the kernel list. */
+    if (metadata) parse_metadata_args(object, metadata, metadata_size);
+
     /* Apply the absolute/relative relocations lld may have emitted. */
     for (uint16_t i = 0; i < shnum; ++i) {
         const unsigned char *sp = sections + (uint64_t)i * shentsize;
@@ -653,6 +952,7 @@ int amdoss_gpu_code_object_load(amdoss_gpu *gpu, const void *image, uint64_t siz
 fail:
     if (map) (void)amdoss_gpu_buffer_unmap(object->buffer);
     if (object->buffer) amdoss_gpu_buffer_free(object->buffer);
+    for (uint32_t i = 0; i < object->kernel_count; ++i) free(object->kernels[i].args);
     free(object->kernels);
     free(object);
     return r;
@@ -661,6 +961,8 @@ fail:
 void amdoss_gpu_code_object_free(amdoss_gpu_code_object *object) {
     if (!object) return;
     amdoss_gpu_buffer_free(object->buffer);
+    for (uint32_t i = 0; i < object->kernel_count; ++i)
+        free(object->kernels[i].args);
     free(object->kernels);
     free(object);
 }
@@ -691,6 +993,49 @@ int amdoss_gpu_code_object_find_kernel(const amdoss_gpu_code_object *object, con
     for (uint32_t i = 0; i < object->kernel_count; ++i)
         if (!strcmp(object->kernels[i].name, name)) return (int)i;
     return -ENOENT;
+}
+
+int amdoss_gpu_code_object_kernel_arg_count(const amdoss_gpu_code_object *object, int index) {
+    if (!object || index < 0 || (uint32_t)index >= object->kernel_count) return -EINVAL;
+    return (int)object->kernels[index].arg_count;
+}
+
+int amdoss_gpu_code_object_kernel_arg_info(const amdoss_gpu_code_object *object, int index,
+                                           int arg_index, struct amdoss_gpu_kernel_arg *out_info) {
+    if (!object || !out_info || index < 0 || (uint32_t)index >= object->kernel_count)
+        return -EINVAL;
+    const struct amdoss_gpu_kernel_impl *k = &object->kernels[index];
+    if (arg_index < 0 || (uint32_t)arg_index >= k->arg_count) return -EINVAL;
+    *out_info = k->args[arg_index];
+    return 0;
+}
+
+int amdoss_gpu_kernel_pack_kernarg(const amdoss_gpu_code_object *object, int index,
+                                   const struct amdoss_gpu_kernel_arg_value *values,
+                                   uint32_t value_count, void *out, uint64_t out_size) {
+    if (!object || !out || index < 0 || (uint32_t)index >= object->kernel_count ||
+        (!values && value_count))
+        return -EINVAL;
+    const struct amdoss_gpu_kernel_impl *k = &object->kernels[index];
+    if (out_size < k->kernarg_size) return -EINVAL;
+    if (value_count > k->arg_count) return -EINVAL;
+    memset(out, 0, (size_t)k->kernarg_size);
+    for (uint32_t i = 0; i < value_count; ++i) {
+        const struct amdoss_gpu_kernel_arg *arg = &k->args[i];
+        const struct amdoss_gpu_kernel_arg_value *v = &values[i];
+        if ((uint64_t)arg->offset + arg->size > k->kernarg_size) return -EINVAL;
+        unsigned char *slot = (unsigned char *)out + arg->offset;
+        if (arg->kind == AMDOSS_GPU_ARG_GLOBAL_BUFFER) {
+            if (!v->buffer || arg->size < 8) return -EINVAL;
+            uint64_t address = amdoss_gpu_buffer_address(v->buffer);
+            memcpy(slot, &address, sizeof(address));
+        } else if (arg->kind == AMDOSS_GPU_ARG_BY_VALUE) {
+            if (!v->data) return -EINVAL;
+            memcpy(slot, v->data, arg->size);
+        }
+        /* Local and hidden arguments keep their zero-filled ABI slot. */
+    }
+    return 0;
 }
 
 /* Shared PM4 preamble for a GFX11 compute dispatch: program START/threads,

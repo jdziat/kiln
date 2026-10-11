@@ -40,6 +40,29 @@ int main(int argc, char **argv) {
         r = -EIO; goto fail;
     }
 
+    /* The compiler's metadata note should describe three global-buffer
+     * pointers followed by the by-value count, in declaration order. */
+    int arg_count = amdoss_gpu_code_object_kernel_arg_count(object, index);
+    if (arg_count != 4) {
+        fprintf(stderr, "expected 4 formal arguments, got %d\n", arg_count);
+        r = -EIO; goto fail;
+    }
+    static const struct { uint32_t kind, offset, size; } want_args[] = {
+        { AMDOSS_GPU_ARG_GLOBAL_BUFFER, 0, 8 },
+        { AMDOSS_GPU_ARG_GLOBAL_BUFFER, 8, 8 },
+        { AMDOSS_GPU_ARG_GLOBAL_BUFFER, 16, 8 },
+        { AMDOSS_GPU_ARG_BY_VALUE, 24, 4 },
+    };
+    for (int i = 0; i < arg_count; ++i) {
+        struct amdoss_gpu_kernel_arg arg;
+        if ((r = amdoss_gpu_code_object_kernel_arg_info(object, index, i, &arg))) goto fail;
+        if (arg.kind != want_args[i].kind || arg.offset != want_args[i].offset ||
+            arg.size != want_args[i].size) {
+            fprintf(stderr, "arg %d = kind %u offset %u size %u\n", i, arg.kind, arg.offset, arg.size);
+            r = -EIO; goto fail;
+        }
+    }
+
     const uint64_t bytes = COUNT * sizeof(uint32_t);
     if ((r = amdoss_gpu_buffer_alloc(gpu, bytes, AMDOSS_GPU_HEAP_GTT, &a)) ||
         (r = amdoss_gpu_buffer_alloc(gpu, bytes, AMDOSS_GPU_HEAP_GTT, &b)) ||
@@ -52,9 +75,13 @@ int main(int argc, char **argv) {
     memset(map, 0xcd, bytes + 4);
     if ((r = amdoss_gpu_buffer_unmap(c))) goto fail;
 
-    uint64_t pa = amdoss_gpu_buffer_address(a), pb = amdoss_gpu_buffer_address(b);
-    uint64_t pc = amdoss_gpu_buffer_address(c);
-    struct { uint64_t a, b, c; uint32_t n; } kernarg = { pa, pb, pc, COUNT };
+    unsigned char kernarg[28];
+    uint32_t n = COUNT;
+    struct amdoss_gpu_kernel_arg_value values[] = {
+        { .buffer = a }, { .buffer = b }, { .buffer = c }, { .data = &n },
+    };
+    if ((r = amdoss_gpu_kernel_pack_kernarg(object, index, values, 4, kernarg, sizeof(kernarg))))
+        goto fail;
     amdoss_gpu_buffer *buffers[] = { a, b, c };
     struct amdoss_gpu_kernel kernel = {
         .kernel_index = index, .workgroup_size = { 64, 1, 1 },

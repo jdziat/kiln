@@ -117,6 +117,25 @@ struct amdoss_gpu_kernel_info {
     uint32_t wavefront_size;
 };
 
+/* One formal parameter of a kernel, recovered from the code object's
+ * NT_AMDGPU_METADATA note. Layout and value kind come from the compiler, so a
+ * caller can build the kernarg image without hard-coding the ABI. */
+enum amdoss_gpu_kernel_arg_kind {
+    AMDOSS_GPU_ARG_BY_VALUE = 1,
+    AMDOSS_GPU_ARG_GLOBAL_BUFFER = 2,
+    AMDOSS_GPU_ARG_LOCAL_BUFFER = 3,
+    AMDOSS_GPU_ARG_OTHER = 4
+};
+
+struct amdoss_gpu_kernel_arg {
+    uint32_t offset;         /* byte offset in the kernarg segment */
+    uint32_t size;           /* size of the argument as stored */
+    uint32_t kind;           /* enum amdoss_gpu_kernel_arg_kind */
+    uint32_t address_space;  /* AMDHSA address space: private=0, global=1,
+                              * constant=2, local=3, generic=4 */
+    uint32_t is_const;       /* non-zero when the metadata marks it const */
+};
+
 /* Load a code object from memory. The loader requires a GFX11 target and
  * returns -ENOTSUP otherwise. The buffer keeps a copy of the object image, so
  * 'image' may be freed by the caller afterwards. */
@@ -127,6 +146,29 @@ int amdoss_gpu_code_object_kernel_count(const amdoss_gpu_code_object *object);
 int amdoss_gpu_code_object_kernel_info(const amdoss_gpu_code_object *object, int index,
                                        struct amdoss_gpu_kernel_info *out_info);
 int amdoss_gpu_code_object_find_kernel(const amdoss_gpu_code_object *object, const char *name);
+
+/* Number of formal parameters and their metadata. Returns a negative errno on
+ * bad arguments, or a count that may be zero when the object carries no
+ * metadata note (older or hand-written objects). */
+int amdoss_gpu_code_object_kernel_arg_count(const amdoss_gpu_code_object *object, int index);
+int amdoss_gpu_code_object_kernel_arg_info(const amdoss_gpu_code_object *object, int index,
+                                           int arg_index, struct amdoss_gpu_kernel_arg *out_info);
+
+/* A value supplied for one formal parameter, in declaration order. For
+ * AMDOSS_GPU_ARG_GLOBAL_BUFFER the driver reads the buffer's GPU address; for
+ * AMDOSS_GPU_ARG_BY_VALUE it copies 'data'. Other kinds are written as zero so
+ * local and hidden arguments keep their ABI slot. */
+struct amdoss_gpu_kernel_arg_value {
+    const amdoss_gpu_buffer *buffer;
+    const void *data;
+};
+
+/* Pack 'values' into the kernel's kernarg segment. 'out' must hold at least
+ * the kernel's kernarg_size bytes, and 'out_size' is its capacity. The bytes
+ * can then be passed verbatim as amdoss_gpu_kernel.kernarg. */
+int amdoss_gpu_kernel_pack_kernarg(const amdoss_gpu_code_object *object, int index,
+                                   const struct amdoss_gpu_kernel_arg_value *values,
+                                   uint32_t value_count, void *out, uint64_t out_size);
 
 struct amdoss_gpu_kernel {
     int kernel_index;
