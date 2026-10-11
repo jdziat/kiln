@@ -434,6 +434,7 @@ struct amdoss_gpu_kernel_impl {
     uint16_t kernarg_preload;
     struct amdoss_gpu_kernel_arg *args;   /* metadata formal parameters, may be NULL */
     uint32_t arg_count;
+    uint32_t max_flat_workgroup_size;    /* metadata, 0 when absent */
 };
 
 struct amdoss_gpu_code_object {
@@ -637,6 +638,7 @@ static void parse_metadata_args(amdoss_gpu_code_object *object, const unsigned c
         /* First pass: find the name and the arg array for this kernel. */
         const unsigned char *args = NULL;
         uint64_t args_size = 0;
+        uint32_t max_flat = 0;
         struct mp_reader scan = ka;
         char name[64] = { 0 };
         for (int64_t f = 0; f < kfields; ++f) {
@@ -653,6 +655,10 @@ static void parse_metadata_args(amdoss_gpu_code_object *object, const unsigned c
                 args = scan.p;
                 if (mp_skip(&scan)) { args = NULL; }
                 else args_size = (uint64_t)(scan.p - args);
+            } else if (key_len == 24 && !memcmp(key, ".max_flat_workgroup_size", 24)) {
+                uint64_t v;
+                if (mp_uint(&scan, &v)) goto next_kernel;
+                max_flat = (uint32_t)v;
             } else {
                 mp_skip(&scan);
             }
@@ -664,6 +670,7 @@ static void parse_metadata_args(amdoss_gpu_code_object *object, const unsigned c
             int index = -1;
             for (uint32_t i = 0; i < object->kernel_count; ++i)
                 if (!strcmp(object->kernels[i].name, name)) { index = (int)i; break; }
+            if (index >= 0) object->kernels[index].max_flat_workgroup_size = max_flat;
             if (index >= 0 && args && args_size) {
                 struct mp_reader ar = { args, args + args_size, 0 };
                 int64_t nargs = mp_container(&ar, 0);
@@ -985,6 +992,7 @@ int amdoss_gpu_code_object_kernel_info(const amdoss_gpu_code_object *object, int
     out_info->vgpr_count = descriptor_vgpr_count(k->compute_pgm_rsrc1);
     out_info->sgpr_count = descriptor_sgpr_count(k->compute_pgm_rsrc1);
     out_info->wavefront_size = k->wavefront_size;
+    out_info->max_flat_workgroup_size = k->max_flat_workgroup_size;
     return 0;
 }
 
@@ -1107,6 +1115,14 @@ int amdoss_gpu_launch_kernel(amdoss_gpu *gpu, const amdoss_gpu_code_object *obje
     if (k->private_segment_size || (k->kernel_code_properties & (1u << 0)) ||
         k->kernarg_preload)
         return -ENOTSUP;
+    if (k->max_flat_workgroup_size) {
+        uint64_t threads = 1;
+        for (int i = 0; i < 3; ++i) {
+            if (!kernel->workgroup_size[i]) return -EINVAL;
+            threads *= kernel->workgroup_size[i];
+        }
+        if (threads > k->max_flat_workgroup_size) return -EINVAL;
+    }
 
     /* Packed kernarg segment in its own GTT buffer. */
     uint64_t kernarg_size = k->kernarg_size ? k->kernarg_size : 8;

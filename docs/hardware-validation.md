@@ -76,6 +76,8 @@ object, loads it with `amdoss_gpu_code_object_load`, launches it with
 checks both. Both tests build the kernarg segment from the code object's
 `NT_AMDGPU_METADATA` note through `amdoss_gpu_kernel_pack_kernarg`, and check
 that the recovered argument kinds, offsets, and sizes match the `.cl` source.
+The note's `.max_flat_workgroup_size` is read into the kernel info and enforced
+by the launcher; the kernel test checks that an oversized workgroup is refused.
 `tests/gpu_local.c` loads `tests/kernels/local.cl`, a kernel with an LDS array
 and a by-value argument, and dispatches it over 16 workgroups; the loader
 reports the non-zero group segment size and the launcher programs it as

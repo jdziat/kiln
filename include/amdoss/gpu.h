@@ -115,6 +115,7 @@ struct amdoss_gpu_kernel_info {
     uint32_t vgpr_count;
     uint32_t sgpr_count;
     uint32_t wavefront_size;
+    uint32_t max_flat_workgroup_size;  /* from metadata, 0 when absent */
 };
 
 /* One formal parameter of a kernel, recovered from the code object's

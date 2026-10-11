@@ -39,6 +39,10 @@ int main(int argc, char **argv) {
                 (unsigned long long)info.kernarg_size, info.wavefront_size, info.vgpr_count);
         r = -EIO; goto fail;
     }
+    if (!info.max_flat_workgroup_size) {
+        fprintf(stderr, "metadata did not report a max workgroup size\n");
+        r = -EIO; goto fail;
+    }
 
     /* The compiler's metadata note should describe three global-buffer
      * pointers followed by the by-value count, in declaration order. */
@@ -87,6 +91,13 @@ int main(int argc, char **argv) {
         .kernel_index = index, .workgroup_size = { 64, 1, 1 },
         .grid_workgroups = { (COUNT + 63) / 64, 1, 1 }, .kernarg = &kernarg,
         .buffers = buffers, .buffer_count = 3 };
+    /* A workgroup larger than the kernel's declared maximum must be refused. */
+    struct amdoss_gpu_kernel too_big = kernel;
+    too_big.workgroup_size[0] = info.max_flat_workgroup_size + 1;
+    if (amdoss_gpu_launch_kernel(gpu, object, &too_big) != -EINVAL) {
+        fprintf(stderr, "oversized workgroup was not rejected\n");
+        r = -EIO; goto fail;
+    }
     if ((r = amdoss_gpu_launch_kernel(gpu, object, &kernel))) goto fail;
     if ((r = amdoss_gpu_buffer_map(c, &map))) goto fail;
     for (uint32_t i = 0; i < COUNT; ++i) {
