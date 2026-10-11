@@ -1,0 +1,62 @@
+# Hardware validation
+
+## Strix Halo PDI loading
+
+Observed on 2026-10-11, Linux `7.0.0-30-generic`, Ryzen AI Max+ 395,
+AMDXDNA device `1022:17f0`, firmware `1.1.2.65`.
+
+Command executed from this repository:
+
+```sh
+./build/amdoss-npu-load-pdi \
+  /home/jdziat/code/mlir-aie/programming_examples/basic/passthrough_dmas/build/aie.mlir.prj/main.pdi
+```
+
+Result (exit status 0):
+
+```text
+Configured one CU from 880-byte PDI
+```
+
+The library opened the accelerator, allocated and mapped a DEVICE BO, copied
+the PDI into it, created a one-column KMQ hardware context, synchronized the
+PDI, configured its CU, and destroyed the context. No XRT library was linked
+by this example, and no instruction stream was submitted.
+
+The external artifact's SHA-256 is
+`9c06f5c66372ce174f79ef5bbff254acbe3b08c82fa13ef9c2b1eb60d9e0c214`.
+Its adjacent MLIR specifies `npu2_1col`; the partition metadata specifies a
+one-column image. The containing MLIR-AIE checkout's HEAD was
+`045f9687854ab46eb95a4a7341e536f3f2fb2232`. This records the observed checkout,
+not proof of the artifact's original build commit or reproducibility.
+
+The ordinary test suite also passed all four tests after this load. This
+evidence proves configuration of this particular PDI, not arbitrary PDI
+compatibility, NPU inference, DMA correctness, or full driver completeness.
+
+## NPU instruction execution
+
+The matching `build/insts.bin` is 300 bytes, SHA-256
+`8c61834aeccd4cc9270576c44a1927556c215ee2254cde49e6238c91fe8f88fb`.
+The adjacent MLIR specifies 4194304 i32 elements (16 MiB) in each runtime
+buffer. `examples/npu_passthrough.py` accepts only these exact artifact
+hashes and resolves its two DDR_PATCH operations in userspace.
+
+The first attempt failed during submission with EIO. Kernel journal evidence:
+`aie2_map_host_buf: ... size 0x4000000`, followed by
+`aie2_hwctx_start: Map host buffer failed, ret -22`. The host heap mapping was
+not aligned to its required 64 MiB boundary. The installed open XDNA shim's
+`buffer.cpp:bo_addr_align` confirms this requirement. Reserving and aligning
+that VMA fixed the failure without changing drivers or module parameters.
+
+After rebuilding the shared library, the example returned exit status zero:
+
+```text
+Submitted sequence 0
+PASS: verified 16777216 bytes copied by NPU
+```
+
+Verification checks both the completion fence and ERT state 4, synchronizes
+the output buffer, and compares every byte against a repeating 0..255 input
+pattern. The output starts filled with 0xcd. This proves data movement for
+this artifact, not general model inference or coverage of other AMD NPUs.

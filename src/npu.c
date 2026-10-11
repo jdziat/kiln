@@ -222,7 +222,32 @@ int amdoss_npu_buffer_create(amdoss_npu *npu, size_t size,
   if (info.vaddr && info.vaddr != UINT64_MAX) {
     bo->map = (void *)(uintptr_t)info.vaddr;
   } else {
-    bo->map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, npu->fd, info.map_offset);
+    if (type == AMDOSS_NPU_BUFFER_DEVICE_HEAP) {
+      /* AIE2 MAP_HOST_BUFFER requires a 64 MiB aligned host heap address.
+       * Reserve address space first: MAP_FIXED must replace only our VMA. */
+      const size_t alignment = 64u << 20;
+      if (size > SIZE_MAX - alignment || size % alignment) {
+        rc = -EINVAL;
+        goto fail;
+      }
+      void *reservation = mmap(NULL, size + alignment, PROT_NONE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (reservation == MAP_FAILED) { rc = -errno; goto fail; }
+      uintptr_t base = (uintptr_t)reservation;
+      uintptr_t aligned = (base + alignment - 1) & ~(uintptr_t)(alignment - 1);
+      bo->map = mmap((void *)aligned, size, PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_FIXED, npu->fd, info.map_offset);
+      if (bo->map == MAP_FAILED) {
+        rc = -errno;
+        munmap(reservation, size + alignment);
+        goto fail;
+      }
+      if (aligned > base) munmap(reservation, aligned - base);
+      size_t suffix = alignment - (aligned - base);
+      if (suffix) munmap((void *)(aligned + size), suffix);
+    } else {
+      bo->map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, npu->fd, info.map_offset);
+    }
     if (bo->map == MAP_FAILED) { rc = -errno; goto fail; }
     bo->owns_mapping = 1;
   }

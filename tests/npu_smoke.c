@@ -20,6 +20,16 @@ int main(void)
          info.aie_cols, info.aie_rows, info.firmware_major, info.firmware_minor,
          info.firmware_patch);
   amdoss_npu_buffer *bo = NULL;
+  /* First DEVICE allocation starts at the heap base; firmware will reject
+   * a heap host address that is not aligned to its 64 MiB page size. */
+  rc = amdoss_npu_buffer_create(npu, 4096, AMDOSS_NPU_BUFFER_DEVICE, &bo);
+  if (rc) { fprintf(stderr, "device buffer: %s\n", strerror(-rc)); goto fail; }
+  if ((uintptr_t)amdoss_npu_buffer_map(bo) % (64u << 20)) {
+    fprintf(stderr, "device heap host address is not 64 MiB aligned\n");
+    goto fail;
+  }
+  amdoss_npu_buffer_destroy(bo);
+  bo = NULL;
   rc = amdoss_npu_buffer_create(npu, 4096, AMDOSS_NPU_BUFFER_SHMEM, &bo);
   if (rc) { fprintf(stderr, "buffer create: %s\n", strerror(-rc)); goto fail; }
   unsigned char *map = amdoss_npu_buffer_map(bo);

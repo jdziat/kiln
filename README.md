@@ -34,8 +34,20 @@ the public EXEC_CMD submission ABI. Before executable commands, call
 `amdoss_npu_context_configure` with DEVICE buffers containing the compiled
 PDIs and their CU function IDs. The API synchronizes each PDI and submits the
 KMQ CU configuration. Keep those buffers alive until context destruction.
-The ioctl layout and failure paths are tested without hardware; PDI loading
-and workload execution have not yet been verified on the NPU.
+The ioctl layout and failure paths are tested without hardware. PDI loading
+has also passed on this Strix Halo system using the locally compiled MLIR-AIE
+one-column passthrough PDI (880 bytes). The matching 16 MiB passthrough workload also passes end to end.
+To load a compatible one-column PDI without submitting instructions:
+
+```sh
+./build/amdoss-npu-load-pdi /path/to/main.pdi
+```
+
+This example loads code onto the NPU and releases the context afterwards; it
+is an explicit hardware operation, not a general-purpose PDI validator. The
+compiled PDI is external to this repository. See
+[hardware validation](docs/hardware-validation.md) for artifact provenance.
+
 A valid command buffer is model-specific;
 produce instructions with an open compiler such as MLIR-AIE. Use
 `amdoss_npu_command_build_npu` to encode the ERT_START_NPU descriptor with a
@@ -43,8 +55,7 @@ DEVICE instruction buffer and the kernel's register-map arguments (up to 35
 words on this ABI). Synchronize inputs before submission; keep all command,
 instruction and argument buffers alive until completion. This helper encodes
 the packet; it does not resolve transaction DDR patches or validate compiled
-instructions. Its packet layout has ABI tests but remains unverified through
-an actual NPU workload. The GPU API
+instructions. Its packet layout has ABI tests and has completed the passthrough workload. The GPU API
 adds device discovery, allocation, mapping, and a fenced SDMA 6.0 linear copy
 path for the current Strix Halo GPU. It rejects other SDMA packet ABIs rather
 than submit an incompatible command stream.
@@ -53,3 +64,20 @@ than submit an incompatible command stream.
 
 MIT. The vendored public AMDXDNA ABI header carries its upstream
 `GPL-2.0 WITH Linux-syscall-note` license notice.
+
+## NPU passthrough example
+
+Build the shared library and supply the external artifacts described in
+[hardware validation](docs/hardware-validation.md):
+
+```sh
+cmake -S . -B build -DBUILD_SHARED_LIBS=ON
+cmake --build build
+python3 examples/npu_passthrough.py build/libamdoss_npu.so /path/to/main.pdi /path/to/insts.bin
+```
+
+This example requires the exact recorded artifact hashes. It patches the two
+DMA addresses, configures a CU, submits an ERT_START_NPU command, waits for its
+fence, checks ERT completion, and compares all 16 MiB against the input. It is
+an artifact-specific demonstration, not a general model loader. A timeout
+still tears down the context before releasing its buffers.
