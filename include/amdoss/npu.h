@@ -84,6 +84,21 @@ int amdoss_npu_command_build_npu(amdoss_npu_buffer *command,
                                  uint32_t cu_index,
                                  const uint32_t *kernel_args,
                                  size_t kernel_arg_words);
+/* Resolve XRT-style DDR_PATCH instructions in an AIE transaction stream.
+ * words is modified in place and word_count is reduced as patch instructions
+ * are removed. addresses[arg_index], plus aperture_offset and the instruction
+ * argument offset, is written into the matching BLOCKWRITE BD address fields.
+ * Supports legacy transaction version 0.1, action-zero patches targeting a
+ * preceding BLOCKWRITE with no intervening non-BLOCKWRITE operation.
+ * Preserves the input and count on error. Returns -EINVAL for malformed,
+ * unknown, or unresolved operations, -ENOTSUP for other versions, and
+ * -ERANGE for address overflow. Does not validate all hardware register
+ * semantics; callers must supply compatible compiled instructions. */
+int amdoss_npu_transaction_resolve_ddr_patches(uint32_t *words,
+                                               size_t *word_count,
+                                               const uint64_t *addresses,
+                                               size_t address_count,
+                                               uint64_t aperture_offset);
 int amdoss_npu_submit(amdoss_npu *npu, uint32_t context, uint32_t command_bo,
                       const uint32_t *argument_bos, size_t argument_count,
                       uint64_t *out_sequence);

@@ -40,7 +40,8 @@ The matching `build/insts.bin` is 300 bytes, SHA-256
 `8c61834aeccd4cc9270576c44a1927556c215ee2254cde49e6238c91fe8f88fb`.
 The adjacent MLIR specifies 4194304 i32 elements (16 MiB) in each runtime
 buffer. `examples/npu_passthrough.py` accepts only these exact artifact
-hashes and resolves its two DDR_PATCH operations in userspace.
+hashes and resolves its two DDR_PATCH operations through
+`amdoss_npu_transaction_resolve_ddr_patches` in userspace.
 
 The first attempt failed during submission with EIO. Kernel journal evidence:
 `aie2_map_host_buf: ... size 0x4000000`, followed by

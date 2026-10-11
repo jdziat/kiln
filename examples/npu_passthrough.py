@@ -10,7 +10,6 @@ import argparse
 import ctypes as C
 import hashlib
 import os
-import struct
 from pathlib import Path
 
 SIZE = 16 * 1024 * 1024
@@ -23,26 +22,6 @@ def checked_artifact(path, expected):
     if hashlib.sha256(data).hexdigest() != expected:
         raise ValueError(f"unsupported artifact: {path}")
     return data
-
-
-def patch_instructions(data, source, destination):
-    if hashlib.sha256(data).hexdigest() != INST_SHA:
-        raise ValueError("unsupported instruction layout")
-    words = list(struct.unpack("<75I", data))
-    # Two SHIM BD BLOCKWRITEs followed by DDR_PATCH custom operations.
-    # Address fields are BD words 1 (low) and 2 (high 16 bits).
-    for low, address in ((9, source), (39, destination)):
-        address += 0x80000000  # AIE2 DDR aperture offset, XRT patch_shim48 ABI
-        if address >= 1 << 48:
-            raise ValueError("DMA address exceeds 48 bits")
-        words[low] = address & 0xffffffff
-        words[low + 1] = (words[low + 1] & 0xffff0000) | (address >> 32)
-    # Delete the two resolved 48-byte DDR_PATCH operations, backwards.
-    del words[46:58]
-    del words[16:28]
-    words[2] = 6
-    words[3] = len(words) * 4
-    return struct.pack(f"<{len(words)}I", *words)
 
 
 def main():
@@ -78,6 +57,8 @@ def main():
     build = bind("command_build_npu", [ptr, ptr, u32, C.POINTER(u32), size])
     submit = bind("submit", [ptr, u32, u32, C.POINTER(u32), size, C.POINTER(u64)])
     wait = bind("wait", [ptr, u32, u64, u32])
+    resolve = bind("transaction_resolve_ddr_patches",
+                   [C.POINTER(u32), C.POINTER(size), C.POINTER(u64), size, u64])
 
     def check(code, operation):
         if code:
@@ -99,7 +80,11 @@ def main():
         source, unused, output = [allocate(SIZE, 1) for _ in range(3)]
         # Shared virtual addressing uses the CPU mapping for SHARE BOs.
         source_addr, output_addr = mapping(source), mapping(output)
-        patched = patch_instructions(instructions, source_addr, output_addr)
+        word_count = size(len(instructions) // 4)
+        words = (u32 * word_count.value).from_buffer_copy(instructions)
+        addresses = (u64 * 3)(source_addr, mapping(unused), output_addr)
+        check(resolve(words, C.byref(word_count), addresses, 3, 0x80000000), "resolve DDR patches")
+        patched = bytes(words)[:word_count.value * 4]
         instruction = allocate(len(patched), 3, patched)
         command = allocate(4096, 4)
         pattern = bytes(range(256)) * (SIZE // 256)

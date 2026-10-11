@@ -54,8 +54,11 @@ produce instructions with an open compiler such as MLIR-AIE. Use
 DEVICE instruction buffer and the kernel's register-map arguments (up to 35
 words on this ABI). Synchronize inputs before submission; keep all command,
 instruction and argument buffers alive until completion. This helper encodes
-the packet; it does not resolve transaction DDR patches or validate compiled
-instructions. Its packet layout has ABI tests and has completed the passthrough workload. The GPU API
+the packet. Use `amdoss_npu_transaction_resolve_ddr_patches` to fold the
+legacy XRT DDR_PATCH operations into their preceding BLOCKWRITEs before
+copying an instruction stream to a DEVICE buffer. It validates the whole
+transaction and only supports the observed, zero-action legacy format.
+Its packet layout has ABI tests and has completed the passthrough workload. The GPU API
 adds device discovery, allocation, mapping, and a fenced SDMA 6.0 linear copy
 path for the current Strix Halo GPU. `amdoss_gpu_copy` chunks larger ranges
 into the hardware's 4 MiB packets. It rejects other SDMA packet ABIs rather

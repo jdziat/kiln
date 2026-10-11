@@ -430,6 +430,138 @@ int amdoss_npu_command_build_npu(amdoss_npu_buffer *command,
   return 0;
 }
 
+enum transaction_opcode {
+  TXN_WRITE32 = 0x00, TXN_BLOCKWRITE = 0x01, TXN_MASKWRITE = 0x03,
+  TXN_MASKPOLL = 0x04, TXN_SYNC = 0x80, TXN_DDR_PATCH = 0x81,
+};
+
+static int transaction_size(const uint32_t *words, size_t remaining,
+                            size_t *out_words)
+{
+  if (!remaining) return -EINVAL;
+  size_t bytes;
+  switch (words[0] & 0xff) {
+  case TXN_WRITE32: bytes = 24; break;
+  case TXN_MASKWRITE: case TXN_MASKPOLL: bytes = 28; break;
+  case TXN_BLOCKWRITE:
+    if (remaining < 4) return -EINVAL;
+    bytes = words[3];
+    if (bytes < 16) return -EINVAL;
+    break;
+  case TXN_SYNC: case TXN_DDR_PATCH:
+    if (remaining < 2) return -EINVAL;
+    bytes = words[1];
+    if (bytes < 8) return -EINVAL;
+    break;
+  default: return -EINVAL;
+  }
+  if (bytes % sizeof(uint32_t) || bytes / sizeof(uint32_t) > remaining)
+    return -EINVAL;
+  *out_words = bytes / sizeof(uint32_t);
+  return 0;
+}
+
+/* Find the latest preceding BLOCKWRITE covering both address words. Reject
+ * an intervening register write: folding across it would change execution. */
+static int transaction_patch_target(uint32_t *words, size_t end, uint32_t reg,
+                                    size_t *target)
+{
+  size_t pos = 4, found = 0;
+  if (reg > UINT32_MAX - 4 || reg % 4) return -EINVAL;
+  while (pos < end) {
+    size_t length;
+    if (transaction_size(words + pos, end - pos, &length)) return -EINVAL;
+    uint32_t op = words[pos] & 0xff;
+    if (op == TXN_BLOCKWRITE) {
+      uint32_t base = words[pos + 2];
+      size_t bytes = (length - 4) * 4;
+      if ((uint64_t)base + bytes > UINT64_C(0x100000000)) return -EINVAL;
+      if (reg >= base && (uint64_t)reg + 8 <= (uint64_t)base + bytes)
+        found = pos + 4 + (reg - base) / 4;
+      else if ((uint64_t)base < (uint64_t)reg + 8 && (uint64_t)reg < (uint64_t)base + bytes)
+        found = 0;
+    } else if (op != TXN_DDR_PATCH) {
+      /* Only contiguous descriptor writes and patches can be folded safely. */
+      found = 0;
+    }
+    pos += length;
+  }
+  if (!found) return -EINVAL;
+  *target = found;
+  return 0;
+}
+
+int amdoss_npu_transaction_resolve_ddr_patches(uint32_t *words,
+                                               size_t *count,
+                                               const uint64_t *addresses,
+                                               size_t address_count,
+                                               uint64_t aperture_offset)
+{
+  if (!words || !count || (address_count && !addresses) || *count < 4)
+    return -EINVAL;
+  if (*count > UINT32_MAX / sizeof(*words)) return -E2BIG;
+  size_t original = *count, pos = 4, operations = 0;
+  if (words[3] != original * sizeof(*words)) return -EINVAL;
+  /* This implements the observed XAie legacy transaction 0.1 format. */
+  if ((words[0] & 0xffff) != 0x0100) return -ENOTSUP;
+  while (pos < original) {
+    size_t length;
+    if (transaction_size(words + pos, original - pos, &length)) return -EINVAL;
+    pos += length;
+    ++operations;
+  }
+  if (operations != words[2]) return -EINVAL;
+  uint32_t *copy = malloc(original * sizeof(*copy));
+  if (!copy) return -ENOMEM;
+  memcpy(copy, words, original * sizeof(*copy));
+  int rc = 0;
+  size_t patches = 0;
+  for (pos = 4; pos < original;) {
+    size_t length;
+    rc = transaction_size(copy + pos, original - pos, &length);
+    if (rc) goto done;
+    if ((copy[pos] & 0xff) == TXN_DDR_PATCH) {
+      /* Legacy patch payload uses aligned 64-bit reg/arg/offset fields.
+       * Only a 32-bit register aperture and action zero are supported. */
+      if (length != 12 || copy[pos + 5] || copy[pos + 7] || copy[pos + 9] ||
+          copy[pos + 8] >= address_count) { rc = -EINVAL; goto done; }
+      uint64_t address = addresses[copy[pos + 8]];
+      uint64_t offset = copy[pos + 10] | ((uint64_t)copy[pos + 11] << 32);
+      if (UINT64_MAX - address < aperture_offset ||
+          UINT64_MAX - (address += aperture_offset) < offset) {
+        rc = -ERANGE; goto done;
+      }
+      address += offset;
+      if (address >> 48) { rc = -ERANGE; goto done; }
+      size_t target;
+      rc = transaction_patch_target(copy, pos, copy[pos + 6], &target);
+      if (rc) goto done;
+      copy[target] = (uint32_t)address;
+      copy[target + 1] = (copy[target + 1] & 0xffff0000u) | (uint32_t)(address >> 32);
+      ++patches;
+    }
+    pos += length;
+  }
+  size_t out = 4;
+  for (pos = 4; pos < original;) {
+    size_t length;
+    rc = transaction_size(copy + pos, original - pos, &length);
+    if (rc) goto done;
+    if ((copy[pos] & 0xff) != TXN_DDR_PATCH) {
+      memmove(copy + out, copy + pos, length * sizeof(*copy));
+      out += length;
+    }
+    pos += length;
+  }
+  copy[2] -= (uint32_t)patches;
+  copy[3] = (uint32_t)(out * sizeof(*copy));
+  memcpy(words, copy, out * sizeof(*copy));
+  *count = out;
+done:
+  free(copy);
+  return rc;
+}
+
 int amdoss_npu_submit(amdoss_npu *npu, uint32_t context, uint32_t command,
                      const uint32_t *args, size_t count, uint64_t *seq)
 {
