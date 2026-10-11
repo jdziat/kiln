@@ -18,6 +18,7 @@
 
 struct npu_context {
   uint32_t handle, syncobj;
+  int configured;
   struct npu_context *next;
 };
 struct amdoss_npu {
@@ -334,6 +335,74 @@ int amdoss_npu_context_destroy(amdoss_npu *npu, uint32_t handle)
   *link = context->next;
   free(context);
   return rc;
+}
+
+int amdoss_npu_context_configure(amdoss_npu *npu, uint32_t handle,
+                                 const struct amdoss_npu_cu *cus, size_t count)
+{
+  if (!npu || !handle || !cus || !count)
+    return -EINVAL;
+  /* CONFIG_HWCTX limits its parameter buffer to one page (4096 bytes). */
+  const size_t header = sizeof(struct amdxdna_hwctx_param_config_cu);
+  const size_t entry = sizeof(struct amdxdna_cu_config);
+  if (count > (4096 - header) / entry)
+    return -E2BIG;
+  struct npu_context *context = *find_context(npu, handle);
+  if (!context) return -ENOENT;
+  if (context->configured) return -EALREADY;
+  for (size_t i = 0; i < count; ++i) {
+    if (!cus[i].pdi || cus[i].pdi->npu != npu ||
+        cus[i].pdi->type != AMDOSS_NPU_BUFFER_DEVICE)
+      return -EINVAL;
+  }
+  size_t size = header + count * entry;
+  struct amdxdna_hwctx_param_config_cu *config = calloc(1, size);
+  if (!config) return -ENOMEM;
+  config->num_cus = count;
+  int rc = 0;
+  for (size_t i = 0; i < count; ++i) {
+    rc = amdoss_npu_buffer_sync(cus[i].pdi, 0, 0, cus[i].pdi->size);
+    if (rc) goto done;
+    config->cu_configs[i].cu_bo = cus[i].pdi->handle;
+    config->cu_configs[i].cu_func = cus[i].function;
+  }
+  struct amdxdna_drm_config_hwctx request = {
+    .handle = handle, .param_type = DRM_AMDXDNA_HWCTX_CONFIG_CU,
+    .param_val = (uintptr_t)config, .param_val_size = size,
+  };
+  rc = call_ioctl(npu->fd, DRM_IOCTL_AMDXDNA_CONFIG_HWCTX, &request);
+  if (!rc) context->configured = 1;
+done:
+  free(config);
+  return rc;
+}
+
+int amdoss_npu_command_build_npu(amdoss_npu_buffer *command,
+                                 amdoss_npu_buffer *instruction,
+                                 uint32_t cu_index,
+                                 const uint32_t *args, size_t arg_words)
+{
+  if (!command || !instruction || command->npu != instruction->npu ||
+      command->type != AMDOSS_NPU_BUFFER_COMMAND ||
+      instruction->type != AMDOSS_NPU_BUFFER_DEVICE || !instruction->address || instruction->address == UINT64_MAX ||
+      !instruction->size || instruction->size % 4 ||
+      cu_index >= 32 || (arg_words && !args) || instruction->size > UINT32_MAX)
+    return -EINVAL;
+  /* ERT header + mandatory CU mask + ert_npu_data (4 words) + register map. */
+  if (arg_words > 35 ||
+      arg_words + 5 > 0x7ff || command->size < (arg_words + 6) * sizeof(uint32_t))
+    return -E2BIG;
+  uint32_t *packet = command->map;
+  memset(packet, 0, (arg_words + 6) * sizeof(*packet));
+  const uint32_t count = (uint32_t)arg_words + 5;
+  packet[0] = 1u /* ERT_CMD_STATE_NEW */ | (count << 12) | (20u << 23) | (3u << 28); /* ERT_CU */
+  packet[1] = 1u << cu_index;
+  packet[2] = (uint32_t)instruction->address;
+  packet[3] = (uint32_t)(instruction->address >> 32);
+  packet[4] = (uint32_t)instruction->size;
+  packet[5] = 0; /* no instruction properties */
+  if (arg_words) memcpy(packet + 6, args, arg_words * sizeof(*args));
+  return 0;
 }
 
 int amdoss_npu_submit(amdoss_npu *npu, uint32_t context, uint32_t command,

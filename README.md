@@ -30,8 +30,21 @@ Access requires permission to the render/accel nodes (usually membership in
 ## Scope
 
 The NPU API includes direct buffer-object and hardware-context management plus
-the public EXEC_CMD submission ABI. A valid command buffer is model-specific;
-produce it with an open compiler such as MLIR-AIE or XRT tooling. The GPU API
+the public EXEC_CMD submission ABI. Before executable commands, call
+`amdoss_npu_context_configure` with DEVICE buffers containing the compiled
+PDIs and their CU function IDs. The API synchronizes each PDI and submits the
+KMQ CU configuration. Keep those buffers alive until context destruction.
+The ioctl layout and failure paths are tested without hardware; PDI loading
+and workload execution have not yet been verified on the NPU.
+A valid command buffer is model-specific;
+produce instructions with an open compiler such as MLIR-AIE. Use
+`amdoss_npu_command_build_npu` to encode the ERT_START_NPU descriptor with a
+DEVICE instruction buffer and the kernel's register-map arguments (up to 35
+words on this ABI). Synchronize inputs before submission; keep all command,
+instruction and argument buffers alive until completion. This helper encodes
+the packet; it does not resolve transaction DDR patches or validate compiled
+instructions. Its packet layout has ABI tests but remains unverified through
+an actual NPU workload. The GPU API
 adds device discovery, allocation, mapping, and a fenced SDMA 6.0 linear copy
 path for the current Strix Halo GPU. It rejects other SDMA packet ABIs rather
 than submit an incompatible command stream.

@@ -63,6 +63,27 @@ int amdoss_npu_buffer_sync(amdoss_npu_buffer *buffer, int from_device,
 int amdoss_npu_context_create(amdoss_npu *npu, uint32_t columns,
                               uint32_t ops_per_cycle, uint32_t *out_handle);
 int amdoss_npu_context_destroy(amdoss_npu *npu, uint32_t handle);
+struct amdoss_npu_cu {
+  amdoss_npu_buffer *pdi;
+  uint8_t function;
+};
+/* Configure the KMQ compute units before submitting executable commands.
+ * Each PDI must be a DEVICE buffer owned by npu, containing a compatible
+ * compiled image. This call synchronizes the buffers to the device. Keep
+ * them alive and unchanged until the context is destroyed. Configuration
+ * is allowed once per context; failures may be retried. */
+int amdoss_npu_context_configure(amdoss_npu *npu, uint32_t context,
+                                 const struct amdoss_npu_cu *cus, size_t count);
+/* Write a public ERT_START_NPU packet to command. instruction must be a
+ * synchronized DEVICE BO. kernel_args are the kernel-specific u32 register
+ * map words that follow the NPU instruction descriptor. cu_index selects one
+ * configured CU (0 through 31). Pass the argument BO handles separately to
+ * amdoss_npu_submit so the kernel can keep them alive for the job. */
+int amdoss_npu_command_build_npu(amdoss_npu_buffer *command,
+                                 amdoss_npu_buffer *instruction,
+                                 uint32_t cu_index,
+                                 const uint32_t *kernel_args,
+                                 size_t kernel_arg_words);
 int amdoss_npu_submit(amdoss_npu *npu, uint32_t context, uint32_t command_bo,
                       const uint32_t *argument_bos, size_t argument_count,
                       uint64_t *out_sequence);
