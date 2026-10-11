@@ -15,7 +15,14 @@
 #include <unistd.h>
 
 struct amdoss_gpu { int fd; amdgpu_device_handle device; struct amdoss_gpu_identity identity; };
-struct amdoss_gpu_buffer { amdoss_gpu *gpu; amdgpu_bo_handle bo; uint64_t size; void *mapping; };
+struct gpu_va_mapping {
+    amdgpu_va_handle range;
+    uint64_t address;
+    uint64_t size;
+    amdgpu_bo_handle bo;
+    int mapped;
+};
+struct amdoss_gpu_buffer { amdoss_gpu *gpu; amdgpu_bo_handle bo; uint64_t size; void *mapping; struct gpu_va_mapping va; };
 
 /* SDMA 6.0 COPY_LINEAR packet, from the open amdgpu SDMA 6.0 packet ABI.
  * The packet is seven dwords: header, byte count minus one, parameters,
@@ -24,6 +31,32 @@ struct amdoss_gpu_buffer { amdoss_gpu *gpu; amdgpu_bo_handle bo; uint64_t size; 
 #define SDMA6_SUBOP_COPY_LINEAR 0u
 #define SDMA6_COPY_LINEAR_DWORDS 7u
 #define AMDOSS_GPU_PAGE_SIZE 4096u
+
+/* PM4 type-3 packets and GFX 11 compute registers, from the upstream amdgpu
+ * nvd.h and gc_11_0_0/gc_11_5_0 register headers. Register numbers are dword
+ * offsets in GC segment 0, which starts at dword 0x1260 on GFX 11. */
+#define PM4_TYPE3(op, count) ((3u << 30) | (((count) - 1u) << 16) | ((op) << 8) | 2u)
+#define PM4_NOP 0x10u
+#define PM4_DISPATCH_DIRECT 0x15u
+#define PM4_SET_SH_REG 0x76u
+#define PM4_SH_REG(reg) ((reg) + 0x1260u - 0x2c00u)
+#define GFX11_COMPUTE_START_X 0x1ba4u
+#define GFX11_COMPUTE_PGM_LO 0x1bacu
+#define GFX11_COMPUTE_PGM_RSRC1 0x1bb2u
+#define GFX11_COMPUTE_RESOURCE_LIMITS 0x1bb5u
+#define GFX11_COMPUTE_PGM_RSRC3 0x1bc8u
+#define GFX11_COMPUTE_USER_DATA_0 0x1be0u
+#define GFX11_PGM_RSRC1_FLOAT_DENORMS (0xc0u << 12)
+#define GFX11_PGM_RSRC1_MEM_ORDERED (1u << 30)
+#define GFX11_PGM_RSRC2_USER_SGPR(n) ((n) << 1)
+#define GFX11_PGM_RSRC2_TGID_EN(dim) (1u << (7 + (dim)))
+#define GFX11_PGM_RSRC2_TIDIG_COMP_CNT(n) ((n) << 11)
+#define GFX11_PGM_RSRC2_LDS_SIZE(n) ((n) << 15)
+#define GFX11_DISPATCH_COMPUTE_SHADER_EN (1u << 0)
+#define GFX11_DISPATCH_FORCE_START_AT_000 (1u << 2)
+#define GFX11_DISPATCH_ORDER_MODE (1u << 6)
+#define GFX11_DISPATCH_CS_W32_EN (1u << 15)
+#define GFX11_LDS_GRANULE 512u
 
 static int result(int value) { return value > 0 ? -value : value; }
 static int check_gpu(const amdoss_gpu *gpu) { return gpu && gpu->device ? 0 : -EINVAL; }
@@ -131,55 +164,6 @@ int amdoss_gpu_get_memory(amdoss_gpu *gpu, struct amdoss_gpu_memory *out) {
     return 0;
 }
 
-int amdoss_gpu_buffer_alloc(amdoss_gpu *gpu, uint64_t size, enum amdoss_gpu_heap heap,
-                            amdoss_gpu_buffer **out) {
-    if (!out || !size || check_gpu(gpu)) return -EINVAL;
-    *out = NULL;
-    struct amdgpu_bo_alloc_request request;
-    memset(&request, 0, sizeof(request));
-    request.alloc_size = size;
-    if (heap == AMDOSS_GPU_HEAP_GTT) request.preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
-    else if (heap == AMDOSS_GPU_HEAP_VRAM) request.preferred_heap = AMDGPU_GEM_DOMAIN_VRAM;
-    else return -EINVAL;
-    amdoss_gpu_buffer *buffer = calloc(1, sizeof(*buffer));
-    if (!buffer) return -ENOMEM;
-    int r = result(amdgpu_bo_alloc(gpu->device, &request, &buffer->bo));
-    if (r) { free(buffer); return r; }
-    buffer->gpu = gpu; buffer->size = size; *out = buffer;
-    return 0;
-}
-
-int amdoss_gpu_buffer_map(amdoss_gpu_buffer *buffer, void **out) {
-    if (!buffer || !out || !buffer->bo) return -EINVAL;
-    if (!buffer->mapping) { int r = result(amdgpu_bo_cpu_map(buffer->bo, &buffer->mapping)); if (r) return r; }
-    *out = buffer->mapping; return 0;
-}
-
-int amdoss_gpu_buffer_unmap(amdoss_gpu_buffer *buffer) {
-    if (!buffer || !buffer->bo) return -EINVAL;
-    if (!buffer->mapping) return 0;
-    int r = result(amdgpu_bo_cpu_unmap(buffer->bo));
-    if (!r) buffer->mapping = NULL;
-    return r;
-}
-
-void amdoss_gpu_buffer_free(amdoss_gpu_buffer *buffer) {
-    if (!buffer) return;
-    if (buffer->mapping) (void)amdgpu_bo_cpu_unmap(buffer->bo);
-    if (buffer->bo) (void)amdgpu_bo_free(buffer->bo);
-    free(buffer);
-}
-
-uint64_t amdoss_gpu_buffer_size(const amdoss_gpu_buffer *buffer) { return buffer ? buffer->size : 0; }
-
-struct gpu_va_mapping {
-    amdgpu_va_handle range;
-    uint64_t address;
-    uint64_t size;
-    amdgpu_bo_handle bo;
-    int mapped;
-};
-
 static int map_gpu_va(amdoss_gpu *gpu, amdgpu_bo_handle bo, uint64_t size,
                       uint64_t flags, struct gpu_va_mapping *mapping) {
     memset(mapping, 0, sizeof(*mapping));
@@ -204,6 +188,118 @@ static void unmap_gpu_va(struct gpu_va_mapping *mapping) {
     (void)amdgpu_va_range_free(mapping->range);
 }
 
+int amdoss_gpu_buffer_alloc(amdoss_gpu *gpu, uint64_t size, enum amdoss_gpu_heap heap,
+                            amdoss_gpu_buffer **out) {
+    if (!out || !size || check_gpu(gpu)) return -EINVAL;
+    *out = NULL;
+    struct amdgpu_bo_alloc_request request;
+    memset(&request, 0, sizeof(request));
+    request.alloc_size = size;
+    if (heap == AMDOSS_GPU_HEAP_GTT) request.preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
+    else if (heap == AMDOSS_GPU_HEAP_VRAM) request.preferred_heap = AMDGPU_GEM_DOMAIN_VRAM;
+    else return -EINVAL;
+    amdoss_gpu_buffer *buffer = calloc(1, sizeof(*buffer));
+    if (!buffer) return -ENOMEM;
+    int r = result(amdgpu_bo_alloc(gpu->device, &request, &buffer->bo));
+    if (r) { free(buffer); return r; }
+    /* Every buffer has one stable GPU address for its whole lifetime. Shader
+     * code may live in any buffer, so mappings are also executable. */
+    r = map_gpu_va(gpu, buffer->bo, size, AMDGPU_VM_PAGE_READABLE |
+                   AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_PAGE_EXECUTABLE, &buffer->va);
+    if (r) { (void)amdgpu_bo_free(buffer->bo); free(buffer); return r; }
+    buffer->gpu = gpu; buffer->size = size; *out = buffer;
+    return 0;
+}
+
+int amdoss_gpu_buffer_map(amdoss_gpu_buffer *buffer, void **out) {
+    if (!buffer || !out || !buffer->bo) return -EINVAL;
+    if (!buffer->mapping) { int r = result(amdgpu_bo_cpu_map(buffer->bo, &buffer->mapping)); if (r) return r; }
+    *out = buffer->mapping; return 0;
+}
+
+int amdoss_gpu_buffer_unmap(amdoss_gpu_buffer *buffer) {
+    if (!buffer || !buffer->bo) return -EINVAL;
+    if (!buffer->mapping) return 0;
+    int r = result(amdgpu_bo_cpu_unmap(buffer->bo));
+    if (!r) buffer->mapping = NULL;
+    return r;
+}
+
+void amdoss_gpu_buffer_free(amdoss_gpu_buffer *buffer) {
+    if (!buffer) return;
+    if (buffer->mapping) (void)amdgpu_bo_cpu_unmap(buffer->bo);
+    unmap_gpu_va(&buffer->va);
+    if (buffer->bo) (void)amdgpu_bo_free(buffer->bo);
+    free(buffer);
+}
+
+uint64_t amdoss_gpu_buffer_size(const amdoss_gpu_buffer *buffer) { return buffer ? buffer->size : 0; }
+uint64_t amdoss_gpu_buffer_address(const amdoss_gpu_buffer *buffer) { return buffer ? buffer->va.address : 0; }
+
+/* Copy a packet stream into a fresh indirect buffer, submit it on ring 0 of
+ * the given engine and wait for its fence. The kernel appends the fence and,
+ * with AMDGPU_IB_FLAG_EMIT_MEM_SYNC, a full cache invalidation before the IB. */
+static int submit_ib(amdoss_gpu *gpu, unsigned ip_type,
+                     const struct drm_amdgpu_info_hw_ip *ip, uint32_t pad_word,
+                     const uint32_t *words, uint32_t count, uint32_t ib_flags,
+                     amdoss_gpu_buffer *const *buffers, uint32_t buffer_count) {
+    uint32_t align = ip->ib_size_alignment ? ip->ib_size_alignment : 4;
+    if (align % sizeof(uint32_t) || align > AMDOSS_GPU_PAGE_SIZE ||
+        ip->ib_start_alignment > AMDOSS_GPU_PAGE_SIZE) return -ENOTSUP;
+    uint64_t ib_bytes = (uint64_t)count * sizeof(uint32_t);
+    ib_bytes = (ib_bytes + align - 1) / align * align;
+    if (!count || ib_bytes > AMDOSS_GPU_PAGE_SIZE) return -E2BIG;
+    if (buffer_count > 64) return -E2BIG;
+    for (uint32_t i = 0; i < buffer_count; ++i)
+        if (!buffers[i] || buffers[i]->gpu != gpu) return -EINVAL;
+
+    amdoss_gpu_buffer *ib = NULL;
+    amdgpu_bo_list_handle resources = NULL;
+    amdgpu_context_handle context = NULL;
+    amdgpu_bo_handle bos[65];
+    void *map = NULL;
+    int r = amdoss_gpu_buffer_alloc(gpu, AMDOSS_GPU_PAGE_SIZE, AMDOSS_GPU_HEAP_GTT, &ib);
+    if (r) return r;
+    r = amdoss_gpu_buffer_map(ib, &map);
+    if (r) goto done;
+    uint32_t *dwords = map;
+    memcpy(dwords, words, count * sizeof(uint32_t));
+    for (uint64_t i = count; i < ib_bytes / sizeof(uint32_t); ++i) dwords[i] = pad_word;
+    r = amdoss_gpu_buffer_unmap(ib);
+    if (r) goto done;
+    for (uint32_t i = 0; i < buffer_count; ++i) bos[i] = buffers[i]->bo;
+    bos[buffer_count] = ib->bo;
+    r = result(amdgpu_bo_list_create(gpu->device, buffer_count + 1, bos, NULL, &resources));
+    if (r) goto done;
+    r = result(amdgpu_cs_ctx_create(gpu->device, &context));
+    if (r) goto done;
+    struct amdgpu_cs_ib_info info = { .flags = ib_flags, .ib_mc_address = ib->va.address,
+        .size = (uint32_t)(ib_bytes / sizeof(uint32_t)) };
+    struct amdgpu_cs_request request = { .ip_type = ip_type, .ring = 0,
+        .resources = resources, .number_of_ibs = 1, .ibs = &info };
+    r = result(amdgpu_cs_submit(context, 0, &request, 1));
+    if (r) goto done;
+    struct amdgpu_cs_fence fence = { .context = context, .ip_type = ip_type,
+        .ring = 0, .fence = request.seq_no };
+    uint32_t expired = 0;
+    /* Keep the IB and every buffer alive until completion, including across
+     * signals. The kernel scheduler resets a wedged engine and signals. */
+    do {
+        r = result(amdgpu_cs_query_fence_status(&fence, UINT64_MAX, 0, &expired));
+    } while (r == -EINTR || (!r && !expired));
+    if (!r) {
+        /* A hung or reset context reports an error after the fence signals. */
+        uint32_t state = 0, hangs = 0;
+        if (!amdgpu_cs_query_reset_state(context, &state, &hangs) && state != AMDGPU_CTX_NO_RESET)
+            r = -EIO;
+    }
+done:
+    if (context) (void)amdgpu_cs_ctx_free(context);
+    if (resources) (void)amdgpu_bo_list_destroy(resources);
+    amdoss_gpu_buffer_free(ib);
+    return r;
+}
+
 int amdoss_gpu_sdma_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset,
                          amdoss_gpu_buffer *src, uint64_t src_offset, uint64_t bytes) {
     if (check_gpu(gpu) || !dst || !src || dst->gpu != gpu || src->gpu != gpu ||
@@ -218,75 +314,21 @@ int amdoss_gpu_sdma_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_o
     int query = result(amdgpu_query_hw_ip_info(gpu->device, AMDGPU_HW_IP_DMA, 0, &ip));
     if (query) return query;
     if (ip.hw_ip_version_major != 6 || ip.hw_ip_version_minor != 0 ||
-        !(ip.available_rings & 1) || !ip.ib_size_alignment ||
-        ip.ib_size_alignment > AMDOSS_GPU_PAGE_SIZE ||
-        ip.ib_start_alignment > AMDOSS_GPU_PAGE_SIZE) return -ENOTSUP;
+        !(ip.available_rings & 1)) return -ENOTSUP;
 
-    int r;
-    struct gpu_va_mapping src_va, dst_va, ib_va;
-    memset(&src_va, 0, sizeof(src_va)); memset(&dst_va, 0, sizeof(dst_va)); memset(&ib_va, 0, sizeof(ib_va));
-    amdgpu_bo_handle ib_bo = NULL;
-    amdgpu_bo_list_handle resources = NULL;
-    amdgpu_context_handle context = NULL;
-    void *ib_map = NULL;
-    struct amdgpu_bo_alloc_request alloc = {0};
-
-    r = map_gpu_va(gpu, src->bo, src->size,
-                   AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE, &src_va);
-    if (r) goto done;
-    r = map_gpu_va(gpu, dst->bo, dst->size,
-                   AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE, &dst_va);
-    if (r) goto done;
-    alloc.alloc_size = AMDOSS_GPU_PAGE_SIZE;
-    alloc.preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
-    r = result(amdgpu_bo_alloc(gpu->device, &alloc, &ib_bo));
-    if (r) goto done;
-    r = map_gpu_va(gpu, ib_bo, AMDOSS_GPU_PAGE_SIZE,
-                   AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_EXECUTABLE, &ib_va);
-    if (r) goto done;
-    r = result(amdgpu_bo_cpu_map(ib_bo, &ib_map));
-    if (r) goto done;
-    memset(ib_map, 0, AMDOSS_GPU_PAGE_SIZE);
-    uint32_t *packet = ib_map;
+    uint32_t packet[SDMA6_COPY_LINEAR_DWORDS];
+    uint64_t src_address = src->va.address + src_offset;
+    uint64_t dst_address = dst->va.address + dst_offset;
     packet[0] = SDMA6_OP_COPY | (SDMA6_SUBOP_COPY_LINEAR << 8);
     packet[1] = (uint32_t)(bytes - 1);
     packet[2] = 0;
-    packet[3] = (uint32_t)(src_va.address + src_offset);
-    packet[4] = (uint32_t)((src_va.address + src_offset) >> 32);
-    packet[5] = (uint32_t)(dst_va.address + dst_offset);
-    packet[6] = (uint32_t)((dst_va.address + dst_offset) >> 32);
-    r = result(amdgpu_bo_cpu_unmap(ib_bo));
-    if (r) goto done;
-    ib_map = NULL;
-    amdgpu_bo_handle bos[] = { src->bo, dst->bo, ib_bo };
-    r = result(amdgpu_bo_list_create(gpu->device, 3, bos, NULL, &resources));
-    if (r) goto done;
-    r = result(amdgpu_cs_ctx_create(gpu->device, &context));
-    if (r) goto done;
-    uint32_t ib_bytes = SDMA6_COPY_LINEAR_DWORDS * sizeof(uint32_t);
-    ib_bytes = ((ib_bytes + ip.ib_size_alignment - 1) / ip.ib_size_alignment) * ip.ib_size_alignment;
-    if (ib_bytes > AMDOSS_GPU_PAGE_SIZE || ib_bytes % sizeof(uint32_t)) { r = -ENOTSUP; goto done; }
-    struct amdgpu_cs_ib_info ib = { .ib_mc_address = ib_va.address, .size = ib_bytes / sizeof(uint32_t) };
-    struct amdgpu_cs_request request = { .ip_type = AMDGPU_HW_IP_DMA, .ring = 0,
-        .resources = resources, .number_of_ibs = 1, .ibs = &ib };
-    r = result(amdgpu_cs_submit(context, 0, &request, 1));
-    if (r) goto done;
-    struct amdgpu_cs_fence fence = { .context = context, .ip_type = AMDGPU_HW_IP_DMA,
-        .ring = 0, .fence = request.seq_no };
-    uint32_t expired = 0;
-    /* Keep VA and the IB alive until completion, including across signals.
-     * The kernel scheduler handles a wedged engine and signals its fence. */
-    do {
-        r = result(amdgpu_cs_query_fence_status(&fence, UINT64_MAX, 0, &expired));
-    } while (r == -EINTR || (!r && !expired));
-done:
-    if (ib_map) (void)amdgpu_bo_cpu_unmap(ib_bo);
-    if (context) (void)amdgpu_cs_ctx_free(context);
-    if (resources) (void)amdgpu_bo_list_destroy(resources);
-    unmap_gpu_va(&ib_va);
-    if (ib_bo) (void)amdgpu_bo_free(ib_bo);
-    unmap_gpu_va(&dst_va); unmap_gpu_va(&src_va);
-    return r;
+    packet[3] = (uint32_t)src_address;
+    packet[4] = (uint32_t)(src_address >> 32);
+    packet[5] = (uint32_t)dst_address;
+    packet[6] = (uint32_t)(dst_address >> 32);
+    amdoss_gpu_buffer *resources[] = { src, dst };
+    return submit_ib(gpu, AMDGPU_HW_IP_DMA, &ip, 0, packet, SDMA6_COPY_LINEAR_DWORDS,
+                     0, resources, 2);
 }
 
 int amdoss_gpu_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset,
@@ -305,4 +347,75 @@ int amdoss_gpu_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset
         bytes -= chunk;
     }
     return 0;
+}
+
+int amdoss_gpu_dispatch(amdoss_gpu *gpu, const struct amdoss_gpu_dispatch *d) {
+    if (check_gpu(gpu) || !d || !d->code || d->code->gpu != gpu || d->code_offset % 256 ||
+        d->code_offset >= d->code->size || !d->vgpr_count || d->vgpr_count > 256 ||
+        d->lds_bytes > 65536 || d->user_data_count > 16 ||
+        (d->user_data_count && !d->user_data) || d->buffer_count > 64 ||
+        (d->buffer_count && !d->buffers)) return -EINVAL;
+    uint64_t threads = 1;
+    for (int i = 0; i < 3; ++i) {
+        if (!d->workgroup_size[i] || !d->grid_workgroups[i]) return -EINVAL;
+        threads *= d->workgroup_size[i];
+    }
+    if (threads > 1024) return -EINVAL;
+    struct drm_amdgpu_info_hw_ip ip = {0};
+    int r = result(amdgpu_query_hw_ip_info(gpu->device, AMDGPU_HW_IP_COMPUTE, 0, &ip));
+    if (r) return r;
+    if (ip.hw_ip_version_major != 11 || !(ip.available_rings & 1)) return -ENOTSUP;
+
+    uint64_t pc = d->code->va.address + d->code_offset;
+    uint32_t tidig = d->workgroup_size[2] > 1 ? 2 : d->workgroup_size[1] > 1 ? 1 : 0;
+    uint32_t rsrc1 = ((d->vgpr_count + 7) / 8 - 1) | GFX11_PGM_RSRC1_FLOAT_DENORMS | GFX11_PGM_RSRC1_MEM_ORDERED;
+    uint32_t rsrc2 = GFX11_PGM_RSRC2_USER_SGPR(d->user_data_count) |
+        GFX11_PGM_RSRC2_TGID_EN(0) | GFX11_PGM_RSRC2_TIDIG_COMP_CNT(tidig) |
+        GFX11_PGM_RSRC2_LDS_SIZE((d->lds_bytes + GFX11_LDS_GRANULE - 1) / GFX11_LDS_GRANULE);
+    if (d->grid_workgroups[1] > 1 || d->grid_workgroups[2] > 1) rsrc2 |= GFX11_PGM_RSRC2_TGID_EN(1);
+    if (d->grid_workgroups[2] > 1) rsrc2 |= GFX11_PGM_RSRC2_TGID_EN(2);
+
+    uint32_t words[64], n = 0;
+    /* START_X..Z, then NUM_THREAD_X..Z. */
+    words[n++] = PM4_TYPE3(PM4_SET_SH_REG, 7);
+    words[n++] = PM4_SH_REG(GFX11_COMPUTE_START_X);
+    words[n++] = 0; words[n++] = 0; words[n++] = 0;
+    for (int i = 0; i < 3; ++i) words[n++] = d->workgroup_size[i];
+    words[n++] = PM4_TYPE3(PM4_SET_SH_REG, 3);
+    words[n++] = PM4_SH_REG(GFX11_COMPUTE_PGM_LO);
+    words[n++] = (uint32_t)(pc >> 8);
+    words[n++] = (uint32_t)(pc >> 40);
+    words[n++] = PM4_TYPE3(PM4_SET_SH_REG, 3);
+    words[n++] = PM4_SH_REG(GFX11_COMPUTE_PGM_RSRC1);
+    words[n++] = rsrc1;
+    words[n++] = rsrc2;
+    /* RESOURCE_LIMITS, STATIC_THREAD_MGMT_SE0/1, TMPRING_SIZE (no scratch),
+     * STATIC_THREAD_MGMT_SE2/3: allow every CU, no wave limits. */
+    words[n++] = PM4_TYPE3(PM4_SET_SH_REG, 7);
+    words[n++] = PM4_SH_REG(GFX11_COMPUTE_RESOURCE_LIMITS);
+    words[n++] = 0; words[n++] = UINT32_MAX; words[n++] = UINT32_MAX;
+    words[n++] = 0; words[n++] = UINT32_MAX; words[n++] = UINT32_MAX;
+    words[n++] = PM4_TYPE3(PM4_SET_SH_REG, 2);
+    words[n++] = PM4_SH_REG(GFX11_COMPUTE_PGM_RSRC3);
+    words[n++] = 0;
+    if (d->user_data_count) {
+        words[n++] = PM4_TYPE3(PM4_SET_SH_REG, 1 + d->user_data_count);
+        words[n++] = PM4_SH_REG(GFX11_COMPUTE_USER_DATA_0);
+        memcpy(words + n, d->user_data, d->user_data_count * sizeof(uint32_t));
+        n += d->user_data_count;
+    }
+    words[n++] = PM4_TYPE3(PM4_DISPATCH_DIRECT, 4);
+    for (int i = 0; i < 3; ++i) words[n++] = d->grid_workgroups[i];
+    words[n++] = GFX11_DISPATCH_COMPUTE_SHADER_EN | GFX11_DISPATCH_FORCE_START_AT_000 |
+        GFX11_DISPATCH_ORDER_MODE | GFX11_DISPATCH_CS_W32_EN;
+
+    amdoss_gpu_buffer *resources[65];
+    uint32_t count = 0;
+    resources[count++] = (amdoss_gpu_buffer *)d->code;
+    for (uint32_t i = 0; i < d->buffer_count; ++i) {
+        if (!d->buffers[i] || d->buffers[i]->gpu != gpu) return -EINVAL;
+        if (d->buffers[i] != d->code) resources[count++] = d->buffers[i];
+    }
+    return submit_ib(gpu, AMDGPU_HW_IP_COMPUTE, &ip, PM4_TYPE3(PM4_NOP, 0x4000) , words, n,
+                     AMDGPU_IB_FLAG_EMIT_MEM_SYNC, resources, count);
 }

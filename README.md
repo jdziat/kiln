@@ -23,7 +23,9 @@ identity, queries AIE/firmware resources, allocates, maps, synchronizes and
 releases an AMDXDNA shared-memory buffer, then creates and destroys a hardware
 context. It never submits a model or changes power mode. The GPU test opens a
 render node discovered through libdrm, allocates GTT and VRAM buffers, and
-verifies actual SDMA 6.0 copies both within GTT and through VRAM.
+verifies actual SDMA 6.0 copies both within GTT and through VRAM. The GPU
+dispatch test runs a vector-add shader over 100,003 elements on the compute
+queue, checks every result, and checks that nothing is written past the end.
 Access requires permission to the render/accel nodes (usually membership in
 `render`).
 
@@ -63,6 +65,14 @@ adds device discovery, allocation, mapping, and a fenced SDMA 6.0 linear copy
 path for the current Strix Halo GPU. `amdoss_gpu_copy` chunks larger ranges
 into the hardware's 4 MiB packets. It rejects other SDMA packet ABIs rather
 than submit an incompatible command stream.
+
+Every GPU buffer gets a fixed GPU virtual address, returned by
+`amdoss_gpu_buffer_address`. `amdoss_gpu_dispatch` runs wave32 GFX11 machine
+code on compute ring 0: it programs the compute registers through PM4
+`SET_SH_REG` packets, passes up to 16 dwords of user data in SGPRs, launches
+with `DISPATCH_DIRECT`, and waits for the fence. Shaders can be assembled with
+`llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1151`. It does not yet load
+HSA code objects, set up scratch memory, or run on non-GFX11 GPUs.
 
 ## License
 

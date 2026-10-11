@@ -55,6 +55,9 @@ int amdoss_gpu_buffer_map(amdoss_gpu_buffer *buffer, void **out_address);
 int amdoss_gpu_buffer_unmap(amdoss_gpu_buffer *buffer);
 void amdoss_gpu_buffer_free(amdoss_gpu_buffer *buffer);
 uint64_t amdoss_gpu_buffer_size(const amdoss_gpu_buffer *buffer);
+/* GPU virtual address of the buffer's first byte, stable until it is freed.
+ * Pass it to shaders through amdoss_gpu_dispatch.user_data. */
+uint64_t amdoss_gpu_buffer_address(const amdoss_gpu_buffer *buffer);
 
 /* Submit a synchronous, non-overlapping SDMA 6.0 linear copy. The current
  * Strix Halo implementation accepts up to 4 MiB per call and returns
@@ -66,6 +69,32 @@ int amdoss_gpu_sdma_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_o
  * amdoss_gpu_sdma_copy. */
 int amdoss_gpu_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset,
                     amdoss_gpu_buffer *src, uint64_t src_offset, uint64_t bytes);
+
+/* A wave32 compute dispatch of raw GFX11 machine code (for example, the
+ * .text of a kernel assembled by llvm-mc -mcpu=gfx1151). On entry the shader
+ * sees user_data in s0..s(user_data_count-1), followed by the workgroup ids
+ * for each dimension with grid_workgroups > 1 or enabled by workgroup_id_*
+ * (x first), and the workitem ids packed into v0 as x | y << 10 | z << 20. */
+struct amdoss_gpu_dispatch {
+    const amdoss_gpu_buffer *code;
+    uint64_t code_offset;          /* 256-byte aligned */
+    uint32_t vgpr_count;           /* VGPRs used, 1..256 */
+    uint32_t lds_bytes;            /* workgroup shared memory, up to 65536 */
+    const uint32_t *user_data;
+    uint32_t user_data_count;      /* 0..16 */
+    uint32_t workgroup_size[3];    /* threads per workgroup, product <= 1024 */
+    uint32_t grid_workgroups[3];   /* workgroups per dimension, each >= 1 */
+    /* Every buffer the shader reads or writes must be listed so the kernel
+     * keeps it resident for the dispatch. */
+    amdoss_gpu_buffer *const *buffers;
+    uint32_t buffer_count;         /* 0..64 */
+};
+
+/* Run one dispatch on compute ring 0 and wait for it to finish. Caches are
+ * invalidated before the shader starts and written back before return, so
+ * results are visible through amdoss_gpu_buffer_map. Returns -ENOTSUP on GPUs
+ * whose graphics IP is not GFX11, and -EIO if the shader hung the queue. */
+int amdoss_gpu_dispatch(amdoss_gpu *gpu, const struct amdoss_gpu_dispatch *dispatch);
 
 #ifdef __cplusplus
 }
