@@ -64,7 +64,9 @@ void amdoss_kfd_queue_destroy(amdoss_kfd_queue *queue);
  * kernel descriptor (the .kd symbol); kernarg_address is the GPU address of the
  * packed kernarg segment. grid counts work-items, not workgroups. The call is
  * synchronous: it writes the packet, rings the doorbell, and waits for the
- * queue's read pointer to pass the packet. private_segment_size is per
+ * packet's completion signal to reach zero, which the CP does after the
+ * kernel's stores are released, so output buffers can be read on return.
+ * It returns -ETIMEDOUT if the signal never fires. private_segment_size is per
  * work-item, group_segment_size is the LDS bytes per workgroup. */
 struct amdoss_kfd_dispatch {
     uint64_t kernel_object;
