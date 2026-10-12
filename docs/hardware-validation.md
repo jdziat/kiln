@@ -479,6 +479,41 @@ layouts (static asserts against `struct amdxdna_drm_query_sensor`,
 that the setters carry the requested param and a packed
 `struct amdxdna_drm_attribute_state`.
 
+## NPU AIE version and array status
+
+Observed on 2026-10-12 on the same system. `amdoss_npu_aie_version` reads
+`DRM_AMDXDNA_QUERY_AIE_VERSION`, the AIE array's hardware version, which is
+separate from the firmware version. `amdoss_npu_aie_status` reads
+`DRM_AMDXDNA_QUERY_AIE_STATUS`, which asks the firmware to dump the state of
+active AIE columns into a caller buffer. The `npu-smoke` test runs both:
+
+```text
+AIE hardware version 1.1
+AIE status: 16384 bytes, cols_filled=0xffffffff
+```
+
+No other query reports how large the status dump will be. The driver rejects
+a buffer smaller than `cols * col_size` (8 x 504 = 4032 bytes here), and the
+firmware then rejects one smaller than its own response, both with `-EINVAL`.
+Sweeping sizes as root with no connected context, every size up to 8128 bytes
+fails and 8192 is the first that succeeds; with a context created, 8192 fails
+and 16384 succeeds. `amdoss_npu_aie_status` therefore probes by doubling
+from 4096 bytes when given a null buffer, and when a supplied buffer is too
+small it returns `-ENOSPC` with a size that works. That size may be larger than
+the true minimum. The query is not root-only.
+
+The `cols_filled` value needs care. The driver builds it by ORing
+`GENMASK(start_col + num_col - 1, start_col)` over every context. A context
+that has been created but not yet connected to a partition has `num_col = 0`,
+so that mask underflows to `0xffffffff`. That explains the all-ones value
+above: the smoke test's context has not run a command yet. The bitmap is
+reported as the driver produces it; callers must not read it as "32 columns
+active" on an 8-column array.
+
+The `npu-config-abi` test mocks a driver that needs 8192 bytes, then checks
+that discovery returns 8192, that a 4096-byte buffer returns `-ENOSPC` with
+8192, and that a full buffer receives the data and the column bitmap.
+
 ## NPU recovery after a firmware timeout
 
 Observed on 2026-10-12 on the same system. Destroying a context whose command

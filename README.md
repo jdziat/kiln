@@ -97,6 +97,9 @@ width, pid, and submission/completion counters.
 `amdoss_npu_sensor` decodes the device's power sensor, and
 `amdoss_npu_force_preempt_get`/`_set` and the frame-boundary pair read and write
 the driver's preemption state (the setters are root-only).
+`amdoss_npu_aie_version` reports the AIE array's hardware version, and
+`amdoss_npu_aie_status` dumps the live AIE column status, sizing the firmware
+buffer by probing because no query reports it in advance.
 The GPU API
 adds device discovery, allocation, mapping, and a fenced SDMA 6.0 linear copy
 path for the current Strix Halo GPU. `amdoss_gpu_copy` chunks larger ranges

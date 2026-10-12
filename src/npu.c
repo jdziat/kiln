@@ -322,6 +322,28 @@ static int attribute_state_set(int fd, uint32_t param, int enabled)
   return call_ioctl(fd, DRM_IOCTL_AMDXDNA_SET_STATE, &set);
 }
 
+#define AMDOSS_NPU_AIE_STATUS_MIN 4096u
+#define AMDOSS_NPU_AIE_STATUS_MAX (1u << 24)
+
+/* A too-small AIE status buffer makes the driver and firmware both reject the
+ * request with -EINVAL (driver: smaller than cols*col_size; firmware: smaller
+ * than its response), so sizing is found by trying. The driver copies the
+ * firmware's response into the buffer on success, so the probe buffer must be
+ * the full size. Return 0 when size works. */
+static int aie_status_probe(int fd, size_t size)
+{
+  uint8_t *probe = malloc(size);
+  if (!probe)
+    return -ENOMEM;
+  struct amdxdna_drm_query_aie_status status = {
+    .buffer = (uintptr_t)probe,
+    .buffer_size = (uint32_t)size,
+  };
+  int rc = info_query(fd, DRM_AMDXDNA_QUERY_AIE_STATUS, &status, sizeof(status));
+  free(probe);
+  return rc;
+}
+
 int amdoss_npu_force_preempt_get(amdoss_npu *npu, int *enabled)
 {
   if (!npu || !enabled)
@@ -350,6 +372,66 @@ int amdoss_npu_frame_boundary_preempt_set(amdoss_npu *npu, int enabled)
     return -EINVAL;
   return attribute_state_set(npu->fd, DRM_AMDXDNA_SET_FRAME_BOUNDARY_PREEMPT,
                              enabled);
+}
+
+int amdoss_npu_aie_version(amdoss_npu *npu, struct amdoss_npu_aie_version *out)
+{
+  if (!npu || !out)
+    return -EINVAL;
+  struct amdxdna_drm_query_aie_version version = {0};
+  int rc = info_query(npu->fd, DRM_AMDXDNA_QUERY_AIE_VERSION, &version,
+                      sizeof(version));
+  if (rc)
+    return rc;
+  out->major = version.major;
+  out->minor = version.minor;
+  return 0;
+}
+
+int amdoss_npu_aie_status(amdoss_npu *npu, void *out, size_t *size,
+                          uint32_t *cols_filled)
+{
+  if (!npu || !size || (!out && *size))
+    return -EINVAL;
+
+  /* The firmware's response size is not exposed through any other query, so a
+   * small -EINVAL only tells us the buffer was too small. Probe by doubling
+   * from a page until the driver accepts; on this hardware 8192 is the first
+   * size that works with no connected context even though cols * column_size
+   * is only 4032, and a connected context needs more. */
+  size_t capacity = *size;
+  if (!out || capacity < AMDOSS_NPU_AIE_STATUS_MIN) {
+    size_t probe = AMDOSS_NPU_AIE_STATUS_MIN;
+    for (; probe <= AMDOSS_NPU_AIE_STATUS_MAX; probe *= 2)
+      if (!aie_status_probe(npu->fd, probe))
+        break;
+    if (probe > AMDOSS_NPU_AIE_STATUS_MAX)
+      return -EIO;
+    *size = probe;
+    return out ? -ENOSPC : 0;
+  }
+
+  struct amdxdna_drm_query_aie_status status = {
+    .buffer = (uintptr_t)out,
+    .buffer_size = (uint32_t)capacity,
+  };
+  int rc = info_query(npu->fd, DRM_AMDXDNA_QUERY_AIE_STATUS, &status, sizeof(status));
+  if (rc == -EINVAL) {
+    /* The supplied buffer was too small; report the working size. */
+    size_t probe = AMDOSS_NPU_AIE_STATUS_MIN;
+    for (; probe <= AMDOSS_NPU_AIE_STATUS_MAX; probe *= 2)
+      if (!aie_status_probe(npu->fd, probe))
+        break;
+    if (probe > AMDOSS_NPU_AIE_STATUS_MAX)
+      return -EIO;
+    *size = probe;
+    return -ENOSPC;
+  }
+  if (rc)
+    return rc;
+  if (cols_filled)
+    *cols_filled = status.cols_filled;
+  return 0;
 }
 
 static void close_bo(int fd, uint32_t handle)

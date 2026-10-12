@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 int main(void)
@@ -111,6 +112,25 @@ int main(void)
   rc = amdoss_npu_frame_boundary_preempt_get(npu, &fb_preempt);
   if (rc) { fprintf(stderr, "frame boundary preempt get: %s\n", strerror(-rc)); goto fail; }
   printf("frame boundary preempt %d\n", fb_preempt);
+
+  /* AIE hardware version (distinct from the firmware version) and the live AIE
+   * status. The status query needs a buffer of cols * col_size bytes; discover
+   * that from metadata first. */
+  struct amdoss_npu_aie_version aie_version;
+  rc = amdoss_npu_aie_version(npu, &aie_version);
+  if (rc) { fprintf(stderr, "aie version: %s\n", strerror(-rc)); goto fail; }
+  printf("AIE hardware version %u.%u\n", aie_version.major, aie_version.minor);
+  size_t status_size = 0;
+  rc = amdoss_npu_aie_status(npu, NULL, &status_size, NULL);
+  if (rc) { fprintf(stderr, "aie status size: %s\n", strerror(-rc)); goto fail; }
+  uint8_t *status = malloc(status_size ? status_size : 1);
+  if (!status) { fprintf(stderr, "out of memory\n"); goto fail; }
+  uint32_t cols_filled = 0;
+  size_t status_capacity = status_size;
+  rc = amdoss_npu_aie_status(npu, status, &status_capacity, &cols_filled);
+  free(status);
+  if (rc) { fprintf(stderr, "aie status: %s\n", strerror(-rc)); goto fail; }
+  printf("AIE status: %zu bytes, cols_filled=0x%x\n", status_capacity, cols_filled);
 
   rc = amdoss_npu_context_destroy(npu, context);
   if (rc) { fprintf(stderr, "context destroy: %s\n", strerror(-rc)); goto fail; }

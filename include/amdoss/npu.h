@@ -207,6 +207,29 @@ int amdoss_npu_force_preempt_set(amdoss_npu *npu, int enabled);
 int amdoss_npu_frame_boundary_preempt_get(amdoss_npu *npu, int *enabled);
 int amdoss_npu_frame_boundary_preempt_set(amdoss_npu *npu, int enabled);
 
+/* DRM_AMDXDNA_QUERY_AIE_VERSION: the AIE array's hardware version, distinct
+ * from the firmware version reported by amdoss_npu_info. */
+struct amdoss_npu_aie_version {
+  uint32_t major, minor;
+};
+int amdoss_npu_aie_version(amdoss_npu *npu, struct amdoss_npu_aie_version *out);
+
+/* DRM_AMDXDNA_QUERY_AIE_STATUS: the live AIE array status, dumped by the
+ * firmware into a caller buffer. cols_filled is a bitmap of the AIE columns
+ * whose data was written (one bit per column).
+ *
+ * The firmware picks the response size, and the driver rejects a buffer that
+ * is too small with -EINVAL. That size is larger than cols * column_size on
+ * this hardware, so the exact requirement is only learned by trying. Pass
+ * out == NULL to probe: amdoss tries doubling sizes from a page and returns
+ * the first that works in *size (a size that works, not necessarily the
+ * minimum). Pass a buffer whose capacity is *size; on a real query *size is
+ * left at the capacity used and the data lands in out. If a caller-supplied
+ * buffer is too small the function probes for the working size, sets *size to
+ * it, and returns -ENOSPC. */
+int amdoss_npu_aie_status(amdoss_npu *npu, void *out, size_t *size,
+                          uint32_t *cols_filled);
+
 #ifdef __cplusplus
 }
 #endif

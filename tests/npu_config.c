@@ -18,6 +18,7 @@ static void set_metadata(struct amdxdna_drm_query_aie_metadata *meta)
   memset(meta, 0, sizeof(*meta));
   meta->cols = 8;
   meta->rows = 6;
+  meta->col_size = 4;
   meta->core.row_count = 6;
 }
 static int mismatch;
@@ -58,6 +59,9 @@ _Static_assert(sizeof(struct amdoss_npu_clocks) == sizeof(struct amdxdna_drm_que
 _Static_assert(sizeof(struct amdoss_npu_clock) ==
                    sizeof(struct amdxdna_drm_query_clock),
                "clock size mismatch");
+_Static_assert(sizeof(struct amdoss_npu_aie_version) ==
+                   sizeof(struct amdxdna_drm_query_aie_version),
+               "aie version size mismatch");
 
 int __wrap_ioctl(int fd, unsigned long request, ...)
 {
@@ -101,6 +105,28 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
         info->buffer_size == sizeof(struct amdxdna_drm_attribute_state)) {
       ((struct amdxdna_drm_attribute_state *)(uintptr_t)info->buffer)->state =
           frame_boundary_preempt_state;
+      return 0;
+    }
+    if (info->param == DRM_AMDXDNA_QUERY_AIE_VERSION &&
+        info->buffer_size == sizeof(struct amdxdna_drm_query_aie_version)) {
+      struct amdxdna_drm_query_aie_version *ver =
+          (struct amdxdna_drm_query_aie_version *)(uintptr_t)info->buffer;
+      ver->major = 2;
+      ver->minor = 1;
+      return 0;
+    }
+    if (info->param == DRM_AMDXDNA_QUERY_AIE_STATUS &&
+        info->buffer_size == sizeof(struct amdxdna_drm_query_aie_status)) {
+      struct amdxdna_drm_query_aie_status *status =
+          (struct amdxdna_drm_query_aie_status *)(uintptr_t)info->buffer;
+      /* The firmware requires a page-sized buffer here; smaller sizes fail
+       * with -EINVAL, which is what the wrapper must probe through. */
+      if (status->buffer_size < 8192) {
+        errno = EINVAL;
+        return -1;
+      }
+      memset((void *)(uintptr_t)status->buffer, 0xab, 8192);
+      status->cols_filled = 0x1; /* only column 0 active */
       return 0;
     }
     if (info->param == DRM_AMDXDNA_QUERY_HW_CONTEXTS) {
@@ -352,6 +378,33 @@ int main(void)
   CHECK(amdoss_npu_frame_boundary_preempt_set(&npu, 0) == 0);
   CHECK(frame_boundary_preempt_state == 0);
   CHECK(set_state_calls == 3);
+
+  struct amdoss_npu_aie_version aie_version;
+  CHECK(amdoss_npu_aie_version(NULL, &aie_version) == -EINVAL);
+  CHECK(amdoss_npu_aie_version(&npu, NULL) == -EINVAL);
+  CHECK(amdoss_npu_aie_version(&npu, &aie_version) == 0);
+  CHECK(aie_version.major == 2 && aie_version.minor == 1);
+
+  /* AIE status: the wrapper probes a page-doubling sequence because neither
+   * driver nor firmware reports the response size, then retries the real
+   * buffer at the discovered capacity. */
+  size_t status_size = 0;
+  CHECK(amdoss_npu_aie_status(NULL, NULL, &status_size, NULL) == -EINVAL);
+  CHECK(amdoss_npu_aie_status(&npu, NULL, NULL, NULL) == -EINVAL);
+  size_t nonzero = 4096;
+  CHECK(amdoss_npu_aie_status(&npu, NULL, &nonzero, NULL) == -EINVAL);
+  CHECK(amdoss_npu_aie_status(&npu, NULL, &status_size, NULL) == 0);
+  CHECK(status_size == 8192);
+  uint8_t status_buf[8192];
+  size_t small = 4096;
+  CHECK(amdoss_npu_aie_status(&npu, status_buf, &small, NULL) == -ENOSPC);
+  CHECK(small == 8192);
+  size_t actual = 8192;
+  uint32_t cols_filled = 0;
+  memset(status_buf, 0, sizeof(status_buf));
+  CHECK(amdoss_npu_aie_status(&npu, status_buf, &actual, &cols_filled) == 0);
+  CHECK(cols_filled == 0x1);
+  CHECK(status_buf[0] == 0xab && status_buf[8191] == 0xab);
 
   CHECK(!mismatch);
   return 0;
