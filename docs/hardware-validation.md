@@ -284,6 +284,36 @@ PASS: verified 256x256x256 bf16 GEMM on 8 NPU columns (max relative error 0.0073
 That gives the driver a verified matmul in both the int8 and bf16 data types the
 LLM designs use. Both are single hand-driven layers, not a complete model.
 
+## NPU RoPE layer
+
+The bf16 RoPE design from `programming_examples/ml/llm_inference/norms` was
+built for npu2 with sequence length 128 and embedding dimension 1024. Its
+partition declares `column_width: 8`. The 38640-byte PDI and 3216-byte
+instruction stream with patch indices `{0, 1, 2}` are stored as binary fixtures:
+
+```text
+npu_rope_bf16.pdi        c313e21916a757b457e276f426af25a0bea68658ad673339f52c9a17e1e67813
+npu_rope_bf16.insts.bin  1a0126d4e278f609ba4f223bd3323f6732d24496c2c67efa32f1a35faaa34f59
+```
+
+The design takes the input rows and a cos/sin LUT, both 128x1024 bf16, and
+writes rotated rows to a third buffer. The `npu-rope` CTest supplies inputs and
+LUT values that are exact in bf16, requests an 8-column context, confirms ERT
+state 4, and compares every output against a scalar reference:
+
+```text
+PASS: verified RoPE of 128x1024 bf16 values on the NPU (max abs error 0.000000)
+```
+
+The reference mirrors the AIE bf16 vector unit by truncating each product and
+the sum toward zero rather than using round-to-nearest-even, and the test
+accepts a 0.25 absolute-error passband. With inputs and LUT values that are
+exact in bf16 the hardware matches the reference within 0.015625. Feeding
+round-to-nearest bf16 values instead leaves a 0.125 worst-case difference,
+which is why the test uses exact inputs. This is the second transformer-layer
+design verified end to end alongside RMSNorm, and it is still a hand-driven
+layer rather than a model loader.
+
 ## Designs that run but are not verified
 
 The bf16 512x512x512 matmul in `programming_examples/ml/llm_inference/matmul`

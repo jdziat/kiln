@@ -165,8 +165,8 @@ whole-array designs. The bf16 512x512x512 LLM matmul from
 `programming_examples/ml/llm_inference/matmul` occupies all 8 columns and runs
 to ERT completion through this path with `--columns 8`; its C buffer is stored
 in the design's own tile layout, so result verification still needs that
-design's reference tiler. The `npu-rmsnorm` layer is fully verified because its
-layout is plain row-major.
+design's reference tiler. The `npu-rmsnorm` and `npu-rope` layers are fully
+verified because their layouts are plain row-major.
 
 ## Large fixtures
 
