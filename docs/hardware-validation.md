@@ -177,8 +177,17 @@ shmem buffer, exports it, and the GPU imports it; the GPU then fills all 4096
 dwords with `0x7e57c0de` through SDMA and the NPU-side mapping is checked to
 contain that pattern in every dword. Then the NPU writes `0x22222222` and the
 GPU copies the shared buffer out through SDMA into a private GTT buffer, where
-the same value is read back. Both directions pass, and the two devices address
-identical memory rather than a copy.
+the same value is read back.
+
+The reverse ownership is exercised in the same test. The GPU allocates a GTT
+buffer, fills it with `0x12345678` through SDMA, and exports it as a dma-buf;
+the NPU imports that fd with `DRM_IOCTL_PRIME_FD_TO_HANDLE`. The imported BO
+exposes no device address until it is mapped in the process: `amdoss_npu_buffer_import_fd`
+issues `AMDXDNA_GET_BO_INFO` to read the mmap offset, maps it, and re-queries so
+`xdna_addr` reports the process virtual address the NPU programs under PASID
+(`iommu_mode = PASID`). The mapping then reports all 4096 dwords, and the test
+asserts the address is valid for use in commands. Both directions pass, and the
+two devices address identical memory rather than a copy.
 
 ## NPU compute
 

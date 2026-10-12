@@ -675,6 +675,71 @@ int amdoss_npu_buffer_export_fd(amdoss_npu_buffer *bo, int *out_fd)
   return 0;
 }
 
+int amdoss_npu_buffer_import_fd(amdoss_npu *npu, int fd, amdoss_npu_buffer **out)
+{
+  if (!npu || fd < 0 || !out)
+    return -EINVAL;
+  *out = NULL;
+
+  struct drm_prime_handle prime = {.fd = fd};
+  int rc = call_ioctl(npu->fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime);
+  if (rc)
+    return rc;
+
+  /* An imported BO only gets a device-visible (user) address once it has been
+   * mapped in this process: with PASID enabled the NPU programs the same
+   * virtual address the CPU uses. Query the map offset, map it, then read the
+   * address back out of BO_INFO. */
+  struct amdxdna_drm_get_bo_info info = {.handle = prime.handle};
+  rc = call_ioctl(npu->fd, DRM_IOCTL_AMDXDNA_GET_BO_INFO, &info);
+  if (rc)
+    goto fail;
+
+  /* The dma-buf exposes its length through lseek(SEEK_END). */
+  off_t size = lseek(fd, 0, SEEK_END);
+  if (size <= 0) {
+    rc = size < 0 ? -errno : -EINVAL;
+    goto fail;
+  }
+
+  amdoss_npu_buffer *bo = calloc(1, sizeof(*bo));
+  if (!bo) {
+    rc = -ENOMEM;
+    goto fail;
+  }
+  void *map = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, npu->fd,
+                   info.map_offset);
+  if (map == MAP_FAILED) {
+    rc = -errno;
+    free(bo);
+    goto fail;
+  }
+  info = (struct amdxdna_drm_get_bo_info){.handle = prime.handle};
+  rc = call_ioctl(npu->fd, DRM_IOCTL_AMDXDNA_GET_BO_INFO, &info);
+  if (rc || !info.xdna_addr || info.xdna_addr == UINT64_MAX) {
+    rc = rc ? rc : -ENOTSUP;
+    munmap(map, (size_t)size);
+    free(bo);
+    goto fail;
+  }
+
+  bo->npu = npu;
+  bo->handle = prime.handle;
+  bo->type = AMDOSS_NPU_BUFFER_SHMEM;
+  bo->size = (size_t)size;
+  bo->address = info.xdna_addr;
+  bo->map = map;
+  bo->owns_mapping = 1;
+  bo->next = npu->buffers;
+  npu->buffers = bo;
+  *out = bo;
+  return 0;
+
+fail:
+  close_bo(npu->fd, prime.handle);
+  return rc;
+}
+
 static struct npu_context **find_context(amdoss_npu *npu, uint32_t handle)
 {
   struct npu_context **link = &npu->contexts;

@@ -104,6 +104,11 @@ int amdoss_gpu_buffer_alloc(amdoss_gpu *gpu, uint64_t size,
  * libdrm's import replication; the buffer owns the mapping, not the fd, so
  * the caller still closes the fd. */
 int amdoss_gpu_buffer_import_dmabuf(amdoss_gpu *gpu, int fd, amdoss_gpu_buffer **out_buffer);
+/* Export a GPU buffer as a dma-buf file descriptor so another DRM device (or
+ * process) can import it, for example with amdoss_npu_buffer_import_fd. The
+ * caller owns the returned fd and must close it. The buffer must outlive any
+ * importer using the fd. */
+int amdoss_gpu_buffer_export_dmabuf(amdoss_gpu_buffer *buffer, int *out_fd);
 int amdoss_gpu_buffer_map(amdoss_gpu_buffer *buffer, void **out_address);
 int amdoss_gpu_buffer_unmap(amdoss_gpu_buffer *buffer);
 void amdoss_gpu_buffer_free(amdoss_gpu_buffer *buffer);

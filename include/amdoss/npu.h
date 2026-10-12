@@ -64,6 +64,13 @@ int amdoss_npu_buffer_sync(amdoss_npu_buffer *buffer, int from_device,
  * may be refused by the kernel. */
 int amdoss_npu_buffer_export_fd(amdoss_npu_buffer *buffer, int *out_fd);
 
+/* Import a dma-buf exported by another DRM device as an NPU buffer. The
+ * returned buffer maps the shared memory in this process and reports a
+ * device address usable in NPU commands. The caller keeps ownership of fd
+ * and may close it once this returns. */
+int amdoss_npu_buffer_import_fd(amdoss_npu *npu, int fd,
+                                amdoss_npu_buffer **out_buffer);
+
 /* Create/destroy a hardware AIE partition.  A command BO can then be submitted
  * with amdoss_npu_submit; its layout is the public AMDXDNA EXEC_CMD protocol. */
 int amdoss_npu_context_create(amdoss_npu *npu, uint32_t columns,

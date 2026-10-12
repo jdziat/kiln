@@ -307,6 +307,15 @@ int amdoss_gpu_buffer_import_dmabuf(amdoss_gpu *gpu, int fd, amdoss_gpu_buffer *
     return 0;
 }
 
+int amdoss_gpu_buffer_export_dmabuf(amdoss_gpu_buffer *buffer, int *out_fd) {
+    if (!buffer || !buffer->bo || !out_fd) return -EINVAL;
+    uint32_t fd = 0;
+    int r = result(amdgpu_bo_export(buffer->bo, amdgpu_bo_handle_type_dma_buf_fd, &fd));
+    if (r) return r;
+    *out_fd = (int)fd;
+    return 0;
+}
+
 int amdoss_gpu_buffer_map(amdoss_gpu_buffer *buffer, void **out) {
     if (!buffer || !out || !buffer->bo) return -EINVAL;
     if (!buffer->mapping) { int r = result(amdgpu_bo_cpu_map(buffer->bo, &buffer->mapping)); if (r) return r; }
