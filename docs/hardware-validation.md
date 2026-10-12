@@ -348,6 +348,21 @@ the test does not treat that as sharing. This is what makes `npu-pipeline` and
 `npu-parallel` different: the first queues commands on one context, the second
 runs two contexts at once.
 
+## NPU recovery after a firmware timeout
+
+Observed on 2026-10-12 on the same system. Destroying a context whose command
+ended in ERT state 8 leaves the device usable. The `npu-recovery` CTest runs the
+known SwiGLU hang to state 8, destroys that context, then runs a single-column
+`vector_scalar_add` on a fresh context and checks every output:
+
+```text
+PASS: device recovered after an ERT NORESPONSE; vector_add completed with state 4
+```
+
+This test is registered only with `-DAMDOSS_ENABLE_HANG_RECOVERY_TEST=ON`
+because it deliberately hangs a hardware queue for several seconds and makes
+the kernel print a timeout dump. It is not part of the default suite.
+
 ## Designs that run but are not verified
 
 The bf16 SwiGLU design from `programming_examples/ml/llm_inference/norms` returns

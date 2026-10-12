@@ -7,6 +7,8 @@ find_package(PkgConfig REQUIRED)
 # libdrm_amdgpu declares libdrm as a private dependency, so a static link
 # (the default here) needs it listed explicitly.
 pkg_check_modules(DRM_AMDGPU REQUIRED IMPORTED_TARGET libdrm_amdgpu libdrm)
+option(AMDOSS_ENABLE_HANG_RECOVERY_TEST
+       "Register the NPU recovery test, which deliberately hangs a hardware queue" OFF)
 add_library(amdoss_npu src/npu.c)
 add_library(amdoss::npu ALIAS amdoss_npu)
 set_target_properties(amdoss_npu PROPERTIES EXPORT_NAME npu)
@@ -51,6 +53,9 @@ target_compile_options(amdoss-npu-pipeline-test PRIVATE -Wall -Wextra -Wpedantic
 add_executable(amdoss-npu-parallel-test tests/npu_parallel.c)
 target_link_libraries(amdoss-npu-parallel-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-parallel-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-npu-recovery-test tests/npu_recovery.c)
+target_link_libraries(amdoss-npu-recovery-test PRIVATE amdoss_npu)
+target_compile_options(amdoss-npu-recovery-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-gpu-smoke tests/gpu_smoke.c)
 target_link_libraries(amdoss-gpu-smoke PRIVATE amdoss_gpu)
 add_executable(amdoss-gpu-dispatch-test tests/gpu_dispatch.c)
@@ -171,6 +176,12 @@ add_test(NAME npu-parallel COMMAND amdoss-npu-parallel-test)
 set_tests_properties(npu-parallel PROPERTIES
   ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
   SKIP_RETURN_CODE 77)
+if(AMDOSS_ENABLE_HANG_RECOVERY_TEST)
+  add_test(NAME npu-recovery COMMAND amdoss-npu-recovery-test)
+  set_tests_properties(npu-recovery PROPERTIES
+    ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+    SKIP_RETURN_CODE 77)
+endif()
 add_test(NAME gpu-smoke COMMAND amdoss-gpu-smoke)
 add_test(NAME gpu-dispatch COMMAND amdoss-gpu-dispatch-test)
 if(TARGET amdoss-gpu-kernel-test)
