@@ -27,7 +27,7 @@ typedef struct amdoss_kfd_queue amdoss_kfd_queue;
 /* Open /dev/kfd and bind the calling process to the GPU whose DRM VM is owned
  * by drm_fd (an amdgpu render-node fd, e.g. amdoss_gpu_fd). This must be a
  * render node so the AQL queue and any amdoss_gpu buffers share one address
- * space. kfd_node may be NULL to use /dev/kfd. drm_fd is borrowed: it is not
+ * space. kfd_node may be NULL, which selects /dev/kfd. drm_fd is borrowed: it is not
  * duplicated or closed by amdoss_kfd, and the caller must keep it open (and
  * keep its amdoss_gpu open) until amdoss_kfd_close returns. */
 int amdoss_kfd_open(const char *kfd_node, int drm_fd, amdoss_kfd **out_kfd);
@@ -47,7 +47,8 @@ struct amdoss_kfd_aperture {
 int amdoss_kfd_aperture(const amdoss_kfd *kfd, struct amdoss_kfd_aperture *out);
 
 /* GPU-visible memory allocated through KFD, mapped for CPU access. Used for a
- * queue's control structures and for kernarg or scratch backing. */
+ * queue's control structures and for kernarg or scratch backing. size is
+ * rounded up to 4 KiB; 0 or a size that would overflow returns -EINVAL. */
 int amdoss_kfd_buffer_alloc(amdoss_kfd *kfd, uint64_t size, amdoss_kfd_buffer **out);
 void *amdoss_kfd_buffer_map(amdoss_kfd_buffer *buffer);
 uint64_t amdoss_kfd_buffer_address(const amdoss_kfd_buffer *buffer);
@@ -55,7 +56,8 @@ uint64_t amdoss_kfd_buffer_size(const amdoss_kfd_buffer *buffer);
 void amdoss_kfd_buffer_free(amdoss_kfd_buffer *buffer);
 
 /* A userspace AQL compute queue. ring_entries is the number of 64-byte AQL
- * packets (rounded up to a power of two, minimum 16). */
+ * packets (rounded up to a power of two, minimum 16, maximum 1 << 20; larger
+ * values return -EINVAL). */
 int amdoss_kfd_queue_create(amdoss_kfd *kfd, uint32_t ring_entries,
                             amdoss_kfd_queue **out_queue);
 void amdoss_kfd_queue_destroy(amdoss_kfd_queue *queue);

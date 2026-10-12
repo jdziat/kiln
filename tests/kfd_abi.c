@@ -16,12 +16,13 @@
   } while (0)
 
 int main(void) {
-  amdoss_kfd *kfd = (amdoss_kfd *)1;
+  /* Out-pointers start non-NULL so the test proves each call clears them. */
+  amdoss_kfd *kfd = (amdoss_kfd *)&kfd;
   EXPECT(amdoss_kfd_open(NULL, -1, &kfd) == -EINVAL);
   EXPECT(kfd == NULL);
   EXPECT(amdoss_kfd_open(NULL, -1, NULL) == -EINVAL);
 
-  amdoss_kfd_queue *queue = (amdoss_kfd_queue *)1;
+  amdoss_kfd_queue *queue = (amdoss_kfd_queue *)&queue;
   EXPECT(amdoss_kfd_queue_create(NULL, 64, &queue) == -EINVAL);
   EXPECT(queue == NULL);
 

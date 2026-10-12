@@ -123,6 +123,8 @@ struct amdoss_kfd_queue {
   uint32_t *packets;             /* the CPU-usable ring half */
 };
 
+#define KFD_DOORBELL_PAGE_BYTES 8192u /* GFX9+: 1024 eight-byte doorbells */
+
 static int call_ioctl(int fd, unsigned long request, void *arg) {
   int rc;
   do { rc = ioctl(fd, request, arg); } while (rc < 0 && errno == EINTR);
@@ -226,23 +228,32 @@ int amdoss_kfd_open(const char *node, int drm_fd, amdoss_kfd **out) {
   if (rc) goto fail;
 
   kfd->cwsr_size = kfd_topology_read_u32(kfd->gpu_id, "cwsr_size", 0);
-  /* debug_memory_size is derived, not published: kfd_queue.c computes
-   * ALIGN(wave_num * DEBUGGER_BYTES_PER_WAVE, 64) with
-   * wave_num = (simd_count / simd_per_cu) * 32 for GFX10+. The queue's CWSR
-   * mapping must cover cwsr_size + debug_memory_size. */
+  /* debug_memory_size is derived, not published. kfd_queue.c
+   * (kfd_queue_ctx_save_restore_size) computes ALIGN(wave_num * 32, 64) with
+   * cu_num = simd_count / simd_per_cu / num_xcc and
+   * wave_num = gfx < 10.1 ? min(cu_num * 40, array_count /
+   * simd_arrays_per_engine * 512) : cu_num * 32. The queue's CWSR mapping must
+   * cover cwsr_size + debug_memory_size. */
   uint32_t simd_count = kfd_topology_read_u32(kfd->gpu_id, "simd_count", 0);
   uint32_t simd_per_cu = kfd_topology_read_u32(kfd->gpu_id, "simd_per_cu", 0);
   uint32_t gfx_version = kfd_topology_read_u32(kfd->gpu_id, "gfx_target_version", 0);
-  if (simd_per_cu && gfx_version >= 100000) {
-    uint32_t cu_num = simd_count / simd_per_cu;
-    kfd->compute_units = cu_num;
-    uint32_t debug = cu_num * 32u * 32u;
-    kfd->debug_memory_size = (debug + 63u) & ~63u;
-  }
+  uint32_t num_xcc = kfd_topology_read_u32(kfd->gpu_id, "num_xcc", 1);
+  if (!num_xcc) num_xcc = 1;
   kfd->scratch_slots_per_cu = kfd_topology_read_u32(kfd->gpu_id, "max_slots_scratch_cu", 0);
   uint32_t arrays = kfd_topology_read_u32(kfd->gpu_id, "array_count", 0);
   uint32_t arrays_per_engine = kfd_topology_read_u32(kfd->gpu_id, "simd_arrays_per_engine", 0);
   if (arrays_per_engine) kfd->shader_engines = arrays / arrays_per_engine;
+  if (simd_per_cu && gfx_version) {
+    uint32_t cu_num = simd_count / simd_per_cu / num_xcc;
+    kfd->compute_units = cu_num;
+    uint64_t waves = (uint64_t)cu_num * 32u;
+    if (gfx_version < 100100) {
+      waves = (uint64_t)cu_num * 40u;
+      uint64_t engine_waves = (uint64_t)kfd->shader_engines * 512u;
+      if (arrays_per_engine && engine_waves < waves) waves = engine_waves;
+    }
+    kfd->debug_memory_size = (uint32_t)((waves * 32u + 63u) & ~63ULL);
+  }
 
   *out = kfd;
   return 0;
@@ -336,7 +347,7 @@ static int kfd_make_buffer(amdoss_kfd *kfd, uint64_t size, uint32_t extra_flags,
 int amdoss_kfd_buffer_alloc(amdoss_kfd *kfd, uint64_t size, amdoss_kfd_buffer **out) {
   if (!out) return -EINVAL;
   *out = NULL;
-  if (check_kfd(kfd) || !size) return -EINVAL;
+  if (check_kfd(kfd) || !size || size > UINT64_MAX - 0xfff) return -EINVAL;
   size = (size + 0xfff) & ~0xfffULL;
   amdoss_kfd_buffer *buffer = NULL;
   int rc = kfd_make_buffer(kfd, size, 0, size, &buffer);
@@ -373,7 +384,7 @@ void amdoss_kfd_buffer_free(amdoss_kfd_buffer *buffer) {
 static int kfd_doorbells(amdoss_kfd *kfd) {
   if (kfd->doorbells) return 0;
   uint64_t va = 0, handle = 0, mmap_offset = 0;
-  int rc = kfd_alloc_map(kfd, 8192,
+  int rc = kfd_alloc_map(kfd, KFD_DOORBELL_PAGE_BYTES,
                          KFD_IOC_ALLOC_MEM_FLAGS_DOORBELL, &va, &handle, &mmap_offset);
   if (rc) return rc;
   (void)va;
@@ -385,19 +396,20 @@ static int kfd_doorbells(amdoss_kfd *kfd) {
   }
   buffer->kfd = kfd;
   buffer->handle = handle;
-  buffer->size = 8192;
+  buffer->size = KFD_DOORBELL_PAGE_BYTES;
   buffer->mmap_offset = mmap_offset;
   buffer->next = kfd->buffers;
   kfd->buffers = buffer;
   uint64_t offset = AMDOSS_KFD_MMAP_TYPE_DOORBELL | AMDOSS_KFD_MMAP_GPU_ID(kfd->gpu_id);
-  void *mapping = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, kfd->fd, (off_t)offset);
+  void *mapping = mmap(NULL, KFD_DOORBELL_PAGE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED,
+                       kfd->fd, (off_t)offset);
   if (mapping == MAP_FAILED) {
     int rc_map = -errno;
     amdoss_kfd_buffer_free(buffer);
     return rc_map;
   }
   buffer->mapping = mapping;
-  buffer->mapping_size = 8192;
+  buffer->mapping_size = KFD_DOORBELL_PAGE_BYTES;
   kfd->doorbells = mapping;
   return 0;
 }
@@ -413,6 +425,7 @@ int amdoss_kfd_queue_create(amdoss_kfd *kfd, uint32_t ring_entries, amdoss_kfd_q
   if (!out) return -EINVAL;
   *out = NULL;
   if (check_kfd(kfd) || !kfd->cwsr_size) return -EINVAL;
+  if (ring_entries > (1u << 20)) return -EINVAL;
 
   amdoss_kfd_queue *queue = calloc(1, sizeof(*queue));
   if (!queue) return -ENOMEM;
@@ -499,7 +512,7 @@ int amdoss_kfd_queue_create(amdoss_kfd *kfd, uint32_t ring_entries, amdoss_kfd_q
    * high bits and the byte offset within that frame in the low bits. The frame
    * is a single doorbell page (GFX9+ uses 8-byte doorbells, so 1024 entries per
    * 8 KiB page); mask out the low bits to find the offset into our mapping. */
-  size_t doorbell_page_mask = 8192 - 1;
+  size_t doorbell_page_mask = KFD_DOORBELL_PAGE_BYTES - 1;
   size_t doorbell_offset = (size_t)(args.doorbell_offset & doorbell_page_mask);
   queue->doorbell_offset = args.doorbell_offset;
   queue->doorbell = (volatile uint64_t *)((unsigned char *)kfd->doorbells +

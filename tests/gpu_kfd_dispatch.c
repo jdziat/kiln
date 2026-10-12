@@ -98,7 +98,10 @@ int main(int argc, char **argv) {
       break;
     }
   }
-  if (!r && out[COUNT] != 0xcdcdcdcdu) r = -EIO;
+  if (out[COUNT] != 0xcdcdcdcdu) {
+    fprintf(stderr, "kernel wrote past c[%u]\n", COUNT - 1);
+    r = -EIO;
+  }
   int unmap = amdoss_gpu_buffer_unmap(c);
   if (!r) r = unmap;
   if (r) goto out;
