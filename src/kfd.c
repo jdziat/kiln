@@ -327,9 +327,13 @@ static int kfd_doorbells(amdoss_kfd *kfd) {
   int rc = kfd_alloc_map(kfd, 8192,
                          KFD_IOC_ALLOC_MEM_FLAGS_DOORBELL, &va, &handle, &mmap_offset);
   if (rc) return rc;
-  (void)va; (void)handle;
+  (void)va;
   amdoss_kfd_buffer *buffer = calloc(1, sizeof(*buffer));
-  if (!buffer) return -ENOMEM;
+  if (!buffer) {
+    struct kfd_ioctl_free_memory_of_gpu_args free_args = {.handle = handle};
+    (void)call_ioctl(kfd->fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &free_args);
+    return -ENOMEM;
+  }
   buffer->kfd = kfd;
   buffer->handle = handle;
   buffer->size = 8192;
@@ -538,47 +542,14 @@ int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatc
    * sfence before ringing the doorbell so the packet body and the new write
    * index are visible to the CP before it starts fetching. */
   __asm__ __volatile__("sfence" ::: "memory");
-  const char *dbmode = getenv("AMDOSS_KFD_DOORBELL");
-  if (!dbmode || !strcmp(dbmode, "index")) {
-    __atomic_store_n(queue->doorbell, (uint64_t)(write - 1), __ATOMIC_RELEASE);
-  } else if (!strcmp(dbmode, "index64hi")) {
-    __atomic_store_n(queue->doorbell, (uint64_t)(write - 1) << 32, __ATOMIC_RELEASE);
-  } else if (!strcmp(dbmode, "wptr")) {
-    __atomic_store_n(queue->doorbell, (uint64_t)write, __ATOMIC_RELEASE);
-  } else if (!strcmp(dbmode, "both")) {
-    __atomic_store_n(queue->doorbell, (uint64_t)(write - 1), __ATOMIC_RELEASE);
-    __atomic_store_n(queue->doorbell, (uint64_t)write, __ATOMIC_RELEASE);
-  } else if (!strcmp(dbmode, "none")) {
-    /* rely on wptr poll only */
-  } else {
-    __atomic_store_n(queue->doorbell, (uint64_t)(write - 1), __ATOMIC_RELEASE);
-  }
-
-  if (getenv("AMDOSS_KFD_DEBUG")) {
-    uint32_t *rp = queue->packets;
-    fprintf(stderr, "kfd-dbg: header=%#06x setup=%u wg=%u,%u,%u grid=%u,%u,%u\n",
-            packet->header, packet->setup, packet->workgroup_size[0],
-            packet->workgroup_size[1], packet->workgroup_size[2],
-            packet->grid_size[0], packet->grid_size[1], packet->grid_size[2]);
-    fprintf(stderr, "kfd-dbg: ring: ");
-    for (int i = 0; i < 16; ++i) fprintf(stderr, "%08x ", rp[i]);
-    fprintf(stderr, "\n");
-    fprintf(stderr, "kfd-dbg: eop: ");
-    for (int i = 0; i < 8; ++i) fprintf(stderr, "%08x ", ((uint32_t *)queue->eop->mapping)[i]);
-    fprintf(stderr, "\n");
-  }
+  __atomic_store_n(queue->doorbell, (uint64_t)(write - 1), __ATOMIC_RELEASE);
   /* Synchronous completion. The MQD sets NO_UPDATE_RPTR, so the CP does not
    * write the read pointer back to memory and the read pointer cannot be used
    * as a completion indicator. Wait on the packet's completion signal: the CP
    * decrements it from 1 to 0 when the dispatch retires. */
   unsigned spins = 0;
   while (__atomic_load_n(queue->signal_ptr, __ATOMIC_ACQUIRE) != 0) {
-    if (++spins > 200000000u) {
-      if (getenv("AMDOSS_KFD_DEBUG"))
-        fprintf(stderr, "kfd-dbg: timeout signal=%#llx read_ptr=%u\n",
-                (unsigned long long)*queue->signal_ptr, *queue->read_ptr);
-      return -ETIMEDOUT;
-    }
+    if (++spins > 200000000u) return -ETIMEDOUT;
     __asm__ __volatile__("pause");
   }
   return 0;
