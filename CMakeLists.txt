@@ -47,6 +47,9 @@ target_compile_options(amdoss-npu-whole-array-bf16-test PRIVATE -Wall -Wextra -W
 add_executable(amdoss-npu-gemm-4096-test tests/npu_gemm_4096.c)
 target_link_libraries(amdoss-npu-gemm-4096-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-gemm-4096-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-npu-swiglu-test tests/npu_swiglu.c)
+target_link_libraries(amdoss-npu-swiglu-test PRIVATE amdoss_npu m)
+target_compile_options(amdoss-npu-swiglu-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-npu-rope-test tests/npu_rope.c)
 target_link_libraries(amdoss-npu-rope-test PRIVATE amdoss_npu m)
 target_compile_options(amdoss-npu-rope-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -169,6 +172,10 @@ set_tests_properties(npu-whole-array-bf16 PROPERTIES
   SKIP_RETURN_CODE 77)
 add_test(NAME npu-gemm-4096 COMMAND amdoss-npu-gemm-4096-test)
 set_tests_properties(npu-gemm-4096 PROPERTIES
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  SKIP_RETURN_CODE 77)
+add_test(NAME npu-swiglu COMMAND amdoss-npu-swiglu-test)
+set_tests_properties(npu-swiglu PROPERTIES
   ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
   SKIP_RETURN_CODE 77)
 add_test(NAME npu-rope COMMAND amdoss-npu-rope-test)

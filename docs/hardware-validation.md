@@ -405,14 +405,53 @@ This test is registered only with `-DAMDOSS_ENABLE_HANG_RECOVERY_TEST=ON`
 because it deliberately hangs a hardware queue for several seconds and makes
 the kernel print a timeout dump. It is not part of the default suite.
 
-## Designs that run but are not verified
+## NPU SwiGLU activation
 
-The bf16 SwiGLU design from `programming_examples/ml/llm_inference/norms` returns
-ERT state 8 (`ERT_CMD_STATE_NORESPONSE`) in the same 8-column context where
-RMSNorm completes, with buffer sizes 22528/45056/22528 bytes. It reproduced
-across repeated runs, and `dmesg` shows `aie2_tdr_work: Device isn't making
-progress` followed by a context dump, so the firmware really stops responding
-rather than the runtime misreporting. The cause has not been diagnosed.
+Observed on 2026-10-12 on the same system. The LLaMA SwiGLU design in
+`programming_examples/ml/llm_inference/norms` was originally built with the
+Makefile's intermediate dimension of 11264 on eight cores, and it hung: ERT
+state 8 (`ERT_CMD_STATE_NORESPONSE`) and `aie2_tdr_work: Device isn't making
+progress` in `dmesg`. That artifact is kept as `npu_swiglu_hang.*` for the
+recovery test.
+
+The hang is a sizing error in the generated design, not a driver or hardware
+limit. The generator gives every core a fixed 1024-element ObjectFIFO line
+(the kernel also hard-codes `input_size = 1024`), but slices the input as
+`size / n_cores`. For 11264 on eight cores that is 1408 elements, so each shim
+DMA pushes 1408-element input blocks and 2816-element weight blocks into
+1024- and 2048-element buffers. The cores never see a complete transfer
+boundary and the array stalls. The standalone `ml/swiglu` example states the
+same constraint: the size must be a multiple of 1024 per column. Comparing the
+two instruction streams shows only the BD lengths and offsets differ, scaled by
+1408/1024.
+
+Rebuilding the identical generator with `make swiglu INTERMEDIATE_DIM=8192`
+(1024 elements per core) produces the same PDI bytes and an instruction stream
+that completes:
+
+```text
+npu_swiglu.pdi        ac951e7f7f327d2bf9911b3eb0bb6bbd379a98848f2e3d734bc49cf69ebfb24f
+npu_swiglu.insts.bin  59e27c6519e6d1ffbf922a4ab7921c97e6f384639046862f8c3d4628d301e034
+```
+
+The kernel computes `(x*w1) * (x*w2) * sigmoid(x*w2)` with the sigmoid taken
+as `0.5*(tanh(0.5*v)+1)`. Each core reads its 2048-element weight slice as
+1024 `w1` values followed by 1024 `w2` values. The `npu-swiglu` CTest fills
+the input and weights with exact bf16 values in that layout, requests an
+8-column context, confirms ERT state 4, and checks all 8192 outputs against a
+double-precision reference with a 0.05 absolute tolerance:
+
+```text
+Submitted sequence 0
+PASS: verified 8192-element bf16 SwiGLU on 8 NPU columns (max abs error 0.01486)
+```
+
+A real LLaMA-7B intermediate width of 11008 or 11264 does not divide into
+1024-element lines on eight cores, so running it needs either padding to a
+multiple of 8192 or several submissions. This is still one activation layer,
+not a model.
+
+## Designs that run but are not verified
 
 The 512x512x512 bf16 matmul from `programming_examples/ml/llm_inference/matmul`
 completes with ERT state 4 but still does not produce a row-major C. Its runtime

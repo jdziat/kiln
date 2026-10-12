@@ -45,7 +45,6 @@ one context before waiting, and checks each output against its own input. The
 the same time. With `-DAMDOSS_ENABLE_HANG_RECOVERY_TEST=ON`, an opt-in
 `npu-recovery` test confirms a fresh context still runs after a firmware
 timeout. The GPU test opens a
-The GPU test opens a
 render node discovered through libdrm, allocates GTT and VRAM buffers, and
 verifies actual SDMA 6.0 copies both within GTT and through VRAM. The GPU
 dispatch test runs a vector-add shader over 100,003 elements on the compute
@@ -187,6 +186,10 @@ verified because their layouts are plain row-major.
 The `npu-gemm-4096` CTest runs the whole-array int8 GEMM at 4096x4096x4096 on
 all eight columns and checks the full int32 output with Freivalds' method plus
 4096 exact samples; see [hardware validation](docs/hardware-validation.md).
+The `npu-swiglu` CTest runs the LLaMA SwiGLU activation over 8192 bf16 elements
+on eight columns and checks every output. The same design hangs the NPU when
+built at the Makefile's default width of 11264, because that width does not
+split into the kernel's fixed 1024-element lines on eight cores.
 
 ## Large fixtures
 
