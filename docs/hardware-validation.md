@@ -398,12 +398,20 @@ known SwiGLU hang to state 8, destroys that context, then runs a single-column
 `vector_scalar_add` on a fresh context and checks every output:
 
 ```text
+no cached firmware error after the hang
 PASS: device recovered after an ERT NORESPONSE; vector_add completed with state 4
 ```
 
 This test is registered only with `-DAMDOSS_ENABLE_HANG_RECOVERY_TEST=ON`
 because it deliberately hangs a hardware queue for several seconds and makes
 the kernel print a timeout dump. It is not part of the default suite.
+
+After the hang the test also calls `amdoss_npu_last_async_error`, which issues
+the driver's `DRM_AMDXDNA_HW_LAST_ASYNC_ERR` `GET_ARRAY` query. On this 2.23.0
+driver it returns a zeroed record, so the driver does not cache an XRT error
+for a firmware timeout even though `dmesg` shows the context dump. The API is
+still useful: it surfaces a record when the driver does cache one, and the ABI
+test pins the query shape and the XRT bit-field decode.
 
 ## NPU SwiGLU activation
 

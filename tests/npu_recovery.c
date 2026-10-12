@@ -173,6 +173,24 @@ int main(void)
             hang.state);
     goto out;
   }
+  /* The aborted command should leave a cached firmware error. Report it; a
+   * zeroed record is also acceptable on drivers that do not cache one. */
+  struct amdoss_npu_async_error async_error = {0};
+  if (check_rc(amdoss_npu_last_async_error(npu, &async_error), "last async error"))
+    goto out;
+  if (async_error.err_code) {
+    printf("firmware error 0x%llx: num 0x%x driver %u severity %u module %u "
+           "class %u ts %llu us\n",
+           (unsigned long long)async_error.err_code,
+           amdoss_npu_error_number(async_error.err_code),
+           amdoss_npu_error_driver(async_error.err_code),
+           amdoss_npu_error_severity(async_error.err_code),
+           amdoss_npu_error_module(async_error.err_code),
+           amdoss_npu_error_class(async_error.err_code),
+           (unsigned long long)async_error.ts_us);
+  } else {
+    printf("no cached firmware error after the hang\n");
+  }
   pass_destroy(npu, &hang);
 
   /* Pass 2: a fresh context must still execute correctly. */
