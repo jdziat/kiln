@@ -103,6 +103,11 @@ this GFX11 GPU, and automatic kernarg construction for kernels with global
 buffer and by-value arguments. It does not prove scratch execution or
 non-GFX11 support.
 
+`tests/gpu_code_object.c` is a host-only test (no GPU required) for the loader's
+AMDHSA target check and its argument handling. It confirms that the GFX11 ids
+`0x41` through `0x47` plus `0x4a` are accepted and that other AMDGPU machine
+ids, such as GFX9 `0x30` and GFX12 `0x50`, are reported as unsupported.
+
 ## NPU compute
 
 Observed on 2026-10-11, Ryzen AI Max+ 395 (XDNA2, npu2).

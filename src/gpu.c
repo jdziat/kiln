@@ -66,6 +66,13 @@ struct amdoss_gpu_buffer { amdoss_gpu *gpu; amdgpu_bo_handle bo; uint64_t size; 
 static int result(int value) { return value > 0 ? -value : value; }
 static int check_gpu(const amdoss_gpu *gpu) { return gpu && gpu->device ? 0 : -EINVAL; }
 
+/* Non-zero when the ELF AMDGPU machine id names a GFX11 variant that this
+ * driver's PM4 encoder supports. Kept separate from the loader so it can be
+ * checked without a device. */
+static int amdoss_gpu_code_object_target_supported(uint32_t mach) {
+    return (mach >= 0x41 && mach <= 0x47) || mach == 0x4a;
+}
+
 /* The render-node's sysfs device is the authoritative PCI identity. */
 static uint32_t pci_device_id_for_fd(int fd) {
     struct stat st;
@@ -768,9 +775,10 @@ int amdoss_gpu_code_object_load(amdoss_gpu *gpu, const void *image, uint64_t siz
         eh->ident[3] != 'F' || eh->ident[4] != 2 || eh->ident[5] != 1 ||
         read_le16((const unsigned char *)&eh->machine) != ELF_E_MACHINE_AMDGPU)
         return -EINVAL;
-    uint32_t mach = read_le32((const unsigned char *)&eh->flags) & ELF_AMDGPU_MACH_MASK;
     /* GFX11 family targets only; the PM4 encoder below is GFX11 specific. */
-    if (!((mach >= 0x41 && mach <= 0x47) || mach == 0x4a)) return -ENOTSUP;
+    if (!amdoss_gpu_code_object_target_supported(
+            read_le32((const unsigned char *)&eh->flags) & ELF_AMDGPU_MACH_MASK))
+        return -ENOTSUP;
 
     uint64_t shoff = read_le64((const unsigned char *)&eh->shoff);
     uint16_t shnum = read_le16((const unsigned char *)&eh->shnum);
