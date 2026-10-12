@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <time.h>
 #include <unistd.h>
 
 struct amdoss_gpu { int fd; amdgpu_device_handle device; struct amdoss_gpu_identity identity; };
@@ -31,6 +32,10 @@ struct amdoss_gpu_buffer { amdoss_gpu *gpu; amdgpu_bo_handle bo; uint64_t size; 
 #define SDMA6_SUBOP_COPY_LINEAR 0u
 #define SDMA6_COPY_LINEAR_DWORDS 7u
 #define AMDOSS_GPU_PAGE_SIZE 4096u
+/* Upper bound on how long a submitted command may run before the driver
+ * reports the engine as wedged. A hung shader is reset by the kernel, but its
+ * fence may never signal, so the wait must not be unbounded. */
+#define AMDOSS_GPU_FENCE_TIMEOUT_NS (5ull * 1000 * 1000 * 1000)
 
 /* PM4 type-3 packets and GFX 11 compute registers, from the upstream amdgpu
  * nvd.h and gc_11_0_0/gc_11_5_0 register headers. Register numbers are dword
@@ -284,9 +289,23 @@ static int submit_ib(amdoss_gpu *gpu, unsigned ip_type,
     uint32_t expired = 0;
     /* Keep the IB and every buffer alive until completion, including across
      * signals. The kernel scheduler resets a wedged engine and signals. */
-    do {
-        r = result(amdgpu_cs_query_fence_status(&fence, UINT64_MAX, 0, &expired));
-    } while (r == -EINTR || (!r && !expired));
+    struct timespec start;
+    if (clock_gettime(CLOCK_MONOTONIC, &start)) {
+        r = -errno;
+    } else {
+        uint64_t deadline = (uint64_t)start.tv_sec * 1000000000ull + (uint64_t)start.tv_nsec +
+                            AMDOSS_GPU_FENCE_TIMEOUT_NS;
+        for (;;) {
+            struct timespec now;
+            if (clock_gettime(CLOCK_MONOTONIC, &now)) { r = -errno; break; }
+            uint64_t now_ns = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+            if (now_ns >= deadline) { r = -ETIMEDOUT; break; }
+            r = result(amdgpu_cs_query_fence_status(&fence, deadline - now_ns, 0, &expired));
+            if (r == -EINTR) continue;
+            if (r) break;
+            if (expired) break;
+        }
+    }
     if (!r) {
         /* A hung or reset context reports an error after the fence signals. */
         uint32_t state = 0, hangs = 0;

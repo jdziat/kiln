@@ -86,6 +86,11 @@ object version 4 and 5, and both are loaded and launched, so the descriptor
 and metadata layouts for those versions are covered. All twelve tests passed,
 and the GPU tests ran repeatedly without amdgpu faults or queue resets.
 
+Command completion waits on a fence with a five-second bound, so a shader that
+wedges the compute ring returns `-ETIMEDOUT` instead of blocking the process
+forever. The kernel still resets the engine, and the driver reports the reset
+when the fence signals with an error.
+
 `tests/gpu_scratch_guard.c` loads a kernel compiled at `-O0` that spills into
 scratch memory and checks that the launcher returns `-ENOTSUP` rather than
 hanging the compute queue: the amdgpu compute CS path does not program the
