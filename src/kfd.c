@@ -502,6 +502,8 @@ int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatc
   uint32_t slot = queue->next_slot++ & queue->ring_mask;
   struct aql_dispatch *packet = (struct aql_dispatch *)&queue->packets[slot * 16];
   memset(packet, 0, 64);
+  /* HSA_KERNEL_DISPATCH_PACKET_SETUP_DIMENSIONS stores the dimension count
+   * itself (valid values 1, 2, 3), as ROCR's blit kernels do. */
   packet->setup = (d->grid[2] > 1 || d->block[2] > 1) ? 3 :
                   (d->grid[1] > 1 || d->block[1] > 1) ? 2 : 1;
   packet->workgroup_size[0] = (uint16_t)d->block[0];
