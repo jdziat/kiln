@@ -250,14 +250,14 @@ def main():
             print(f"check: {bad}/{got.size} elements outside "
                   f"(abs {abs_tol}, rel {rel_tol}, scale {args.scale_tol}); "
                   f"max abs error {diff.max()}")
+            exact_bad = 0
             if args.exact_ktile and args.dtype == "bf16":
                 model = tiled_bf16_reference(to_float(a_bf), to_float(logical_b),
                                              args.exact_ktile)
-                mismatched = int((model != got).sum())
-                print(f"exact: {mismatched}/{got.size} elements differ from the "
+                exact_bad = int((model != got).sum())
+                print(f"exact: {exact_bad}/{got.size} elements differ from the "
                       f"k-tile {args.exact_ktile} bf16 accumulation model")
-                bad += mismatched
-            if bad:
+            if bad or exact_bad:
                 raise SystemExit(2)
     finally:
         if context.value:

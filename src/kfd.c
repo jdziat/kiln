@@ -513,6 +513,10 @@ int amdoss_kfd_queue_create(amdoss_kfd *kfd, uint32_t ring_entries, amdoss_kfd_q
   args.eop_buffer_address = queue->eop->address;
   args.eop_buffer_size = 4096;
   args.ctx_save_restore_address = queue->cwsr->address;
+  /* The kernel registers ctx_save_restore_size + debug_memory_size bytes
+   * (kfd_queue.c kfd_queue_buffer_get), and only checks that this field is at
+   * least cwsr_size, so the raw topology cwsr_size is the correct value here.
+   * The mapping above already reserves cwsr_size + debug_memory_size. */
   args.ctx_save_restore_size = kfd->cwsr_size;
   args.ctl_stack_size = 16384;
   rc = call_ioctl(kfd->fd, AMDKFD_IOC_CREATE_QUEUE, &args);
