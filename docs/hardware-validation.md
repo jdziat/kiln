@@ -789,7 +789,10 @@ B and C. It is validated two ways against designs this project already trusts:
 the 256x256x256 bf16 whole-array GEMM reproduces its scalar product, and feeding
 `B = I` to it returns exactly `C = A` (every element, for random integer A).
 Because the identity is symmetric, `C = A` also holds under the `C = A * B^T`
-convention some designs use, so this probe is layout-independent.
+convention some designs use, so this probe is layout-independent. The probe
+sizes each buffer from its own dimensions (`A` is MxK, `B` is KxN, `C` is MxN);
+an earlier version allocated `B` with A's MxK size, which corrupted any
+rectangular design before the command ran.
 
 The same probe on the 512x512x512 and 1024x1024x1024 bf16 matmul designs fails
 even that test. With random integer A in `[-4, 4]` and `B = I`, the correct

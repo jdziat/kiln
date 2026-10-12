@@ -70,6 +70,7 @@ def main():
     instructions = Path(args.instructions).read_bytes()
     M, K, N = args.rows, args.inner, args.cols
     ab_bytes = M * K * 2
+    b_bytes = K * N * 2
     c_bytes = M * N * 2
 
     rng = np.random.default_rng(20261012)
@@ -130,7 +131,7 @@ def main():
         check(configure(device, context, C.byref(CU(pdi, 0)), 1), "configure")
 
         a_bo = allocate(ab_bytes, 1, a_bf.tobytes())
-        b_bo = allocate(ab_bytes, 1, b_bf.tobytes())
+        b_bo = allocate(b_bytes, 1, b_bf.tobytes())
         c_bo = allocate(c_bytes, 1)
         C.memset(mapping(c_bo), 0xCD, c_bytes)
         command_bo = allocate(4096, 4)
@@ -144,7 +145,7 @@ def main():
         patched = bytes(words)[:word_count.value * 4]
         instruction = allocate(len(patched), 3, patched)
 
-        for bo, length in ((a_bo, ab_bytes), (b_bo, ab_bytes), (c_bo, c_bytes)):
+        for bo, length in ((a_bo, ab_bytes), (b_bo, b_bytes), (c_bo, c_bytes)):
             check(sync(bo, 0, 0, length), "sync input")
         check(sync(instruction, 0, 0, len(patched)), "sync instruction")
 
