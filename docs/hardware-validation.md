@@ -264,3 +264,22 @@ This is the first multi-column design verified end to end through the driver.
 Unlike the LLM-scale bf16 matmul, whose C buffer uses a design-specific tile
 layout, this whole-array design stores C row-major, so the driver's output can
 be checked exactly. It is still one hand-driven layer, not a model loader.
+
+The same whole-array example was also built for bf16 (`--dtype_in bf16
+--dtype_out bf16`, same 8-column partition) in `tests/fixtures/`:
+
+```text
+npu_whole_array_bf16.pdi        b14a59865e721da5670e6c2c04e22a4a1d7178238a33729c3571d3687a47822e
+npu_whole_array_bf16.insts.bin  a5c146949ecfad247e89d1cf044f86f74597c4963fff00ad5a49e3462ff2d625
+```
+
+The `npu-whole-array-bf16` CTest does the same submission with bf16 A and B and
+accepts results within bf16 accumulation tolerance:
+
+```text
+Submitted sequence 0
+PASS: verified 256x256x256 bf16 GEMM on 8 NPU columns (max relative error 0.00731)
+```
+
+That gives the driver a verified matmul in both the int8 and bf16 data types the
+LLM designs use. Both are single hand-driven layers, not a complete model.
