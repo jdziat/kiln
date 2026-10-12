@@ -169,6 +169,35 @@ descriptors ask for scratch memory, a private segment buffer, or a preloaded
 kernarg are refused with `-ENOTSUP` instead of being launched with a wrong
 register map or a queue hang.
 
+## KFD AQL queues
+
+The render-node path above submits prebuilt PM4 through the kernel's command
+submission ioctl. That ioctl cannot program a VMID's private (scratch)
+aperture, which is why kernels with scratch are refused there. `amdoss_kfd`
+uses the KFD ABI instead: `/dev/kfd` assigns the process a VMID, programs
+`SH_MEM_BASES`, and maps a userspace AQL queue onto the MEC. The queue shares
+the render node's VM, so buffers from `amdoss_gpu_buffer_alloc` and loaded
+code objects are addressable by an AQL dispatch unchanged.
+
+`amdoss_kfd_queue_create` allocates the ring, an `amd_queue_t` control block
+(KFD's read and write pointers point at its `read_dispatch_id` and
+`write_dispatch_id` fields, and the CP locates the block as the read pointer
+minus 128), an EOP buffer, the CWSR area and a user-kind completion signal.
+The signal's `kind` is at offset 0 and its `value` at offset 8.
+`amdoss_kfd_dispatch` writes one 64-byte kernel-dispatch packet, rings the
+doorbell and waits on the completion signal. Dispatch dimensions go in the
+packet `setup` field as a count of 1, 2 or 3, the encoding ROCR uses.
+
+Scratch is programmed the way ROCR does for GFX11: 8-byte per-thread alignment,
+32-lane waves, one wave slot set per compute unit, a scratch resource
+descriptor and `COMPUTE_TMPRING_SIZE` written into `amd_queue_t`.
+`amdoss_kfd_dispatch` takes the kernel's private segment size per work-item
+and sizes the scratch buffer to it.
+
+```sh
+ctest --test-dir build -R kfd --output-on-failure
+```
+
 ## License
 
 MIT. The vendored public AMDXDNA ABI header carries its upstream

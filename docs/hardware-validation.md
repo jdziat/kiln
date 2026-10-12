@@ -965,3 +965,43 @@ elements across runs, so only a small residue of nondeterminism remains. No
 workload that depends on the LLM matmul xclbin is claimed to work. The
 hand-written whole-array GEMMs, including the rectangular bf16 one above,
 remain the only verified matrix-multiply path.
+
+## KFD AQL compute queue
+
+Hardware: Strix Halo `gfx1151`, KFD gpu_id 61583, render minor 128. Each test
+binds `/dev/kfd` to the render node, creates an AQL queue and dispatches a
+code object compiled for `gfx1151`.
+
+```sh
+cmake -S . -B /tmp/kb
+cmake --build /tmp/kb -j8
+ctest --test-dir /tmp/kb --output-on-failure
+timeout -s KILL 20 /tmp/kb/amdoss-gpu-kfd-dispatch-test /tmp/kb/vadd.co
+timeout -s KILL 20 /tmp/kb/amdoss-gpu-kfd-scratch-test /tmp/kb/scratch.co
+```
+
+Recorded results:
+
+```
+PASS: KFD AQL compute queue created on gpu_id 61583
+PASS: KFD AQL dispatch ran 'vadd' over 100003 elements
+PASS: KFD AQL scratch kernel used 296 private bytes per work-item
+100% tests passed, 0 tests failed out of 39
+```
+
+The 296-byte kernel is the scratch kernel the render-node launcher refuses with
+`-ENOTSUP`; every output element is checked against a CPU evaluation.
+
+ABI facts the queue depends on, each learned from a hang or a wrong result:
+
+- `amd_signal_t.value` is at offset 8; `kind` is at offset 0. Polling
+  offset 0 never observes completion.
+- The queue read and write pointers handed to KFD must address
+  `read_dispatch_id` (offset 128) and `write_dispatch_id` (offset 56) inside
+  an `amd_queue_t`. The CP derives the control block from the read pointer
+  minus 128. `compute_tmpring_size` is at offset 140, the scratch descriptor
+  at 144, `queue_properties` at 180, and the struct is 256 bytes.
+- The AQL packet `setup` field holds the dimension count (1, 2 or 3).
+
+References: ROCR 6.4.0 (`amd_blit_kernel.cpp`, `amd_aql_queue.cpp`) and the
+amdgpu 6.16 KFD sources.
