@@ -24,7 +24,8 @@ releases an AMDXDNA shared-memory buffer, then creates and destroys a hardware
 context. The `npu-passthrough` test then loads an embedded 880-byte PDI,
 configures one CU, patches two DDR addresses, and verifies a 16 MiB NPU DMA
 copy. The `npu-gemm` test runs an embedded int16 64x64x64 matrix multiplication
-and checks all 4096 results. The GPU test opens a
+and checks all 4096 results. The `npu-rmsnorm` test runs an embedded bf16
+128x1024 RMSNorm transformer layer and checks every output. The GPU test opens a
 render node discovered through libdrm, allocates GTT and VRAM buffers, and
 verifies actual SDMA 6.0 copies both within GTT and through VRAM. The GPU
 dispatch test runs a vector-add shader over 100,003 elements on the compute
@@ -155,7 +156,9 @@ and checked with `--expect-u16`), and the one-column `passthrough_dmas`
 16 MiB copy (checked with `--expect-copy`).
 
 `--columns N` requests an N-column hardware context so the runner can drive
-whole-array designs. The 4-column bf16 512x512x512 LLM matmul from
-`programming_examples/ml/llm_inference/matmul` runs to ERT completion through
-this path with `--columns 4`; its C buffer is stored in the design's own tile
-layout, so result verification still needs that design's reference tiler.
+whole-array designs. The bf16 512x512x512 LLM matmul from
+`programming_examples/ml/llm_inference/matmul` occupies all 8 columns and runs
+to ERT completion through this path with `--columns 8`; its C buffer is stored
+in the design's own tile layout, so result verification still needs that
+design's reference tiler. The `npu-rmsnorm` layer is fully verified because its
+layout is plain row-major.

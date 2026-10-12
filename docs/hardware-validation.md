@@ -182,3 +182,32 @@ This proves the NPU executes a compiled matrix-multiply design and that the
 driver's buffer, patch, command, and submission paths deliver correct results
 for it. It is still one fixed tile shape, not a general model loader or a
 quantized transformer inference path.
+
+## NPU RMSNorm layer
+
+Observed on 2026-10-12 on the same system. The bf16 RMSNorm design
+(128 rows x 1024 features, all 8 AIE columns) from
+`programming_examples/ml/llm_inference/norms` was run through the amdoss NPU
+library. Its 45760-byte PDI
+(SHA-256 `e0faccf23cbd96682e21e57c60fc23503d0708aed0705e8784cb8f519482c36e`)
+and 2288-byte instruction stream with patch indices `{0, 1}`
+(SHA-256 `4104b0588a2b6009726b7aa415a575e983a135b5f12eb258222d72c969094a8d`)
+are embedded in `tests/npu_rmsnorm_fixture.h`.
+
+The `npu-rmsnorm` CTest fills each row with values that bf16 represents exactly,
+resolves the two DDR patches, requests an 8-column context, submits the design,
+confirms ERT state 4, and compares every output against a scalar reference with
+passband 1e-5:
+
+```text
+Submitted sequence 0
+PASS: verified RMSNorm of 128x1024 bf16 values on the NPU (max abs error 0.014114)
+```
+
+Requesting fewer columns than the partition declares (`column_width` in
+`main_aie_partition.json`) makes this design fail with ERT state 8 and no
+output, which is why the test asks for all 8. This is the second verified
+transformer layer through the driver, after the int16 GEMM, and shows the NPU
+path handles a row-wise normalization kernel as well as matrix multiplication.
+It is still a small hand-driven layer, not a full model loader or a quantized
+transformer inference path.
