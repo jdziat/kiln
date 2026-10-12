@@ -83,7 +83,9 @@ and a by-value argument, and dispatches it over 16 workgroups; the loader
 reports the non-zero group segment size and the launcher programs it as
 `COMPUTE_PGM_RSRC2.LDS_SIZE`. The same kernel source is also emitted as code
 object version 4 and 5, and both are loaded and launched, so the descriptor
-and metadata layouts for those versions are covered. All twelve tests passed,
+and metadata layouts for those versions are covered. `tests/gpu_grid2d.c`
+launches a compiled kernel over a 16x256 two-dimensional grid and checks every
+element, exercising the second workgroup-id SGPR. All thirteen tests passed,
 and the GPU tests ran repeatedly without amdgpu faults or queue resets.
 
 Command completion waits on a fence with a five-second bound, so a shader that

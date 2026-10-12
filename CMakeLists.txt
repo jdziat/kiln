@@ -89,7 +89,16 @@ if(CLANG_EXECUTABLE AND LLD_EXECUTABLE)
         COMMAND ${LLD_EXECUTABLE} -shared -o ${V5_CO} ${V5_OBJ}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/vadd.cl
         COMMENT "Compiling code object version 5")
-    add_custom_target(amdoss-kernel-code DEPENDS ${KERNEL_CO} ${PAIR_CO} ${SCRATCH_CO} ${LOCAL_CO} ${V4_CO} ${V5_CO})
+    set(GRID2D_OBJ ${CMAKE_CURRENT_BINARY_DIR}/grid2d.o)
+    set(GRID2D_CO ${CMAKE_CURRENT_BINARY_DIR}/grid2d.co)
+    add_custom_command(OUTPUT ${GRID2D_CO}
+        COMMAND ${CLANG_EXECUTABLE} -x cl -cl-std=CL2.0 -target amdgcn-amd-amdhsa
+                -mcpu=gfx1151 -nogpulib -O2 -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/grid2d.cl
+                -o ${GRID2D_OBJ}
+        COMMAND ${LLD_EXECUTABLE} -shared -o ${GRID2D_CO} ${GRID2D_OBJ}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/grid2d.cl
+        COMMENT "Compiling 2D-grid OpenCL kernel")
+    add_custom_target(amdoss-kernel-code DEPENDS ${KERNEL_CO} ${PAIR_CO} ${SCRATCH_CO} ${LOCAL_CO} ${V4_CO} ${V5_CO} ${GRID2D_CO})
     add_executable(amdoss-gpu-kernel-test tests/gpu_kernel.c)
     add_dependencies(amdoss-gpu-kernel-test amdoss-kernel-code)
     target_link_libraries(amdoss-gpu-kernel-test PRIVATE amdoss_gpu)
@@ -102,6 +111,9 @@ if(CLANG_EXECUTABLE AND LLD_EXECUTABLE)
     add_executable(amdoss-gpu-local-test tests/gpu_local.c)
     add_dependencies(amdoss-gpu-local-test amdoss-kernel-code)
     target_link_libraries(amdoss-gpu-local-test PRIVATE amdoss_gpu)
+    add_executable(amdoss-gpu-grid2d-test tests/gpu_grid2d.c)
+    add_dependencies(amdoss-gpu-grid2d-test amdoss-kernel-code)
+    target_link_libraries(amdoss-gpu-grid2d-test PRIVATE amdoss_gpu)
 endif()
 
 enable_testing()
@@ -115,8 +127,9 @@ if(TARGET amdoss-gpu-kernel-test)
     add_test(NAME gpu-local-kernel COMMAND amdoss-gpu-local-test ${CMAKE_CURRENT_BINARY_DIR}/local.co)
     add_test(NAME gpu-code-object-v4 COMMAND amdoss-gpu-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/vadd_v4.co)
     add_test(NAME gpu-code-object-v5 COMMAND amdoss-gpu-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/vadd_v5.co)
+    add_test(NAME gpu-grid2d COMMAND amdoss-gpu-grid2d-test ${CMAKE_CURRENT_BINARY_DIR}/grid2d.co)
     set_tests_properties(gpu-kernel gpu-multi-kernel gpu-scratch-guard gpu-local-kernel
-                         gpu-code-object-v4 gpu-code-object-v5 PROPERTIES SKIP_RETURN_CODE 77)
+                         gpu-code-object-v4 gpu-code-object-v5 gpu-grid2d PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 add_executable(amdoss-npu-config-test tests/npu_config.c)
 target_include_directories(amdoss-npu-config-test PRIVATE include)
