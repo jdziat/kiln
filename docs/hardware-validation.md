@@ -333,6 +333,32 @@ operations that are verified end to end through the driver. They are still
 hand-driven single layers with host-computed reference tensors, not a model
 loader or a full quantized transformer inference path.
 
+## NPU chained layers
+
+Observed on 2026-10-12 on the same system. `tests/npu_chained.c` runs the
+bf16 RMSNorm design and the bf16 softmax design back to back through the
+driver with no host touch of the tensor between them. Two hardware contexts
+are configured, one per design; RMSNorm reads the input shmem buffer and writes
+a normalization buffer, and softmax reads that same normalization buffer as its
+input and writes a third. The host only reads the final buffer to check it.
+
+```text
+PASS: RMSNorm then softmax chained over one shmem buffer on the NPU (max abs error 0.000152445)
+```
+
+The reference applies RMSNorm per row and then softmax to the first 64
+normalized rows, matching the softmax design's 64-row tile, and every element
+is within 5e-3 of the bf16 result.
+
+Running this exposed a real defect. `amdoss_npu_buffer_create` read
+`xdna_addr` from the create-time `AMDXDNA_GET_BO_INFO` response, which is
+`UINT64_MAX` for a fresh shmem BO: under PASID the NPU programs the process
+virtual address, and the kernel only reports it after the buffer is mapped. Any
+design that resolved a patch against a shmem device address failed with
+`-ERANGE`. The create path now re-queries `BO_INFO` after mapping (and falls
+back to the mapping address) so both shmem and device BOs carry a usable
+device address.
+
 ## NPU whole-array multi-column GEMM
 
 Observed on 2026-10-12 on the same system. An int8 256x256x256 whole-array

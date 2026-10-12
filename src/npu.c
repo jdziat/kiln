@@ -612,6 +612,17 @@ int amdoss_npu_buffer_create(amdoss_npu *npu, size_t size,
     if (bo->map == MAP_FAILED) { rc = -errno; goto fail; }
     bo->owns_mapping = 1;
   }
+  /* The kernel reports xdna_addr only once the BO is mapped: under PASID the
+   * NPU programs the process VA, so a fresh shmem BO reads back UINT64_MAX
+   * until then. Re-query so every buffer carries a usable device address. */
+  if (bo->map) {
+    struct amdxdna_drm_get_bo_info post = {.handle = create.handle};
+    if (!call_ioctl(npu->fd, DRM_IOCTL_AMDXDNA_GET_BO_INFO, &post) &&
+        post.xdna_addr && post.xdna_addr != UINT64_MAX)
+      info.xdna_addr = post.xdna_addr;
+    if (!info.xdna_addr || info.xdna_addr == UINT64_MAX)
+      info.xdna_addr = (uint64_t)(uintptr_t)bo->map;
+  }
   bo->npu = npu;
   bo->handle = create.handle;
   bo->type = type;

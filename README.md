@@ -235,6 +235,9 @@ The `npu-swiglu` CTest runs the LLaMA SwiGLU activation over 8192 bf16 elements
 on eight columns and checks every output. The same design hangs the NPU when
 built at the Makefile's default width of 11264, because that width does not
 split into the kernel's fixed 1024-element lines on eight cores.
+The `npu-chained` CTest runs RMSNorm and then softmax back to back on two
+hardware contexts, with softmax reading the buffer RMSNorm wrote, so a
+multi-layer subgraph moves through device memory without a host copy.
 
 ## Large fixtures
 

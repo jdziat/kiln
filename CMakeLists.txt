@@ -38,6 +38,9 @@ target_compile_options(amdoss-npu-rmsnorm-test PRIVATE -Wall -Wextra -Wpedantic 
 add_executable(amdoss-npu-softmax-test tests/npu_softmax.c)
 target_link_libraries(amdoss-npu-softmax-test PRIVATE amdoss_npu m)
 target_compile_options(amdoss-npu-softmax-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-npu-chained-test tests/npu_chained.c)
+target_link_libraries(amdoss-npu-chained-test PRIVATE amdoss_npu m)
+target_compile_options(amdoss-npu-chained-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-npu-whole-array-test tests/npu_whole_array.c)
 target_link_libraries(amdoss-npu-whole-array-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-whole-array-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -171,6 +174,8 @@ add_test(NAME npu-rmsnorm COMMAND amdoss-npu-rmsnorm-test)
 add_test(NAME npu-softmax COMMAND amdoss-npu-softmax-test)
 set_tests_properties(npu-smoke npu-passthrough npu-gemm npu-rmsnorm npu-softmax
                      PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME npu-chained COMMAND amdoss-npu-chained-test)
+set_tests_properties(npu-chained PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME npu-whole-array COMMAND amdoss-npu-whole-array-test)
 set_tests_properties(npu-whole-array PROPERTIES
   ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
