@@ -72,7 +72,9 @@ int main(int argc, char **argv) {
   uint32_t n = COUNT, seed = SEED;
   struct amdoss_gpu_kernel_arg_value values[] = {{.buffer = c}, {.data = &n}, {.data = &seed}};
   if ((r = amdoss_kfd_buffer_alloc(kfd, info.kernarg_size, &kernarg))) goto out;
-  if ((r = amdoss_gpu_kernel_pack_kernarg(object, index, values, 3, amdoss_kfd_buffer_map(kernarg),
+  void *kernarg_map = amdoss_kfd_buffer_map(kernarg);
+  if (!kernarg_map) { r = -ENOMEM; goto out; }
+  if ((r = amdoss_gpu_kernel_pack_kernarg(object, index, values, 3, kernarg_map,
                                           amdoss_kfd_buffer_size(kernarg)))) goto out;
   if ((r = amdoss_kfd_queue_create(kfd, 64, &queue))) goto out;
   struct amdoss_kfd_dispatch dispatch = {
