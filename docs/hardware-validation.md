@@ -162,6 +162,24 @@ byte count minus one, not a dword count, which a wrong guess makes visible
 when all but the first output dword stay at the sentinel. The per-call limit
 is the kernel's `fill_max_bytes`, 4 MiB, the same as the copy path.
 
+## GPU/NPU shared dma-buf
+
+Observed on 2026-10-12 on the same system. The amdxdna driver implements DRM
+prime import and export, so an NPU buffer can be exported as a dma-buf and
+imported into amdgpu. `amdoss_npu_buffer_export_fd` issues
+`DRM_IOCTL_PRIME_HANDLE_TO_FD` on the shmem BO's GEM handle (the value
+`AMDXDNA_CREATE_BO` returns); `amdoss_gpu_buffer_import_dmabuf` calls
+`amdgpu_bo_import` with `amdgpu_bo_handle_type_dma_buf_fd` and maps the
+result at a stable GPU virtual address.
+
+`tests/gpu_npu_dmabuf.c` runs the whole path: the NPU allocates a 16 KiB
+shmem buffer, exports it, and the GPU imports it; the GPU then fills all 4096
+dwords with `0x7e57c0de` through SDMA and the NPU-side mapping is checked to
+contain that pattern in every dword. Then the NPU writes `0x22222222` and the
+GPU copies the shared buffer out through SDMA into a private GTT buffer, where
+the same value is read back. Both directions pass, and the two devices address
+identical memory rather than a copy.
+
 ## NPU compute
 
 Observed on 2026-10-11, Ryzen AI Max+ 395 (XDNA2, npu2).

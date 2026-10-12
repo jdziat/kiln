@@ -663,6 +663,18 @@ int amdoss_npu_buffer_sync(amdoss_npu_buffer *bo, int from_device, size_t offset
   return call_ioctl(bo->npu->fd, DRM_IOCTL_AMDXDNA_SYNC_BO, &sync);
 }
 
+int amdoss_npu_buffer_export_fd(amdoss_npu_buffer *bo, int *out_fd)
+{
+  if (!bo || !out_fd)
+    return -EINVAL;
+  struct drm_prime_handle handle = {.handle = bo->handle};
+  int rc = call_ioctl(bo->npu->fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &handle);
+  if (rc)
+    return rc;
+  *out_fd = handle.fd;
+  return 0;
+}
+
 static struct npu_context **find_context(amdoss_npu *npu, uint32_t handle)
 {
   struct npu_context **link = &npu->contexts;

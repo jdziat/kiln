@@ -58,6 +58,12 @@ uint32_t amdoss_npu_buffer_handle(const amdoss_npu_buffer *buffer);
 int amdoss_npu_buffer_sync(amdoss_npu_buffer *buffer, int from_device,
                            size_t offset, size_t size);
 
+/* Export a buffer as a dma-buf file descriptor so another DRM device (or
+ * another process) can import it. The caller owns the returned fd and must
+ * close it. Works for the shmem buffer type; a DEVICE or DEVICE_HEAP buffer
+ * may be refused by the kernel. */
+int amdoss_npu_buffer_export_fd(amdoss_npu_buffer *buffer, int *out_fd);
+
 /* Create/destroy a hardware AIE partition.  A command BO can then be submitted
  * with amdoss_npu_submit; its layout is the public AMDXDNA EXEC_CMD protocol. */
 int amdoss_npu_context_create(amdoss_npu *npu, uint32_t columns,

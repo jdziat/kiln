@@ -288,6 +288,25 @@ int amdoss_gpu_buffer_alloc(amdoss_gpu *gpu, uint64_t size, enum amdoss_gpu_heap
     return 0;
 }
 
+int amdoss_gpu_buffer_import_dmabuf(amdoss_gpu *gpu, int fd, amdoss_gpu_buffer **out) {
+    if (!out || fd < 0 || check_gpu(gpu)) return -EINVAL;
+    *out = NULL;
+    struct amdgpu_bo_import_result imported;
+    memset(&imported, 0, sizeof(imported));
+    int r = result(amdgpu_bo_import(gpu->device, amdgpu_bo_handle_type_dma_buf_fd,
+                                    (uint32_t)fd, &imported));
+    if (r) return r;
+    amdoss_gpu_buffer *buffer = calloc(1, sizeof(*buffer));
+    if (!buffer) { (void)amdgpu_bo_free(imported.buf_handle); return -ENOMEM; }
+    buffer->bo = imported.buf_handle;
+    buffer->size = imported.alloc_size;
+    r = map_gpu_va(gpu, buffer->bo, buffer->size, AMDGPU_VM_PAGE_READABLE |
+                   AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_PAGE_EXECUTABLE, &buffer->va);
+    if (r) { (void)amdgpu_bo_free(buffer->bo); free(buffer); return r; }
+    buffer->gpu = gpu; *out = buffer;
+    return 0;
+}
+
 int amdoss_gpu_buffer_map(amdoss_gpu_buffer *buffer, void **out) {
     if (!buffer || !out || !buffer->bo) return -EINVAL;
     if (!buffer->mapping) { int r = result(amdgpu_bo_cpu_map(buffer->bo, &buffer->mapping)); if (r) return r; }

@@ -98,6 +98,12 @@ int amdoss_gpu_max_ibs(amdoss_gpu *gpu, uint32_t *out_max);
 
 int amdoss_gpu_buffer_alloc(amdoss_gpu *gpu, uint64_t size,
                             enum amdoss_gpu_heap heap, amdoss_gpu_buffer **out_buffer);
+/* Import an existing dma-buf (for example one exported by the NPU with
+ * amdoss_npu_buffer_export_fd) as a GPU buffer. This shares the underlying
+ * memory: writes from either device are visible to the other. Requires
+ * libdrm's import replication; the buffer owns the mapping, not the fd, so
+ * the caller still closes the fd. */
+int amdoss_gpu_buffer_import_dmabuf(amdoss_gpu *gpu, int fd, amdoss_gpu_buffer **out_buffer);
 int amdoss_gpu_buffer_map(amdoss_gpu_buffer *buffer, void **out_address);
 int amdoss_gpu_buffer_unmap(amdoss_gpu_buffer *buffer);
 void amdoss_gpu_buffer_free(amdoss_gpu_buffer *buffer);
