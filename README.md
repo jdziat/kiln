@@ -254,6 +254,9 @@ subgraph runs as one fused hardware job.
 `npu-attention-chain` fuses the rectangular bf16 GEMM into the softmax layer
 the same way, running attention-shaped scores and their normalization as one
 hardware job.
+`npu-attention-full` completes the attention block: it chains the QK^T GEMM,
+the softmax, and the PV GEMM as three commands of one ERT_CMD_CHAIN job on one
+context, so a whole single-head attention pass runs as one fused hardware job.
 
 ## Large fixtures
 

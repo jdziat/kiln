@@ -567,8 +567,36 @@ PASS: bf16 GEMM then softmax ran as one ERT_CMD_CHAIN job on one NPU context (ma
 The reference softmaxes the on-device GEMM result rather than a host-computed
 product, which isolates the fusion and shows the second command read the first
 command's output. A deterministic small-integer A and B make the scores
-reproducible. This is the closest amdoss has come to a full attention block:
-QK^T-shaped scores and their softmax now run in one hardware job.
+reproducible. QK^T-shaped scores and their softmax now run in one hardware job;
+the next subsection adds the value projection to complete the block.
+
+### Full single-head attention block
+
+The `npu-attention-full` CTest closes the block by adding the value projection.
+It registers three designs as three CUs on one context: a 64x2048x1024 bf16 QK
+GEMM, the 64x1024 bf16 softmax, and a 64x1024x1024 bf16 PV GEMM. All three are
+chained as three commands inside a single `ERT_CMD_CHAIN` submission, so QK^T,
+softmax, and PV run in order without a host round trip between stages:
+
+```text
+PASS: full attention block (QK GEMM, softmax, PV GEMM) ran as one ERT_CMD_CHAIN job on one NPU context (softmax max abs err 6.05e-05, score max rel err 0.05274)
+```
+
+Q and K are scaled by 1/16, an exact power of two in bf16 that stands in for
+1/sqrt(d_k). The test checks two independent things: the softmax output against
+a scalar reference softmax of the scores the QK GEMM itself produced (max abs
+error 6.05e-05), and the raw QK scores against a float reference product (max
+relative error 5.3%), which is the expected bf16 accumulation error for this
+contraction. V is the identity, so PV must reproduce the softmax probabilities
+bit-for-bit and the PV stage is verified end to end. QK and PV both run as
+exact-identity-checked whole-array GEMMs; the fixtures ship as
+`tests/fixtures/npu_attn_qk_bf16.{pdi,insts.bin}` (pdi sha256
+`09a84810ea7fa8006817b6e6531d085231b1f67467eb0e97cdc687d543c14434`, insts sha256
+`4f66b8ad755f55ff97a54b3ab36914602ed7487f93573d7abfa3301cb79b8e8e`) and
+`tests/fixtures/npu_attn_pv_bf16.{pdi,insts.bin}` (pdi sha256
+`99492d7f33511e6aedc830d85e87bde8367312fa584cac4fb0f5d9f90875c99c`, insts sha256
+`4105d3c9ac5226aa472f0f9fffcfa7203240f3c11ff1d7fe0cbf5dc31bb5997d`). A whole
+single-head attention pass now runs as one fused hardware job.
 
 ## NPU concurrent hardware contexts
 
