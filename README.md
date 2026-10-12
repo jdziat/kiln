@@ -21,7 +21,9 @@ ctest --test-dir build --output-on-failure
 The NPU smoke test opens `/dev/accel/accel0`, verifies the kernel-driver
 identity, queries AIE/firmware resources, allocates, maps, synchronizes and
 releases an AMDXDNA shared-memory buffer, then creates and destroys a hardware
-context. It never submits a model or changes power mode. The GPU test opens a
+context. The `npu-passthrough` test then loads an embedded 880-byte PDI,
+configures one CU, patches two DDR addresses, and verifies a 16 MiB NPU DMA
+copy. The GPU test opens a
 render node discovered through libdrm, allocates GTT and VRAM buffers, and
 verifies actual SDMA 6.0 copies both within GTT and through VRAM. The GPU
 dispatch test runs a vector-add shader over 100,003 elements on the compute

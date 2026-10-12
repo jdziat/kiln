@@ -145,3 +145,14 @@ unchanged. The one-column `passthrough_dmas` design, whose runtime sequence is
 three `memref<4194304xi32>` arguments and whose patch indices are `{0, 2}`, was
 run with `--patches 0=16777216,2=16777216 --fill 0=0x5A --output-index 2
 --expect-copy 0` and reported all 16777216 bytes copied from buffer 0.
+
+That same fixture is embedded in `tests/npu_passthrough_fixture.h`, so the
+`npu-passthrough` CTest exercises the whole path without an external MLIR-AIE
+checkout. The embedded copy is byte-identical to
+`programming_examples/basic/passthrough_dmas/build/aie.mlir.prj/main.pdi`
+(SHA-256 `9c06f5c66372ce174f79ef5bbff254acbe3b08c82fa13ef9c2b1eb60d9e0c214`)
+and `build/insts.bin`
+(SHA-256 `8c61834aeccd4cc9270576c44a1927556c215ee2254cde49e6238c91fe8f88fb`).
+It allocates 16 MiB SHMEM input, unused, and output buffers, fills the input
+with a byte ramp, resolves the two DDR patches, submits one ERT_START_NPU
+command, waits on the fence, confirms ERT completion, and compares all 16 MiB.
