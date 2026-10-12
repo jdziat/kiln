@@ -68,7 +68,9 @@ void amdoss_kfd_queue_destroy(amdoss_kfd_queue *queue);
  * synchronous: it writes the packet, rings the doorbell, and waits for the
  * packet's completion signal to reach zero, which the CP does after the
  * kernel's stores are released, so output buffers can be read on return.
- * It returns -ETIMEDOUT if the signal never fires. private_segment_size is per
+ * It returns -ETIMEDOUT if the signal does not fire within 10 seconds; the
+ * queue is then unusable (later dispatches return -EIO) and must be destroyed.
+ * private_segment_size is per
  * work-item, group_segment_size is the LDS bytes per workgroup. */
 struct amdoss_kfd_dispatch {
     uint64_t kernel_object;

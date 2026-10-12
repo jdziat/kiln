@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <time.h>
 #include <unistd.h>
 
 /* kfd_priv.h in the kernel; not part of the uapi header. */
@@ -124,6 +125,7 @@ struct amdoss_kfd_queue {
 };
 
 #define KFD_DOORBELL_PAGE_BYTES 8192u /* GFX9+: 1024 eight-byte doorbells */
+#define KFD_DISPATCH_TIMEOUT_SEC 10
 
 static int call_ioctl(int fd, unsigned long request, void *arg) {
   int rc;
@@ -252,7 +254,9 @@ int amdoss_kfd_open(const char *node, int drm_fd, amdoss_kfd **out) {
       uint64_t engine_waves = (uint64_t)kfd->shader_engines * 512u;
       if (arrays_per_engine && engine_waves < waves) waves = engine_waves;
     }
-    kfd->debug_memory_size = (uint32_t)((waves * 32u + 63u) & ~63ULL);
+    uint64_t debug_bytes = (waves * 32u + 63u) & ~63ULL;
+    if (debug_bytes > UINT32_MAX) { rc = -EOVERFLOW; goto fail; }
+    kfd->debug_memory_size = (uint32_t)debug_bytes;
   }
 
   *out = kfd;
@@ -303,7 +307,7 @@ static int kfd_alloc_map(amdoss_kfd *kfd, uint64_t size, uint32_t extra_flags,
   map.device_ids_array_ptr = (uint64_t)(uintptr_t)&device;
   map.n_devices = 1;
   rc = call_ioctl(kfd->fd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &map);
-  if (rc || map.n_success != 1) {
+  if (rc || map.n_success != 1 || map.n_devices != 1) {
     struct kfd_ioctl_free_memory_of_gpu_args free_args = {.handle = args.handle};
     (void)call_ioctl(kfd->fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &free_args);
     return rc ? rc : -EIO;
@@ -508,10 +512,11 @@ int amdoss_kfd_queue_create(amdoss_kfd *kfd, uint32_t ring_entries, amdoss_kfd_q
   if (rc) goto fail;
   queue->queue_id = args.queue_id;
   queue->created = 1;
-  /* The doorbell offset returned by KFD packs the mmap frame selector in the
-   * high bits and the byte offset within that frame in the low bits. The frame
-   * is a single doorbell page (GFX9+ uses 8-byte doorbells, so 1024 entries per
-   * 8 KiB page); mask out the low bits to find the offset into our mapping. */
+  /* kfd_chardev.c returns KFD_MMAP_TYPE_DOORBELL | KFD_MMAP_GPU_ID(gpu_id) |
+   * offset_in_process. The type and gpu_id live in bits 46 and up and select
+   * the mmap (already done when the doorbell page was mapped); on SOC15 the
+   * process frame is two 4 KiB pages, so the byte offset of this queue's
+   * doorbell within our 8 KiB mapping is exactly the low 13 bits. */
   size_t doorbell_page_mask = KFD_DOORBELL_PAGE_BYTES - 1;
   size_t doorbell_offset = (size_t)(args.doorbell_offset & doorbell_page_mask);
   queue->doorbell_offset = args.doorbell_offset;
@@ -557,7 +562,11 @@ static int kfd_prepare_scratch(amdoss_kfd_queue *queue, uint32_t per_thread) {
   if (per_thread <= queue->scratch_per_thread) return 0;
   amdoss_kfd *kfd = queue->kfd;
   if (!kfd->compute_units || !kfd->scratch_slots_per_cu || !kfd->shader_engines) return -ENOTSUP;
+  if (queue->timed_out) return -EIO;
   if (queue->scratch) {
+    /* Single-threaded synchronous queue: write_dispatch_id is only written by
+     * this process, and retired_dispatches only advances once the CP has
+     * signalled completion, so equality means no packet can touch scratch. */
     if (queue->retired_dispatches != queue->amd_queue->write_dispatch_id) return -EBUSY;
     amdoss_kfd_buffer_free(queue->scratch);
     queue->scratch = NULL;
@@ -643,7 +652,10 @@ int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatc
   packet->kernarg_address = d->kernarg_address;
   /* Arm the completion signal with 1; the CP decrements it to 0 on retire.
    * The packet carries the amd_signal_t handle, which is the address of the
-   * signal object itself; the CP finds the value word 8 bytes in. */
+   * signal object itself; the CP finds the value word 8 bytes in. The arm is
+   * a release store sequenced before the header's release store, so the CP
+   * cannot see a valid packet before it sees the armed value, and the wait
+   * below cannot observe a stale 0 from an earlier dispatch. */
   uint64_t signal_va = queue->signal->address;
   __atomic_store_n(queue->signal_ptr, 1ULL, __ATOMIC_RELEASE);
   packet->completion_signal = signal_va;
@@ -665,13 +677,19 @@ int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatc
    * write the read pointer back to memory and the read pointer cannot be used
    * as a completion indicator. Wait on the packet's completion signal: the CP
    * decrements it from 1 to 0 when the dispatch retires. */
+  struct timespec start;
+  clock_gettime(CLOCK_MONOTONIC, &start);
   unsigned spins = 0;
   while (__atomic_load_n(queue->signal_ptr, __ATOMIC_ACQUIRE) != 0) {
-    if (++spins > 200000000u) {
-      /* The packet may still be executing and the CP may still write the
-       * signal, so the slot and signal cannot be reused: retire the queue. */
-      queue->timed_out = 1;
-      return -ETIMEDOUT;
+    if ((++spins & 0xfffu) == 0) {
+      struct timespec now;
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      if (now.tv_sec - start.tv_sec >= KFD_DISPATCH_TIMEOUT_SEC) {
+        /* The packet may still be executing and the CP may still write the
+         * signal, so the slot and signal cannot be reused: retire the queue. */
+        queue->timed_out = 1;
+        return -ETIMEDOUT;
+      }
     }
     __asm__ __volatile__("pause");
   }
