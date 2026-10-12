@@ -132,3 +132,19 @@ python3 /path/to/amd-npu-oss/examples/npu_vector_add.py \
 Unlike the passthrough example this takes any npu2 design whose runtime
 sequence has two buffer arguments, resolves its DDR patches through the
 library, and verifies computed output instead of a byte-for-byte copy.
+
+`examples/npu_compute.py` is the design-independent version. It reads the
+number and order of external buffers from the instruction stream's own DDR
+patch operations, so it is not tied to a fixed artifact, and it takes the
+buffer sizes as `--buffers` (contiguous indices) or `--patches`
+(explicit index=size pairs for designs that skip indices):
+
+```sh
+python3 examples/npu_compute.py build/libamdoss_npu.so \
+    main.pdi insts.bin --buffers 4096,4096
+```
+
+It patches those addresses into the command stream, submits the register map
+built from them, waits on the fence, and checks that the output buffer was
+written. Both `vector_scalar_add` and the `vector_scalar_mul` design's command
+stream have been run through it on this Strix Halo system.
