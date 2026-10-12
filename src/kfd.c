@@ -57,6 +57,43 @@ struct kfd_signal {
 _Static_assert(sizeof(struct kfd_signal) == 64, "AMD signal size");
 _Static_assert(offsetof(struct kfd_signal, value) == 8, "AMD signal value");
 
+/* amd_queue_t from ROCR's amd_hsa_queue.h. The MEC finds this structure by
+ * subtracting read_dispatch_id_field_base_byte_offset from the read pointer,
+ * so KFD's read and write pointers must point into it. */
+struct kfd_amd_queue {
+  uint32_t hsa_type;
+  uint32_t hsa_features;
+  uint64_t hsa_base_address;
+  uint64_t hsa_doorbell_signal;
+  uint32_t hsa_size;
+  uint32_t hsa_reserved1;
+  uint64_t hsa_id;
+  uint32_t caps;
+  uint32_t reserved1[3];
+  uint64_t write_dispatch_id;
+  uint32_t group_segment_aperture_base_hi;
+  uint32_t private_segment_aperture_base_hi;
+  uint32_t max_cu_id;
+  uint32_t max_wave_id;
+  uint64_t max_legacy_doorbell_dispatch_id_plus_1;
+  uint32_t legacy_doorbell_lock;
+  uint32_t reserved2[9];
+  uint64_t read_dispatch_id;
+  uint32_t read_dispatch_id_field_base_byte_offset;
+  uint32_t compute_tmpring_size;
+  uint32_t scratch_resource_descriptor[4];
+  uint64_t scratch_backing_memory_location;
+  uint64_t scratch_backing_memory_byte_size;
+  uint32_t scratch_wave64_lane_byte_size;
+  uint32_t queue_properties;
+  uint64_t reserved3[9];
+};
+_Static_assert(sizeof(struct kfd_amd_queue) == 256, "amd_queue_t size");
+_Static_assert(offsetof(struct kfd_amd_queue, write_dispatch_id) == 56, "amd_queue_t write");
+_Static_assert(offsetof(struct kfd_amd_queue, read_dispatch_id) == 128, "amd_queue_t read");
+_Static_assert(offsetof(struct kfd_amd_queue, compute_tmpring_size) == 140, "amd_queue_t tmpring");
+_Static_assert(offsetof(struct kfd_amd_queue, queue_properties) == 180, "amd_queue_t properties");
+
 /* One AQL queue plus its control structures. The ring BO is allocated at twice
  * the CPU-usable size because of the GFX9+ AQL wraparound workaround in
  * amdgpu_amdkfd_gpuvm.c; only the first half is mapped and usable. */
@@ -67,16 +104,13 @@ struct amdoss_kfd_queue {
   int created;
   uint32_t ring_entries;
   uint32_t ring_mask;
-  uint32_t next_slot;
   struct amdoss_kfd_buffer *ring;
-  struct amdoss_kfd_buffer *wptr;
-  struct amdoss_kfd_buffer *rptr;
+  struct amdoss_kfd_buffer *control;
   struct amdoss_kfd_buffer *eop;
   struct amdoss_kfd_buffer *cwsr;
   volatile uint64_t *doorbell;   /* within kfd->doorbells */
   uint64_t doorbell_offset;      /* raw args.doorbell_offset from CREATE_QUEUE */
-  volatile uint32_t *write_ptr;  /* AQL write index (32-bit low half) */
-  volatile uint32_t *read_ptr;   /* AQL read index reported by the CP */
+  struct kfd_amd_queue *amd_queue;
   struct amdoss_kfd_buffer *signal;
   volatile int64_t *signal_ptr;
   uint32_t *packets;             /* the CPU-usable ring half */
@@ -381,12 +415,8 @@ int amdoss_kfd_queue_create(amdoss_kfd *kfd, uint32_t ring_entries, amdoss_kfd_q
   if (rc) goto fail;
   queue->packets = queue->ring->mapping;
 
-  uint64_t control_size = 4096; /* wptr, rptr, eop each a page */
-  /* The CP reads/writes these directly, so they must be executable-capable
-   * pages in the same VM as the ring. */
-  rc = kfd_make_buffer(kfd, control_size, KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE, control_size, &queue->wptr);
-  if (rc) goto fail;
-  rc = kfd_make_buffer(kfd, control_size, KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE, control_size, &queue->rptr);
+  uint64_t control_size = 4096;
+  rc = kfd_make_buffer(kfd, control_size, KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE, control_size, &queue->control);
   if (rc) goto fail;
   rc = kfd_make_buffer(kfd, control_size, KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE, control_size, &queue->eop);
   if (rc) goto fail;
@@ -408,12 +438,20 @@ int amdoss_kfd_queue_create(amdoss_kfd *kfd, uint32_t ring_entries, amdoss_kfd_q
   if (rc) goto fail;
 
   memset(queue->packets, 0, ring_bytes);
-  memset(queue->wptr->mapping, 0, control_size);
-  memset(queue->rptr->mapping, 0, control_size);
+  memset(queue->control->mapping, 0, control_size);
   memset(queue->eop->mapping, 0, control_size);
   memset(queue->cwsr->mapping, 0, cwsr_bytes);
-  queue->write_ptr = queue->wptr->mapping;
-  queue->read_ptr = queue->rptr->mapping;
+  queue->amd_queue = queue->control->mapping;
+  queue->amd_queue->hsa_type = 0;     /* HSA_QUEUE_TYPE_MULTI */
+  queue->amd_queue->hsa_features = 1; /* HSA_QUEUE_FEATURE_KERNEL_DISPATCH */
+  queue->amd_queue->hsa_base_address = queue->ring->address;
+  queue->amd_queue->hsa_size = queue->ring_entries;
+  queue->amd_queue->hsa_id = UINT64_MAX;
+  queue->amd_queue->group_segment_aperture_base_hi = (uint32_t)(kfd->aperture.lds_base >> 32);
+  queue->amd_queue->private_segment_aperture_base_hi = (uint32_t)(kfd->aperture.scratch_base >> 32);
+  queue->amd_queue->read_dispatch_id_field_base_byte_offset =
+      (uint32_t)offsetof(struct kfd_amd_queue, read_dispatch_id);
+  queue->amd_queue->queue_properties = 1u << 1; /* AMD_QUEUE_PROPERTIES_IS_PTR64 */
 
   struct kfd_ioctl_create_queue_args args;
   memset(&args, 0, sizeof(args));
@@ -423,8 +461,10 @@ int amdoss_kfd_queue_create(amdoss_kfd *kfd, uint32_t ring_entries, amdoss_kfd_q
   args.queue_type = KFD_IOC_QUEUE_TYPE_COMPUTE_AQL;
   args.queue_percentage = 100;
   args.queue_priority = 7;
-  args.write_pointer_address = queue->wptr->address;
-  args.read_pointer_address = queue->rptr->address;
+  args.write_pointer_address = queue->control->address +
+                               offsetof(struct kfd_amd_queue, write_dispatch_id);
+  args.read_pointer_address = queue->control->address +
+                              offsetof(struct kfd_amd_queue, read_dispatch_id);
   args.eop_buffer_address = queue->eop->address;
   args.eop_buffer_size = 4096;
   args.ctx_save_restore_address = queue->cwsr->address;
@@ -466,8 +506,7 @@ void amdoss_kfd_queue_destroy(amdoss_kfd_queue *queue) {
       if (*link == queue) { *link = queue->next; break; }
   }
   if (queue->ring) amdoss_kfd_buffer_free(queue->ring);
-  if (queue->wptr) amdoss_kfd_buffer_free(queue->wptr);
-  if (queue->rptr) amdoss_kfd_buffer_free(queue->rptr);
+  if (queue->control) amdoss_kfd_buffer_free(queue->control);
   if (queue->eop) amdoss_kfd_buffer_free(queue->eop);
   if (queue->signal) amdoss_kfd_buffer_free(queue->signal);
   if (queue->cwsr) amdoss_kfd_buffer_free(queue->cwsr);
@@ -494,7 +533,7 @@ struct aql_dispatch {
   ((uint16_t)((type) | ((barrier) << 8) | ((acquire & 0x3u) << 9) | ((release & 0x3u) << 11)))
 
 int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatch *d) {
-  if (!queue || !d || !queue->kfd) return -EINVAL;
+  if (!queue || !d || !queue->kfd || !queue->amd_queue) return -EINVAL;
   if (!d->kernel_object || !d->block[0] || !d->block[1] || !d->block[2]) return -EINVAL;
   uint64_t threads = 1;
   for (unsigned i = 0; i < 3; ++i) {
@@ -503,7 +542,10 @@ int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatc
   }
   if (threads > 1024) return -EINVAL;
 
-  uint32_t slot = queue->next_slot++ & queue->ring_mask;
+  uint64_t dispatch_id = queue->amd_queue->write_dispatch_id;
+  if (dispatch_id - __atomic_load_n(&queue->amd_queue->read_dispatch_id, __ATOMIC_ACQUIRE) >=
+      queue->ring_entries) return -EBUSY;
+  uint32_t slot = (uint32_t)dispatch_id & queue->ring_mask;
   struct aql_dispatch *packet = (struct aql_dispatch *)&queue->packets[slot * 16];
   memset(packet, 0, 64);
   /* HSA_KERNEL_DISPATCH_PACKET_SETUP_DIMENSIONS stores the dimension count
@@ -529,20 +571,15 @@ int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatc
   __atomic_store_n(&packet->header,
                    AQL_PACKET_HEADER(AQL_PACKET_TYPE_KERNEL_DISPATCH, 0, 2, 2),
                    __ATOMIC_RELEASE);
-  /* AQL write index and the doorbell carry different values:
-   *   - the WPTR memory the CP polls holds the write index (count of packets
-   *     published) = index + 1;
-   *   - the doorbell carries the index of the last submitted packet = index.
-   * libhsakmt/ROCR do exactly this: store index+1 to the write pointer, then
-   * ring the doorbell with index. GFX9+ doorbells are 64-bit, so store a u64. */
-  uint32_t write = queue->next_slot;
-  __atomic_store_n(queue->write_ptr, write, __ATOMIC_RELEASE);
+  /* ROCR stores dispatch_id + 1 in write_dispatch_id and rings the GFX9+
+   * 64-bit doorbell with the packet's dispatch id. */
+  __atomic_store_n(&queue->amd_queue->write_dispatch_id, dispatch_id + 1, __ATOMIC_RELEASE);
   /* The AQL ring and the write pointer live in uncached (WC) memory, which x86
    * store-buffer ordering does not cover. libhsakmt/ROCR explicitly issue an
    * sfence before ringing the doorbell so the packet body and the new write
    * index are visible to the CP before it starts fetching. */
   __asm__ __volatile__("sfence" ::: "memory");
-  __atomic_store_n(queue->doorbell, (uint64_t)(write - 1), __ATOMIC_RELEASE);
+  __atomic_store_n(queue->doorbell, dispatch_id, __ATOMIC_RELEASE);
   /* Synchronous completion. The MQD sets NO_UPDATE_RPTR, so the CP does not
    * write the read pointer back to memory and the read pointer cannot be used
    * as a completion indicator. Wait on the packet's completion signal: the CP
