@@ -10,7 +10,7 @@ int main(void)
   int rc = amdoss_npu_open(&npu, NULL);
   if (rc == -ENODEV || rc == -ENOENT || rc == -EACCES) {
     fprintf(stderr, "SKIP: no usable AMDXDNA accelerator (%s)\n", strerror(-rc));
-    return 0;
+    return 77;
   }
   if (rc) { fprintf(stderr, "open: %s\n", strerror(-rc)); return 1; }
   struct amdoss_npu_info info;

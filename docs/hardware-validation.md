@@ -329,3 +329,13 @@ RMSNorm completes, with buffer sizes 22528/45056/22528 bytes. It reproduced
 across repeated runs, and `dmesg` shows `aie2_tdr_work: Device isn't making
 progress` followed by a context dump, so the firmware really stops responding
 rather than the runtime misreporting. The cause has not been diagnosed.
+
+The 512x512x512 bf16 matmul from `programming_examples/ml/llm_inference/matmul`
+completes with ERT state 4 but still does not produce a row-major C. Its runtime
+sequence drains each output tile with strides
+`[<2,131072>,<4,128>,<256,512>,<32,1>]`, so the C buffer is written in a
+design-specific tile order rather than `C[m][n]`. Feeding ones and ramps gives a
+mix of correct, wrong, and NaN regions, which rules out a simple transposed
+reference: only the design's own `TensorTiler2D` tap can describe the layout.
+Verifying it needs a host-side replay of that tiler, which has not been written.
+No workload that depends on this design is claimed to work.

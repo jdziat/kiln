@@ -143,15 +143,20 @@ add_test(NAME npu-passthrough COMMAND amdoss-npu-passthrough-test)
 add_test(NAME npu-gemm COMMAND amdoss-npu-gemm-test)
 add_test(NAME npu-rmsnorm COMMAND amdoss-npu-rmsnorm-test)
 add_test(NAME npu-softmax COMMAND amdoss-npu-softmax-test)
+set_tests_properties(npu-smoke npu-passthrough npu-gemm npu-rmsnorm npu-softmax
+                     PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME npu-whole-array COMMAND amdoss-npu-whole-array-test)
 set_tests_properties(npu-whole-array PROPERTIES
-  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  SKIP_RETURN_CODE 77)
 add_test(NAME npu-whole-array-bf16 COMMAND amdoss-npu-whole-array-bf16-test)
 set_tests_properties(npu-whole-array-bf16 PROPERTIES
-  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  SKIP_RETURN_CODE 77)
 add_test(NAME npu-rope COMMAND amdoss-npu-rope-test)
 set_tests_properties(npu-rope PROPERTIES
-  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  SKIP_RETURN_CODE 77)
 add_test(NAME gpu-smoke COMMAND amdoss-gpu-smoke)
 add_test(NAME gpu-dispatch COMMAND amdoss-gpu-dispatch-test)
 if(TARGET amdoss-gpu-kernel-test)

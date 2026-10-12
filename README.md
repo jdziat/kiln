@@ -18,6 +18,10 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+Tests that need an AMD GPU or XDNA NPU node return CTest's skip code (77) when
+the device or its fixtures are absent, so the suite builds and runs on machines
+without the hardware while still failing loudly on a real device error.
+
 The NPU smoke test opens `/dev/accel/accel0`, verifies the kernel-driver
 identity, queries AIE/firmware resources, allocates, maps, synchronizes and
 releases an AMDXDNA shared-memory buffer, then creates and destroys a hardware
