@@ -69,7 +69,27 @@ if(CLANG_EXECUTABLE AND LLD_EXECUTABLE)
         COMMAND ${LLD_EXECUTABLE} -shared -o ${LOCAL_CO} ${LOCAL_OBJ}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/local.cl
         COMMENT "Compiling LDS-using OpenCL kernel")
-    add_custom_target(amdoss-kernel-code DEPENDS ${KERNEL_CO} ${PAIR_CO} ${SCRATCH_CO} ${LOCAL_CO})
+    # The same kernel emitted as code object version 4 and 5, so the loader is
+    # exercised against the descriptor and metadata layouts those versions use.
+    set(V4_OBJ ${CMAKE_CURRENT_BINARY_DIR}/vadd_v4.o)
+    set(V4_CO ${CMAKE_CURRENT_BINARY_DIR}/vadd_v4.co)
+    add_custom_command(OUTPUT ${V4_CO}
+        COMMAND ${CLANG_EXECUTABLE} -x cl -cl-std=CL2.0 -target amdgcn-amd-amdhsa
+                -mcpu=gfx1151 -nogpulib -O2 -mcode-object-version=4
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/vadd.cl -o ${V4_OBJ}
+        COMMAND ${LLD_EXECUTABLE} -shared -o ${V4_CO} ${V4_OBJ}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/vadd.cl
+        COMMENT "Compiling code object version 4")
+    set(V5_OBJ ${CMAKE_CURRENT_BINARY_DIR}/vadd_v5.o)
+    set(V5_CO ${CMAKE_CURRENT_BINARY_DIR}/vadd_v5.co)
+    add_custom_command(OUTPUT ${V5_CO}
+        COMMAND ${CLANG_EXECUTABLE} -x cl -cl-std=CL2.0 -target amdgcn-amd-amdhsa
+                -mcpu=gfx1151 -nogpulib -O2 -mcode-object-version=5
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/vadd.cl -o ${V5_OBJ}
+        COMMAND ${LLD_EXECUTABLE} -shared -o ${V5_CO} ${V5_OBJ}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/vadd.cl
+        COMMENT "Compiling code object version 5")
+    add_custom_target(amdoss-kernel-code DEPENDS ${KERNEL_CO} ${PAIR_CO} ${SCRATCH_CO} ${LOCAL_CO} ${V4_CO} ${V5_CO})
     add_executable(amdoss-gpu-kernel-test tests/gpu_kernel.c)
     add_dependencies(amdoss-gpu-kernel-test amdoss-kernel-code)
     target_link_libraries(amdoss-gpu-kernel-test PRIVATE amdoss_gpu)
@@ -93,7 +113,10 @@ if(TARGET amdoss-gpu-kernel-test)
     add_test(NAME gpu-multi-kernel COMMAND amdoss-gpu-multi-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/pair.co)
     add_test(NAME gpu-scratch-guard COMMAND amdoss-gpu-scratch-test ${CMAKE_CURRENT_BINARY_DIR}/scratch.co)
     add_test(NAME gpu-local-kernel COMMAND amdoss-gpu-local-test ${CMAKE_CURRENT_BINARY_DIR}/local.co)
-    set_tests_properties(gpu-kernel gpu-multi-kernel gpu-scratch-guard gpu-local-kernel PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME gpu-code-object-v4 COMMAND amdoss-gpu-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/vadd_v4.co)
+    add_test(NAME gpu-code-object-v5 COMMAND amdoss-gpu-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/vadd_v5.co)
+    set_tests_properties(gpu-kernel gpu-multi-kernel gpu-scratch-guard gpu-local-kernel
+                         gpu-code-object-v4 gpu-code-object-v5 PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 add_executable(amdoss-npu-config-test tests/npu_config.c)
 target_include_directories(amdoss-npu-config-test PRIVATE include)
