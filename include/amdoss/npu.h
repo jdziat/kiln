@@ -230,6 +230,28 @@ int amdoss_npu_aie_version(amdoss_npu *npu, struct amdoss_npu_aie_version *out);
 int amdoss_npu_aie_status(amdoss_npu *npu, void *out, size_t *size,
                           uint32_t *cols_filled);
 
+/* DRM_AMDXDNA_QUERY_TELEMETRY: the firmware telemetry blob.
+ *
+ * out receives the driver's buffer verbatim: an
+ * amdxdna_drm_query_telemetry_header (16 bytes) followed by
+ * 4*map_num_elements bytes of context-id map and then firmware-defined data.
+ * *size is the capacity of out on entry and the bytes written on success.
+ * info, when non-NULL, receives the decoded header fields.
+ *
+ * Call with out == NULL to discover a working capacity in *size (this probes
+ * and reports the header-only minimum). The firmware caps its data region at
+ * 8192 bytes, so any capacity in [16 + 4*map_num_elements,
+ * 16 + 4*map_num_elements + 8192] succeeds; a smaller buffer returns -ENOSPC
+ * with *size set to the minimum, and a larger one returns -EINVAL. */
+struct amdoss_npu_telemetry_info {
+  uint32_t major;
+  uint32_t minor;
+  uint32_t type;
+  uint32_t map_num_elements;
+};
+int amdoss_npu_telemetry(amdoss_npu *npu, uint32_t type, void *out, size_t *size,
+                         struct amdoss_npu_telemetry_info *info);
+
 #ifdef __cplusplus
 }
 #endif

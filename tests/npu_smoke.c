@@ -132,6 +132,27 @@ int main(void)
   if (rc) { fprintf(stderr, "aie status: %s\n", strerror(-rc)); goto fail; }
   printf("AIE status: %zu bytes, cols_filled=0x%x\n", status_capacity, cols_filled);
 
+  /* Telemetry: discover a working capacity, then fetch the firmware blob and
+   * its decoded header. */
+  size_t tel_size = 0;
+  rc = amdoss_npu_telemetry(npu, 0, NULL, &tel_size, NULL);
+  if (rc == -EPERM || rc == -EACCES) {
+    /* Telemetry needs CAP_SYS_ADMIN; the read-only paths above still ran. */
+    printf("telemetry: needs root, skipped\n");
+    goto telemetry_done;
+  }
+  if (rc) { fprintf(stderr, "telemetry size: %s\n", strerror(-rc)); goto fail; }
+  uint8_t *telemetry = malloc(tel_size);
+  if (!telemetry) { fprintf(stderr, "out of memory\n"); goto fail; }
+  struct amdoss_npu_telemetry_info tel_info;
+  rc = amdoss_npu_telemetry(npu, 0, telemetry, &tel_size, &tel_info);
+  free(telemetry);
+  if (rc) { fprintf(stderr, "telemetry: %s\n", strerror(-rc)); goto fail; }
+  printf("telemetry: %zu bytes, interface %u.%u, type %u, %u map entries\n",
+         tel_size, tel_info.major, tel_info.minor, tel_info.type,
+         tel_info.map_num_elements);
+telemetry_done:
+
   rc = amdoss_npu_context_destroy(npu, context);
   if (rc) { fprintf(stderr, "context destroy: %s\n", strerror(-rc)); goto fail; }
   amdoss_npu_close(npu);

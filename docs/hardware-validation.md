@@ -514,6 +514,33 @@ The `npu-config-abi` test mocks a driver that needs 8192 bytes, then checks
 that discovery returns 8192, that a 4096-byte buffer returns `-ENOSPC` with
 8192, and that a full buffer receives the data and the column bitmap.
 
+## NPU firmware telemetry
+
+Observed on 2026-10-12 on the same system. `amdoss_npu_telemetry` issues
+`DRM_AMDXDNA_QUERY_TELEMETRY` and returns the driver's buffer verbatim: a
+`struct amdxdna_drm_query_telemetry_header` (16 bytes), a `4*map_num_elements`
+context-id map, and then the firmware data. On this system it returns a
+header-only blob with interface version 1.1 and a 16-entry map:
+
+```text
+telemetry: 80 bytes, interface 1.1, type 0, 16 map entries
+```
+
+Sweeping sizes shows the driver accepts a size in
+`[16 + 4*map_num_elements, 16 + 4*map_num_elements + 8192]` and rejects
+anything outside it with `-EINVAL`; with no context connected the firmware
+response is empty, so the blob is just the 80-byte header plus map. A null
+buffer probes for a working size, and a supplied buffer outside the window
+returns `-ENOSPC` with the nearest window bound. The header `map_num_elements`
+is the driver's `hwctx_limit` (16 here), not the number of live contexts.
+
+`QUERY_TELEMETRY` requires `CAP_SYS_ADMIN`. A normal user gets `-EPERM`, and
+the `npu-smoke` test prints `telemetry: needs root, skipped`; running it with
+`sudo` performs the query. The `npu-config-abi` test mocks a driver that
+reports a 3-entry map and enforces the same window, checking the discovery,
+both `-ENOSPC` bounds, the successful decode, and that a nonzero `type` is
+passed through and rejected.
+
 ## NPU recovery after a firmware timeout
 
 Observed on 2026-10-12 on the same system. Destroying a context whose command

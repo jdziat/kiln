@@ -434,6 +434,91 @@ int amdoss_npu_aie_status(amdoss_npu *npu, void *out, size_t *size,
   return 0;
 }
 
+/* The telemetry request is the header itself: the driver copies the user's
+ * buffer in, overwrites the header, and echoes header plus firmware data back.
+ * The user must set header.type before the call. */
+static int telemetry_fd_query(int fd, uint32_t type, void *buf, size_t size)
+{
+  struct amdxdna_drm_query_telemetry_header *header = buf;
+  header->type = type;
+  struct amdxdna_drm_get_info query = {
+    .param = DRM_AMDXDNA_QUERY_TELEMETRY,
+    .buffer_size = (uint32_t)size,
+    .buffer = (uintptr_t)buf,
+  };
+  return call_ioctl(fd, DRM_IOCTL_AMDXDNA_GET_INFO, &query);
+}
+
+/* Learn map_num_elements (and with it the header size) by trying sizes. The
+ * driver always reports hwctx_limit here, but nothing exposes that value
+ * directly, so probe rather than hard-code it. */
+static int telemetry_probe(int fd, uint32_t type, uint32_t *map_num_elements,
+                           size_t *offset)
+{
+  for (size_t size = 4096; size <= (1u << 20); size *= 2) {
+    uint8_t *buf = calloc(1, size);
+    if (!buf)
+      return -ENOMEM;
+    int rc = telemetry_fd_query(fd, type, buf, size);
+    if (!rc) {
+      struct amdxdna_drm_query_telemetry_header *header = (void *)buf;
+      *map_num_elements = header->map_num_elements;
+      *offset = sizeof(*header) + (size_t)header->map_num_elements * sizeof(uint32_t);
+      free(buf);
+      return 0;
+    }
+    free(buf);
+    if (rc != -EINVAL)
+      return rc;
+  }
+  return -EIO;
+}
+
+int amdoss_npu_telemetry(amdoss_npu *npu, uint32_t type, void *out, size_t *size,
+                         struct amdoss_npu_telemetry_info *info)
+{
+  if (!npu || !size || (!out && *size))
+    return -EINVAL;
+
+  uint32_t mapn = 0;
+  size_t offset = 0;
+  if (!out) {
+    int rc = telemetry_probe(npu->fd, type, &mapn, &offset);
+    if (rc)
+      return rc;
+    *size = offset;
+    if (info) {
+      memset(info, 0, sizeof(*info));
+      info->map_num_elements = mapn;
+    }
+    return 0;
+  }
+
+  if (*size < sizeof(struct amdxdna_drm_query_telemetry_header))
+    return -EINVAL;
+  if (*size > UINT32_MAX)
+    return -E2BIG;
+  int rc = telemetry_fd_query(npu->fd, type, out, *size);
+  if (rc == -EINVAL) {
+    /* Either too small or larger than the firmware's 8192-byte data cap.
+     * Probe the header size and report the valid window. */
+    if (telemetry_probe(npu->fd, type, &mapn, &offset))
+      return rc;
+    *size = *size < offset ? offset : offset + 8192;
+    return -ENOSPC;
+  }
+  if (rc)
+    return rc;
+  struct amdxdna_drm_query_telemetry_header *header = out;
+  if (info) {
+    info->major = header->major;
+    info->minor = header->minor;
+    info->type = header->type;
+    info->map_num_elements = header->map_num_elements;
+  }
+  return 0;
+}
+
 static void close_bo(int fd, uint32_t handle)
 {
   struct drm_gem_close close_arg = {.handle = handle};

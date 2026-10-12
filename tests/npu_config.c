@@ -129,6 +129,24 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
       status->cols_filled = 0x1; /* only column 0 active */
       return 0;
     }
+    if (info->param == DRM_AMDXDNA_QUERY_TELEMETRY) {
+      struct amdxdna_drm_query_telemetry_header *tel =
+          (struct amdxdna_drm_query_telemetry_header *)(uintptr_t)info->buffer;
+      if (tel->type != 0) {
+        errno = EINVAL;
+        return -1;
+      }
+      /* Mirror the driver's window: >= 16 + 4*mapn and <= that + 8192. */
+      const size_t offset = sizeof(*tel) + 3 * sizeof(uint32_t);
+      if (info->buffer_size < offset || info->buffer_size > offset + 8192) {
+        errno = EINVAL;
+        return -1;
+      }
+      tel->major = 1;
+      tel->minor = 1;
+      tel->map_num_elements = 3;
+      return 0;
+    }
     if (info->param == DRM_AMDXDNA_QUERY_HW_CONTEXTS) {
       ++context_query_calls;
       if (fail_context_query) { errno = EACCES; return -1; }
@@ -405,6 +423,30 @@ int main(void)
   CHECK(amdoss_npu_aie_status(&npu, status_buf, &actual, &cols_filled) == 0);
   CHECK(cols_filled == 0x1);
   CHECK(status_buf[0] == 0xab && status_buf[8191] == 0xab);
+
+  /* Telemetry: discovery reports the header-only minimum, a buffer below the
+   * window returns -ENOSPC with the minimum, a buffer above the window returns
+   * -ENOSPC with the maximum, and a buffer inside the window succeeds with the
+   * decoded header. */
+  size_t tel_size = 0;
+  CHECK(amdoss_npu_telemetry(NULL, 0, NULL, &tel_size, NULL) == -EINVAL);
+  CHECK(amdoss_npu_telemetry(&npu, 0, NULL, NULL, NULL) == -EINVAL);
+  size_t bad_discovery = 4096;
+  CHECK(amdoss_npu_telemetry(&npu, 0, NULL, &bad_discovery, NULL) == -EINVAL);
+  CHECK(amdoss_npu_telemetry(&npu, 0, NULL, &tel_size, NULL) == 0);
+  CHECK(tel_size == 16 + 3 * 4);
+  uint8_t tel_buf[16 + 3 * 4 + 8192 + 16];
+  size_t tel_small = tel_size - 1;
+  CHECK(amdoss_npu_telemetry(&npu, 0, tel_buf, &tel_small, NULL) == -ENOSPC);
+  CHECK(tel_small == tel_size);
+  size_t tel_big = tel_size + 8192 + 1;
+  CHECK(amdoss_npu_telemetry(&npu, 0, tel_buf, &tel_big, NULL) == -ENOSPC);
+  CHECK(tel_big == tel_size + 8192);
+  size_t tel_ok = tel_size + 32;
+  struct amdoss_npu_telemetry_info tel_info;
+  CHECK(amdoss_npu_telemetry(&npu, 0, tel_buf, &tel_ok, &tel_info) == 0);
+  CHECK(tel_info.major == 1 && tel_info.minor == 1 && tel_info.map_num_elements == 3);
+  CHECK(amdoss_npu_telemetry(&npu, 1, tel_buf, &tel_ok, NULL) == -EINVAL);
 
   CHECK(!mismatch);
   return 0;

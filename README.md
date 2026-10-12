@@ -100,6 +100,8 @@ the driver's preemption state (the setters are root-only).
 `amdoss_npu_aie_version` reports the AIE array's hardware version, and
 `amdoss_npu_aie_status` dumps the live AIE column status, sizing the firmware
 buffer by probing because no query reports it in advance.
+`amdoss_npu_telemetry` returns the firmware telemetry blob (header, context-id
+map, and firmware data); it needs root.
 The GPU API
 adds device discovery, allocation, mapping, and a fenced SDMA 6.0 linear copy
 path for the current Strix Halo GPU. `amdoss_gpu_copy` chunks larger ranges
