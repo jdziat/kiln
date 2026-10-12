@@ -97,6 +97,15 @@ struct amdoss_npu_cu {
  * is allowed once per context; failures may be retried. */
 int amdoss_npu_context_configure(amdoss_npu *npu, uint32_t context,
                                  const struct amdoss_npu_cu *cus, size_t count);
+/* Attach or detach the context's firmware debug buffer. The aie2 driver
+ * forwards an MSG_OP_CONFIG_DEBUG_BO request to firmware registering a DEVICE
+ * BO as the coredump/log region for this context; the buffer must outlive the
+ * attachment. Returns 0, a negative errno, or -EOPNOTSUPP when the firmware
+ * rejects the registration (older firmware without coredump support). */
+int amdoss_npu_context_attach_debug_buffer(amdoss_npu *npu, uint32_t context,
+                                           amdoss_npu_buffer *buffer);
+int amdoss_npu_context_detach_debug_buffer(amdoss_npu *npu, uint32_t context,
+                                           amdoss_npu_buffer *buffer);
 /* Write a public ERT_START_NPU packet to command. instruction must be a
  * synchronized DEVICE BO. kernel_args are the kernel-specific u32 register
  * map words that follow the NPU instruction descriptor. cu_index selects one

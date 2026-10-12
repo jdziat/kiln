@@ -4,6 +4,7 @@
 #include <stdarg.h>
 
 static int sync_calls, config_calls, create_calls, fail_sync, fail_config;
+static int debug_calls, fail_debug;
 static int fail_async_error, fail_context_query;
 static int context_query_calls;
 static uint8_t force_preempt_state, frame_boundary_preempt_state;
@@ -260,6 +261,16 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
   if (request == DRM_IOCTL_AMDXDNA_CONFIG_HWCTX) {
     struct amdxdna_drm_config_hwctx *config = arg;
     ++config_calls;
+    if (config->param_type == DRM_AMDXDNA_HWCTX_ASSIGN_DBG_BUF ||
+        config->param_type == DRM_AMDXDNA_HWCTX_REMOVE_DBG_BUF) {
+      /* Debug-buffer config passes the BO handle by value, not a pointer. */
+      ++debug_calls;
+      if (config->handle != 7 || config->param_val != 51 ||
+          config->param_val_size != 0 || config->pad)
+        mismatch = 1;
+      if (fail_debug) { errno = EINVAL; return -1; }
+      return 0;
+    }
     if (config->handle != 7 || config->param_type != DRM_AMDXDNA_HWCTX_CONFIG_CU ||
         config->param_val_size != 16 || config->pad)
       mismatch = 1;
@@ -343,6 +354,23 @@ int main(void)
   CHECK(sync_calls == 3 && config_calls == 2);
   CHECK(amdoss_npu_context_configure(&npu, 7, &cu, 1) == -EALREADY);
   CHECK(sync_calls == 3 && config_calls == 2);
+
+  /* Debug-buffer config: validation, the by-value BO handle, and the driver's
+   * failure passthrough. The BO must be a DEVICE buffer owned by this npu. */
+  CHECK(amdoss_npu_context_attach_debug_buffer(NULL, 7, &pdi) == -EINVAL);
+  CHECK(amdoss_npu_context_attach_debug_buffer(&npu, 0, &pdi) == -EINVAL);
+  CHECK(amdoss_npu_context_attach_debug_buffer(&npu, 7, NULL) == -EINVAL);
+  pdi.npu = &other;
+  CHECK(amdoss_npu_context_attach_debug_buffer(&npu, 7, &pdi) == -EINVAL);
+  pdi.npu = &npu;
+  CHECK(amdoss_npu_context_attach_debug_buffer(&npu, 8, &pdi) == -ENOENT);
+  CHECK(amdoss_npu_context_attach_debug_buffer(&npu, 7, &pdi) == 0);
+  CHECK(debug_calls == 1);
+  fail_debug = 1;
+  CHECK(amdoss_npu_context_detach_debug_buffer(&npu, 7, &pdi) == -EINVAL);
+  fail_debug = 0;
+  CHECK(amdoss_npu_context_detach_debug_buffer(&npu, 7, &pdi) == 0);
+  CHECK(debug_calls == 3 && !mismatch);
 
   /* Context creation: validation, the default start column, and an explicit
    * aligned start column all reach the kernel with the right QoS fields. */

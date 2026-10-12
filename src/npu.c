@@ -875,6 +875,36 @@ done:
   return rc;
 }
 
+/* The aie2 driver implements DRM_AMDXDNA_HWCTX_ASSIGN_DBG_BUF/REMOVE_DBG_BUF
+ * by sending an MSG_OP_CONFIG_DEBUG_BO firmware request that registers a
+ * device BO as the context's debug buffer (coredump/log region). The kernel
+ * passes the BO handle by value in param_val and ignores param_val_size. */
+static int context_debug_buffer(amdoss_npu *npu, uint32_t handle,
+                                amdoss_npu_buffer *buffer, uint32_t param_type)
+{
+  if (!npu || !handle || !buffer || buffer->npu != npu)
+    return -EINVAL;
+  struct npu_context *context = *find_context(npu, handle);
+  if (!context) return -ENOENT;
+  struct amdxdna_drm_config_hwctx request = {
+    .handle = handle, .param_type = param_type,
+    .param_val = buffer->handle, .param_val_size = 0,
+  };
+  return call_ioctl(npu->fd, DRM_IOCTL_AMDXDNA_CONFIG_HWCTX, &request);
+}
+
+int amdoss_npu_context_attach_debug_buffer(amdoss_npu *npu, uint32_t handle,
+                                           amdoss_npu_buffer *buffer)
+{
+  return context_debug_buffer(npu, handle, buffer, DRM_AMDXDNA_HWCTX_ASSIGN_DBG_BUF);
+}
+
+int amdoss_npu_context_detach_debug_buffer(amdoss_npu *npu, uint32_t handle,
+                                           amdoss_npu_buffer *buffer)
+{
+  return context_debug_buffer(npu, handle, buffer, DRM_AMDXDNA_HWCTX_REMOVE_DBG_BUF);
+}
+
 int amdoss_npu_command_build_npu(amdoss_npu_buffer *command,
                                  amdoss_npu_buffer *instruction,
                                  uint32_t cu_index,

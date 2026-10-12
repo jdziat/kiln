@@ -676,6 +676,31 @@ zero, as the 2.23.0 ABI leaves them reserved. The query is exercised without
 hardware by the `npu-config-abi` test, which wraps the ioctl to pin the record
 layout and the `-ENOSPC`/discovery/error paths.
 
+### NPU context debug buffer
+
+Observed on 2026-10-12 on the same system. The aie2 driver implements
+`DRM_AMDXDNA_HWCTX_ASSIGN_DBG_BUF` and `DRM_AMDXDNA_HWCTX_REMOVE_DBG_BUF`, the
+config types the older wrapper never called. Assigning a DEVICE BO to a context
+runs `amdxdna_gem_set_assigned_ctx` and submits `OP_REG_DEBUG_BO`, which the
+driver turns into an `MSG_OP_CONFIG_DEBUG_BO` firmware request carrying the
+buffer's offset and size relative to the shared heap. That is the registration
+the firmware uses for the per-context coredump/log region. The `npu-debug-
+buffer` test drives the whole path on hardware:
+
+```text
+PASS: attached and detached a device debug buffer on NPU context 1
+```
+
+The test also pins the two refusal paths the driver enforces before any
+firmware request: assigning a BO that another context already owns returns
+`-EBUSY` from `amdxdna_gem_set_assigned_ctx`, and detaching a BO the context
+does not own returns `-EINVAL` from `aie2_ctx_detach_debug_bo`. `amdoss` only
+mirrors the driver, so a device or firmware that does not implement the config
+returning `-EOPNOTSUPP` is reported as a skip rather than a failure. This is a
+live registration, not a coredump read: making the firmware dump the registered
+region into a caller buffer still needs the AIE coredump path, which the shipped
+1.1.2 firmware does not gate open.
+
 ## NPU clocks, power sensor, and preemption state
 
 Observed on 2026-10-12 on the same system. Three more public `GET_INFO`

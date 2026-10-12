@@ -67,6 +67,13 @@ KMQ CU configuration. Keep those buffers alive until context destruction.
 The ioctl layout and failure paths are tested without hardware. PDI loading
 has also passed on this Strix Halo system using the locally compiled MLIR-AIE
 one-column passthrough PDI (880 bytes). The matching 16 MiB passthrough workload also passes end to end.
+`amdoss_npu_context_attach_debug_buffer` and
+`amdoss_npu_context_detach_debug_buffer` expose the
+`DRM_AMDXDNA_HWCTX_ASSIGN_DBG_BUF`/`REMOVE_DBG_BUF` config: the aie2 driver
+forwards an `MSG_OP_CONFIG_DEBUG_BO` firmware request registering a DEVICE BO as
+the context's coredump/log region. The driver refuses a BO already owned by
+another context with `-EBUSY` and an unattached BO with `-EINVAL`; both paths
+are checked on hardware by `npu-debug-buffer`.
 To load a compatible one-column PDI without submitting instructions:
 
 ```sh
