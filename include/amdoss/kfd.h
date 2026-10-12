@@ -1,0 +1,80 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef AMDOSS_KFD_H
+#define AMDOSS_KFD_H
+
+/* A minimal userspace compute driver over the AMD KFD (amdkfd) ABI. The DRM
+ * render-node path in amdoss_gpu.c submits prebuilt PM4 through the kernel's
+ * command submission ioctl, which cannot program per-VMID private/scratch
+ * apertures. KFD owns those: it assigns the process a VMID, programs
+ * SH_MEM_BASES, and provides a userspace AQL queue the kernel rings through the
+ * MEC. AQL is what makes private (scratch) memory reachable from a dispatch.
+ *
+ * The KFD process VM is the same address space as a DRM render node's VM, so
+ * buffers allocated with amdoss_gpu_buffer_alloc or loaded as a code object are
+ * directly addressable by an AQL dispatch once the queue is bound to that
+ * render fd (see amdoss_kfd_open). All functions return zero on success or a
+ * negative errno value. */
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct amdoss_kfd amdoss_kfd;
+typedef struct amdoss_kfd_buffer amdoss_kfd_buffer;
+typedef struct amdoss_kfd_queue amdoss_kfd_queue;
+
+/* Open /dev/kfd and bind the calling process to the GPU whose DRM VM is owned
+ * by drm_fd (an amdgpu render-node fd, e.g. amdoss_gpu_fd). This must be a
+ * render node so the AQL queue and any amdoss_gpu buffers share one address
+ * space. kfd_node may be NULL to use /dev/kfd. */
+int amdoss_kfd_open(const char *kfd_node, int drm_fd, amdoss_kfd **out_kfd);
+void amdoss_kfd_close(amdoss_kfd *kfd);
+
+/* The GPU id KFD assigned this process's device, from GET_PROCESS_APERTURES. */
+uint32_t amdoss_kfd_gpu_id(const amdoss_kfd *kfd);
+/* The four GPU apertures KFD reserved in the process's flat address space:
+ * LDS and scratch are 4 GiB windows selected by SH_MEM_BASES, GPUVM is the
+ * pointer aperture. These are the authoritative values; the amdoss_gpu VM must
+ * map buffers inside gpuvm_base..gpuvm_limit. */
+struct amdoss_kfd_aperture {
+    uint64_t lds_base, lds_limit;
+    uint64_t scratch_base, scratch_limit;
+    uint64_t gpuvm_base, gpuvm_limit;
+};
+int amdoss_kfd_aperture(const amdoss_kfd *kfd, struct amdoss_kfd_aperture *out);
+
+/* GPU-visible memory allocated through KFD, mapped for CPU access. Used for a
+ * queue's control structures and for kernarg or scratch backing. */
+int amdoss_kfd_buffer_alloc(amdoss_kfd *kfd, uint64_t size, amdoss_kfd_buffer **out);
+void *amdoss_kfd_buffer_map(amdoss_kfd_buffer *buffer);
+uint64_t amdoss_kfd_buffer_address(const amdoss_kfd_buffer *buffer);
+uint64_t amdoss_kfd_buffer_size(const amdoss_kfd_buffer *buffer);
+void amdoss_kfd_buffer_free(amdoss_kfd_buffer *buffer);
+
+/* A userspace AQL compute queue. ring_entries is the number of 64-byte AQL
+ * packets (rounded up to a power of two, minimum 16). */
+int amdoss_kfd_queue_create(amdoss_kfd *kfd, uint32_t ring_entries,
+                            amdoss_kfd_queue **out_queue);
+void amdoss_kfd_queue_destroy(amdoss_kfd_queue *queue);
+
+/* One AQL kernel dispatch. kernel_object is the GPU address of an AMDHSA
+ * kernel descriptor (the .kd symbol); kernarg_address is the GPU address of the
+ * packed kernarg segment. grid counts work-items, not workgroups. The call is
+ * synchronous: it writes the packet, rings the doorbell, and waits for the
+ * queue's read pointer to pass the packet. private_segment_size is per
+ * work-item, group_segment_size is the LDS bytes per workgroup. */
+struct amdoss_kfd_dispatch {
+    uint64_t kernel_object;
+    uint64_t kernarg_address;
+    uint32_t grid[3];
+    uint32_t block[3];
+    uint32_t private_segment_size;
+    uint32_t group_segment_size;
+};
+int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatch *d);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

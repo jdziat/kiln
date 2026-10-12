@@ -46,6 +46,9 @@ int amdoss_gpu_open(const char *path, amdoss_gpu **out_gpu);
 /* Free all buffers before closing their owning device. Calls on the same
  * device/buffer require caller-side synchronization. */
 void amdoss_gpu_close(amdoss_gpu *gpu);
+/* The fd of the open render node, for binding a KFD queue to the same VM
+ * (amdgpu_device_get_fd); -EINVAL when the GPU is not open. */
+int amdoss_gpu_fd(amdoss_gpu *gpu);
 int amdoss_gpu_get_identity(amdoss_gpu *gpu, struct amdoss_gpu_identity *out_identity);
 int amdoss_gpu_get_memory(amdoss_gpu *gpu, struct amdoss_gpu_memory *out_memory);
 
@@ -174,6 +177,7 @@ typedef struct amdoss_gpu_code_object amdoss_gpu_code_object;
 struct amdoss_gpu_kernel_info {
     char name[64];
     uint64_t code_offset;         /* byte offset of the entry point in the object */
+    uint64_t descriptor_offset;   /* byte offset of the AMDHSA kernel descriptor */
     uint64_t kernarg_size;        /* bytes of the kernarg segment */
     uint32_t group_segment_size;  /* LDS bytes */
     uint32_t private_segment_size;
@@ -212,6 +216,12 @@ int amdoss_gpu_code_object_kernel_count(const amdoss_gpu_code_object *object);
 int amdoss_gpu_code_object_kernel_info(const amdoss_gpu_code_object *object, int index,
                                        struct amdoss_gpu_kernel_info *out_info);
 int amdoss_gpu_code_object_find_kernel(const amdoss_gpu_code_object *object, const char *name);
+/* GPU virtual address of a kernel's AMDHSA descriptor (.kd), for the
+ * kernel_object field of an AQL dispatch. 0 when the index is invalid. */
+uint64_t amdoss_gpu_code_object_kernel_descriptor(const amdoss_gpu_code_object *object, int index);
+/* The code object's backing buffer, whose GPU address is a valid kernarg
+ * destination for an AQL dispatch in the same VM. */
+amdoss_gpu_buffer *amdoss_gpu_code_object_buffer(const amdoss_gpu_code_object *object);
 
 /* Number of formal parameters and their metadata. Returns a negative errno on
  * bad arguments, or a count that may be zero when the object carries no

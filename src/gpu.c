@@ -162,6 +162,11 @@ void amdoss_gpu_close(amdoss_gpu *gpu) {
     free(gpu);
 }
 
+int amdoss_gpu_fd(amdoss_gpu *gpu) {
+    if (check_gpu(gpu)) return -EINVAL;
+    return gpu->fd;
+}
+
 int amdoss_gpu_get_identity(amdoss_gpu *gpu, struct amdoss_gpu_identity *out) {
     if (!out || check_gpu(gpu)) return -EINVAL;
     *out = gpu->identity; return 0;
@@ -574,6 +579,7 @@ _Static_assert(sizeof(struct amdhsa_kernel_descriptor) == 64, "kernel descriptor
 struct amdoss_gpu_kernel_impl {
     char name[64];
     uint64_t entry_offset;
+    uint64_t descriptor_offset;   /* AMDHSA kernel descriptor (.kd) address */
     uint64_t kernarg_size;
     uint32_t group_segment_size;
     uint32_t private_segment_size;
@@ -1001,6 +1007,7 @@ int amdoss_gpu_code_object_load(amdoss_gpu *gpu, const void *image, uint64_t siz
                 struct amdoss_gpu_kernel_impl *k = &object->kernels[object->kernel_count++];
                 memset(k, 0, sizeof(*k));
                 k->entry_offset = (uint64_t)entry;
+                k->descriptor_offset = kd_address;
                 k->kernarg_size = read_le32((const unsigned char *)&kd->kernarg_size);
                 k->group_segment_size = read_le32((const unsigned char *)&kd->group_segment_fixed_size);
                 k->private_segment_size = read_le32((const unsigned char *)&kd->private_segment_fixed_size);
@@ -1138,6 +1145,7 @@ int amdoss_gpu_code_object_kernel_info(const amdoss_gpu_code_object *object, int
     memset(out_info, 0, sizeof(*out_info));
     snprintf(out_info->name, sizeof(out_info->name), "%s", k->name);
     out_info->code_offset = k->entry_offset;
+    out_info->descriptor_offset = k->descriptor_offset;
     out_info->kernarg_size = k->kernarg_size;
     out_info->group_segment_size = k->group_segment_size;
     out_info->private_segment_size = k->private_segment_size;
@@ -1153,6 +1161,15 @@ int amdoss_gpu_code_object_find_kernel(const amdoss_gpu_code_object *object, con
     for (uint32_t i = 0; i < object->kernel_count; ++i)
         if (!strcmp(object->kernels[i].name, name)) return (int)i;
     return -ENOENT;
+}
+
+uint64_t amdoss_gpu_code_object_kernel_descriptor(const amdoss_gpu_code_object *object, int index) {
+    if (!object || index < 0 || (uint32_t)index >= object->kernel_count) return 0;
+    return object->buffer->va.address + object->kernels[index].descriptor_offset;
+}
+
+amdoss_gpu_buffer *amdoss_gpu_code_object_buffer(const amdoss_gpu_code_object *object) {
+    return object ? object->buffer : NULL;
 }
 
 int amdoss_gpu_code_object_kernel_arg_count(const amdoss_gpu_code_object *object, int index) {
