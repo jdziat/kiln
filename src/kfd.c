@@ -113,6 +113,7 @@ struct amdoss_kfd_queue {
   struct amdoss_kfd_buffer *cwsr;
   struct amdoss_kfd_buffer *scratch;
   uint32_t scratch_per_thread;
+  uint64_t retired_dispatches;   /* dispatch ids known complete; the CP never writes the read pointer back */
   volatile uint64_t *doorbell;   /* within kfd->doorbells */
   uint64_t doorbell_offset;      /* raw args.doorbell_offset from CREATE_QUEUE */
   struct kfd_amd_queue *amd_queue;
@@ -534,10 +535,10 @@ static int kfd_prepare_scratch(amdoss_kfd_queue *queue, uint32_t per_thread) {
   amdoss_kfd *kfd = queue->kfd;
   if (!kfd->compute_units || !kfd->scratch_slots_per_cu || !kfd->shader_engines) return -ENOTSUP;
   if (queue->scratch) {
-    if (__atomic_load_n(&queue->amd_queue->read_dispatch_id, __ATOMIC_ACQUIRE) !=
-        queue->amd_queue->write_dispatch_id) return -EBUSY;
+    if (queue->retired_dispatches != queue->amd_queue->write_dispatch_id) return -EBUSY;
     amdoss_kfd_buffer_free(queue->scratch);
     queue->scratch = NULL;
+    queue->scratch_per_thread = 0;
   }
   per_thread = (per_thread + 7u) & ~7u; /* 256-byte wave granule / 32 lanes */
   uint32_t lanes = 32;
@@ -597,8 +598,7 @@ int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatc
   if (rc) return rc;
 
   uint64_t dispatch_id = queue->amd_queue->write_dispatch_id;
-  if (dispatch_id - __atomic_load_n(&queue->amd_queue->read_dispatch_id, __ATOMIC_ACQUIRE) >=
-      queue->ring_entries) return -EBUSY;
+  if (dispatch_id - queue->retired_dispatches >= queue->ring_entries) return -EBUSY;
   uint32_t slot = (uint32_t)dispatch_id & queue->ring_mask;
   struct aql_dispatch *packet = (struct aql_dispatch *)&queue->packets[slot * 16];
   memset(packet, 0, 64);
@@ -643,6 +643,7 @@ int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatc
     if (++spins > 200000000u) return -ETIMEDOUT;
     __asm__ __volatile__("pause");
   }
+  queue->retired_dispatches = dispatch_id + 1;
   return 0;
 }
 

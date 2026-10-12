@@ -177,7 +177,6 @@ typedef struct amdoss_gpu_code_object amdoss_gpu_code_object;
 struct amdoss_gpu_kernel_info {
     char name[64];
     uint64_t code_offset;         /* byte offset of the entry point in the object */
-    uint64_t descriptor_offset;   /* byte offset of the AMDHSA kernel descriptor */
     uint64_t kernarg_size;        /* bytes of the kernarg segment */
     uint32_t group_segment_size;  /* LDS bytes */
     uint32_t private_segment_size;
@@ -185,6 +184,7 @@ struct amdoss_gpu_kernel_info {
     uint32_t sgpr_count;
     uint32_t wavefront_size;
     uint32_t max_flat_workgroup_size;  /* from metadata, 0 when absent */
+    uint64_t descriptor_offset;   /* byte offset of the AMDHSA kernel descriptor */
 };
 
 /* One formal parameter of a kernel, recovered from the code object's
