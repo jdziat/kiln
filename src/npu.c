@@ -430,6 +430,16 @@ int amdoss_npu_command_build_npu(amdoss_npu_buffer *command,
   return 0;
 }
 
+int amdoss_npu_command_state(amdoss_npu_buffer *command, uint32_t *out_state)
+{
+  if (!command || !out_state || command->type != AMDOSS_NPU_BUFFER_COMMAND ||
+      !command->map || command->size < 2 * sizeof(uint32_t))
+    return -EINVAL;
+  /* The low nibble of the header's first word is the ERT_CMD_STATE. */
+  *out_state = ((const uint32_t *)command->map)[0] & 0xfu;
+  return 0;
+}
+
 enum transaction_opcode {
   TXN_WRITE32 = 0x00, TXN_BLOCKWRITE = 0x01, TXN_MASKWRITE = 0x03,
   TXN_MASKPOLL = 0x04, TXN_SYNC = 0x80, TXN_DDR_PATCH = 0x81,

@@ -22,5 +22,18 @@ int main(void)
   CHECK(!memcmp(command_words + 6, args, sizeof(args)));
   command.size = 8;
   CHECK(amdoss_npu_command_build_npu(&command, &instruction, 0, args, 5) == -E2BIG);
+  command.size = sizeof(command_words);
+  CHECK(!amdoss_npu_command_build_npu(&command, &instruction, 0, args, 5));
+  uint32_t state = 0xffffffffu;
+  CHECK(!amdoss_npu_command_state(&command, &state));
+  CHECK(state == 1); /* freshly built packets are ERT_CMD_STATE_NEW */
+  command_words[0] = (command_words[0] & ~0xfu) | 4u; /* COMPLETE */
+  CHECK(!amdoss_npu_command_state(&command, &state));
+  CHECK(state == 4);
+  CHECK(amdoss_npu_command_state(NULL, &state) == -EINVAL);
+  CHECK(amdoss_npu_command_state(&command, NULL) == -EINVAL);
+  amdoss_npu_buffer not_command = command;
+  not_command.type = AMDOSS_NPU_BUFFER_SHMEM;
+  CHECK(amdoss_npu_command_state(&not_command, &state) == -EINVAL);
   return 0;
 }

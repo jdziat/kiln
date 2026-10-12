@@ -84,6 +84,11 @@ int amdoss_npu_command_build_npu(amdoss_npu_buffer *command,
                                  uint32_t cu_index,
                                  const uint32_t *kernel_args,
                                  size_t kernel_arg_words);
+/* Read the ERT command state from a command buffer written by
+ * amdoss_npu_command_build_npu. Values match the kernel's ert.h: 0 NEW,
+ * 1 QUEUED, 2 SUBMITTED, 3 RUNNING, 4 COMPLETE, 5 ERROR, 6 ABORT,
+ * 7 TIMEOUT, 8 NORESPONSE. Returns 0 or a negative errno. */
+int amdoss_npu_command_state(amdoss_npu_buffer *command, uint32_t *out_state);
 /* Resolve XRT-style DDR_PATCH instructions in an AIE transaction stream.
  * words is modified in place and word_count is reduced as patch instructions
  * are removed. addresses[arg_index], plus aperture_offset and the instruction

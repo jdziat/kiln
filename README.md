@@ -30,6 +30,8 @@ softmax over 64 rows of 1024 values. Both check every output against a scalar
 reference. The `npu-whole-array` test runs an 8-column int8 256x256x256 GEMM
 whole-array design and checks every output, exercising a multi-column context.
 Its bf16 sibling `npu-whole-array-bf16` checks a bf16 GEMM within bf16 tolerance.
+The `npu-rope` test runs an 8-column bf16 rotary-position-embedding layer over
+128 rows of 1024 features. The GPU test opens a
 The GPU test opens a
 render node discovered through libdrm, allocates GTT and VRAM buffers, and
 verifies actual SDMA 6.0 copies both within GTT and through VRAM. The GPU
@@ -155,7 +157,9 @@ python3 examples/npu_compute.py build/libamdoss_npu.so \
 
 It patches those addresses into the command stream, submits the register map
 built from them, waits on the fence, and checks the buffer named by
-`--output-index`. Three MLIR-AIE designs are verified end to end on the Strix
+`--output-index`. The runner also reads back the ERT command state and fails
+unless it is `COMPLETE` (4), so a firmware timeout is never mistaken for a pass.
+Three MLIR-AIE designs are verified end to end on the Strix
 Halo NPU: `vector_scalar_add`, `vector_scalar_mul` (seeded through `--init`
 and checked with `--expect-u16`), and the one-column `passthrough_dmas`
 16 MiB copy (checked with `--expect-copy`).

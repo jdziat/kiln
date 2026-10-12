@@ -136,6 +136,7 @@ def main():
     context_destroy = bind("context_destroy", [ptr, u32])
     configure = bind("context_configure", [ptr, u32, C.c_void_p, size])
     command = bind("command_build_npu", [ptr, ptr, u32, C.POINTER(u32), size])
+    command_state = bind("command_state", [ptr, C.POINTER(u32)])
     submit = bind("submit", [ptr, u32, u32, C.POINTER(u32), size, C.POINTER(u64)])
     wait = bind("wait", [ptr, u32, u64, u32])
     resolve = bind("transaction_resolve_ddr_patches",
@@ -209,6 +210,13 @@ def main():
         check(submit(device, context.value, handle(command_bo), handles, len(handles), C.byref(seq)),
               "submit")
         check(wait(device, context.value, seq.value, 30000), "wait")
+
+        state = u32()
+        check(command_state(command_bo, C.byref(state)), "read command state")
+        if state.value != 4:
+            raise RuntimeError(
+                f"NPU command did not complete: ERT state {state.value} "
+                f"(4 is COMPLETE; 5 ERROR, 6 ABORT, 7 TIMEOUT, 8 NORESPONSE)")
 
         out_len = sizes[output_index]
         result = bytes(C.string_at(addresses_[output_index], out_len))

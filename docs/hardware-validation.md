@@ -302,7 +302,7 @@ LUT values that are exact in bf16, requests an 8-column context, confirms ERT
 state 4, and compares every output against a scalar reference:
 
 ```text
-PASS: verified RoPE of 128x1024 bf16 values on the NPU (max abs error 0.000000)
+PASS: verified RoPE of 128x1024 bf16 values on the NPU (max abs error 0.015625)
 ```
 
 The reference mirrors the AIE bf16 vector unit by truncating each product and
@@ -325,5 +325,7 @@ output alone cannot recover the product, so it stays unverified.
 
 The bf16 SwiGLU design from `programming_examples/ml/llm_inference/norms` returns
 ERT state 8 (`ERT_CMD_STATE_NORESPONSE`) in the same 8-column context where
-RMSNorm completes. The firmware stopped responding during the command, and
-the driver reports that failure correctly. The cause has not been diagnosed.
+RMSNorm completes, with buffer sizes 22528/45056/22528 bytes. It reproduced
+across repeated runs, and `dmesg` shows `aie2_tdr_work: Device isn't making
+progress` followed by a context dump, so the firmware really stops responding
+rather than the runtime misreporting. The cause has not been diagnosed.
