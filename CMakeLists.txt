@@ -72,6 +72,9 @@ target_compile_options(amdoss-gpu-fill-test PRIVATE -Wall -Wextra -Wpedantic -We
 add_executable(amdoss-gpu-npu-dmabuf-test tests/gpu_npu_dmabuf.c)
 target_link_libraries(amdoss-gpu-npu-dmabuf-test PRIVATE amdoss_gpu amdoss_npu)
 target_compile_options(amdoss-gpu-npu-dmabuf-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-gpu-npu-pipeline-test tests/gpu_npu_pipeline.c)
+target_link_libraries(amdoss-gpu-npu-pipeline-test PRIVATE amdoss_gpu amdoss_npu)
+target_compile_options(amdoss-gpu-npu-pipeline-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
 # Build a real AMDHSA code object from OpenCL C for the GPU kernel test.
 find_program(CLANG_EXECUTABLE NAMES clang-18 clang-17 clang)
@@ -208,6 +211,10 @@ add_test(NAME gpu-fill COMMAND amdoss-gpu-fill-test)
 set_tests_properties(gpu-fill PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME gpu-npu-dmabuf COMMAND amdoss-gpu-npu-dmabuf-test)
 set_tests_properties(gpu-npu-dmabuf PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME gpu-npu-pipeline COMMAND amdoss-gpu-npu-pipeline-test)
+set_tests_properties(gpu-npu-pipeline PROPERTIES
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  SKIP_RETURN_CODE 77)
 if(TARGET amdoss-gpu-kernel-test)
     add_test(NAME gpu-kernel COMMAND amdoss-gpu-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/vadd.co)
     add_test(NAME gpu-multi-kernel COMMAND amdoss-gpu-multi-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/pair.co)

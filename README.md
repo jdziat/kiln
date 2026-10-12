@@ -121,7 +121,9 @@ than submit an incompatible command stream.
 works too, with `amdoss_gpu_buffer_export_dmabuf` and
 `amdoss_npu_buffer_import_fd` moving a GPU allocation into the NPU address
 space. The same memory is addressable by both devices with no copy in either
-direction.
+direction, and an imported GPU buffer can be passed straight to an NPU kernel
+as an operand (`tests/gpu_npu_pipeline.c` runs GPU data through the AIE cores
+and back).
 `amdoss_gpu_firmware_version` reports the kernel's firmware words for the GFX
 ME/PFP/MEC/RLC, SDMA and SMC blocks, and `amdoss_gpu_ip_count`/
 `amdoss_gpu_ip_info` inventory the hardware IP blocks with their version and

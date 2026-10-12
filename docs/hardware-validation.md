@@ -189,6 +189,22 @@ issues `AMDXDNA_GET_BO_INFO` to read the mmap offset, maps it, and re-queries so
 asserts the address is valid for use in commands. Both directions pass, and the
 two devices address identical memory rather than a copy.
 
+`tests/gpu_npu_pipeline.c` uses imported GPU memory as AIE kernel operands.
+The GPU allocates a 1024-element input and an output buffer in GTT and exports
+both; the NPU imports the fds and patches their NPU device addresses into the
+`vector_scalar_add` instruction stream, submits the command on a one-column
+context, and waits for ERT state 4. The GPU then copies the output buffer into
+a private GTT buffer with SDMA and checks every element equals its input plus
+one:
+
+```text
+PASS: GPU-produced data ran through the NPU AIE cores and back to the GPU with no host copy (1024 elements)
+```
+
+This proves an imported dma-buf is a valid NPU command argument (the driver
+pins it as an argument BO) and that the AIE DMA reads and writes the GPU's
+pages directly.
+
 ## NPU compute
 
 Observed on 2026-10-11, Ryzen AI Max+ 395 (XDNA2, npu2).
