@@ -62,6 +62,9 @@ target_compile_options(amdoss-npu-pipeline-test PRIVATE -Wall -Wextra -Wpedantic
 add_executable(amdoss-npu-parallel-test tests/npu_parallel.c)
 target_link_libraries(amdoss-npu-parallel-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-parallel-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-npu-cmd-chain-test tests/npu_cmd_chain.c)
+target_link_libraries(amdoss-npu-cmd-chain-test PRIVATE amdoss_npu)
+target_compile_options(amdoss-npu-cmd-chain-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-npu-recovery-test tests/npu_recovery.c)
 target_link_libraries(amdoss-npu-recovery-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-recovery-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -204,6 +207,10 @@ add_test(NAME npu-parallel COMMAND amdoss-npu-parallel-test)
 set_tests_properties(npu-parallel PROPERTIES
   ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
   SKIP_RETURN_CODE 77)
+add_test(NAME npu-cmd-chain COMMAND amdoss-npu-cmd-chain-test)
+set_tests_properties(npu-cmd-chain PROPERTIES
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  SKIP_RETURN_CODE 77)
 if(AMDOSS_ENABLE_HANG_RECOVERY_TEST)
   add_test(NAME npu-recovery COMMAND amdoss-npu-recovery-test)
   set_tests_properties(npu-recovery PROPERTIES
@@ -245,6 +252,10 @@ add_executable(amdoss-npu-command-test tests/npu_command.c)
 target_include_directories(amdoss-npu-command-test PRIVATE include)
 target_compile_options(amdoss-npu-command-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME npu-command-abi COMMAND amdoss-npu-command-test)
+add_executable(amdoss-npu-cmd-chain-abi-test tests/npu_cmd_chain_abi.c)
+target_include_directories(amdoss-npu-cmd-chain-abi-test PRIVATE include)
+target_compile_options(amdoss-npu-cmd-chain-abi-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME npu-cmd-chain-abi COMMAND amdoss-npu-cmd-chain-abi-test)
 add_executable(amdoss-npu-transaction-test tests/npu_transaction.c)
 target_include_directories(amdoss-npu-transaction-test PRIVATE include)
 target_compile_options(amdoss-npu-transaction-test PRIVATE -Wall -Wextra -Wpedantic -Werror)

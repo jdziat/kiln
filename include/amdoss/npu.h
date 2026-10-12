@@ -107,6 +107,14 @@ int amdoss_npu_command_build_npu(amdoss_npu_buffer *command,
                                  uint32_t cu_index,
                                  const uint32_t *kernel_args,
                                  size_t kernel_arg_words);
+/* Write a public ERT_CMD_CHAIN packet to chain that references command_count
+ * ERT_START_NPU command BOs. The whole chain is submitted as one job with
+ * amdoss_npu_submit using the chain BO handle, and the firmware runs the
+ * commands in order on the context. commands must hold at least two entries,
+ * all COMMAND BOs owned by the same npu as chain. */
+int amdoss_npu_command_chain_build(amdoss_npu_buffer *chain,
+                                   amdoss_npu_buffer *const *commands,
+                                   size_t command_count);
 /* Read the ERT command state from a command buffer written by
  * amdoss_npu_command_build_npu. Values match the kernel's ert.h: 0 NEW,
  * 1 QUEUED, 2 SUBMITTED, 3 RUNNING, 4 COMPLETE, 5 ERROR, 6 ABORT,

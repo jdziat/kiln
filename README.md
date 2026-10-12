@@ -88,6 +88,9 @@ copying an instruction stream to a DEVICE buffer. It validates the whole
 transaction and only supports the observed, zero-action legacy format.
 Its packet layout has ABI tests and has completed the passthrough workload.
 `amdoss_npu_command_state` reports the terminal ERT state, and
+`amdoss_npu_command_chain_build` encodes the public ERT_CMD_CHAIN packet so
+several ERT_START_NPU command BOs run in order from one submission, with one
+sequence number and one fence.
 `amdoss_npu_last_async_error` reads the firmware's cached XRT error record when
 one exists, decoding its ErrorNum, Driver, Severity, Module and Class fields.
 `amdoss_npu_query_contexts` enumerates every hardware context across all
@@ -238,6 +241,10 @@ split into the kernel's fixed 1024-element lines on eight cores.
 The `npu-chained` CTest runs RMSNorm and then softmax back to back on two
 hardware contexts, with softmax reading the buffer RMSNorm wrote, so a
 multi-layer subgraph moves through device memory without a host copy.
+The `npu-cmd-chain` CTest chains three vector_scalar_add stages inside one
+ERT_CMD_CHAIN submission, each stage reading the buffer the previous stage
+wrote, so the firmware's in-order execution of a hardware command chain is
+verified rather than sequential host submissions.
 
 ## Large fixtures
 

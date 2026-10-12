@@ -486,6 +486,29 @@ PASS: 2 pipelined RoPE commands completed on one NPU context with distinct seque
 This exercises queue depth and per-command fencing rather than the single
 submit-and-wait the layer tests use.
 
+## NPU hardware command chaining
+
+Observed on 2026-10-12 on the same system. The `npu-cmd-chain` CTest packs
+three ERT_START_NPU command BOs into one public `ERT_CMD_CHAIN` packet and
+submits the chain as a single job. Each stage runs the same
+`vector_scalar_add` design over 1024 u32 elements, and stage `s` reads the
+buffer stage `s-1` wrote, so the final buffer equals the input plus three only
+if the firmware ran all three commands in order. The test also checks that the
+chain's `command_count` is honored (the whole chain carries one sequence
+number and one fence) and that the chain reaches ERT state 4:
+
+```text
+PASS: 3 NPU commands ran in order from one ERT_CMD_CHAIN submission (sequence 0, 1024 elements)
+```
+
+The packet layout follows the kernel's `struct amdxdna_cmd_chain`: a header
+with `count = 6 + 2*N` payload words, `command_count = N`, and N 64-bit command
+BO handles starting after the six fixed words. This is the first test to
+exercise the aie2 driver's `aie2_cmdlist_multi_execbuf` chain path, where the
+driver resolves each handle as a `AMDXDNA_BO_SHARE` command BO and fills the
+hardware command list. `npu-command-abi` and `npu-cmd-chain-abi` check the
+single-command and chain encodings off hardware.
+
 ## NPU concurrent hardware contexts
 
 Observed on 2026-10-12 on the same system. The `npu-parallel` CTest creates two

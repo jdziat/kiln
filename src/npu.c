@@ -903,6 +903,42 @@ int amdoss_npu_command_build_npu(amdoss_npu_buffer *command,
   return 0;
 }
 
+int amdoss_npu_command_chain_build(amdoss_npu_buffer *chain,
+                                   amdoss_npu_buffer *const *commands,
+                                   size_t command_count)
+{
+  if (!chain || chain->type != AMDOSS_NPU_BUFFER_COMMAND ||
+      !commands || command_count < 2)
+    return -EINVAL;
+  /* ERT_CMD_CHAIN header + ert_cmd_chain_data (6 words) + 2 words per
+   * 64-bit command BO handle. The chain may address at most 0x7ff payload
+   * words minus the six-word fixed part. */
+  if (command_count > (0x7ffu - 6u) / 2u)
+    return -E2BIG;
+  for (size_t i = 0; i < command_count; ++i) {
+    if (!commands[i] || commands[i]->npu != chain->npu ||
+        commands[i]->type != AMDOSS_NPU_BUFFER_COMMAND)
+      return -EINVAL;
+  }
+  size_t payload_words = 6u + 2u * command_count;
+  if (chain->size < (payload_words + 1u) * sizeof(uint32_t))
+    return -E2BIG;
+  uint32_t *packet = chain->map;
+  memset(packet, 0, (payload_words + 1u) * sizeof(*packet));
+  packet[0] = 1u /* ERT_CMD_STATE_NEW */ |
+              ((uint32_t)payload_words << 12) | (19u << 23); /* ERT_CMD_CHAIN */
+  packet[1] = (uint32_t)command_count; /* command_count */
+  packet[2] = 0;                       /* submit_index */
+  packet[3] = 0;                       /* error_index */
+  /* packet[4..6] are reserved[3] and stay zero. */
+  for (size_t i = 0; i < command_count; ++i) {
+    uint64_t handle = amdoss_npu_buffer_handle(commands[i]);
+    packet[7u + 2u * i] = (uint32_t)handle;
+    packet[8u + 2u * i] = (uint32_t)(handle >> 32);
+  }
+  return 0;
+}
+
 int amdoss_npu_command_state(amdoss_npu_buffer *command, uint32_t *out_state)
 {
   if (!command || !out_state || command->type != AMDOSS_NPU_BUFFER_COMMAND ||
