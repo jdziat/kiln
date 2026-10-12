@@ -230,6 +230,38 @@ unsigned amdoss_npu_error_class(uint64_t err_code)
   return (unsigned)((err_code >> 40) & 0xf);
 }
 
+int amdoss_npu_query_contexts(amdoss_npu *npu, struct amdoss_npu_hwctx *out,
+                              size_t *count)
+{
+  if (!npu || !count)
+    return -EINVAL;
+  if (!out && *count)
+    return -EINVAL;
+  if (*count > SIZE_MAX / sizeof(*out))
+    return -E2BIG;
+
+  /* The kernel only copies records while they fit in buffer_size and reports
+   * the total needed through buffer_size, so a bump buffer keeps access_ok
+   * happy for the size-discovery (count == 0) call. */
+  struct amdoss_npu_hwctx bump = {0};
+  struct amdxdna_drm_get_info query = {
+    .param = DRM_AMDXDNA_QUERY_HW_CONTEXTS,
+    .buffer_size = (uint32_t)(*count * sizeof(*out)),
+    .buffer = (uintptr_t)(out ? out : &bump),
+  };
+  int rc = call_ioctl(npu->fd, DRM_IOCTL_AMDXDNA_GET_INFO, &query);
+  if (rc == -EINVAL) {
+    /* The only -EINVAL this query returns is a buffer-size overflow; the
+     * driver sets buffer_size to the total bytes it needs. */
+    *count = query.buffer_size / sizeof(*out);
+    return out ? -ENOSPC : 0;
+  }
+  if (rc)
+    return rc;
+  *count = query.buffer_size / sizeof(*out);
+  return 0;
+}
+
 static void close_bo(int fd, uint32_t handle)
 {
   struct drm_gem_close close_arg = {.handle = handle};
@@ -357,7 +389,9 @@ static struct npu_context **find_context(amdoss_npu *npu, uint32_t handle)
   return link;
 }
 
-/* The firmware only honors a user start column aligned to four columns. */
+/* A requested start column must be aligned to four columns; the 2.23.0 aie2
+ * scheduler ignores it, but the value is still validated here and on the aie4
+ * path that does honor it. */
 #define AMDOSS_NPU_MIN_COL_ALIGN 4u
 
 static int context_create(amdoss_npu *npu, uint32_t columns, uint32_t start_column,

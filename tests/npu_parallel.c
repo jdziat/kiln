@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 /* Run two independent single-column vector_scalar_add jobs on two NPU contexts
- * at the same time. This exercises concurrent hardware contexts on disjoint
- * tiles: both jobs must complete, and each output must equal only its own
- * input plus one. */
+ * at the same time. This exercises two concurrent hardware contexts: both jobs
+ * must complete, and each output must equal only its own input plus one. The
+ * contexts are created with distinct requested start columns, but the 2.23.0
+ * aie2 scheduler ignores that hint and packs them onto one partition; the
+ * driver's hardware-context query reports the real placement. */
 #include "amdoss/npu.h"
 #include "npu_fixture_file.h"
 
@@ -11,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define COUNT 1024u
 #define CONTEXTS 2u
@@ -71,8 +74,9 @@ int main(void)
 
   for (unsigned j = 0; j < CONTEXTS; ++j) {
     struct job *job = &jobs[j];
-    /* Pin the two single-column contexts to different start columns so they
-     * are placed on disjoint tiles instead of both defaulting to column 0. */
+    /* Request different start columns. This is only a hint on the aie2 path
+     * (it is honored on aie4/ve2), so the query result, not this request, is
+     * what the test verifies for placement. */
     if (check_rc(amdoss_npu_context_create_at(npu, 1, 4 * j, 0, &job->context),
                  "context create") ||
         check_rc(amdoss_npu_buffer_create(npu, insts_size, AMDOSS_NPU_BUFFER_DEVICE,
@@ -172,6 +176,61 @@ int main(void)
   }
   printf("PASS: %u concurrent NPU contexts each completed their own "
          "vector_scalar_add job\n", CONTEXTS);
+
+  /* Both contexts must show up in the driver's hardware-context query with
+   * this process's pid and 1/1 submission/completion counters. Placement is
+   * read back rather than assumed: the 2.23.0 aie2 scheduler ignores the
+   * requested start column, and an undersized buffer reports -ENOSPC with the
+   * required count. */
+  size_t nctx = 0;
+  if (check_rc(amdoss_npu_query_contexts(npu, NULL, &nctx), "query discover"))
+    goto out;
+  struct amdoss_npu_hwctx hwctx[16];
+  if (nctx < CONTEXTS || nctx > 16) {
+    fprintf(stderr, "query reported %zu hw contexts, expected %u..16\n", nctx, CONTEXTS);
+    goto out;
+  }
+  size_t small = 1;
+  struct amdoss_npu_hwctx one;
+  int qrc = amdoss_npu_query_contexts(npu, &one, &small);
+  if (qrc != -ENOSPC || small != nctx) {
+    fprintf(stderr, "undersized query: rc=%d count=%zu want -%d/%zu\n", qrc, small,
+            ENOSPC, nctx);
+    goto out;
+  }
+  size_t got = nctx;
+  if (check_rc(amdoss_npu_query_contexts(npu, hwctx, &got), "query"))
+    goto out;
+  int seen[CONTEXTS] = {0};
+  for (size_t i = 0; i < got; ++i) {
+    if (hwctx[i].pid != (int64_t)getpid())
+      continue;
+    for (unsigned j = 0; j < CONTEXTS; ++j)
+      if (hwctx[i].context_id == jobs[j].context) {
+        /* Each context submitted and completed exactly one command, so the
+         * driver's per-context counters must be one. */
+        if (hwctx[i].command_submissions != 1 || hwctx[i].command_completions != 1) {
+          fprintf(stderr, "context %u counters sub=%llu comp=%llu, want 1/1\n",
+                  jobs[j].context,
+                  (unsigned long long)hwctx[i].command_submissions,
+                  (unsigned long long)hwctx[i].command_completions);
+          goto out;
+        }
+        if (hwctx[i].num_col < 1) {
+          fprintf(stderr, "context %u reports num_col=%u\n", jobs[j].context,
+                  hwctx[i].num_col);
+          goto out;
+        }
+        seen[j] = 1;
+      }
+  }
+  for (unsigned j = 0; j < CONTEXTS; ++j)
+    if (!seen[j]) {
+      fprintf(stderr, "context %u missing from hw-context query\n", jobs[j].context);
+      goto out;
+    }
+  printf("hw-context query lists both contexts for pid %d with 1/1 "
+         "submission/completion counters\n", (int)getpid());
   result = 0;
 
 out:

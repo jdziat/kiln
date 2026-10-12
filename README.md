@@ -22,9 +22,12 @@ Tests that need an AMD GPU or XDNA NPU node return CTest's skip code (77) when
 the device or its fixtures are absent, so the suite builds and runs on machines
 without the hardware while still failing loudly on a real device error.
 
-NPU contexts can be created at an explicit start column through
-`amdoss_npu_context_create_at`, which pins work to a fixed partition; the
-firmware requires the column to be a multiple of four.
+NPU contexts can request an explicit start column through
+`amdoss_npu_context_create_at`, which validates that the column is a multiple
+of four and that the requested width fits. `amdoss_npu_query_contexts` then
+reports the driver's actual per-context placement and counters, which is the
+authoritative view: the 2.23.0 aie2 scheduler ignores the requested column and
+packs contexts onto a single partition.
 
 The NPU smoke test opens `/dev/accel/accel0`, verifies the kernel-driver
 identity, queries AIE/firmware resources, allocates, maps, synchronizes and
@@ -87,6 +90,9 @@ Its packet layout has ABI tests and has completed the passthrough workload.
 `amdoss_npu_command_state` reports the terminal ERT state, and
 `amdoss_npu_last_async_error` reads the firmware's cached XRT error record when
 one exists, decoding its ErrorNum, Driver, Severity, Module and Class fields.
+`amdoss_npu_query_contexts` enumerates every hardware context across all
+clients via the driver's query ABI and reports each context's id, start column,
+width, pid, and submission/completion counters.
 The GPU API
 adds device discovery, allocation, mapping, and a fenced SDMA 6.0 linear copy
 path for the current Strix Halo GPU. `amdoss_gpu_copy` chunks larger ranges

@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 int main(void)
 {
@@ -45,6 +46,30 @@ int main(void)
   uint32_t context;
   rc = amdoss_npu_context_create(npu, 1, 0, &context);
   if (rc) { fprintf(stderr, "context create: %s\n", strerror(-rc)); goto fail; }
+
+  /* The device starts with no contexts; creating one must make it enumerate.
+   * A capacity-1 query when more than one context exists must report -ENOSPC
+   * with the required count, matching the driver's buffer_size contract. */
+  size_t nctx = 0;
+  rc = amdoss_npu_query_contexts(npu, NULL, &nctx);
+  if (rc) { fprintf(stderr, "context query (discover): %s\n", strerror(-rc)); goto fail; }
+  struct amdoss_npu_hwctx one;
+  size_t cap = 1;
+  int rc2 = amdoss_npu_query_contexts(npu, &one, &cap);
+  if (nctx > 1 && (rc2 != -ENOSPC || cap != nctx)) {
+    fprintf(stderr, "context query (undersized): rc=%d cap=%zu want %zu\n", rc2, cap, nctx);
+    goto fail;
+  }
+  struct amdoss_npu_hwctx ctxs[16];
+  size_t got = nctx < 16 ? nctx : 16;
+  rc = amdoss_npu_query_contexts(npu, ctxs, &got);
+  if (rc) { fprintf(stderr, "context query: %s\n", strerror(-rc)); goto fail; }
+  int found = 0;
+  for (size_t i = 0; i < got; ++i)
+    if (ctxs[i].context_id == context && ctxs[i].pid == (int64_t)getpid()) found = 1;
+  if (!found) { fprintf(stderr, "created context %u not in query result\n", context); goto fail; }
+  printf("context %u enumerated among %zu hw contexts\n", context, got);
+
   rc = amdoss_npu_context_destroy(npu, context);
   if (rc) { fprintf(stderr, "context destroy: %s\n", strerror(-rc)); goto fail; }
   amdoss_npu_close(npu);

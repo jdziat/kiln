@@ -62,10 +62,13 @@ int amdoss_npu_buffer_sync(amdoss_npu_buffer *buffer, int from_device,
  * with amdoss_npu_submit; its layout is the public AMDXDNA EXEC_CMD protocol. */
 int amdoss_npu_context_create(amdoss_npu *npu, uint32_t columns,
                               uint32_t ops_per_cycle, uint32_t *out_handle);
-/* Like amdoss_npu_context_create, but ask the kernel for a specific starting
- * column. The XDNA2 firmware requires start_column to be a multiple of 4 and
- * start_column + columns to fit inside the array; other values return
- * -EINVAL. Useful for pinning a context to a fixed partition. */
+/* Like amdoss_npu_context_create, but request a specific starting column in
+ * the QoS hint. amdoss validates that start_column is a multiple of 4 and that
+ * start_column + columns fits inside the array before submitting, returning
+ * -EINVAL otherwise. Whether the request is honored is up to the kernel: the
+ * 2.23.0 aie2 scheduler ignores user_start_col and packs contexts onto one
+ * partition, so use amdoss_npu_query_contexts to read the actual placement
+ * rather than assuming the requested column was used. */
 int amdoss_npu_context_create_at(amdoss_npu *npu, uint32_t columns,
                                  uint32_t start_column, uint32_t ops_per_cycle,
                                  uint32_t *out_handle);
@@ -138,6 +141,29 @@ unsigned amdoss_npu_error_driver(uint64_t err_code);
 unsigned amdoss_npu_error_severity(uint64_t err_code);
 unsigned amdoss_npu_error_module(uint64_t err_code);
 unsigned amdoss_npu_error_class(uint64_t err_code);
+
+/* One hardware-context status record, matching the driver's
+ * struct amdxdna_drm_query_hwctx byte for byte. command_submissions and
+ * command_completions are per-context counters the kernel keeps; migrations,
+ * preemptions and errors are reserved by the 2.23.0 ABI and currently zero. */
+struct amdoss_npu_hwctx {
+  uint32_t context_id;
+  uint32_t start_col;
+  uint32_t num_col;
+  int64_t pid;
+  uint64_t command_submissions;
+  uint64_t command_completions;
+  uint64_t migrations;
+  uint64_t preemptions;
+  uint64_t errors;
+};
+/* Enumerate every hardware context on the device, across all clients. count is
+ * the capacity of out on entry and the number of records written on success.
+ * Pass out == NULL with count == 0 to discover how many records the driver
+ * would return. Returns 0, -ENOSPC when the buffer is too small (count is set
+ * to the required size), or another negative errno. */
+int amdoss_npu_query_contexts(amdoss_npu *npu, struct amdoss_npu_hwctx *out,
+                              size_t *count);
 
 #ifdef __cplusplus
 }

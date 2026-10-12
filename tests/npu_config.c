@@ -4,7 +4,8 @@
 #include <stdarg.h>
 
 static int sync_calls, config_calls, create_calls, fail_sync, fail_config;
-static int fail_async_error;
+static int fail_async_error, fail_context_query;
+static int context_query_calls;
 static struct amdxdna_qos_info last_qos;
 static unsigned last_tiles;
 
@@ -18,6 +19,29 @@ static void set_metadata(struct amdxdna_drm_query_aie_metadata *meta)
 static int mismatch;
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); return 1; } } while (0)
 
+/* The public record must match the driver's wire struct byte for byte, since
+ * the kernel copies struct amdxdna_drm_query_hwctx straight into our buffer. */
+_Static_assert(sizeof(struct amdoss_npu_hwctx) == sizeof(struct amdxdna_drm_query_hwctx),
+               "query_hwctx size mismatch");
+_Static_assert(offsetof(struct amdoss_npu_hwctx, context_id) ==
+                   offsetof(struct amdxdna_drm_query_hwctx, context_id),
+               "context_id offset");
+_Static_assert(offsetof(struct amdoss_npu_hwctx, start_col) ==
+                   offsetof(struct amdxdna_drm_query_hwctx, start_col),
+               "start_col offset");
+_Static_assert(offsetof(struct amdoss_npu_hwctx, num_col) ==
+                   offsetof(struct amdxdna_drm_query_hwctx, num_col),
+               "num_col offset");
+_Static_assert(offsetof(struct amdoss_npu_hwctx, pid) ==
+                   offsetof(struct amdxdna_drm_query_hwctx, pid),
+               "pid offset");
+_Static_assert(offsetof(struct amdoss_npu_hwctx, command_submissions) ==
+                   offsetof(struct amdxdna_drm_query_hwctx, command_submissions),
+               "command_submissions offset");
+_Static_assert(offsetof(struct amdoss_npu_hwctx, errors) ==
+                   offsetof(struct amdxdna_drm_query_hwctx, errors),
+               "errors offset");
+
 int __wrap_ioctl(int fd, unsigned long request, ...)
 {
   va_list ap;
@@ -27,6 +51,32 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
   if (fd != 123) mismatch = 1;
   if (request == DRM_IOCTL_AMDXDNA_GET_INFO) {
     struct amdxdna_drm_get_info *info = arg;
+    if (info->param == DRM_AMDXDNA_QUERY_HW_CONTEXTS) {
+      ++context_query_calls;
+      if (fail_context_query) { errno = EACCES; return -1; }
+      /* Two contexts always on offer. Copy only the records that fit and
+       * mirror the driver's overflow behavior (set buffer_size, EINVAL). */
+      const size_t need = 2 * sizeof(struct amdxdna_drm_query_hwctx);
+      size_t room = info->buffer_size / sizeof(struct amdxdna_drm_query_hwctx);
+      size_t n = room < 2 ? room : 2;
+      struct amdxdna_drm_query_hwctx *records =
+          (struct amdxdna_drm_query_hwctx *)(uintptr_t)info->buffer;
+      for (size_t i = 0; i < n; ++i) {
+        memset(&records[i], 0, sizeof(records[i]));
+        records[i].context_id = (uint32_t)(i + 1);
+        records[i].start_col = (uint32_t)(4 * i);
+        records[i].num_col = 4;
+        records[i].pid = 4242;
+        records[i].command_submissions = 10 + i;
+        records[i].command_completions = 8 + i;
+      }
+      info->buffer_size = (uint32_t)need;
+      if (need > room * sizeof(struct amdxdna_drm_query_hwctx)) {
+        errno = EINVAL;
+        return -1;
+      }
+      return 0;
+    }
     if (info->param == DRM_AMDXDNA_QUERY_AIE_METADATA &&
         info->buffer_size == sizeof(struct amdxdna_drm_query_aie_metadata)) {
       set_metadata((struct amdxdna_drm_query_aie_metadata *)(uintptr_t)info->buffer);
@@ -163,6 +213,36 @@ int main(void)
   fail_async_error = 1;
   CHECK(amdoss_npu_last_async_error(&npu, &error) == -EOPNOTSUPP);
   fail_async_error = 0;
+
+  /* Hardware context query: a null buffer discovers the count, an undersized
+   * buffer reports the required count with -ENOSPC, and a full buffer returns
+   * both records with their fields intact. */
+  struct amdoss_npu_hwctx ctxs[2];
+  size_t nctx = 42;
+  CHECK(amdoss_npu_query_contexts(NULL, ctxs, &nctx) == -EINVAL);
+  CHECK(amdoss_npu_query_contexts(&npu, NULL, NULL) == -EINVAL);
+  CHECK(amdoss_npu_query_contexts(&npu, NULL, &nctx) == -EINVAL);
+  nctx = 0;
+  CHECK(amdoss_npu_query_contexts(&npu, NULL, &nctx) == 0 && nctx == 2);
+  nctx = 1;
+  memset(ctxs, 0, sizeof(ctxs));
+  CHECK(amdoss_npu_query_contexts(&npu, ctxs, &nctx) == -ENOSPC && nctx == 2);
+  CHECK(ctxs[0].context_id == 1 && ctxs[0].start_col == 0 && ctxs[0].num_col == 4);
+  CHECK(ctxs[1].context_id == 0);
+  nctx = 2;
+  memset(ctxs, 0, sizeof(ctxs));
+  CHECK(amdoss_npu_query_contexts(&npu, ctxs, &nctx) == 0 && nctx == 2);
+  CHECK(ctxs[0].context_id == 1 && ctxs[0].start_col == 0 && ctxs[0].num_col == 4);
+  CHECK(ctxs[0].pid == 4242 && ctxs[0].command_submissions == 10 &&
+        ctxs[0].command_completions == 8);
+  CHECK(ctxs[1].context_id == 2 && ctxs[1].start_col == 4 && ctxs[1].num_col == 4);
+  CHECK(ctxs[1].pid == 4242 && ctxs[1].command_submissions == 11 &&
+        ctxs[1].command_completions == 9);
+  nctx = 2;
+  fail_context_query = 1;
+  CHECK(amdoss_npu_query_contexts(&npu, ctxs, &nctx) == -EACCES);
+  fail_context_query = 0;
+  CHECK(context_query_calls == 4);
 
   CHECK(!mismatch);
   return 0;

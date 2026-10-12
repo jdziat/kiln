@@ -380,15 +380,66 @@ the test does not treat that as sharing. This is what makes `npu-pipeline` and
 `npu-parallel` different: the first queues commands on one context, the second
 runs two contexts at once.
 
-The two contexts are placed on disjoint tiles with
-`amdoss_npu_context_create_at`: the first starts at column 0 and the second at
-column 4. The kernel accepts an explicit `user_start_col` only when it is a
-multiple of four and the requested width fits inside the array. On hardware,
-`create_at(4, 4)`, `create_at(4, 0)`, `create_at(8, 0)` and `create_at(2, 0)`
-succeed, while `create_at(4, 2)`, `create_at(4, 5)` and `create_at(8, 4)` return
-`-EINVAL`, and a single-column job pinned to column 4 completes with ERT state 4
-and correct output. The ABI test asserts the ioctl carries the requested start
-column and rejects unaligned or out-of-range values before submitting anything.
+The two contexts are created with `amdoss_npu_context_create_at`, requesting
+columns 0 and 4: `amdoss` validates that a requested start column is a multiple
+of four and that the width fits, rejecting other values with `-EINVAL` before
+submitting anything. On hardware, `create_at(4, 4)`, `create_at(4, 0)`,
+`create_at(8, 0)` and `create_at(2, 0)` are accepted, while `create_at(4, 2)`,
+`create_at(4, 5)` and `create_at(8, 4)` return `-EINVAL`, and a single-column job
+requesting column 4 completes with ERT state 4 and correct output.
+
+Requesting a start column does not by itself force the kernel to place the two
+contexts on disjoint tiles. Under the 2.23.0 aie2 scheduler the request is
+inert: `user_start_col` is only honored on the aie4/ve2 path
+(`ve2_mgmt.c`), while the aie2 runqueue derives partitions purely from context
+width. The debugfs `ctx_rq` node shows the real placement after both contexts
+exist:
+
+```text
+Start column 0
+Total columns 8
+Number of partitions 1
+Max cols 8
+ctx.<pid>.1 status 0 pending 0
+ctx.<pid>.2 status 0 pending 0
+Part [0, 7]:
+  Max hwctx 16
+```
+
+So both single-column contexts share one 8-column partition on this driver,
+and `amdoss_npu_query_contexts` reports each as `start_col=0 num_col=8`. The
+concurrency in `npu-parallel` is two independent hardware contexts sharing the
+partition (each with its own command queue and fence), not two partitioned
+tiles. The ABI test pins the ioctl shape and the pre-submit validation; the
+placement itself is whatever the kernel reports.
+
+## NPU hardware-context query
+
+Observed on 2026-10-12 on the same system. `amdoss_npu_query_contexts` issues
+`DRM_IOCTL_AMDXDNA_GET_INFO` with `param=DRM_AMDXDNA_QUERY_HW_CONTEXTS` and
+decodes the driver's `struct amdxdna_drm_query_hwctx` records. The kernel
+iterates every client and hardware context, copies the records that fit, and
+sets `buffer_size` to the total number of bytes needed. `amdoss` maps a
+`-EINVAL` overflow to `-ENOSPC` and fills in the required count; a null buffer
+with a zero count returns the count directly.
+
+The `npu-smoke` test discovers the (empty) initial count, creates one context,
+and confirms it enumerates with this process's pid. The `npu-parallel` test
+queries after both contexts have run one command each and checks the per-context
+counters:
+
+```text
+hw-context query lists both contexts for pid 3696265 with 1/1 submission/completion counters
+```
+
+On this system the two contexts both report `start_col=0 num_col=8` (one shared
+8-column partition, matching debugfs above); the test checks identity, pid, and
+counters rather than assuming the requested columns. `command_submissions` and
+`command_completions` are the kernel's per-context tallies and reach 1/1 after
+one submitted-and-waited command. `migrations`, `preemptions` and `errors` are
+zero, as the 2.23.0 ABI leaves them reserved. The query is exercised without
+hardware by the `npu-config-abi` test, which wraps the ioctl to pin the record
+layout and the `-ENOSPC`/discovery/error paths.
 
 ## NPU recovery after a firmware timeout
 
