@@ -118,6 +118,9 @@ than submit an incompatible command stream.
 ME/PFP/MEC/RLC, SDMA and SMC blocks, and `amdoss_gpu_ip_count`/
 `amdoss_gpu_ip_info` inventory the hardware IP blocks with their version and
 usable-ring count, straight from the `AMDGPU_INFO` queries.
+`amdoss_gpu_sensor` reads a live AMDGPU sensor (GFX/memory clocks, temperature,
+load, and power rails), and `amdoss_gpu_max_ibs` reports the kernel's per-gang
+indirect-buffer limit.
 
 Every GPU buffer gets a fixed GPU virtual address, returned by
 `amdoss_gpu_buffer_address`. `amdoss_gpu_dispatch` runs wave32 GFX11 machine

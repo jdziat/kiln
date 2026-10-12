@@ -218,6 +218,26 @@ int amdoss_gpu_ip_info(amdoss_gpu *gpu, uint32_t ip_type, uint32_t instance,
     return 0;
 }
 
+int amdoss_gpu_sensor(amdoss_gpu *gpu, uint32_t sensor,
+                      struct amdoss_gpu_sensor *out) {
+    if (!out || check_gpu(gpu)) return -EINVAL;
+    uint32_t value = 0;
+    int r = result(amdgpu_query_sensor_info(gpu->device, sensor, sizeof(value), &value));
+    if (r) return r;
+    out->sensor = sensor;
+    out->value = value;
+    return 0;
+}
+
+int amdoss_gpu_max_ibs(amdoss_gpu *gpu, uint32_t *out) {
+    if (!out || check_gpu(gpu)) return -EINVAL;
+    uint32_t value = 0;
+    int r = result(amdgpu_query_info(gpu->device, AMDGPU_INFO_MAX_IBS, sizeof(value), &value));
+    if (r) return r;
+    *out = value;
+    return 0;
+}
+
 static int map_gpu_va(amdoss_gpu *gpu, amdgpu_bo_handle bo, uint64_t size,
                       uint64_t flags, struct gpu_va_mapping *mapping) {
     memset(mapping, 0, sizeof(*mapping));

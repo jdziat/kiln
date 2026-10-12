@@ -132,6 +132,19 @@ no usable rings. Versions are printed raw because each block packs its
 The GFX IP reports version 11.0 with one usable ring, which matches the
 single compute ring that the dispatch path submits to.
 
+`amdoss_gpu_sensor` wraps `AMDGPU_INFO_SENSOR` and `amdoss_gpu_max_ibs` wraps
+`AMDGPU_INFO_MAX_IBS`. `gpu-smoke` reads the shader clock, die temperature, and
+average power, and requires the clock and temperature to land in a plausible
+range; with the GPU idle they read, for example:
+
+```text
+sensors: 611 MHz GFX SCLK, 29000 mC, 7 mW; MAX_IBS 192
+```
+
+The temperature is in millidegrees and the power in milliwatts; the clock is
+in MHz. `MAX_IBS` is the kernel's per-gang indirect-buffer limit (192 here),
+which bounds how many buffers one submission may reference.
+
 ## NPU compute
 
 Observed on 2026-10-11, Ryzen AI Max+ 395 (XDNA2, npu2).

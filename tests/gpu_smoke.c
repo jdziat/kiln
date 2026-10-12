@@ -95,6 +95,22 @@ int main(void) {
     if ((r = amdoss_gpu_ip_count(gpu, AMDGPU_HW_IP_DMA, &ip_count))) goto fail;
     if (ip_count && (r = amdoss_gpu_ip_info(gpu, AMDGPU_HW_IP_DMA, 0, &ip))) goto fail;
 
+    /* Live sensors and the per-gang indirect-buffer limit. The GPU is idle, so
+     * the exact values are not asserted; clocks and temperature must simply
+     * query and land in a plausible range, and the kernel must accept the
+     * sensor subquery for a nonzero MAX_IBS. */
+    struct amdoss_gpu_sensor sclk, temp, power;
+    if ((r = amdoss_gpu_sensor(gpu, AMDGPU_INFO_SENSOR_GFX_SCLK, &sclk))) goto fail;
+    if ((r = amdoss_gpu_sensor(gpu, AMDGPU_INFO_SENSOR_GPU_TEMP, &temp))) goto fail;
+    if ((r = amdoss_gpu_sensor(gpu, AMDGPU_INFO_SENSOR_GPU_AVG_POWER, &power))) goto fail;
+    if (sclk.value < 100 || sclk.value > 4000) { fprintf(stderr, "GFX SCLK out of range: %u MHz\n", sclk.value); r = -EIO; goto fail; }
+    if (temp.value < 10000 || temp.value > 120000) { fprintf(stderr, "GPU temp out of range: %u\n", temp.value); r = -EIO; goto fail; }
+    uint32_t max_ibs = 0;
+    if ((r = amdoss_gpu_max_ibs(gpu, &max_ibs))) goto fail;
+    if (max_ibs == 0) { fprintf(stderr, "MAX_IBS reported 0\n"); r = -EIO; goto fail; }
+    printf("sensors: %u MHz GFX SCLK, %u mC, %u mW; MAX_IBS %u\n",
+           sclk.value, temp.value, power.value, max_ibs);
+
     printf("AMD PCI %04x:%04x, ASIC %04x, %u CU, GTT %llu MiB\n", id.pci_vendor_id,
            id.pci_device_id, id.asic_id, id.compute_units,
            (unsigned long long)(memory.gtt_total / (1024 * 1024)));

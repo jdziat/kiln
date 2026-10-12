@@ -80,6 +80,22 @@ int amdoss_gpu_ip_info(amdoss_gpu *gpu, uint32_t ip_type, uint32_t instance,
                        struct amdoss_gpu_ip_info *out_ip);
 int amdoss_gpu_ip_count(amdoss_gpu *gpu, uint32_t ip_type, uint32_t *out_count);
 
+/* One sensor reading, from AMDGPU_INFO_SENSOR. value is in the unit libdrm
+ * documents for that sensor: MHz for clocks, millidegrees C for the
+ * temperature, percent for the load, and milliwatts for the power rails.
+ * sensor is an AMDGPU_INFO_SENSOR_* constant. Some sensors read zero or
+ * return -EINVAL on a part that does not expose them. */
+struct amdoss_gpu_sensor {
+    uint32_t sensor;   /* AMDGPU_INFO_SENSOR_* */
+    uint32_t value;
+};
+int amdoss_gpu_sensor(amdoss_gpu *gpu, uint32_t sensor,
+                      struct amdoss_gpu_sensor *out_sensor);
+
+/* The largest submission the kernel accepts, in indirect buffers per gang,
+ * from AMDGPU_INFO_MAX_IBS. */
+int amdoss_gpu_max_ibs(amdoss_gpu *gpu, uint32_t *out_max);
+
 int amdoss_gpu_buffer_alloc(amdoss_gpu *gpu, uint64_t size,
                             enum amdoss_gpu_heap heap, amdoss_gpu_buffer **out_buffer);
 int amdoss_gpu_buffer_map(amdoss_gpu_buffer *buffer, void **out_address);
