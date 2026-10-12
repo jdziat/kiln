@@ -156,3 +156,29 @@ and `build/insts.bin`
 It allocates 16 MiB SHMEM input, unused, and output buffers, fills the input
 with a byte ramp, resolves the two DDR patches, submits one ERT_START_NPU
 command, waits on the fence, confirms ERT completion, and compares all 16 MiB.
+
+## NPU matrix multiplication
+
+Observed on 2026-10-12 on the same system. An int16 64x64x64 GEMM was built
+from `programming_examples/basic/matrix_multiplication/single_core` with
+`--dev npu2 -M 64 -K 64 -N 64 -m 32 -k 32 -n 32 --dtype_in i16 --dtype_out
+i32 --b-col-maj 0`, producing a 4144-byte PDI
+(SHA-256 `74e92ff3beb339f98c82c37aa0bd514bf9d287469fd8b226c82dd8a375f0e3f8`)
+and a 660-byte instruction stream with patch indices `{0, 1, 2}`
+(SHA-256 `3ff55d6d05e4280bcd2fbca9ee82303224142c9333bd2e981cba1094ab25dfcc`).
+Both artifacts are embedded in `tests/npu_gemm_fixture.h`.
+
+The `npu-gemm` CTest fills A with `(i*K+j)%7+1` and B with `(i*N+j)%5+1`,
+resolves the three DDR patches, submits the design through the amdoss NPU
+library, waits on the fence, confirms ERT state 4, and compares all 4096
+output elements against a scalar reference A*B (row-major, B row-major):
+
+```text
+Submitted sequence 0
+PASS: verified 64x64x64 int16 GEMM on the NPU
+```
+
+This proves the NPU executes a compiled matrix-multiply design and that the
+driver's buffer, patch, command, and submission paths deliver correct results
+for it. It is still one fixed tile shape, not a general model loader or a
+quantized transformer inference path.
