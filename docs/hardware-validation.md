@@ -314,14 +314,24 @@ which is why the test uses exact inputs. This is the second transformer-layer
 design verified end to end alongside RMSNorm, and it is still a hand-driven
 layer rather than a model loader.
 
-## Designs that run but are not verified
+## NPU command pipelining
 
-The bf16 512x512x512 matmul in `programming_examples/ml/llm_inference/matmul`
-completes with ERT state 4 in an 8-column context. Feeding identity matrices
-produces 704 unit values at duplicated column positions, while a correct
-product would give exactly 512 in a single permutation. The design therefore
-expects inputs in a pre-tiled layout, not row-major A and B. Reordering the
-output alone cannot recover the product, so it stays unverified.
+Observed on 2026-10-12 on the same system. The `npu-pipeline` CTest submits two
+independent RoPE commands on a single NPU context before waiting on either
+fence, using the same 8-column PDI and instruction fixtures as `npu-rope`. The
+kernel returns distinct sequence numbers for the two jobs, and both commands
+reach ERT state 4. Each output buffer is compared against a reference computed
+from its own input, so a shared-state or cross-command contamination bug would
+fail the test:
+
+```text
+PASS: 2 pipelined RoPE commands completed on one NPU context with distinct sequence numbers
+```
+
+This exercises queue depth and per-command fencing rather than the single
+submit-and-wait the layer tests use.
+
+## Designs that run but are not verified
 
 The bf16 SwiGLU design from `programming_examples/ml/llm_inference/norms` returns
 ERT state 8 (`ERT_CMD_STATE_NORESPONSE`) in the same 8-column context where

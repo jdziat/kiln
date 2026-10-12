@@ -45,6 +45,9 @@ target_compile_options(amdoss-npu-whole-array-bf16-test PRIVATE -Wall -Wextra -W
 add_executable(amdoss-npu-rope-test tests/npu_rope.c)
 target_link_libraries(amdoss-npu-rope-test PRIVATE amdoss_npu m)
 target_compile_options(amdoss-npu-rope-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-npu-pipeline-test tests/npu_pipeline.c)
+target_link_libraries(amdoss-npu-pipeline-test PRIVATE amdoss_npu m)
+target_compile_options(amdoss-npu-pipeline-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-gpu-smoke tests/gpu_smoke.c)
 target_link_libraries(amdoss-gpu-smoke PRIVATE amdoss_gpu)
 add_executable(amdoss-gpu-dispatch-test tests/gpu_dispatch.c)
@@ -155,6 +158,10 @@ set_tests_properties(npu-whole-array-bf16 PROPERTIES
   SKIP_RETURN_CODE 77)
 add_test(NAME npu-rope COMMAND amdoss-npu-rope-test)
 set_tests_properties(npu-rope PROPERTIES
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  SKIP_RETURN_CODE 77)
+add_test(NAME npu-pipeline COMMAND amdoss-npu-pipeline-test)
+set_tests_properties(npu-pipeline PROPERTIES
   ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
   SKIP_RETURN_CODE 77)
 add_test(NAME gpu-smoke COMMAND amdoss-gpu-smoke)
