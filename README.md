@@ -228,9 +228,10 @@ and checked with `--expect-u16`), and the one-column `passthrough_dmas`
 whole-array designs. The bf16 512x512x512 LLM matmul from
 `programming_examples/ml/llm_inference/matmul` occupies all 8 columns and runs
 to ERT completion through this path with `--columns 8`, but it computes wrong
-values: with `B = I` it should return `A`, and it returns NaN and out-of-range
-numbers instead. That is a design or microkernel defect, not an output-layout
-question (see `tools/probe_matmul.py` and the hardware validation notes). The
+values: with `B = I` it should return `A`, and it returns out-of-range numbers
+instead (NaN appears at the 1024 shape). That is a design or microkernel defect,
+not an output-layout question (see `tools/probe_matmul.py` and the hardware
+validation notes). The
 `npu-rmsnorm` and `npu-rope` layers are fully verified because their layouts
 are plain row-major.
 The `npu-gemm-4096` CTest runs the whole-array int8 GEMM at 4096x4096x4096 on

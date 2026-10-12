@@ -864,21 +864,34 @@ rectangular design before the command ran.
 The same probe on the 512x512x512 and 1024x1024x1024 bf16 matmul designs fails
 even that test. With random integer A in `[-4, 4]` and `B = I`, the correct
 result is a permutation of A, so every C element must lie in `[-4, 4]`. The
-hardware instead returns NaN and finite values far outside that range:
+hardware instead returns values far outside that range, including NaN at the
+1024 shape:
 
 ```text
-512x512x512  (n=32 and n=64 builds): C range -61..60,  ~10% of entries equal A, NaN present
-1024x1024x1024:                      C range -4.2e37..1.0e34, ~10% of entries equal A, NaN present
+512x512x512  (n=64 build): C range -61..54,  ~10% of entries equal A (deterministic)
+512x512x512  (n=32 build): C range -44..60,  ~11% of entries equal A
+1024x1024x1024 (n=32):     NaN, C range -4.2e37..1.0e34, ~8% of entries equal A
 ```
 
-Feeding `A = 1, B = 1` (each C element must be K) gives mixes of 0, 256, 512,
-base values, and NaN. Re-submitting the identical command three times with the
-same inputs gives different bytes each time (only 77-88% of elements agree), so
-the result is not even deterministic. Command completion and argument-BO
-liveness are fine, and the repo's own `examples/npu_compute.py` also reports a
-clean ERT completion for the same artifact, so this is not the submit path.
+The layout-invariant check is `A = 1, B = 1`: every C element must be K, no
+matter how the design tiles the output. On the 512x512x512 build the output is a
+mix of 0 (89856 entries), 512 (39136), 2560 (24576), 34816 (24576), and 589824
+(24576) rather than a uniform 512. On the 1024x1024x1024 build 732160 of the
+1048576 outputs are `inf`, 212992 are the correct 1024, and the remainder are
+larger multiples of K. A correct tiling cannot produce any of those values.
+
+Command completion and argument-BO liveness are fine: every run above reaches
+ERT state 4, and the repo's own `examples/npu_compute.py` also reports a clean
+completion for the same artifact, so this is not the submit path.
 
 Conclusion: this design or its microkernel is broken at the value level, not
-merely in output ordering. No workload that depends on the LLM matmul xclbin is
-claimed to work. The hand-written whole-array GEMMs remain the only verified
-matrix-multiply path.
+merely in output ordering. The `B = I` case is deterministic across repeated
+fresh runs, so the gross layout-invalid values above are a value bug, not noise.
+An earlier version of this section reported NaN on every run and only 77-88%
+byte agreement between repeated identical submissions; those figures came from
+the probe's B-buffer size bug (see above) and do not reproduce with the fixed
+probe. With identical random inputs the output now agrees in 99.0-99.9% of
+elements across runs, so only a small residue of nondeterminism remains. No
+workload that depends on the LLM matmul xclbin is claimed to work. The
+hand-written whole-array GEMMs, including the rectangular bf16 one above,
+remain the only verified matrix-multiply path.
