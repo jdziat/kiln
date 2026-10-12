@@ -553,6 +553,23 @@ driver's multi-execbuf path unifies the two commands into a single `count = 2`
 hardware list. This is the first amdoss test to place two different designs on
 one context and fuse a multi-layer subgraph into one hardware job.
 
+The `npu-attention-chain` CTest extends the fused chain to a score-and-
+normalize block: it registers the rectangular 512x2048x1024 bf16 GEMM and the
+64x1024 bf16 softmax as two CUs on one context, chains GEMM into softmax, and
+submits once. Softmax consumes the first 64 rows of the GEMM's 512x1024 score
+buffer, so it only matches a reference that softmaxes the GEMM's own output if
+the firmware ran both commands in order:
+
+```text
+PASS: bf16 GEMM then softmax ran as one ERT_CMD_CHAIN job on one NPU context (max abs error 6.0495e-05)
+```
+
+The reference softmaxes the on-device GEMM result rather than a host-computed
+product, which isolates the fusion and shows the second command read the first
+command's output. A deterministic small-integer A and B make the scores
+reproducible. This is the closest amdoss has come to a full attention block:
+QK^T-shaped scores and their softmax now run in one hardware job.
+
 ## NPU concurrent hardware contexts
 
 Observed on 2026-10-12 on the same system. The `npu-parallel` CTest creates two

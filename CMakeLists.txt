@@ -71,6 +71,9 @@ target_compile_options(amdoss-npu-cmd-chain-test PRIVATE -Wall -Wextra -Wpedanti
 add_executable(amdoss-npu-layer-chain-test tests/npu_layer_chain.c)
 target_link_libraries(amdoss-npu-layer-chain-test PRIVATE amdoss_npu m)
 target_compile_options(amdoss-npu-layer-chain-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-npu-attention-chain-test tests/npu_attention_chain.c)
+target_link_libraries(amdoss-npu-attention-chain-test PRIVATE amdoss_npu m)
+target_compile_options(amdoss-npu-attention-chain-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-npu-recovery-test tests/npu_recovery.c)
 target_link_libraries(amdoss-npu-recovery-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-recovery-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -223,6 +226,10 @@ set_tests_properties(npu-cmd-chain PROPERTIES
   SKIP_RETURN_CODE 77)
 add_test(NAME npu-layer-chain COMMAND amdoss-npu-layer-chain-test)
 set_tests_properties(npu-layer-chain PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME npu-attention-chain COMMAND amdoss-npu-attention-chain-test)
+set_tests_properties(npu-attention-chain PROPERTIES
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  SKIP_RETURN_CODE 77)
 if(AMDOSS_ENABLE_HANG_RECOVERY_TEST)
   add_test(NAME npu-recovery COMMAND amdoss-npu-recovery-test)
   set_tests_properties(npu-recovery PROPERTIES

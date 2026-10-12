@@ -251,6 +251,9 @@ verified rather than sequential host submissions.
 `npu-layer-chain` goes further and chains the RMSNorm and softmax designs as
 two commands of one ERT_CMD_CHAIN job on a single context, so a real two-layer
 subgraph runs as one fused hardware job.
+`npu-attention-chain` fuses the rectangular bf16 GEMM into the softmax layer
+the same way, running attention-shaped scores and their normalization as one
+hardware job.
 
 ## Large fixtures
 
