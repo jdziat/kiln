@@ -107,6 +107,10 @@ adds device discovery, allocation, mapping, and a fenced SDMA 6.0 linear copy
 path for the current Strix Halo GPU. `amdoss_gpu_copy` chunks larger ranges
 into the hardware's 4 MiB packets. It rejects other SDMA packet ABIs rather
 than submit an incompatible command stream.
+`amdoss_gpu_firmware_version` reports the kernel's firmware words for the GFX
+ME/PFP/MEC/RLC, SDMA and SMC blocks, and `amdoss_gpu_ip_count`/
+`amdoss_gpu_ip_info` inventory the hardware IP blocks with their version and
+usable-ring count, straight from the `AMDGPU_INFO` queries.
 
 Every GPU buffer gets a fixed GPU virtual address, returned by
 `amdoss_gpu_buffer_address`. `amdoss_gpu_dispatch` runs wave32 GFX11 machine

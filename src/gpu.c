@@ -176,6 +176,48 @@ int amdoss_gpu_get_memory(amdoss_gpu *gpu, struct amdoss_gpu_memory *out) {
     return 0;
 }
 
+int amdoss_gpu_firmware_version(amdoss_gpu *gpu, uint32_t fw_type,
+                                uint32_t ip_instance, uint32_t index,
+                                struct amdoss_gpu_firmware *out) {
+    if (!out || check_gpu(gpu)) return -EINVAL;
+    memset(out, 0, sizeof(*out));
+    out->fw_type = fw_type;
+    out->ip_instance = ip_instance;
+    out->index = index;
+    uint32_t version = 0, feature = 0;
+    int r = result(amdgpu_query_firmware_version(gpu->device, fw_type, ip_instance,
+                                                 index, &version, &feature));
+    if (r) return r;
+    out->version = version;
+    out->feature = feature;
+    return 0;
+}
+
+int amdoss_gpu_ip_count(amdoss_gpu *gpu, uint32_t ip_type, uint32_t *out) {
+    if (!out || check_gpu(gpu)) return -EINVAL;
+    unsigned count = 0;
+    int r = result(amdgpu_query_hw_ip_count(gpu->device, ip_type, &count));
+    if (r) return r;
+    *out = count;
+    return 0;
+}
+
+int amdoss_gpu_ip_info(amdoss_gpu *gpu, uint32_t ip_type, uint32_t instance,
+                       struct amdoss_gpu_ip_info *out) {
+    if (!out || check_gpu(gpu)) return -EINVAL;
+    struct drm_amdgpu_info_hw_ip info;
+    memset(&info, 0, sizeof(info));
+    int r = result(amdgpu_query_hw_ip_info(gpu->device, ip_type, instance, &info));
+    if (r) return r;
+    out->type = ip_type;
+    out->instance = instance;
+    out->major = info.hw_ip_version_major;
+    out->minor = info.hw_ip_version_minor;
+    out->num_rings = (uint32_t)__builtin_popcount(info.available_rings);
+    out->ring_count = (uint32_t)__builtin_popcount(info.available_rings);
+    return 0;
+}
+
 static int map_gpu_va(amdoss_gpu *gpu, amdgpu_bo_handle bo, uint64_t size,
                       uint64_t flags, struct gpu_va_mapping *mapping) {
     memset(mapping, 0, sizeof(*mapping));

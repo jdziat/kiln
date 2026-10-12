@@ -108,6 +108,30 @@ AMDHSA target check and its argument handling. It confirms that the GFX11 ids
 `0x41` through `0x47` plus `0x4a` are accepted and that other AMDGPU machine
 ids, such as GFX9 `0x30` and GFX12 `0x50`, are reported as unsupported.
 
+## GPU firmware and hardware IP inventory
+
+Observed on 2026-10-12 on the same system. `amdoss_gpu_firmware_version`
+wraps `AMDGPU_INFO_FW_VERSION`, and `amdoss_gpu_ip_count` and
+`amdoss_gpu_ip_info` wrap the hardware IP count and `HW_IP_INFO` queries. The
+`gpu-smoke` test reads the GFX ME, PFP, MEC, RLC, SDMA and SMC firmware
+blocks and the GFX IP block:
+
+```text
+fw type 4: version 0x0000001d feature 0x00000023
+fw type 5: version 0x00000027 feature 0x00000023
+fw type 8: version 0x0000001a feature 0x00000023
+fw type 7: version 0x11530502 feature 0x00000001
+fw type 11: version 0x0000000e feature 0x0000003c
+fw type 10: version 0x0a640600 feature 0x00000000
+GFX IP 11.0, 1 rings
+```
+
+The test fails if no firmware block reports a version or the GFX IP block has
+no usable rings. Versions are printed raw because each block packs its
+`version` word differently; the test does not decode them into dotted fields.
+The GFX IP reports version 11.0 with one usable ring, which matches the
+single compute ring that the dispatch path submits to.
+
 ## NPU compute
 
 Observed on 2026-10-11, Ryzen AI Max+ 395 (XDNA2, npu2).

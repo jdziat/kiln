@@ -49,6 +49,37 @@ void amdoss_gpu_close(amdoss_gpu *gpu);
 int amdoss_gpu_get_identity(amdoss_gpu *gpu, struct amdoss_gpu_identity *out_identity);
 int amdoss_gpu_get_memory(amdoss_gpu *gpu, struct amdoss_gpu_memory *out_memory);
 
+/* A firmware block as reported by AMDGPU_INFO_FW_VERSION. version and feature
+ * are the raw packed values the kernel returns; name is left empty. */
+struct amdoss_gpu_firmware {
+    uint32_t fw_type;      /* AMDGPU_INFO_FW_* */
+    uint32_t ip_instance;
+    uint32_t index;
+    uint32_t version;
+    uint32_t feature;
+    char name[64];
+};
+/* fw_type is an AMDGPU_INFO_FW_* constant. ip_instance selects the IP block
+ * and index the engine within it (0 for most blocks). Returns -ENODEV/-EINVAL
+ * when the block is absent, as libdrm does. `name` may be NULL. */
+int amdoss_gpu_firmware_version(amdoss_gpu *gpu, uint32_t fw_type,
+                                uint32_t ip_instance, uint32_t index,
+                                struct amdoss_gpu_firmware *out_firmware);
+
+/* One hardware IP block (GFX, compute, SDMA, ...), from the DRM HW_IP_INFO
+ * query. usable_rings maps to libdrm's ring bitmask; inst is the instance
+ * count and the ring list covers usable_rings entries. */
+struct amdoss_gpu_ip_info {
+    uint32_t type;         /* AMDGPU_HW_IP_* */
+    uint32_t instance;
+    uint32_t major, minor;
+    uint32_t num_rings;
+    uint32_t ring_count;   /* usable rings in the HW_IP_INFO ring array */
+};
+int amdoss_gpu_ip_info(amdoss_gpu *gpu, uint32_t ip_type, uint32_t instance,
+                       struct amdoss_gpu_ip_info *out_ip);
+int amdoss_gpu_ip_count(amdoss_gpu *gpu, uint32_t ip_type, uint32_t *out_count);
+
 int amdoss_gpu_buffer_alloc(amdoss_gpu *gpu, uint64_t size,
                             enum amdoss_gpu_heap heap, amdoss_gpu_buffer **out_buffer);
 int amdoss_gpu_buffer_map(amdoss_gpu_buffer *buffer, void **out_address);

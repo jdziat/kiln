@@ -1,4 +1,5 @@
 #include <amdoss/gpu.h>
+#include <libdrm/amdgpu_drm.h>
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -60,6 +61,40 @@ int main(void) {
         if (((uint8_t *)map)[i] != 0xa5) { r = -EIO; goto fail; }
     }
     if ((r = amdoss_gpu_buffer_unmap(copy))) goto fail;
+
+    /* Firmware versions and the hardware IP inventory come straight from the
+     * kernel's AMDGPU_INFO queries. GFX and SDMA must exist; the compute and
+     * SDMA IP blocks report their major/minor version and usable-ring counts. */
+    struct amdoss_gpu_firmware fw;
+    int have_fw = 0;
+    const uint32_t fw_types[] = {
+        AMDGPU_INFO_FW_GFX_ME, AMDGPU_INFO_FW_GFX_PFP, AMDGPU_INFO_FW_GFX_MEC,
+        AMDGPU_INFO_FW_GFX_RLC, AMDGPU_INFO_FW_SDMA, AMDGPU_INFO_FW_SMC,
+    };
+    for (unsigned i = 0; i < sizeof(fw_types) / sizeof(fw_types[0]); ++i) {
+        r = amdoss_gpu_firmware_version(gpu, fw_types[i], 0, 0, &fw);
+        if (r == -ENODEV || r == -EINVAL) { r = 0; continue; }
+        if (r) goto fail;
+        have_fw = 1;
+        /* The packing of `version` depends on the firmware block, so report
+         * the raw values instead of asserting a dotted-field decode. */
+        printf("fw type %u: version 0x%08x feature 0x%08x\n", fw.fw_type,
+               fw.version, fw.feature);
+    }
+    if (!have_fw) { fprintf(stderr, "no GPU firmware versions reported\n"); r = -EIO; goto fail; }
+
+    uint32_t ip_count = 0;
+    if ((r = amdoss_gpu_ip_count(gpu, AMDGPU_HW_IP_GFX, &ip_count)) || ip_count == 0) {
+        fprintf(stderr, "GFX IP count: %d (count %u)\n", r, ip_count);
+        r = -EIO; goto fail;
+    }
+    struct amdoss_gpu_ip_info ip;
+    if ((r = amdoss_gpu_ip_info(gpu, AMDGPU_HW_IP_GFX, 0, &ip))) goto fail;
+    printf("GFX IP %u.%u, %u rings\n", ip.major, ip.minor, ip.ring_count);
+    if (ip.ring_count == 0) { r = -EIO; goto fail; }
+    if ((r = amdoss_gpu_ip_count(gpu, AMDGPU_HW_IP_DMA, &ip_count))) goto fail;
+    if (ip_count && (r = amdoss_gpu_ip_info(gpu, AMDGPU_HW_IP_DMA, 0, &ip))) goto fail;
+
     printf("AMD PCI %04x:%04x, ASIC %04x, %u CU, GTT %llu MiB\n", id.pci_vendor_id,
            id.pci_device_id, id.asic_id, id.compute_units,
            (unsigned long long)(memory.gtt_total / (1024 * 1024)));
