@@ -247,6 +247,9 @@ The `npu-cmd-chain` CTest chains three vector_scalar_add stages inside one
 ERT_CMD_CHAIN submission, each stage reading the buffer the previous stage
 wrote, so the firmware's in-order execution of a hardware command chain is
 verified rather than sequential host submissions.
+`npu-layer-chain` goes further and chains the RMSNorm and softmax designs as
+two commands of one ERT_CMD_CHAIN job on a single context, so a real two-layer
+subgraph runs as one fused hardware job.
 
 ## Large fixtures
 

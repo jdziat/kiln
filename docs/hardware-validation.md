@@ -536,6 +536,23 @@ driver resolves each handle as a `AMDXDNA_BO_SHARE` command BO and fills the
 hardware command list. `npu-command-abi` and `npu-cmd-chain-abi` check the
 single-command and chain encodings off hardware.
 
+The `npu-layer-chain` CTest uses the same chain path to run two real
+transformer layers as one job. It registers both the 8-column bf16 RMSNorm
+design and the single-column bf16 softmax design as CUs on one context, chains
+an RMSNorm command into a softmax command, and submits the chain once. Softmax
+reads the buffer RMSNorm wrote, so the output only matches a reference that
+applies RMSNorm then softmax if the firmware ran both commands, in order, from
+the one submission:
+
+```text
+PASS: RMSNorm then softmax ran as one ERT_CMD_CHAIN job on one NPU context (max abs error 0.000152445)
+```
+
+The chain returns one sequence number and one fence for both layers, and the
+driver's multi-execbuf path unifies the two commands into a single `count = 2`
+hardware list. This is the first amdoss test to place two different designs on
+one context and fuse a multi-layer subgraph into one hardware job.
+
 ## NPU concurrent hardware contexts
 
 Observed on 2026-10-12 on the same system. The `npu-parallel` CTest creates two
