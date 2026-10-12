@@ -145,6 +145,23 @@ The temperature is in millidegrees and the power in milliwatts; the clock is
 in MHz. `MAX_IBS` is the kernel's per-gang indirect-buffer limit (192 here),
 which bounds how many buffers one submission may reference.
 
+## GPU SDMA constant fill
+
+Observed on 2026-10-12 on the same system. `amdoss_gpu_fill` submits an SDMA
+6.0 `CONSTANT_FILL` packet (`op 11`) on DMA ring 0 and waits on its fence.
+`tests/gpu_fill.c` fills 100000 dwords with `0xa5c3f00d`, checks every dword,
+checks that a sentinel dword one past the range is untouched, fills a 16-byte
+sub-range and checks the surrounding dwords, and confirms the validation
+errors (unaligned offset or length, an oversize request, and a range past the
+buffer end). All pass.
+
+The packet's 2-bit `fillsize` field selects the fill width: 0 fills bytes, 1
+fills 16-bit words, 2 fills 32-bit dwords, and 3 truncates. Only `fillsize` 2
+reproduces the requested dword, so the wrapper pins it; the count field is a
+byte count minus one, not a dword count, which a wrong guess makes visible
+when all but the first output dword stay at the sentinel. The per-call limit
+is the kernel's `fill_max_bytes`, 4 MiB, the same as the copy path.
+
 ## NPU compute
 
 Observed on 2026-10-11, Ryzen AI Max+ 395 (XDNA2, npu2).

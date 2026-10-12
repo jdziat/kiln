@@ -30,6 +30,9 @@ struct amdoss_gpu_buffer { amdoss_gpu *gpu; amdgpu_bo_handle bo; uint64_t size; 
  * source address low/high, then destination address low/high. */
 #define SDMA6_OP_COPY 1u
 #define SDMA6_SUBOP_COPY_LINEAR 0u
+#define SDMA6_OP_CONST_FILL 11u
+#define SDMA6_CONST_FILL_DWORDS 5u
+#define SDMA6_FILLSIZE_DWORD 2u
 #define SDMA6_COPY_LINEAR_DWORDS 7u
 #define AMDOSS_GPU_PAGE_SIZE 4096u
 /* Upper bound on how long a submitted command may run before the driver
@@ -418,6 +421,38 @@ int amdoss_gpu_sdma_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_o
     return submit_ib(gpu, AMDGPU_HW_IP_DMA, &ip, 0, packet, SDMA6_COPY_LINEAR_DWORDS,
                      0, resources, 2);
 }
+
+int amdoss_gpu_fill(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset,
+                    uint64_t bytes, uint32_t pattern) {
+    if (check_gpu(gpu) || !dst || dst->gpu != gpu ||
+        dst_offset > dst->size || bytes > dst->size - dst_offset) return -EINVAL;
+    /* The packet address and count are both dword-granular. */
+    if (dst_offset % 4 || bytes % 4) return -EINVAL;
+    if (!bytes) return 0;
+    /* Match the kernel SDMA 6.0 fill_max_bytes per packet. */
+    if (bytes > 0x400000) return -E2BIG;
+    struct drm_amdgpu_info_hw_ip ip = {0};
+    int query = result(amdgpu_query_hw_ip_info(gpu->device, AMDGPU_HW_IP_DMA, 0, &ip));
+    if (query) return query;
+    if (ip.hw_ip_version_major != 6 || ip.hw_ip_version_minor != 0 ||
+        !(ip.available_rings & 1)) return -ENOTSUP;
+
+    uint64_t address = dst->va.address + dst_offset;
+    uint32_t packet[SDMA6_CONST_FILL_DWORDS];
+    /* fillsize=2 selects a 32-bit fill; the count field is a byte count
+     * minus one. Both were confirmed on the SDMA 6.0 block in this system:
+     * fillsize 0/1/3 fill with the byte pattern or truncate rather than the
+     * dword, and a dword count leaves all but the first output dword. */
+    packet[0] = SDMA6_OP_CONST_FILL | (SDMA6_FILLSIZE_DWORD << 30);
+    packet[1] = (uint32_t)address;
+    packet[2] = (uint32_t)(address >> 32);
+    packet[3] = pattern;
+    packet[4] = (uint32_t)(bytes - 1);
+    amdoss_gpu_buffer *resources[] = { dst };
+    return submit_ib(gpu, AMDGPU_HW_IP_DMA, &ip, 0, packet, SDMA6_CONST_FILL_DWORDS,
+                     0, resources, 1);
+}
+
 
 int amdoss_gpu_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset,
                     amdoss_gpu_buffer *src, uint64_t src_offset, uint64_t bytes) {

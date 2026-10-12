@@ -117,6 +117,13 @@ int amdoss_gpu_sdma_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_o
 int amdoss_gpu_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset,
                     amdoss_gpu_buffer *src, uint64_t src_offset, uint64_t bytes);
 
+/* Fill a buffer range with a 32-bit pattern using the SDMA 6.0 constant-fill
+ * packet. Bytes must be a multiple of 4 (the fill granularity is a dword);
+ * up to 4 MiB per call, matching the kernel's fill_max_bytes. Synchronous,
+ * with the same -ENOTSUP rule for non-SDMA-6.0 devices as the copy path. */
+int amdoss_gpu_fill(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset,
+                    uint64_t bytes, uint32_t pattern);
+
 /* A wave32 compute dispatch of raw GFX11 machine code (for example, the
  * .text of a kernel assembled by llvm-mc -mcpu=gfx1151). On entry the shader
  * sees user_data in s0..s(user_data_count-1), followed by the workgroup ids
