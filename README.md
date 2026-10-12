@@ -41,6 +41,8 @@ softmax over 64 rows of 1024 values. Both check every output against a scalar
 reference. The `npu-whole-array` test runs an 8-column int8 256x256x256 GEMM
 whole-array design and checks every output, exercising a multi-column context.
 Its bf16 sibling `npu-whole-array-bf16` checks a bf16 GEMM within bf16 tolerance.
+`npu-whole-array-bf16-rect` runs a rectangular 512x2048x1024 bf16 whole-array
+GEMM with B = identity and checks every output bit-for-bit against A.
 The `npu-rope` test runs an 8-column bf16 rotary-position-embedding layer over
 128 rows of 1024 features. The `npu-pipeline` test queues two RoPE commands on
 one context before waiting, and checks each output against its own input. The

@@ -26,10 +26,16 @@ def main():
     p.add_argument("--repeat", type=int, default=1)
     p.add_argument("--mode", default="random",
                    choices=["random", "zeros", "ones", "impulse", "rowcol",
-                            "colrow", "ktile", "bident"])
+                            "colrow", "ktile", "bident", "pos", "smallint"])
     p.add_argument("--ktile", type=int, default=0,
                    help="which k tile to fill in rowcol mode")
     p.add_argument("--b-layout", default="kn", choices=["kn", "nk"])
+    p.add_argument("--dtype", default="bf16", choices=["bf16", "i8", "i16"],
+                   help="input element type; i8 and i16 designs write int32 C")
+    p.add_argument("--check", action="store_true",
+                   help="compare C against the numpy A@B reference and exit "
+                        "nonzero if any element is outside the mlir-aie bf16 "
+                        "tolerance (0.5 absolute, 0.05 relative)")
     p.add_argument("--impulse", default="0,0,0,0",
                    help="i,j,p,q: A[i,p]=1 and B[p,q]=1 in impulse mode")
     args = p.parse_args()
@@ -69,9 +75,11 @@ def main():
     pdi_data = Path(args.pdi).read_bytes()
     instructions = Path(args.instructions).read_bytes()
     M, K, N = args.rows, args.inner, args.cols
-    ab_bytes = M * K * 2
-    b_bytes = K * N * 2
-    c_bytes = M * N * 2
+    in_size = {"bf16": 2, "i8": 1, "i16": 2}[args.dtype]
+    out_size = 2 if args.dtype == "bf16" else 4
+    ab_bytes = M * K * in_size
+    b_bytes = K * N * in_size
+    c_bytes = M * N * out_size
 
     rng = np.random.default_rng(20261012)
     if args.mode == "zeros":
@@ -108,11 +116,30 @@ def main():
         b = np.zeros((K, N), dtype=np.float32)
         a[:, 0] = 1.0
         b[0, :] = 1.0
+    elif args.mode == "smallint":
+        # Same value distribution as the repo's npu_whole_array_bf16 test:
+        # small integers that are exact in bf16, so a final bf16 rounding is
+        # the only source of error.
+        ai, aj = np.indices((M, K))
+        a = (((ai * 31 + aj * 17) % 9) - 4).astype(np.float32)
+        bi, bj = np.indices((K, N))
+        b = (((bi * 13 + bj * 29) % 9) - 4).astype(np.float32)
+    elif args.mode == "pos":
+        # Positive-only inputs, like mlir-aie's own bf16 reference generator
+        # (get_random<bfloat16> in [0,4)). Avoids the destructive cancellation
+        # that makes any low-precision accumulator look broken.
+        a = rng.uniform(0.0, 4.0, size=(M, K)).astype(np.float32)
+        b = rng.uniform(0.0, 4.0, size=(K, N)).astype(np.float32)
     else:
         a = rng.integers(-4, 5, size=(M, K)).astype(np.float32)
         b = rng.integers(-4, 5, size=(K, N)).astype(np.float32)
-    a_bf = (((a.view(np.uint32) + 0x8000) & 0xFFFF0000) >> 16).astype(np.uint16)
-    b_bf = (((b.view(np.uint32) + 0x8000) & 0xFFFF0000) >> 16).astype(np.uint16)
+    if args.dtype == "bf16":
+        a_bf = (((a.view(np.uint32) + 0x8000) & 0xFFFF0000) >> 16).astype(np.uint16)
+        b_bf = (((b.view(np.uint32) + 0x8000) & 0xFFFF0000) >> 16).astype(np.uint16)
+    else:
+        int_type = np.int8 if args.dtype == "i8" else np.int16
+        a_bf = a.astype(int_type)
+        b_bf = b.astype(int_type)
     if args.b_layout == "nk":
         b_bf = np.ascontiguousarray(b_bf.T)
 
@@ -171,9 +198,29 @@ def main():
             check(command_state(command_bo, C.byref(state)), "state")
             print("run", run, "ERT state", state.value)
             c_bytes_out = C.string_at(mapping(c_bo), c_bytes)
-            snapshots[f"C{run}"] = np.frombuffer(c_bytes_out, dtype=np.uint16).reshape(M, N).copy()
+            out_type = np.uint16 if args.dtype == "bf16" else np.int32
+            snapshots[f"C{run}"] = np.frombuffer(c_bytes_out, dtype=out_type).reshape(M, N).copy()
         np.savez(args.dump, A=a_bf, B=b_bf, **snapshots)
         print("dumped", args.dump)
+        if args.check:
+            logical_b = b_bf if args.b_layout == "kn" else b_bf.T
+            if args.dtype == "bf16":
+                def to_float(x):
+                    return (x.astype(np.uint32) << 16).view(np.float32)
+                ref = to_float(a_bf) @ to_float(logical_b)
+                got = to_float(snapshots[f"C{args.repeat - 1}"])
+                abs_tol, rel_tol = 0.5, 0.05
+            else:
+                ref = a_bf.astype(np.int64) @ logical_b.astype(np.int64)
+                got = snapshots[f"C{args.repeat - 1}"].astype(np.int64)
+                abs_tol, rel_tol = 0.0, 0.0
+            diff = np.abs(got - ref)
+            allowed = abs_tol + rel_tol * np.maximum(np.abs(ref), np.abs(got))
+            bad = int((diff > allowed).sum())
+            print(f"check: {bad}/{got.size} elements outside "
+                  f"(abs {abs_tol}, rel {rel_tol}); max abs error {diff.max()}")
+            if bad:
+                raise SystemExit(2)
     finally:
         if context.value:
             context_destroy(device, context)

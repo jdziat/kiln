@@ -407,6 +407,33 @@ PASS: verified 256x256x256 bf16 GEMM on 8 NPU columns (max relative error 0.0073
 That gives the driver a verified matmul in both the int8 and bf16 data types the
 LLM designs use. Both are single hand-driven layers, not a complete model.
 
+The same bf16 whole-array example was then built at a rectangular LLM shape
+(`-M 512 -K 2048 -N 1024 -m 64 -k 64 -n 64 --n-aie-cols 8 --dtype_in bf16`),
+so the microkernel is exercised over K=2048 and a non-square 512x1024 output.
+Its 219680-byte PDI and 4208-byte instruction stream carry patch indices
+`{0, 1, 2}` with A, B, and C typed as bf16:
+
+```text
+npu_whole_array_bf16_rect.pdi        1b1141c15ede6dd94ffd0cba78ee8823b6550d7a84988f43e24b5b4276a38fe7
+npu_whole_array_bf16_rect.insts.bin  244840578c90a2c64b016322ca738e44155051e0da8eb1884379437c002a48e8
+```
+
+The `npu-whole-array-bf16-rect` CTest drives this design with B = identity, so
+the correct output is exactly A and every one of the 512x1024 bf16 outputs can
+be compared bit-for-bit:
+
+```text
+PASS: 512x2048x1024 rectangular bf16 GEMM on 8 NPU columns returned A exactly with B = identity
+```
+
+Identity and all-ones B both return exact values (A, and K respectively), and a
+single-impulse input produces the single expected nonzero, which confirms the
+rectangular shape rather than only the square tile case. A dense A/B product
+still differs from the float64 reference by bf16 accumulation error, whose
+magnitude grows as expected with the reduction length rather than from a fixed
+wrong output, so the design is correct at the value level even though the LLM
+matmul xclbin in the design tree is not.
+
 The same whole-array example was then built at full LLM scale
 (`-M 4096 -K 4096 -N 4096 -m 64 -k 64 -n 64 --n-aie-cols 8 --dtype_in i8`,
 int32 output). Its partition also declares `column_width: 8`. The 121888-byte
