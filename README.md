@@ -184,6 +184,9 @@ to ERT completion through this path with `--columns 8`; its C buffer is stored
 in the design's own tile layout, so result verification still needs that
 design's reference tiler. The `npu-rmsnorm` and `npu-rope` layers are fully
 verified because their layouts are plain row-major.
+The `npu-gemm-4096` CTest runs the whole-array int8 GEMM at 4096x4096x4096 on
+all eight columns and checks the full int32 output with Freivalds' method plus
+4096 exact samples; see [hardware validation](docs/hardware-validation.md).
 
 ## Large fixtures
 
