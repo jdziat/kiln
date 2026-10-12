@@ -83,7 +83,11 @@ the packet. Use `amdoss_npu_transaction_resolve_ddr_patches` to fold the
 legacy XRT DDR_PATCH operations into their preceding BLOCKWRITEs before
 copying an instruction stream to a DEVICE buffer. It validates the whole
 transaction and only supports the observed, zero-action legacy format.
-Its packet layout has ABI tests and has completed the passthrough workload. The GPU API
+Its packet layout has ABI tests and has completed the passthrough workload.
+`amdoss_npu_command_state` reports the terminal ERT state, and
+`amdoss_npu_last_async_error` reads the firmware's cached XRT error record when
+one exists, decoding its ErrorNum, Driver, Severity, Module and Class fields.
+The GPU API
 adds device discovery, allocation, mapping, and a fenced SDMA 6.0 linear copy
 path for the current Strix Halo GPU. `amdoss_gpu_copy` chunks larger ranges
 into the hardware's 4 MiB packets. It rejects other SDMA packet ABIs rather

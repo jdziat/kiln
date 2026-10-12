@@ -183,6 +183,53 @@ int amdoss_npu_set_power_mode(amdoss_npu *npu, enum amdoss_npu_power_mode mode)
   return call_ioctl(npu->fd, DRM_IOCTL_AMDXDNA_SET_STATE, &state);
 }
 
+int amdoss_npu_last_async_error(amdoss_npu *npu,
+                                struct amdoss_npu_async_error *out)
+{
+  if (!npu || !out)
+    return -EINVAL;
+  struct amdxdna_async_error error = {0};
+  struct amdxdna_drm_get_array query = {
+    .param = DRM_AMDXDNA_HW_LAST_ASYNC_ERR,
+    .element_size = sizeof(error),
+    .num_element = 1,
+    .buffer = (uintptr_t)&error,
+  };
+  int rc = call_ioctl(npu->fd, DRM_IOCTL_AMDXDNA_GET_ARRAY, &query);
+  if (rc)
+    return rc;
+  out->err_code = error.err_code;
+  out->ts_us = error.ts_us;
+  out->extra_err_code = error.ex_err_code;
+  return 0;
+}
+
+/* Bit layout of an XRT error code; see xrt_error_code.h. */
+unsigned amdoss_npu_error_number(uint64_t err_code)
+{
+  return (unsigned)(err_code & 0xffff);
+}
+
+unsigned amdoss_npu_error_driver(uint64_t err_code)
+{
+  return (unsigned)((err_code >> 16) & 0xf);
+}
+
+unsigned amdoss_npu_error_severity(uint64_t err_code)
+{
+  return (unsigned)((err_code >> 24) & 0xf);
+}
+
+unsigned amdoss_npu_error_module(uint64_t err_code)
+{
+  return (unsigned)((err_code >> 32) & 0xf);
+}
+
+unsigned amdoss_npu_error_class(uint64_t err_code)
+{
+  return (unsigned)((err_code >> 40) & 0xf);
+}
+
 static void close_bo(int fd, uint32_t handle)
 {
   struct drm_gem_close close_arg = {.handle = handle};

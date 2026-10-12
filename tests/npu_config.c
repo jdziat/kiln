@@ -4,6 +4,7 @@
 #include <stdarg.h>
 
 static int sync_calls, config_calls, create_calls, fail_sync, fail_config;
+static int fail_async_error;
 static struct amdxdna_qos_info last_qos;
 static unsigned last_tiles;
 
@@ -50,6 +51,22 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
     if (sync->handle != 51 || sync->direction || sync->offset || sync->size != 4096)
       mismatch = 1;
     if (fail_sync) { errno = EIO; return -1; }
+    return 0;
+  }
+  if (request == DRM_IOCTL_AMDXDNA_GET_ARRAY) {
+    struct amdxdna_drm_get_array *query = arg;
+    if (query->param != DRM_AMDXDNA_HW_LAST_ASYNC_ERR ||
+        query->element_size != sizeof(struct amdxdna_async_error) ||
+        query->num_element != 1)
+      mismatch = 1;
+    struct amdxdna_async_error *error =
+        (struct amdxdna_async_error *)(uintptr_t)query->buffer;
+    /* One literal XRT-style code: number 0x1234, driver 2, severity 3,
+     * module 4, class 5. */
+    error->err_code = 0x50403021234ULL;
+    error->ts_us = 987654321ULL;
+    error->ex_err_code = 42ULL;
+    if (fail_async_error) { errno = EOPNOTSUPP; return -1; }
     return 0;
   }
   if (request == DRM_IOCTL_AMDXDNA_CONFIG_HWCTX) {
@@ -129,6 +146,24 @@ int main(void)
   CHECK(amdoss_npu_context_create_at(&npu, 4, 4, 0, &handle) == 0);
   CHECK(create_calls == 2 && last_qos.user_start_col == 4 && handle == 11);
   CHECK(amdoss_npu_context_destroy(&npu, 11) == 0);
+
+  /* Last async error: the query carries one record and the XRT bit fields
+   * decode back to the literal code the ioctl wrote. */
+  struct amdoss_npu_async_error error = {0};
+  CHECK(amdoss_npu_last_async_error(NULL, &error) == -EINVAL);
+  CHECK(amdoss_npu_last_async_error(&npu, NULL) == -EINVAL);
+  CHECK(amdoss_npu_last_async_error(&npu, &error) == 0);
+  CHECK(error.err_code == 0x50403021234ULL);
+  CHECK(error.ts_us == 987654321ULL && error.extra_err_code == 42ULL);
+  CHECK(amdoss_npu_error_number(error.err_code) == 0x1234);
+  CHECK(amdoss_npu_error_driver(error.err_code) == 2);
+  CHECK(amdoss_npu_error_severity(error.err_code) == 3);
+  CHECK(amdoss_npu_error_module(error.err_code) == 4);
+  CHECK(amdoss_npu_error_class(error.err_code) == 5);
+  fail_async_error = 1;
+  CHECK(amdoss_npu_last_async_error(&npu, &error) == -EOPNOTSUPP);
+  fail_async_error = 0;
+
   CHECK(!mismatch);
   return 0;
 }

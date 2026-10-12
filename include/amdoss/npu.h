@@ -119,6 +119,26 @@ int amdoss_npu_submit(amdoss_npu *npu, uint32_t context, uint32_t command_bo,
 int amdoss_npu_wait(amdoss_npu *npu, uint32_t context, uint64_t sequence,
                     uint32_t timeout_ms);
 
+/* Read the firmware's last cached asynchronous error for this device. The
+ * XDNA driver records an entry when a hardware context faults; this returns
+ * it so callers can report why a command ended in ERROR/TIMEOUT/NORESPONSE.
+ * The err_code layout is the XRT code: ErrorNum, Driver, Severity, Module and
+ * Class bit fields; the amdoss_npu_error_* helpers decode it. A zero err_code
+ * with a zero return means the driver has no cached error. Returns 0 or a
+ * negative errno. */
+struct amdoss_npu_async_error {
+  uint64_t err_code;
+  uint64_t ts_us;
+  uint64_t extra_err_code;
+};
+int amdoss_npu_last_async_error(amdoss_npu *npu,
+                                struct amdoss_npu_async_error *out);
+unsigned amdoss_npu_error_number(uint64_t err_code);
+unsigned amdoss_npu_error_driver(uint64_t err_code);
+unsigned amdoss_npu_error_severity(uint64_t err_code);
+unsigned amdoss_npu_error_module(uint64_t err_code);
+unsigned amdoss_npu_error_class(uint64_t err_code);
+
 #ifdef __cplusplus
 }
 #endif
