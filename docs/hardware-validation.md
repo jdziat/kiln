@@ -912,59 +912,57 @@ A real LLaMA-7B intermediate width of 11008 or 11264 does not divide into
 multiple of 8192 or several submissions. This is still one activation layer,
 not a model.
 
-## Designs that run but are not verified
+## NPU LLM bf16 matmul
 
-The bf16 matmul from `programming_examples/ml/llm_inference/matmul` completes
-with ERT state 4 but does not compute a correct product. Its runtime sequence
-drains each output tile with strides
-`[<2,131072>,<4,128>,<256,512>,<32,1>]`, so C lands in a design-specific tile
-order rather than `C[m][n]`. That reordering alone would not change which values
-appear in C, so the failure is testable without knowing the layout.
+The bf16 matmul from `programming_examples/ml/llm_inference/matmul` used to
+finish with ERT state 4 and return wrong values: with `B = I` at 512x512x512 it
+returned numbers in -61..54 for inputs in [-4, 4], and the 1024x1024x1024 build
+produced `inf` and NaN. The driver was not at fault. The design had two bugs:
 
-`tools/probe_matmul.py` runs a design with caller-supplied A and B and dumps A,
-B and C. It is validated two ways against designs this project already trusts:
-the 256x256x256 bf16 whole-array GEMM reproduces its scalar product, and feeding
-`B = I` to it returns exactly `C = A` (every element, for random integer A).
-Because the identity is symmetric, `C = A` also holds under the `C = A * B^T`
-convention some designs use, so this probe is layout-independent. The probe
-sizes each buffer from its own dimensions (`A` is MxK, `B` is KxN, `C` is MxN);
-an earlier version allocated `B` with A's MxK size, which corrupted any
-rectangular design before the command ran.
+- Its Makefile compiled the bf16 microkernel from `aie_kernels/aie2`, whose MAC
+  shapes are for AIE2. Strix Halo is npu2 (AIE2P), and the whole-array example
+  uses `aie_kernels/aie2p` for that target.
+- `llm_matmul_bf16.py` moved A, B and C between L2 and L1 with no
+  `dims_to_stream` transforms, while the vectorized kernel expects A in
+  r x s blocks, B in s x t blocks and writes C in r x t blocks (r, s, t =
+  4, 8, 8). It also tiled B as N x K. The fixed generator copies the transforms
+  from `whole_array_iron.py`, tiles row-major K x N B column-first per core
+  column, and passes `prune_step=False` to the tilers.
 
-The same probe on the 512x512x512 and 1024x1024x1024 bf16 matmul designs fails
-even that test. With random integer A in `[-4, 4]` and `B = I`, the correct
-result is a permutation of A, so every C element must lie in `[-4, 4]`. The
-hardware instead returns values far outside that range, including NaN at the
-1024 shape:
+The fixed generator is saved as `tests/fixtures/llm_matmul_bf16.py`, and the
+Makefile `kernel_dir` for bf16 points at `aie_kernels/aie2p`. Build:
 
-```text
-512x512x512  (n=64 build): C range -61..54,  ~10% of entries equal A (deterministic)
-512x512x512  (n=32 build): C range -44..60,  ~11% of entries equal A
-1024x1024x1024 (n=32):     NaN, C range -4.2e37..1.0e34, ~8% of entries equal A
+```sh
+make M=512 K=512 N=512 m=64 k=64 n=32 n_aie_cols=8
 ```
 
-The layout-invariant check is `A = 1, B = 1`: every C element must be K, no
-matter how the design tiles the output. On the 512x512x512 build the output is a
-mix of 0 (89856 entries), 512 (39136), 2560 (24576), 34816 (24576), and 589824
-(24576) rather than a uniform 512. On the 1024x1024x1024 build 732160 of the
-1048576 outputs are `inf`, 212992 are the correct 1024, and the remainder are
-larger multiples of K. A correct tiling cannot produce any of those values.
+The kernel keeps the running C tile in bf16 and stores it after each 64-wide K
+tile, rounding toward negative infinity. So C is not the fp32 product rounded
+once; it is bit-identical to that tiled accumulation. `tools/probe_matmul.py
+--check --exact-ktile 64` compares against that model, and `--scale-tol`
+bounds the error against sum_k |A B|:
 
-Command completion and argument-BO liveness are fine: every run above reaches
-ERT state 4, and the repo's own `examples/npu_compute.py` also reports a clean
-completion for the same artifact, so this is not the submit path.
+```text
+512x512x512     B = I, A = B = 1: exact.  random: 0/262144 differ from model
+1024x1024x1024  B = I, A = B = 1: exact.  random: 0/1048576 differ from model
+2048x4096x1024  B = I: exact.            random: 0/2097152 differ from model
+```
 
-Conclusion: this design or its microkernel is broken at the value level, not
-merely in output ordering. The `B = I` case is deterministic across repeated
-fresh runs, so the gross layout-invalid values above are a value bug, not noise.
-An earlier version of this section reported NaN on every run and only 77-88%
-byte agreement between repeated identical submissions; those figures came from
-the probe's B-buffer size bug (see above) and do not reproduce with the fixed
-probe. With identical random inputs the output now agrees in 99.0-99.9% of
-elements across runs, so only a small residue of nondeterminism remains. No
-workload that depends on the LLM matmul xclbin is claimed to work. The
-hand-written whole-array GEMMs, including the rectangular bf16 one above,
-remain the only verified matrix-multiply path.
+By the plain mlir-aie tolerance (0.5 absolute, 0.05 relative) a few elements
+fail at each shape: 14 at 512, 2867 at 1024. Each is a sum that nearly cancels
+while its partial sums are rounded to bf16, so the error is the accumulator
+precision the design chose, not a wrong product: every one matches the model,
+and all are within 2^-7 of sum_k |A B| at K <= 1024.
+
+The `npu-llm-matmul-bf16` CTest runs the 512x512x512 build from these fixtures
+with random integer A and B in [-4, 4] and checks all 262144 outputs bit for bit
+against the host model:
+
+```text
+npu_llm_matmul_bf16.pdi        f3f9a7c6ad43d4029d0d97eba06f2f8dd5886106364659dddb4fdc987f2583fa
+npu_llm_matmul_bf16.insts.bin  c1800dffa72802f1c7bfc1e60fb592e1580198e0b1db57bf9746ca1006755f71
+PASS: 512x512x512 LLM bf16 matmul on 8 NPU columns matched the bf16 accumulation model bit for bit (max error vs fp32 9.0)
+```
 
 ## KFD AQL compute queue
 
@@ -986,7 +984,7 @@ Recorded results:
 PASS: KFD AQL compute queue created on gpu_id 61583
 PASS: KFD AQL dispatch ran 'vadd' over 100003 elements
 PASS: KFD AQL scratch kernel used 296 private bytes per work-item
-100% tests passed, 0 tests failed out of 39
+100% tests passed, 0 tests failed out of 41
 ```
 
 The 296-byte kernel is the scratch kernel the render-node launcher refuses with

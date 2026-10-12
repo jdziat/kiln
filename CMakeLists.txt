@@ -58,6 +58,9 @@ target_compile_options(amdoss-npu-whole-array-bf16-test PRIVATE -Wall -Wextra -W
 add_executable(amdoss-npu-whole-array-bf16-rect-test tests/npu_whole_array_bf16_rect.c)
 target_link_libraries(amdoss-npu-whole-array-bf16-rect-test PRIVATE amdoss_npu m)
 target_compile_options(amdoss-npu-whole-array-bf16-rect-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-npu-llm-matmul-bf16-test tests/npu_llm_matmul_bf16.c)
+target_link_libraries(amdoss-npu-llm-matmul-bf16-test PRIVATE amdoss_npu m)
+target_compile_options(amdoss-npu-llm-matmul-bf16-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-npu-gemm-4096-test tests/npu_gemm_4096.c)
 target_link_libraries(amdoss-npu-gemm-4096-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-gemm-4096-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -229,6 +232,10 @@ set_tests_properties(npu-whole-array-bf16-rect PROPERTIES
   ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
   SKIP_RETURN_CODE 77)
 add_test(NAME npu-gemm-4096 COMMAND amdoss-npu-gemm-4096-test)
+add_test(NAME npu-llm-matmul-bf16 COMMAND amdoss-npu-llm-matmul-bf16-test)
+set_tests_properties(npu-llm-matmul-bf16 PROPERTIES
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  SKIP_RETURN_CODE 77)
 set_tests_properties(npu-gemm-4096 PROPERTIES
   ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
   SKIP_RETURN_CODE 77)

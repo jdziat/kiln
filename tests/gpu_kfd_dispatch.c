@@ -98,6 +98,8 @@ int main(int argc, char **argv) {
       break;
     }
   }
+  /* The grid is rounded up to whole workgroups; vadd.cl guards i < n, so the
+   * word past the last element must be untouched. */
   if (out[COUNT] != 0xcdcdcdcdu) {
     fprintf(stderr, "kernel wrote past c[%u]\n", COUNT - 1);
     r = -EIO;

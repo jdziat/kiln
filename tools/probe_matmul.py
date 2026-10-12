@@ -13,6 +13,22 @@ from pathlib import Path
 import numpy as np
 
 
+def bf16_floor(x):
+    """Round float32 to bf16 toward negative infinity, as float32 values."""
+    u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
+    high = u >> 16
+    step_down = (x < 0) & ((u & 0xFFFF) != 0)
+    return ((high + step_down.astype(np.uint32)) << 16).view(np.float32)
+
+
+def tiled_bf16_reference(a, b, ktile):
+    """A @ B with a bf16 partial sum stored after each K tile."""
+    acc = np.zeros((a.shape[0], b.shape[1]), np.float32)
+    for start in range(0, a.shape[1], ktile):
+        acc = bf16_floor(acc + a[:, start:start + ktile] @ b[start:start + ktile])
+    return acc
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("library")
@@ -36,6 +52,17 @@ def main():
                    help="compare C against the numpy A@B reference and exit "
                         "nonzero if any element is outside the mlir-aie bf16 "
                         "tolerance (0.5 absolute, 0.05 relative)")
+    p.add_argument("--scale-tol", type=float, default=0.0,
+                   help="with --check on bf16, also accept an element whose "
+                        "error is within this fraction of sum_k |A[i,k]*B[k,j]|, "
+                        "the dot-product error bound; bf16 partial sums stored "
+                        "between K tiles need about 2**-7")
+    p.add_argument("--exact-ktile", type=int, default=0,
+                   help="with --check on bf16, require C to equal, bit for "
+                        "bit, a reference that accumulates K in tiles of this "
+                        "size and stores the partial sum to bf16 rounding "
+                        "toward negative infinity after each tile, which is "
+                        "what an AIE2P bf16 kernel with a bf16 C tile does")
     p.add_argument("--impulse", default="0,0,0,0",
                    help="i,j,p,q: A[i,p]=1 and B[p,q]=1 in impulse mode")
     args = p.parse_args()
@@ -210,15 +237,26 @@ def main():
                 ref = to_float(a_bf) @ to_float(logical_b)
                 got = to_float(snapshots[f"C{args.repeat - 1}"])
                 abs_tol, rel_tol = 0.5, 0.05
+                magnitude = np.abs(to_float(a_bf)) @ np.abs(to_float(logical_b))
             else:
                 ref = a_bf.astype(np.int64) @ logical_b.astype(np.int64)
                 got = snapshots[f"C{args.repeat - 1}"].astype(np.int64)
                 abs_tol, rel_tol = 0.0, 0.0
+                magnitude = np.zeros_like(ref)
             diff = np.abs(got - ref)
             allowed = abs_tol + rel_tol * np.maximum(np.abs(ref), np.abs(got))
+            allowed = np.maximum(allowed, args.scale_tol * magnitude)
             bad = int((diff > allowed).sum())
             print(f"check: {bad}/{got.size} elements outside "
-                  f"(abs {abs_tol}, rel {rel_tol}); max abs error {diff.max()}")
+                  f"(abs {abs_tol}, rel {rel_tol}, scale {args.scale_tol}); "
+                  f"max abs error {diff.max()}")
+            if args.exact_ktile and args.dtype == "bf16":
+                model = tiled_bf16_reference(to_float(a_bf), to_float(logical_b),
+                                             args.exact_ktile)
+                mismatched = int((model != got).sum())
+                print(f"exact: {mismatched}/{got.size} elements differ from the "
+                      f"k-tile {args.exact_ktile} bf16 accumulation model")
+                bad += mismatched
             if bad:
                 raise SystemExit(2)
     finally:

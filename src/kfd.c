@@ -290,6 +290,9 @@ static int kfd_alloc_map(amdoss_kfd *kfd, uint64_t size, uint32_t extra_flags,
   uint64_t va = 0;
   int rc = kfd_pick_va(kfd, size, &va);
   if (rc) return rc;
+  /* Bump allocation: on failure below, give the range back if it is still
+   * the most recent reservation so a failed map does not leak aperture. */
+  uint64_t saved_next_va = va;
   struct kfd_ioctl_alloc_memory_of_gpu_args args;
   memset(&args, 0, sizeof(args));
   args.va_addr = va;
@@ -298,7 +301,10 @@ static int kfd_alloc_map(amdoss_kfd *kfd, uint64_t size, uint32_t extra_flags,
   args.flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE |
                KFD_IOC_ALLOC_MEM_FLAGS_COHERENT | extra_flags;
   rc = call_ioctl(kfd->fd, AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &args);
-  if (rc) return rc;
+  if (rc) {
+    if (kfd->next_va == va + size) kfd->next_va = saved_next_va;
+    return rc;
+  }
   /* GPU-mapped so the VM resolves queue/kernarg/scratch pointers. */
   uint32_t device = kfd->gpu_id;
   struct kfd_ioctl_map_memory_to_gpu_args map;
@@ -310,6 +316,7 @@ static int kfd_alloc_map(amdoss_kfd *kfd, uint64_t size, uint32_t extra_flags,
   if (rc || map.n_success != 1 || map.n_devices != 1) {
     struct kfd_ioctl_free_memory_of_gpu_args free_args = {.handle = args.handle};
     (void)call_ioctl(kfd->fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &free_args);
+    if (kfd->next_va == va + size) kfd->next_va = saved_next_va;
     return rc ? rc : -EIO;
   }
   *out_va = args.va_addr;
@@ -351,7 +358,7 @@ static int kfd_make_buffer(amdoss_kfd *kfd, uint64_t size, uint32_t extra_flags,
 int amdoss_kfd_buffer_alloc(amdoss_kfd *kfd, uint64_t size, amdoss_kfd_buffer **out) {
   if (!out) return -EINVAL;
   *out = NULL;
-  if (check_kfd(kfd) || !size || size > UINT64_MAX - 0xfff) return -EINVAL;
+  if (check_kfd(kfd) || !size || size > UINT64_MAX - 0x1fff) return -EINVAL;
   size = (size + 0xfff) & ~0xfffULL;
   amdoss_kfd_buffer *buffer = NULL;
   int rc = kfd_make_buffer(kfd, size, 0, size, &buffer);
@@ -519,6 +526,7 @@ int amdoss_kfd_queue_create(amdoss_kfd *kfd, uint32_t ring_entries, amdoss_kfd_q
    * doorbell within our 8 KiB mapping is exactly the low 13 bits. */
   size_t doorbell_page_mask = KFD_DOORBELL_PAGE_BYTES - 1;
   size_t doorbell_offset = (size_t)(args.doorbell_offset & doorbell_page_mask);
+  if (doorbell_offset + sizeof(uint64_t) > KFD_DOORBELL_PAGE_BYTES) { rc = -EINVAL; goto fail; }
   queue->doorbell_offset = args.doorbell_offset;
   queue->doorbell = (volatile uint64_t *)((unsigned char *)kfd->doorbells +
                                           doorbell_offset);
@@ -581,6 +589,11 @@ static int kfd_prepare_scratch(amdoss_kfd_queue *queue, uint32_t per_thread) {
   int rc = kfd_make_buffer(kfd, size, 0, 0, &queue->scratch);
   if (rc) return rc;
 
+  /* Field values follow ROCR AqlQueue::FillComputeTmpRingSize_Gfx11 and
+   * InitScratchSRD: WAVESIZE is ceil(lanes * per_thread / 256), WAVES is per
+   * shader engine, and scratch_wave64_lane_byte_size is deliberately
+   * per_thread * lanes / 64 ("the effective size for a 64 lane wave is
+   * halved" for wave32). */
   uint32_t wave_granules = (uint32_t)((wave_bytes + 255) / 256);
   uint32_t waves_per_engine = waves / kfd->shader_engines;
   if (waves_per_engine > 0xfff) waves_per_engine = 0xfff;
@@ -665,7 +678,9 @@ int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatc
                    AQL_PACKET_HEADER(AQL_PACKET_TYPE_KERNEL_DISPATCH, 0, 2, 2),
                    __ATOMIC_RELEASE);
   /* ROCR stores dispatch_id + 1 in write_dispatch_id and rings the GFX9+
-   * 64-bit doorbell with the packet's dispatch id. */
+   * 64-bit doorbell with the packet's dispatch id: hsa_signal_store_relaxed
+   * on the queue's doorbell signal is passed the packet index, and
+   * AqlQueue::StoreRelaxed (doorbell_type_ 2) writes that value verbatim. */
   __atomic_store_n(&queue->amd_queue->write_dispatch_id, dispatch_id + 1, __ATOMIC_RELEASE);
   /* The AQL ring and the write pointer live in uncached (WC) memory, which x86
    * store-buffer ordering does not cover. libhsakmt/ROCR explicitly issue an
