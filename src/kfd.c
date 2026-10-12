@@ -616,7 +616,9 @@ int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatc
   packet->group_segment_size = d->group_segment_size;
   packet->kernel_object = d->kernel_object;
   packet->kernarg_address = d->kernarg_address;
-  /* Arm the completion signal with 1; the CP decrements it to 0 on retire. */
+  /* Arm the completion signal with 1; the CP decrements it to 0 on retire.
+   * The packet carries the amd_signal_t handle, which is the address of the
+   * signal object itself; the CP finds the value word 8 bytes in. */
   uint64_t signal_va = queue->signal->address;
   __atomic_store_n(queue->signal_ptr, 1ULL, __ATOMIC_RELEASE);
   packet->completion_signal = signal_va;

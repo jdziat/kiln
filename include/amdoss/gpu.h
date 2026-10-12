@@ -184,7 +184,6 @@ struct amdoss_gpu_kernel_info {
     uint32_t sgpr_count;
     uint32_t wavefront_size;
     uint32_t max_flat_workgroup_size;  /* from metadata, 0 when absent */
-    uint64_t descriptor_offset;   /* byte offset of the AMDHSA kernel descriptor */
 };
 
 /* One formal parameter of a kernel, recovered from the code object's

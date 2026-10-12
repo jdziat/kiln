@@ -1145,7 +1145,6 @@ int amdoss_gpu_code_object_kernel_info(const amdoss_gpu_code_object *object, int
     memset(out_info, 0, sizeof(*out_info));
     snprintf(out_info->name, sizeof(out_info->name), "%s", k->name);
     out_info->code_offset = k->entry_offset;
-    out_info->descriptor_offset = k->descriptor_offset;
     out_info->kernarg_size = k->kernarg_size;
     out_info->group_segment_size = k->group_segment_size;
     out_info->private_segment_size = k->private_segment_size;
