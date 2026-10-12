@@ -22,6 +22,10 @@ Tests that need an AMD GPU or XDNA NPU node return CTest's skip code (77) when
 the device or its fixtures are absent, so the suite builds and runs on machines
 without the hardware while still failing loudly on a real device error.
 
+NPU contexts can be created at an explicit start column through
+`amdoss_npu_context_create_at`, which pins work to a fixed partition; the
+firmware requires the column to be a multiple of four.
+
 The NPU smoke test opens `/dev/accel/accel0`, verifies the kernel-driver
 identity, queries AIE/firmware resources, allocates, maps, synchronizes and
 releases an AMDXDNA shared-memory buffer, then creates and destroys a hardware

@@ -71,7 +71,10 @@ int main(void)
 
   for (unsigned j = 0; j < CONTEXTS; ++j) {
     struct job *job = &jobs[j];
-    if (check_rc(amdoss_npu_context_create(npu, 1, 0, &job->context), "context create") ||
+    /* Pin the two single-column contexts to different start columns so they
+     * are placed on disjoint tiles instead of both defaulting to column 0. */
+    if (check_rc(amdoss_npu_context_create_at(npu, 1, 4 * j, 0, &job->context),
+                 "context create") ||
         check_rc(amdoss_npu_buffer_create(npu, insts_size, AMDOSS_NPU_BUFFER_DEVICE,
                                           &job->instruction), "instruction buffer") ||
         check_rc(amdoss_npu_buffer_create(npu, COUNT * sizeof(uint32_t),

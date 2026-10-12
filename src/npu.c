@@ -310,7 +310,11 @@ static struct npu_context **find_context(amdoss_npu *npu, uint32_t handle)
   return link;
 }
 
-int amdoss_npu_context_create(amdoss_npu *npu, uint32_t columns, uint32_t ops, uint32_t *out)
+/* The firmware only honors a user start column aligned to four columns. */
+#define AMDOSS_NPU_MIN_COL_ALIGN 4u
+
+static int context_create(amdoss_npu *npu, uint32_t columns, uint32_t start_column,
+                          uint32_t ops, uint32_t *out)
 {
   if (!out)
     return -EINVAL;
@@ -322,13 +326,18 @@ int amdoss_npu_context_create(amdoss_npu *npu, uint32_t columns, uint32_t ops, u
   if (rc) return rc;
   if (columns > meta.cols || !meta.core.row_count)
     return -EINVAL;
+  if (start_column != USER_START_COL_NOT_REQUESTED) {
+    if (start_column % AMDOSS_NPU_MIN_COL_ALIGN ||
+        start_column + columns > meta.cols)
+      return -EINVAL;
+  }
   rc = ensure_heap(npu);
   if (rc) return rc;
   struct npu_context *context = calloc(1, sizeof(*context));
   if (!context) return -ENOMEM;
   struct amdxdna_qos_info qos = {
     .priority = AMDXDNA_QOS_NORMAL_PRIORITY,
-    .user_start_col = USER_START_COL_NOT_REQUESTED,
+    .user_start_col = start_column,
   };
   struct amdxdna_drm_create_hwctx create = {
     .qos_p = (uintptr_t)&qos, .max_opc = ops,
@@ -342,6 +351,19 @@ int amdoss_npu_context_create(amdoss_npu *npu, uint32_t columns, uint32_t ops, u
   npu->contexts = context;
   *out = create.handle;
   return 0;
+}
+
+int amdoss_npu_context_create(amdoss_npu *npu, uint32_t columns, uint32_t ops,
+                              uint32_t *out)
+{
+  return context_create(npu, columns, USER_START_COL_NOT_REQUESTED, ops, out);
+}
+
+int amdoss_npu_context_create_at(amdoss_npu *npu, uint32_t columns,
+                                 uint32_t start_column, uint32_t ops,
+                                 uint32_t *out)
+{
+  return context_create(npu, columns, start_column, ops, out);
 }
 
 int amdoss_npu_context_destroy(amdoss_npu *npu, uint32_t handle)

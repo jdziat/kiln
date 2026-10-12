@@ -62,6 +62,13 @@ int amdoss_npu_buffer_sync(amdoss_npu_buffer *buffer, int from_device,
  * with amdoss_npu_submit; its layout is the public AMDXDNA EXEC_CMD protocol. */
 int amdoss_npu_context_create(amdoss_npu *npu, uint32_t columns,
                               uint32_t ops_per_cycle, uint32_t *out_handle);
+/* Like amdoss_npu_context_create, but ask the kernel for a specific starting
+ * column. The XDNA2 firmware requires start_column to be a multiple of 4 and
+ * start_column + columns to fit inside the array; other values return
+ * -EINVAL. Useful for pinning a context to a fixed partition. */
+int amdoss_npu_context_create_at(amdoss_npu *npu, uint32_t columns,
+                                 uint32_t start_column, uint32_t ops_per_cycle,
+                                 uint32_t *out_handle);
 int amdoss_npu_context_destroy(amdoss_npu *npu, uint32_t handle);
 struct amdoss_npu_cu {
   amdoss_npu_buffer *pdi;

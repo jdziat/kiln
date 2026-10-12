@@ -348,6 +348,16 @@ the test does not treat that as sharing. This is what makes `npu-pipeline` and
 `npu-parallel` different: the first queues commands on one context, the second
 runs two contexts at once.
 
+The two contexts are placed on disjoint tiles with
+`amdoss_npu_context_create_at`: the first starts at column 0 and the second at
+column 4. The kernel accepts an explicit `user_start_col` only when it is a
+multiple of four and the requested width fits inside the array. On hardware,
+`create_at(4, 4)`, `create_at(4, 0)`, `create_at(8, 0)` and `create_at(2, 0)`
+succeed, while `create_at(4, 2)`, `create_at(4, 5)` and `create_at(8, 4)` return
+`-EINVAL`, and a single-column job pinned to column 4 completes with ERT state 4
+and correct output. The ABI test asserts the ioctl carries the requested start
+column and rejects unaligned or out-of-range values before submitting anything.
+
 ## NPU recovery after a firmware timeout
 
 Observed on 2026-10-12 on the same system. Destroying a context whose command

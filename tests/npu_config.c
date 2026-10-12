@@ -3,7 +3,17 @@
 #include "../src/npu.c"
 #include <stdarg.h>
 
-static int sync_calls, config_calls, fail_sync, fail_config;
+static int sync_calls, config_calls, create_calls, fail_sync, fail_config;
+static struct amdxdna_qos_info last_qos;
+static unsigned last_tiles;
+
+static void set_metadata(struct amdxdna_drm_query_aie_metadata *meta)
+{
+  memset(meta, 0, sizeof(*meta));
+  meta->cols = 8;
+  meta->rows = 6;
+  meta->core.row_count = 6;
+}
 static int mismatch;
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); return 1; } } while (0)
 
@@ -14,6 +24,26 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
   void *arg = va_arg(ap, void *);
   va_end(ap);
   if (fd != 123) mismatch = 1;
+  if (request == DRM_IOCTL_AMDXDNA_GET_INFO) {
+    struct amdxdna_drm_get_info *info = arg;
+    if (info->param == DRM_AMDXDNA_QUERY_AIE_METADATA &&
+        info->buffer_size == sizeof(struct amdxdna_drm_query_aie_metadata)) {
+      set_metadata((struct amdxdna_drm_query_aie_metadata *)(uintptr_t)info->buffer);
+      return 0;
+    }
+    mismatch = 1;
+    errno = EINVAL;
+    return -1;
+  }
+  if (request == DRM_IOCTL_AMDXDNA_CREATE_HWCTX) {
+    struct amdxdna_drm_create_hwctx *create = arg;
+    ++create_calls;
+    last_qos = *(const struct amdxdna_qos_info *)(uintptr_t)create->qos_p;
+    last_tiles = create->num_tiles;
+    create->handle = 11;
+    create->syncobj_handle = 12;
+    return 0;
+  }
   if (request == DRM_IOCTL_AMDXDNA_SYNC_BO) {
     struct amdxdna_drm_sync_bo *sync = arg;
     ++sync_calls;
@@ -35,6 +65,13 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
     if (fail_config) { errno = EBUSY; return -1; }
     return 0;
   }
+  if (request == DRM_IOCTL_AMDXDNA_DESTROY_HWCTX) {
+    struct amdxdna_drm_destroy_hwctx *destroy = arg;
+    if (destroy->handle != 11) mismatch = 1;
+    return 0;
+  }
+  if (request == DRM_IOCTL_SYNCOBJ_DESTROY)
+    return 0;
   mismatch = 1;
   errno = ENOTTY;
   return -1;
@@ -43,7 +80,8 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
 int main(void)
 {
   struct npu_context context = {.handle = 7};
-  amdoss_npu npu = {.fd = 123, .contexts = &context};
+  static amdoss_npu_buffer heap;
+  amdoss_npu npu = {.fd = 123, .contexts = &context, .heap = &heap};
   amdoss_npu other = {0};
   amdoss_npu_buffer pdi = {
     .npu = &npu, .handle = 51, .size = 4096, .type = AMDOSS_NPU_BUFFER_DEVICE,
@@ -74,5 +112,23 @@ int main(void)
   CHECK(sync_calls == 3 && config_calls == 2);
   CHECK(amdoss_npu_context_configure(&npu, 7, &cu, 1) == -EALREADY);
   CHECK(sync_calls == 3 && config_calls == 2);
+
+  /* Context creation: validation, the default start column, and an explicit
+   * aligned start column all reach the kernel with the right QoS fields. */
+  uint32_t handle = 0xffffffffu;
+  CHECK(amdoss_npu_context_create(&npu, 0, 0, &handle) == -EINVAL);
+  CHECK(amdoss_npu_context_create(&npu, 9, 0, &handle) == -EINVAL);
+  CHECK(amdoss_npu_context_create(&npu, 4, 0, NULL) == -EINVAL);
+  CHECK(amdoss_npu_context_create_at(&npu, 4, 2, 0, &handle) == -EINVAL);
+  CHECK(amdoss_npu_context_create_at(&npu, 8, 4, 0, &handle) == -EINVAL);
+  CHECK(amdoss_npu_context_create(&npu, 4, 0, &handle) == 0);
+  CHECK(create_calls == 1 && last_tiles == 24 &&
+        last_qos.user_start_col == USER_START_COL_NOT_REQUESTED);
+  CHECK(handle == 11);
+  CHECK(amdoss_npu_context_destroy(&npu, 11) == 0);
+  CHECK(amdoss_npu_context_create_at(&npu, 4, 4, 0, &handle) == 0);
+  CHECK(create_calls == 2 && last_qos.user_start_col == 4 && handle == 11);
+  CHECK(amdoss_npu_context_destroy(&npu, 11) == 0);
+  CHECK(!mismatch);
   return 0;
 }
