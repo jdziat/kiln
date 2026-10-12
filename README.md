@@ -153,3 +153,9 @@ built from them, waits on the fence, and checks the buffer named by
 Halo NPU: `vector_scalar_add`, `vector_scalar_mul` (seeded through `--init`
 and checked with `--expect-u16`), and the one-column `passthrough_dmas`
 16 MiB copy (checked with `--expect-copy`).
+
+`--columns N` requests an N-column hardware context so the runner can drive
+whole-array designs. The 4-column bf16 512x512x512 LLM matmul from
+`programming_examples/ml/llm_inference/matmul` runs to ERT completion through
+this path with `--columns 4`; its C buffer is stored in the design's own tile
+layout, so result verification still needs that design's reference tiler.

@@ -82,7 +82,13 @@ def main():
     parser.add_argument("--skip-check", action="store_true",
                         help="only require the command to finish, without "
                              "checking the output buffer")
+    parser.add_argument("--columns", type=int, default=1,
+                        help="AIE columns to request for the hardware context "
+                             "(default: 1); LLM-scale whole-array designs need "
+                             "one per data-parallel section, e.g. 4")
     args = parser.parse_args()
+    if args.columns < 1:
+        raise SystemExit("--columns must be at least 1")
     if args.patches:
         by_index = {}
         for pair in args.patches.split(","):
@@ -153,7 +159,7 @@ def main():
             return bo
 
         pdi = allocate(len(pdi_data), 3, pdi_data)
-        check(context_create(device, 1, 0, C.byref(context)), "context")
+        check(context_create(device, args.columns, 0, C.byref(context)), "context")
         check(configure(device, context, C.byref(CU(pdi, 0)), 1), "configure")
 
         buffers = [allocate(length if length else 1, 1) for length in sizes]
