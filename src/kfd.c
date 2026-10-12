@@ -31,6 +31,9 @@ struct amdoss_kfd {
   uint64_t next_va;
   uint32_t cwsr_size;
   uint32_t debug_memory_size;
+  uint32_t compute_units;
+  uint32_t scratch_slots_per_cu;
+  uint32_t shader_engines;
   void *doorbells;
   struct amdoss_kfd_buffer *buffers;
   struct amdoss_kfd_queue *queues;
@@ -108,6 +111,8 @@ struct amdoss_kfd_queue {
   struct amdoss_kfd_buffer *control;
   struct amdoss_kfd_buffer *eop;
   struct amdoss_kfd_buffer *cwsr;
+  struct amdoss_kfd_buffer *scratch;
+  uint32_t scratch_per_thread;
   volatile uint64_t *doorbell;   /* within kfd->doorbells */
   uint64_t doorbell_offset;      /* raw args.doorbell_offset from CREATE_QUEUE */
   struct kfd_amd_queue *amd_queue;
@@ -226,9 +231,14 @@ int amdoss_kfd_open(const char *node, int drm_fd, amdoss_kfd **out) {
   uint32_t simd_per_cu = kfd_topology_read_u32(kfd->gpu_id, "simd_per_cu", 0);
   if (simd_per_cu) {
     uint32_t cu_num = simd_count / simd_per_cu;
+    kfd->compute_units = cu_num;
     uint32_t debug = cu_num * 32u * 32u;
     kfd->debug_memory_size = (debug + 63u) & ~63u;
   }
+  kfd->scratch_slots_per_cu = kfd_topology_read_u32(kfd->gpu_id, "max_slots_scratch_cu", 0);
+  uint32_t arrays = kfd_topology_read_u32(kfd->gpu_id, "array_count", 0);
+  uint32_t arrays_per_engine = kfd_topology_read_u32(kfd->gpu_id, "simd_arrays_per_engine", 0);
+  if (arrays_per_engine) kfd->shader_engines = arrays / arrays_per_engine;
 
   *out = kfd;
   return 0;
@@ -510,7 +520,49 @@ void amdoss_kfd_queue_destroy(amdoss_kfd_queue *queue) {
   if (queue->eop) amdoss_kfd_buffer_free(queue->eop);
   if (queue->signal) amdoss_kfd_buffer_free(queue->signal);
   if (queue->cwsr) amdoss_kfd_buffer_free(queue->cwsr);
+  if (queue->scratch) amdoss_kfd_buffer_free(queue->scratch);
   free(queue);
+}
+
+/* Program the queue's scratch descriptor the way ROCR's GFX11 AqlQueue does:
+ * one 32-lane wave slot per scratch slot on every CU, a 256-byte WAVESIZE
+ * granule, and a swizzled buffer resource whose base is the scratch backing. */
+static int kfd_prepare_scratch(amdoss_kfd_queue *queue, uint32_t per_thread) {
+  if (!per_thread) return 0;
+  if (per_thread > 262128) return -E2BIG;
+  if (per_thread <= queue->scratch_per_thread) return 0;
+  amdoss_kfd *kfd = queue->kfd;
+  if (!kfd->compute_units || !kfd->scratch_slots_per_cu || !kfd->shader_engines) return -ENOTSUP;
+  if (queue->scratch) {
+    if (__atomic_load_n(&queue->amd_queue->read_dispatch_id, __ATOMIC_ACQUIRE) !=
+        queue->amd_queue->write_dispatch_id) return -EBUSY;
+    amdoss_kfd_buffer_free(queue->scratch);
+    queue->scratch = NULL;
+  }
+  per_thread = (per_thread + 7u) & ~7u; /* 256-byte wave granule / 32 lanes */
+  uint32_t lanes = 32;
+  uint32_t waves = kfd->compute_units * kfd->scratch_slots_per_cu;
+  uint64_t wave_bytes = (uint64_t)per_thread * lanes;
+  uint64_t size = (wave_bytes * waves + 0xffffULL) & ~0xffffULL;
+  if (size > UINT32_MAX) return -E2BIG;
+  int rc = kfd_make_buffer(kfd, size, 0, 0, &queue->scratch);
+  if (rc) return rc;
+
+  uint32_t wave_granules = (uint32_t)((wave_bytes + 255) / 256);
+  uint32_t waves_per_engine = waves / kfd->shader_engines;
+  if (waves_per_engine > 0xfff) waves_per_engine = 0xfff;
+  struct kfd_amd_queue *amd = queue->amd_queue;
+  uint64_t base = queue->scratch->address;
+  amd->scratch_resource_descriptor[0] = (uint32_t)base;
+  amd->scratch_resource_descriptor[1] = (uint32_t)(base >> 32) | (1u << 30);
+  amd->scratch_resource_descriptor[2] = (uint32_t)size;
+  amd->scratch_resource_descriptor[3] = 0x20814facu;
+  amd->compute_tmpring_size = waves_per_engine | (wave_granules << 12);
+  amd->scratch_backing_memory_location = base;
+  amd->scratch_backing_memory_byte_size = size;
+  amd->scratch_wave64_lane_byte_size = (per_thread * lanes) / 64;
+  queue->scratch_per_thread = per_thread;
+  return 0;
 }
 
 /* One AQL kernel-dispatch packet, 64 bytes, matching hsa_kernel_dispatch_packet_t. */
@@ -541,6 +593,8 @@ int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatc
     threads *= d->block[i];
   }
   if (threads > 1024) return -EINVAL;
+  int rc = kfd_prepare_scratch(queue, d->private_segment_size);
+  if (rc) return rc;
 
   uint64_t dispatch_id = queue->amd_queue->write_dispatch_id;
   if (dispatch_id - __atomic_load_n(&queue->amd_queue->read_dispatch_id, __ATOMIC_ACQUIRE) >=
