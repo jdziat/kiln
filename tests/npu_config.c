@@ -62,6 +62,8 @@ _Static_assert(sizeof(struct amdoss_npu_clock) ==
 _Static_assert(sizeof(struct amdoss_npu_aie_version) ==
                    sizeof(struct amdxdna_drm_query_aie_version),
                "aie version size mismatch");
+_Static_assert(sizeof(struct amdoss_npu_bo_usage) == 3 * sizeof(uint64_t),
+               "bo usage layout");
 
 int __wrap_ioctl(int fd, unsigned long request, ...)
 {
@@ -201,6 +203,46 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
   }
   if (request == DRM_IOCTL_AMDXDNA_GET_ARRAY) {
     struct amdxdna_drm_get_array *query = arg;
+    if (query->param == DRM_AMDXDNA_BO_USAGE) {
+      struct amdxdna_drm_bo_usage *usage =
+          (struct amdxdna_drm_bo_usage *)(uintptr_t)query->buffer;
+      if (query->element_size != sizeof(*usage) || query->num_element != 1 ||
+          usage->pid != 4242)
+        mismatch = 1;
+      usage->total_usage = 3u << 20;
+      usage->internal_usage = 1u << 20;
+      usage->heap_usage = 4096;
+      return 0;
+    }
+    if (query->param == DRM_AMDXDNA_FW_LOG_CONFIG ||
+        query->param == DRM_AMDXDNA_FW_TRACE_CONFIG) {
+      struct amdxdna_drm_get_dpt_state *state =
+          (struct amdxdna_drm_get_dpt_state *)(uintptr_t)query->buffer;
+      if (query->element_size != sizeof(*state) || query->num_element != 1)
+        mismatch = 1;
+      int trace = query->param == DRM_AMDXDNA_FW_TRACE_CONFIG;
+      state->version = 0x200;
+      state->status = 1;
+      state->config = trace ? 0xf0u : 2u;
+      return 0;
+    }
+    if (query->param == DRM_AMDXDNA_FW_LOG) {
+      /* Mirror amdxdna_dpt_get_data: read the request footer from the last
+       * bytes of the caller's buffer, write payload at the start, and put
+       * the updated footer back. */
+      size_t total = (size_t)query->element_size * query->num_element;
+      uint8_t *buffer = (uint8_t *)(uintptr_t)query->buffer;
+      struct amdxdna_dpt_metadata footer;
+      memcpy(&footer, buffer + total - sizeof(footer), sizeof(footer));
+      if (footer.offset != 100 || footer.watch != 1 ||
+          footer.size != total - sizeof(footer))
+        mismatch = 1;
+      memcpy(buffer, "fwlog", 5);
+      footer.offset = 105;
+      footer.size = 5;
+      memcpy(buffer + total - sizeof(footer), &footer, sizeof(footer));
+      return 0;
+    }
     if (query->param != DRM_AMDXDNA_HW_LAST_ASYNC_ERR ||
         query->element_size != sizeof(struct amdxdna_async_error) ||
         query->num_element != 1)
@@ -237,6 +279,15 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
     struct amdxdna_drm_set_state *set = arg;
     ++set_state_calls;
     last_set_state_param = set->param;
+    if (set->param == DRM_AMDXDNA_SET_FW_LOG_STATE ||
+        set->param == DRM_AMDXDNA_SET_FW_TRACE_STATE) {
+      const struct amdxdna_drm_set_dpt_state *dpt =
+          (const struct amdxdna_drm_set_dpt_state *)(uintptr_t)set->buffer;
+      if (set->buffer_size != sizeof(*dpt) || dpt->action != 1 ||
+          dpt->config != (set->param == DRM_AMDXDNA_SET_FW_TRACE_STATE ? 0xf0u : 2u))
+        mismatch = 1;
+      return 0;
+    }
     const struct amdxdna_drm_attribute_state *state =
         (const struct amdxdna_drm_attribute_state *)(uintptr_t)set->buffer;
     if (set->buffer_size != sizeof(*state))
@@ -447,6 +498,50 @@ int main(void)
   CHECK(amdoss_npu_telemetry(&npu, 0, tel_buf, &tel_ok, &tel_info) == 0);
   CHECK(tel_info.major == 1 && tel_info.minor == 1 && tel_info.map_num_elements == 3);
   CHECK(amdoss_npu_telemetry(&npu, 1, tel_buf, &tel_ok, NULL) == -EINVAL);
+
+  /* BO usage: pid 0 is rejected locally, and a real pid round-trips the three
+   * counters the driver puts back into the same record. */
+  struct amdoss_npu_bo_usage usage;
+  CHECK(amdoss_npu_bo_usage(NULL, 1, &usage) == -EINVAL);
+  CHECK(amdoss_npu_bo_usage(&npu, 1, NULL) == -EINVAL);
+  CHECK(amdoss_npu_bo_usage(&npu, 0, &usage) == -EINVAL);
+  CHECK(amdoss_npu_bo_usage(&npu, 4242, &usage) == 0);
+  CHECK(usage.total == (3u << 20) && usage.internal == (1u << 20) &&
+        usage.heap == 4096);
+
+  /* Firmware log/trace: the state query, the root-only setter, and the read
+   * path's footer round trip. */
+  struct amdoss_npu_fw_channel_state channel;
+  CHECK(amdoss_npu_fw_channel_state(NULL, AMDOSS_NPU_FW_LOG, &channel) == -EINVAL);
+  CHECK(amdoss_npu_fw_channel_state(&npu, AMDOSS_NPU_FW_LOG, NULL) == -EINVAL);
+  CHECK(amdoss_npu_fw_channel_state(&npu, (enum amdoss_npu_fw_channel)7, &channel) == -EINVAL);
+  CHECK(amdoss_npu_fw_channel_state(&npu, AMDOSS_NPU_FW_LOG, &channel) == 0);
+  CHECK(channel.payload_version == 0x200 && channel.enabled == 1 && channel.config == 2);
+  CHECK(amdoss_npu_fw_channel_state(&npu, AMDOSS_NPU_FW_TRACE, &channel) == 0);
+  CHECK(channel.payload_version == 0x200 && channel.enabled == 1 && channel.config == 0xf0);
+  CHECK(amdoss_npu_fw_channel_set(NULL, AMDOSS_NPU_FW_LOG, 1, 2) == -EINVAL);
+  CHECK(amdoss_npu_fw_channel_set(&npu, (enum amdoss_npu_fw_channel)7, 1, 2) == -EINVAL);
+  CHECK(amdoss_npu_fw_channel_set(&npu, AMDOSS_NPU_FW_LOG, 1, 2) == 0);
+  CHECK(last_set_state_param == DRM_AMDXDNA_SET_FW_LOG_STATE);
+  CHECK(amdoss_npu_fw_channel_set(&npu, AMDOSS_NPU_FW_TRACE, 1, 0xf0) == 0);
+  CHECK(last_set_state_param == DRM_AMDXDNA_SET_FW_TRACE_STATE);
+
+  uint8_t fw_buf[8192];
+  size_t fw_size = sizeof(fw_buf);
+  uint64_t fw_offset = 100;
+  CHECK(amdoss_npu_fw_channel_read(NULL, AMDOSS_NPU_FW_LOG, fw_buf, &fw_size,
+                                   &fw_offset, 1) == -EINVAL);
+  CHECK(amdoss_npu_fw_channel_read(&npu, AMDOSS_NPU_FW_LOG, fw_buf, NULL,
+                                   &fw_offset, 1) == -EINVAL);
+  CHECK(amdoss_npu_fw_channel_read(&npu, AMDOSS_NPU_FW_LOG, fw_buf, &fw_size,
+                                   NULL, 1) == -EINVAL);
+  CHECK(amdoss_npu_fw_channel_read(&npu, AMDOSS_NPU_FW_LOG, fw_buf, &fw_size,
+                                   &fw_offset, 1) == 0);
+  CHECK(fw_size == 5 && fw_offset == 105 && !memcmp(fw_buf, "fwlog", 5));
+  size_t tiny = 64;
+  uint64_t tiny_offset = 0;
+  CHECK(amdoss_npu_fw_channel_read(&npu, AMDOSS_NPU_FW_LOG, fw_buf, &tiny,
+                                   &tiny_offset, 1) == -EINVAL);
 
   CHECK(!mismatch);
   return 0;

@@ -16,6 +16,10 @@
 #include <time.h>
 #include <unistd.h>
 
+/* The firmware log/trace reader is handed a whole buffer and keeps its own
+ * 4 KiB footer at the end of it; the payload lives in the space before that. */
+#define AMDOSS_NPU_DPT_FOOTER_SIZE 4096u
+
 struct npu_context {
   uint32_t handle, syncobj;
   int configured;
@@ -51,6 +55,27 @@ static int info_query(int fd, uint32_t param, void *buffer, uint32_t size)
     .param = param, .buffer_size = size, .buffer = (uintptr_t)buffer,
   };
   return call_ioctl(fd, DRM_IOCTL_AMDXDNA_GET_INFO, &query);
+}
+
+/* DRM_AMDXDNA_GET_ARRAY takes one descriptor whose buffer holds an array of
+ * element_size-byte records. The array queries use a single record, so this
+ * helper hides the packing. num_element on the way in is how many records the
+ * caller's buffer can take, and the driver clamps its copy to that. */
+static int array_get(int fd, uint32_t param, void *buffer, uint32_t element_size)
+{
+  struct amdxdna_drm_get_array array = {
+    .param = param, .element_size = element_size, .num_element = 1,
+    .buffer = (uintptr_t)buffer,
+  };
+  return call_ioctl(fd, DRM_IOCTL_AMDXDNA_GET_ARRAY, &array);
+}
+
+static int state_set(int fd, uint32_t param, void *buffer, uint32_t size)
+{
+  struct amdxdna_drm_set_state set = {
+    .param = param, .buffer_size = size, .buffer = (uintptr_t)buffer,
+  };
+  return call_ioctl(fd, DRM_IOCTL_AMDXDNA_SET_STATE, &set);
 }
 
 static int open_node(amdoss_npu **out, const char *path)
@@ -930,6 +955,81 @@ int amdoss_npu_transaction_resolve_ddr_patches(uint32_t *words,
 done:
   free(copy);
   return rc;
+}
+
+int amdoss_npu_bo_usage(amdoss_npu *npu, int64_t pid, struct amdoss_npu_bo_usage *out)
+{
+  if (!npu || !out || pid <= 0)
+    return -EINVAL;
+  struct amdxdna_drm_bo_usage usage = {.pid = (uint64_t)pid};
+  int rc = array_get(npu->fd, DRM_AMDXDNA_BO_USAGE, &usage, sizeof(usage));
+  if (rc)
+    return rc;
+  out->total = usage.total_usage;
+  out->internal = usage.internal_usage;
+  out->heap = usage.heap_usage;
+  return 0;
+}
+
+static uint32_t fw_channel_get_param(enum amdoss_npu_fw_channel channel,
+                                     uint32_t log_param, uint32_t trace_param)
+{
+  return channel == AMDOSS_NPU_FW_LOG ? log_param : trace_param;
+}
+
+int amdoss_npu_fw_channel_state(amdoss_npu *npu, enum amdoss_npu_fw_channel channel,
+                                struct amdoss_npu_fw_channel_state *out)
+{
+  if (!npu || !out || (channel != AMDOSS_NPU_FW_LOG && channel != AMDOSS_NPU_FW_TRACE))
+    return -EINVAL;
+  struct amdxdna_drm_get_dpt_state state;
+  uint32_t param = fw_channel_get_param(channel, DRM_AMDXDNA_FW_LOG_CONFIG,
+                                        DRM_AMDXDNA_FW_TRACE_CONFIG);
+  int rc = array_get(npu->fd, param, &state, sizeof(state));
+  if (rc)
+    return rc;
+  out->payload_version = state.version;
+  out->enabled = state.status;
+  out->config = state.config;
+  return 0;
+}
+
+int amdoss_npu_fw_channel_set(amdoss_npu *npu, enum amdoss_npu_fw_channel channel,
+                              int enable, uint32_t config)
+{
+  if (!npu || (channel != AMDOSS_NPU_FW_LOG && channel != AMDOSS_NPU_FW_TRACE))
+    return -EINVAL;
+  struct amdxdna_drm_set_dpt_state state = {.action = enable ? 1u : 0u, .config = config};
+  uint32_t param = fw_channel_get_param(channel, DRM_AMDXDNA_SET_FW_LOG_STATE,
+                                        DRM_AMDXDNA_SET_FW_TRACE_STATE);
+  return state_set(npu->fd, param, &state, sizeof(state));
+}
+
+int amdoss_npu_fw_channel_read(amdoss_npu *npu, enum amdoss_npu_fw_channel channel,
+                               void *out, size_t *size, uint64_t *offset, int wait)
+{
+  if (!npu || !out || !size || !offset ||
+      (channel != AMDOSS_NPU_FW_LOG && channel != AMDOSS_NPU_FW_TRACE))
+    return -EINVAL;
+  if (*size == 0 || *size > UINT32_MAX || *size < AMDOSS_NPU_DPT_FOOTER_SIZE)
+    return -EINVAL;
+  /* The driver keeps its own copy of the footer in the last 4 KiB of the
+   * buffer and reads the caller's request from there before overwriting it
+   * with the result, so the payload capacity is *size - footer. */
+  struct amdxdna_dpt_metadata footer = {
+    .offset = *offset,
+    .size = (uint32_t)(*size - sizeof(footer)),
+    .watch = !!wait,
+  };
+  memcpy((char *)out + *size - sizeof(footer), &footer, sizeof(footer));
+  uint32_t param = fw_channel_get_param(channel, DRM_AMDXDNA_FW_LOG, DRM_AMDXDNA_FW_TRACE);
+  int rc = array_get(npu->fd, param, out, (uint32_t)*size);
+  if (rc)
+    return rc;
+  memcpy(&footer, (char *)out + *size - sizeof(footer), sizeof(footer));
+  *offset = footer.offset;
+  *size = footer.size;
+  return 0;
 }
 
 int amdoss_npu_submit(amdoss_npu *npu, uint32_t context, uint32_t command,

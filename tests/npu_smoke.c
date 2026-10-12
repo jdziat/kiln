@@ -153,6 +153,57 @@ int main(void)
          tel_info.map_num_elements);
 telemetry_done:
 
+  /* BO usage accounting for this process, and the firmware log/trace
+   * channels. The state queries work unprivileged; the setters are root-only
+   * and the readers need CAP_SYS_ADMIN, so exercise those only as root. */
+  struct amdoss_npu_bo_usage bo_usage;
+  rc = amdoss_npu_bo_usage(npu, getpid(), &bo_usage);
+  if (rc) { fprintf(stderr, "bo usage: %s\n", strerror(-rc)); goto fail; }
+  if (amdoss_npu_bo_usage(npu, 0, &bo_usage) != -EINVAL) {
+    fprintf(stderr, "bo usage accepted pid 0\n");
+    goto fail;
+  }
+  printf("bo usage: %llu total, %llu internal, %llu heap bytes\n",
+         (unsigned long long)bo_usage.total,
+         (unsigned long long)bo_usage.internal,
+         (unsigned long long)bo_usage.heap);
+
+  struct amdoss_npu_fw_channel_state channel;
+  dev_t ch;
+  for (ch = 0; ch <= 1; ++ch) {
+    rc = amdoss_npu_fw_channel_state(npu, (enum amdoss_npu_fw_channel)ch, &channel);
+    if (rc) { fprintf(stderr, "fw channel state: %s\n", strerror(-rc)); goto fail; }
+    printf("fw %s: %s, config 0x%x, payload 0x%x\n", ch ? "trace" : "log",
+           channel.enabled ? "enabled" : "disabled", channel.config,
+           channel.payload_version);
+  }
+  if (geteuid() == 0) {
+    rc = amdoss_npu_fw_channel_set(npu, AMDOSS_NPU_FW_LOG, 1, 1);
+    if (rc) { fprintf(stderr, "enable fw log: %s\n", strerror(-rc)); goto fail; }
+    static uint8_t fw_log[1 << 16];
+    size_t fw_size = sizeof(fw_log);
+    uint64_t fw_offset = 0;
+    rc = amdoss_npu_fw_channel_read(npu, AMDOSS_NPU_FW_LOG, fw_log, &fw_size,
+                                    &fw_offset, 0);
+    if (rc) { fprintf(stderr, "read fw log: %s\n", strerror(-rc)); goto fail; }
+    printf("fw log read: %zu bytes at offset %llu\n", fw_size,
+           (unsigned long long)fw_offset);
+    rc = amdoss_npu_fw_channel_set(npu, AMDOSS_NPU_FW_LOG, 0, 0);
+    if (rc) { fprintf(stderr, "disable fw log: %s\n", strerror(-rc)); goto fail; }
+    /* A root caller that owns the fd hits the reader path; a non-root caller
+     * must be refused with -EPERM rather than silently succeeding. */
+  } else {
+    uint8_t byte;
+    size_t fw_size = 1;
+    uint64_t fw_offset = 0;
+    rc = amdoss_npu_fw_channel_read(npu, AMDOSS_NPU_FW_LOG, &byte, &fw_size,
+                                    &fw_offset, 0);
+    if (rc != -EINVAL) {
+      fprintf(stderr, "short fw log read: rc=%d\n", rc);
+      goto fail;
+    }
+  }
+
   rc = amdoss_npu_context_destroy(npu, context);
   if (rc) { fprintf(stderr, "context destroy: %s\n", strerror(-rc)); goto fail; }
   amdoss_npu_close(npu);

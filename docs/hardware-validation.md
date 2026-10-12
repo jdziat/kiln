@@ -565,6 +565,48 @@ reports a 3-entry map and enforces the same window, checking the discovery,
 both `-ENOSPC` bounds, the successful decode, and that a nonzero `type` is
 passed through and rejected.
 
+## NPU buffer-object accounting and firmware log channels
+
+Observed on 2026-10-12 on the same system. `amdoss_npu_bo_usage` issues
+`DRM_AMDXDNA_BO_USAGE`, a `GET_ARRAY` query that sums the buffer objects
+accounted to one pid across every client that process has open on the device.
+A process with no context that allocates one 1 MiB shared BO reads back
+`total 1048576, internal 0, heap 0`. The `npu-smoke` test, which has a
+connected context and its DEVICE allocations, reads:
+
+```text
+bo usage: 67108864 total, 67108864 internal, 16384 heap bytes
+```
+
+The 64 MiB total is the DEVICE_HEAP the driver allocates for the context,
+which counts as internal; `heap` is the bytes handed out from that heap. The
+kernel rejects `pid == 0` with `-EINVAL`; the wrapper rejects it before the
+ioctl. A pid with no client on the device returns zeroed counters, not an
+error.
+
+The firmware log and trace channels are the driver's "DPT" ring buffers.
+`amdoss_npu_fw_channel_state` issues `FW_LOG_CONFIG`/`FW_TRACE_CONFIG` and
+reports the enabled flag, the log level or trace-category mask, and the
+firmware record format (`payload_version`). Both channels read as disabled on
+this system until enabled:
+
+```text
+fw log: disabled, config 0x0, payload 0x0
+fw trace: disabled, config 0x0, payload 0x0
+```
+
+Enabling goes through `SET_STATE` with `SET_FW_LOG_STATE`/`SET_FW_TRACE_STATE`,
+which the driver marks `DRM_ROOT_ONLY`; a normal user gets `-EACCES`. As root,
+enabling the log with level 1 makes the state read back `enabled, config 0x1`
+and `payload_version 0x200`, and `amdoss_npu_fw_channel_read` then drains the
+ring. On this idle system the log is empty, so the read returns 0 bytes with
+the offset advanced to the driver's write position; the read path itself needs
+`CAP_SYS_ADMIN` and returns `-EPERM` for a normal user even on an enabled
+channel. The `npu-config-abi` test mocks a driver that returns five log bytes
+and enforces the footer round trip: the wrapper writes the caller's offset and
+capacity into the driver's 4 KiB footer, the driver writes payload plus an
+updated footer, and the wrapper copies the offset and byte count back out.
+
 ## NPU recovery after a firmware timeout
 
 Observed on 2026-10-12 on the same system. Destroying a context whose command

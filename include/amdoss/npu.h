@@ -252,6 +252,50 @@ struct amdoss_npu_telemetry_info {
 int amdoss_npu_telemetry(amdoss_npu *npu, uint32_t type, void *out, size_t *size,
                          struct amdoss_npu_telemetry_info *info);
 
+/* DRM_AMDXDNA_BO_USAGE: buffer-object memory accounted to a process, summed
+ * over every client that process has open on the device. total counts all
+ * BOs, internal the driver-managed ones (the DEVICE_HEAP), and heap the
+ * device-heap bytes in use. A pid with no client reports zeros, not an
+ * error. pid must be nonzero; pass getpid() for the calling process. */
+struct amdoss_npu_bo_usage {
+  uint64_t total;
+  uint64_t internal;
+  uint64_t heap;
+};
+int amdoss_npu_bo_usage(amdoss_npu *npu, int64_t pid, struct amdoss_npu_bo_usage *out);
+
+/* Firmware log and firmware trace (the driver's "DPT" channels). The state
+ * query works for any user: enabled is 0 or 1, config is the log level for
+ * the log channel and the event-category mask for the trace channel, and
+ * payload_version is the firmware's record format (only meaningful while
+ * enabled). Changing the state goes through SET_STATE, which the driver
+ * marks DRM_ROOT_ONLY, so the setters return -EACCES for normal users.
+ * Enabling takes a nonzero config; disabling ignores it. */
+enum amdoss_npu_fw_channel {
+  AMDOSS_NPU_FW_LOG = 0,
+  AMDOSS_NPU_FW_TRACE = 1,
+};
+struct amdoss_npu_fw_channel_state {
+  uint32_t payload_version;
+  uint32_t enabled;
+  uint32_t config;
+};
+int amdoss_npu_fw_channel_state(amdoss_npu *npu, enum amdoss_npu_fw_channel channel,
+                                struct amdoss_npu_fw_channel_state *out);
+int amdoss_npu_fw_channel_set(amdoss_npu *npu, enum amdoss_npu_fw_channel channel,
+                              int enable, uint32_t config);
+/* Read new firmware log or trace bytes. The driver keeps a ring buffer with a
+ * 64-bit monotonic write position; *offset is the caller's read position (start
+ * at 0) and is advanced to the driver's write position on return. *size is
+ * the capacity of out on entry and the payload bytes copied on return; when
+ * the reader fell more than one ring behind, the driver restarts it at the
+ * oldest surviving byte. With wait set the call blocks until new data arrives
+ * (-EINTR on a signal, -ESHUTDOWN if the channel is disabled meanwhile);
+ * without it an empty read returns 0 with *size == 0. Needs CAP_SYS_ADMIN
+ * (-EPERM otherwise) and an enabled channel (-ESHUTDOWN otherwise). */
+int amdoss_npu_fw_channel_read(amdoss_npu *npu, enum amdoss_npu_fw_channel channel,
+                               void *out, size_t *size, uint64_t *offset, int wait);
+
 #ifdef __cplusplus
 }
 #endif

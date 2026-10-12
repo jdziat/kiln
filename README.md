@@ -102,6 +102,13 @@ the driver's preemption state (the setters are root-only).
 buffer by probing because no query reports it in advance.
 `amdoss_npu_telemetry` returns the firmware telemetry blob (header, context-id
 map, and firmware data); it needs root.
+`amdoss_npu_bo_usage` reports the buffer-object bytes accounted to a process,
+split into total, driver-internal, and device-heap usage.
+`amdoss_npu_fw_channel_state` reads the firmware log/trace channel state
+(enabled, log level or trace categories, and record format version),
+`amdoss_npu_fw_channel_set` enables or disables a channel (root-only), and
+`amdoss_npu_fw_channel_read` drains new records with a resumable read offset
+(needs CAP_SYS_ADMIN).
 The GPU API
 adds device discovery, allocation, mapping, and a fenced SDMA 6.0 linear copy
 path for the current Strix Halo GPU. `amdoss_gpu_copy` chunks larger ranges
