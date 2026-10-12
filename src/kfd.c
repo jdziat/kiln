@@ -5,7 +5,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/kfd_ioctl.h>
+#include <amdoss/uapi/kfd_ioctl.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>

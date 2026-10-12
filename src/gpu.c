@@ -1,29 +1,38 @@
 #define _GNU_SOURCE
 #include <amdoss/gpu.h>
 
-#include <amdgpu.h>
-#include <xf86drm.h>
-#include <drm/amdgpu_drm.h>
+#include <amdoss/uapi/amdgpu_drm.h>
+#include <amdoss/uapi/drm.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <dirent.h>
 #include <time.h>
 #include <unistd.h>
 
-struct amdoss_gpu { int fd; amdgpu_device_handle device; struct amdoss_gpu_identity identity; };
+struct amdoss_gpu {
+    int fd;
+    struct amdoss_gpu_identity identity;
+    uint64_t vm_base;
+    uint64_t vm_end;
+    uint64_t vm_next;
+    uint64_t vm_alignment;
+};
 struct gpu_va_mapping {
-    amdgpu_va_handle range;
     uint64_t address;
     uint64_t size;
-    amdgpu_bo_handle bo;
+    uint32_t bo_handle;
     int mapped;
 };
-struct amdoss_gpu_buffer { amdoss_gpu *gpu; amdgpu_bo_handle bo; uint64_t size; void *mapping; struct gpu_va_mapping va; };
+struct amdoss_gpu_buffer { amdoss_gpu *gpu; uint32_t handle; uint64_t size; void *mapping; struct gpu_va_mapping va; };
 
 /* SDMA 6.0 COPY_LINEAR packet, from the open amdgpu SDMA 6.0 packet ABI.
  * The packet is seven dwords: header, byte count minus one, parameters,
@@ -66,8 +75,38 @@ struct amdoss_gpu_buffer { amdoss_gpu *gpu; amdgpu_bo_handle bo; uint64_t size; 
 #define GFX11_DISPATCH_CS_W32_EN (1u << 15)
 #define GFX11_LDS_GRANULE 512u
 
-static int result(int value) { return value > 0 ? -value : value; }
-static int check_gpu(const amdoss_gpu *gpu) { return gpu && gpu->device ? 0 : -EINVAL; }
+static int check_gpu(const amdoss_gpu *gpu) { return gpu && gpu->fd >= 0 ? 0 : -EINVAL; }
+
+static int drm_ioctl_arg(int fd, unsigned long request, void *arg) {
+    int rc;
+    do { rc = ioctl(fd, request, arg); } while (rc < 0 && (errno == EINTR || errno == EAGAIN));
+    return rc < 0 ? -errno : 0;
+}
+
+static int gpu_query(amdoss_gpu *gpu, uint32_t query, void *out, size_t out_size) {
+    struct drm_amdgpu_info request;
+    memset(&request, 0, sizeof(request));
+    request.return_pointer = (uint64_t)(uintptr_t)out;
+    request.return_size = (uint32_t)out_size;
+    request.query = query;
+    return drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_INFO, &request);
+}
+
+static int drm_driver_is_amdgpu(int fd, int *major, int *minor) {
+    char name[32], date[32], description[128];
+    struct drm_version version;
+    memset(&version, 0, sizeof(version));
+    version.version_major = -1;
+    memset(name, 0, sizeof(name)); memset(date, 0, sizeof(date)); memset(description, 0, sizeof(description));
+    version.name_len = sizeof(name) - 1; version.name = name;
+    version.date_len = sizeof(date) - 1; version.date = date;
+    version.desc_len = sizeof(description) - 1; version.desc = description;
+    int rc = drm_ioctl_arg(fd, DRM_IOCTL_VERSION, &version);
+    if (rc) return rc;
+    if (major) *major = version.version_major;
+    if (minor) *minor = version.version_minor;
+    return !strcmp(name, "amdgpu") && version.version_major == 3 ? 0 : -ENODEV;
+}
 
 /* Non-zero when the ELF AMDGPU machine id names a GFX11 variant that this
  * driver's PM4 encoder supports. Kept separate from the loader so it can be
@@ -96,33 +135,37 @@ static int open_gpu_node(const char *path, amdoss_gpu **out_gpu) {
     if (!gpu) return -ENOMEM;
     gpu->fd = open(path, O_RDWR | O_CLOEXEC);
     if (gpu->fd < 0) { int e = -errno; free(gpu); return e; }
-    drmVersionPtr version = drmGetVersion(gpu->fd);
-    if (!version) {
-        int error = errno ? -errno : -ENODEV;
-        close(gpu->fd);
-        free(gpu);
-        return error;
-    }
-    int compatible = version->name_len == 6 &&
-                     version->name && !memcmp(version->name, "amdgpu", 6);
-    drmFreeVersion(version);
-    if (!compatible) { close(gpu->fd); free(gpu); return -ENODEV; }
     uint32_t major = 0, minor = 0;
-    int r = result(amdgpu_device_initialize(gpu->fd, &major, &minor, &gpu->device));
+    int r = drm_driver_is_amdgpu(gpu->fd, (int *)&major, (int *)&minor);
     if (r) { close(gpu->fd); free(gpu); return r; }
-    struct amdgpu_gpu_info info;
+    uint32_t working = 0;
+    r = gpu_query(gpu, AMDGPU_INFO_ACCEL_WORKING, &working, sizeof(working));
+    if (r || !working) { close(gpu->fd); free(gpu); return r ? r : -EBADF; }
+    struct drm_amdgpu_info_device info;
     memset(&info, 0, sizeof(info));
-    r = result(amdgpu_query_gpu_info(gpu->device, &info));
-    if (r) { amdgpu_device_deinitialize(gpu->device); close(gpu->fd); free(gpu); return r; }
+    r = gpu_query(gpu, AMDGPU_INFO_DEV_INFO, &info, sizeof(info));
+    if (r) { close(gpu->fd); free(gpu); return r; }
     gpu->identity.pci_vendor_id = 0x1002;
     /* On AMD ASICs the asic id is a useful fallback when sysfs is hidden. */
     gpu->identity.pci_device_id = pci_device_id_for_fd(gpu->fd);
-    if (!gpu->identity.pci_device_id) gpu->identity.pci_device_id = info.asic_id;
+    if (!gpu->identity.pci_device_id) gpu->identity.pci_device_id = info.device_id;
     gpu->identity.drm_major = major; gpu->identity.drm_minor = minor;
-    gpu->identity.asic_id = info.asic_id; gpu->identity.family_id = info.family_id;
+    gpu->identity.asic_id = info.device_id; gpu->identity.family_id = info.family;
     gpu->identity.chip_revision = info.chip_rev; gpu->identity.compute_units = info.cu_active_number;
     gpu->identity.shader_engines = info.num_shader_engines;
-    gpu->identity.max_engine_clock_hz = info.max_engine_clk * 1000;
+    gpu->identity.max_engine_clock_hz = info.max_engine_clock * 1000;
+    /* KFD's own GPUVM allocator starts at the raw virtual_address_offset
+     * (e.g. 0x10000 on gfx1151) and grows upward. libdrm's amdgpu_va_range_alloc
+     * for a general range uses vamgr_low, which begins at 4 GiB, keeping the
+     * low aperture free for KFD and the 32-bit range. Mirror that split here so
+     * the render-node and KFD allocators never hand out the same address in the
+     * shared DRM VM. */
+    gpu->vm_base = info.virtual_address_offset;
+    if (gpu->vm_base < 0x100000000ULL) gpu->vm_base = 0x100000000ULL;
+    gpu->vm_end = info.virtual_address_max;
+    gpu->vm_alignment = info.virtual_address_alignment;
+    if (gpu->vm_alignment < AMDOSS_GPU_PAGE_SIZE) gpu->vm_alignment = AMDOSS_GPU_PAGE_SIZE;
+    gpu->vm_next = gpu->vm_base;
     *out_gpu = gpu;
     return 0;
 }
@@ -132,32 +175,32 @@ int amdoss_gpu_open(const char *path, amdoss_gpu **out_gpu) {
     *out_gpu = NULL;
     if (path) return open_gpu_node(path, out_gpu);
 
-    int capacity = drmGetDevices2(0, NULL, 0);
-    if (capacity < 0) return capacity;
-    if (!capacity) return -ENODEV;
-    drmDevicePtr *devices = calloc((size_t)capacity, sizeof(*devices));
-    if (!devices) return -ENOMEM;
-    int count = drmGetDevices2(0, devices, capacity);
-    if (count < 0) { free(devices); return count; }
+    const char *render_dir = "/dev/dri/by-path";
     int rc = -ENODEV;
-    for (int i = 0; i < count; ++i) {
-        drmDevicePtr device = devices[i];
-        if (device->bustype != DRM_BUS_PCI || !device->deviceinfo.pci ||
-            device->deviceinfo.pci->vendor_id != 0x1002 ||
-            !(device->available_nodes & (1 << DRM_NODE_RENDER))) continue;
-        int candidate = open_gpu_node(device->nodes[DRM_NODE_RENDER], out_gpu);
+    DIR *dir = opendir(render_dir);
+    if (!dir) { render_dir = "/dev/dri"; dir = opendir(render_dir); }
+    if (!dir) return -errno;
+    for (struct dirent *entry; (entry = readdir(dir));) {
+        size_t name_len = strlen(entry->d_name);
+        if (strcmp(render_dir, "/dev/dri") == 0) {
+            if (strncmp(entry->d_name, "renderD", 7)) continue;
+        } else if (name_len < 7 ||
+                   strcmp(entry->d_name + name_len - 7, "-render")) {
+            continue;
+        }
+        char node[PATH_MAX];
+        if (snprintf(node, sizeof(node), "%s/%s", render_dir, entry->d_name) >= (int)sizeof(node))
+            continue;
+        int candidate = open_gpu_node(node, out_gpu);
         if (!candidate) { rc = 0; break; }
-        /* Preserve useful access/initialization errors over unrelated nodes. */
         if (candidate != -ENODEV && candidate != -ENOTTY) rc = candidate;
     }
-    drmFreeDevices(devices, count);
-    free(devices);
+    closedir(dir);
     return rc;
 }
 
 void amdoss_gpu_close(amdoss_gpu *gpu) {
     if (!gpu) return;
-    if (gpu->device) amdgpu_device_deinitialize(gpu->device);
     if (gpu->fd >= 0) close(gpu->fd);
     free(gpu);
 }
@@ -176,7 +219,7 @@ int amdoss_gpu_get_memory(amdoss_gpu *gpu, struct amdoss_gpu_memory *out) {
     if (!out || check_gpu(gpu)) return -EINVAL;
     struct drm_amdgpu_memory_info info;
     memset(&info, 0, sizeof(info));
-    int r = result(amdgpu_query_info(gpu->device, AMDGPU_INFO_MEMORY, sizeof(info), &info));
+    int r = gpu_query(gpu, AMDGPU_INFO_MEMORY, &info, sizeof(info));
     if (r) return r;
     out->vram_total = info.vram.total_heap_size; out->vram_used = info.vram.heap_usage;
     out->visible_vram_total = info.cpu_accessible_vram.total_heap_size;
@@ -192,19 +235,33 @@ int amdoss_gpu_firmware_version(amdoss_gpu *gpu, uint32_t fw_type,
     out->fw_type = fw_type;
     out->ip_instance = ip_instance;
     out->index = index;
-    uint32_t version = 0, feature = 0;
-    int r = result(amdgpu_query_firmware_version(gpu->device, fw_type, ip_instance,
-                                                 index, &version, &feature));
+    struct drm_amdgpu_info_firmware firmware;
+    memset(&firmware, 0, sizeof(firmware));
+    struct drm_amdgpu_info request;
+    memset(&request, 0, sizeof(request));
+    request.return_pointer = (uint64_t)(uintptr_t)&firmware;
+    request.return_size = sizeof(firmware);
+    request.query = AMDGPU_INFO_FW_VERSION;
+    request.query_fw.fw_type = fw_type;
+    request.query_fw.ip_instance = ip_instance;
+    request.query_fw.index = index;
+    int r = drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_INFO, &request);
     if (r) return r;
-    out->version = version;
-    out->feature = feature;
+    out->version = firmware.ver;
+    out->feature = firmware.feature;
     return 0;
 }
 
 int amdoss_gpu_ip_count(amdoss_gpu *gpu, uint32_t ip_type, uint32_t *out) {
     if (!out || check_gpu(gpu)) return -EINVAL;
-    unsigned count = 0;
-    int r = result(amdgpu_query_hw_ip_count(gpu->device, ip_type, &count));
+    uint32_t count = 0;
+    struct drm_amdgpu_info request;
+    memset(&request, 0, sizeof(request));
+    request.return_pointer = (uint64_t)(uintptr_t)&count;
+    request.return_size = sizeof(count);
+    request.query = AMDGPU_INFO_HW_IP_COUNT;
+    request.query_hw_ip.type = ip_type;
+    int r = drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_INFO, &request);
     if (r) return r;
     *out = count;
     return 0;
@@ -215,7 +272,14 @@ int amdoss_gpu_ip_info(amdoss_gpu *gpu, uint32_t ip_type, uint32_t instance,
     if (!out || check_gpu(gpu)) return -EINVAL;
     struct drm_amdgpu_info_hw_ip info;
     memset(&info, 0, sizeof(info));
-    int r = result(amdgpu_query_hw_ip_info(gpu->device, ip_type, instance, &info));
+    struct drm_amdgpu_info request;
+    memset(&request, 0, sizeof(request));
+    request.return_pointer = (uint64_t)(uintptr_t)&info;
+    request.return_size = sizeof(info);
+    request.query = AMDGPU_INFO_HW_IP_INFO;
+    request.query_hw_ip.type = ip_type;
+    request.query_hw_ip.ip_instance = instance;
+    int r = drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_INFO, &request);
     if (r) return r;
     out->type = ip_type;
     out->instance = instance;
@@ -230,7 +294,13 @@ int amdoss_gpu_sensor(amdoss_gpu *gpu, uint32_t sensor,
                       struct amdoss_gpu_sensor *out) {
     if (!out || check_gpu(gpu)) return -EINVAL;
     uint32_t value = 0;
-    int r = result(amdgpu_query_sensor_info(gpu->device, sensor, sizeof(value), &value));
+    struct drm_amdgpu_info request;
+    memset(&request, 0, sizeof(request));
+    request.return_pointer = (uint64_t)(uintptr_t)&value;
+    request.return_size = sizeof(value);
+    request.query = AMDGPU_INFO_SENSOR;
+    request.sensor_info.type = sensor;
+    int r = drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_INFO, &request);
     if (r) return r;
     out->sensor = sensor;
     out->value = value;
@@ -240,55 +310,77 @@ int amdoss_gpu_sensor(amdoss_gpu *gpu, uint32_t sensor,
 int amdoss_gpu_max_ibs(amdoss_gpu *gpu, uint32_t *out) {
     if (!out || check_gpu(gpu)) return -EINVAL;
     uint32_t value = 0;
-    int r = result(amdgpu_query_info(gpu->device, AMDGPU_INFO_MAX_IBS, sizeof(value), &value));
+    int r = gpu_query(gpu, AMDGPU_INFO_MAX_IBS, &value, sizeof(value));
     if (r) return r;
     *out = value;
     return 0;
 }
 
-static int map_gpu_va(amdoss_gpu *gpu, amdgpu_bo_handle bo, uint64_t size,
+static int map_gpu_va(amdoss_gpu *gpu, uint32_t bo_handle, uint64_t size,
                       uint64_t flags, struct gpu_va_mapping *mapping) {
     memset(mapping, 0, sizeof(*mapping));
     if (size > UINT64_MAX - (AMDOSS_GPU_PAGE_SIZE - 1)) return -EOVERFLOW;
     size = (size + AMDOSS_GPU_PAGE_SIZE - 1) & ~(uint64_t)(AMDOSS_GPU_PAGE_SIZE - 1);
-    int r = result(amdgpu_va_range_alloc(gpu->device, amdgpu_gpu_va_range_general,
-        size, AMDOSS_GPU_PAGE_SIZE, 0, &mapping->address, &mapping->range, 0));
-    if (r) return r;
+    if (!gpu->vm_base || gpu->vm_end <= gpu->vm_base || !gpu->vm_alignment ||
+        (gpu->vm_alignment & (gpu->vm_alignment - 1))) return -ENOTSUP;
+    if (size > gpu->vm_end - gpu->vm_base) return -ENOSPC;
+    uint64_t first = (gpu->vm_next + gpu->vm_alignment - 1) & ~(gpu->vm_alignment - 1);
+    if (first > gpu->vm_end || size > gpu->vm_end - first) return -ENOSPC;
+    mapping->address = first;
     mapping->size = size;
-    mapping->bo = bo;
-    r = result(amdgpu_bo_va_op(bo, 0, size, mapping->address, flags, AMDGPU_VA_OP_MAP));
-    if (r) { (void)amdgpu_va_range_free(mapping->range); mapping->range = NULL; return r; }
+    mapping->bo_handle = bo_handle;
+    struct drm_amdgpu_gem_va request;
+    memset(&request, 0, sizeof(request));
+    request.handle = bo_handle;
+    request.operation = AMDGPU_VA_OP_MAP;
+    request.flags = flags;
+    request.va_address = mapping->address;
+    request.map_size = size;
+    int r = drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_GEM_VA, &request);
+    if (r) return r;
+    gpu->vm_next = mapping->address + size;
     mapping->mapped = 1;
     return 0;
 }
 
-static void unmap_gpu_va(struct gpu_va_mapping *mapping) {
-    if (!mapping->range) return;
-    if (mapping->mapped)
-        (void)amdgpu_bo_va_op(mapping->bo, 0, mapping->size, mapping->address, 0,
-                               AMDGPU_VA_OP_UNMAP);
-    (void)amdgpu_va_range_free(mapping->range);
+static void unmap_gpu_va(amdoss_gpu *gpu, struct gpu_va_mapping *mapping) {
+    if (!mapping->mapped) return;
+    struct drm_amdgpu_gem_va request;
+    memset(&request, 0, sizeof(request));
+    request.handle = mapping->bo_handle;
+    request.operation = AMDGPU_VA_OP_UNMAP;
+    request.va_address = mapping->address;
+    request.map_size = mapping->size;
+    (void)drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_GEM_VA, &request);
+    mapping->mapped = 0;
 }
 
 int amdoss_gpu_buffer_alloc(amdoss_gpu *gpu, uint64_t size, enum amdoss_gpu_heap heap,
                             amdoss_gpu_buffer **out) {
     if (!out || !size || check_gpu(gpu)) return -EINVAL;
     *out = NULL;
-    struct amdgpu_bo_alloc_request request;
-    memset(&request, 0, sizeof(request));
-    request.alloc_size = size;
-    if (heap == AMDOSS_GPU_HEAP_GTT) request.preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
-    else if (heap == AMDOSS_GPU_HEAP_VRAM) request.preferred_heap = AMDGPU_GEM_DOMAIN_VRAM;
-    else return -EINVAL;
     amdoss_gpu_buffer *buffer = calloc(1, sizeof(*buffer));
     if (!buffer) return -ENOMEM;
-    int r = result(amdgpu_bo_alloc(gpu->device, &request, &buffer->bo));
+    union drm_amdgpu_gem_create request;
+    memset(&request, 0, sizeof(request));
+    if (heap == AMDOSS_GPU_HEAP_GTT) request.in.domains = AMDGPU_GEM_DOMAIN_GTT;
+    else if (heap == AMDOSS_GPU_HEAP_VRAM) request.in.domains = AMDGPU_GEM_DOMAIN_VRAM;
+    else { free(buffer); return -EINVAL; }
+    request.in.domain_flags |= AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
+    request.in.bo_size = size;
+    int r = drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_GEM_CREATE, &request);
     if (r) { free(buffer); return r; }
+    buffer->handle = request.out.handle;
     /* Every buffer has one stable GPU address for its whole lifetime. Shader
      * code may live in any buffer, so mappings are also executable. */
-    r = map_gpu_va(gpu, buffer->bo, size, AMDGPU_VM_PAGE_READABLE |
+    r = map_gpu_va(gpu, buffer->handle, size, AMDGPU_VM_PAGE_READABLE |
                    AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_PAGE_EXECUTABLE, &buffer->va);
-    if (r) { (void)amdgpu_bo_free(buffer->bo); free(buffer); return r; }
+    if (r) {
+        struct drm_gem_close close_request = {.handle = buffer->handle};
+        (void)drm_ioctl_arg(gpu->fd, DRM_IOCTL_GEM_CLOSE, &close_request);
+        free(buffer);
+        return r;
+    }
     buffer->gpu = gpu; buffer->size = size; *out = buffer;
     return 0;
 }
@@ -296,50 +388,81 @@ int amdoss_gpu_buffer_alloc(amdoss_gpu *gpu, uint64_t size, enum amdoss_gpu_heap
 int amdoss_gpu_buffer_import_dmabuf(amdoss_gpu *gpu, int fd, amdoss_gpu_buffer **out) {
     if (!out || fd < 0 || check_gpu(gpu)) return -EINVAL;
     *out = NULL;
-    struct amdgpu_bo_import_result imported;
-    memset(&imported, 0, sizeof(imported));
-    int r = result(amdgpu_bo_import(gpu->device, amdgpu_bo_handle_type_dma_buf_fd,
-                                    (uint32_t)fd, &imported));
-    if (r) return r;
     amdoss_gpu_buffer *buffer = calloc(1, sizeof(*buffer));
-    if (!buffer) { (void)amdgpu_bo_free(imported.buf_handle); return -ENOMEM; }
-    buffer->bo = imported.buf_handle;
-    buffer->size = imported.alloc_size;
-    r = map_gpu_va(gpu, buffer->bo, buffer->size, AMDGPU_VM_PAGE_READABLE |
+    if (!buffer) return -ENOMEM;
+    struct drm_prime_handle request = {.handle = 0, .fd = fd};
+    int r = drm_ioctl_arg(gpu->fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &request);
+    if (r) { free(buffer); return r; }
+    buffer->handle = request.handle;
+    struct drm_gem_open open_request = {.name = 0};
+    /* The generic GEM size ioctl is vendor-neutral; amdgpu reports the BO byte size. */
+    (void)open_request;
+    /* DMA-BUF size comes from fstat; GEM mapping size is rounded to pages below. */
+    struct stat st;
+    if (fstat(fd, &st) < 0) {
+        int e = -errno;
+        struct drm_gem_close close_request = {.handle = buffer->handle};
+        (void)drm_ioctl_arg(gpu->fd, DRM_IOCTL_GEM_CLOSE, &close_request);
+        free(buffer);
+        return e;
+    }
+    buffer->size = (uint64_t)st.st_size;
+    r = map_gpu_va(gpu, buffer->handle, buffer->size, AMDGPU_VM_PAGE_READABLE |
                    AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_PAGE_EXECUTABLE, &buffer->va);
-    if (r) { (void)amdgpu_bo_free(buffer->bo); free(buffer); return r; }
+    if (r) {
+        struct drm_gem_close close_request = {.handle = buffer->handle};
+        (void)drm_ioctl_arg(gpu->fd, DRM_IOCTL_GEM_CLOSE, &close_request);
+        free(buffer);
+        return r;
+    }
     buffer->gpu = gpu; *out = buffer;
     return 0;
 }
 
 int amdoss_gpu_buffer_export_dmabuf(amdoss_gpu_buffer *buffer, int *out_fd) {
-    if (!buffer || !buffer->bo || !out_fd) return -EINVAL;
-    uint32_t fd = 0;
-    int r = result(amdgpu_bo_export(buffer->bo, amdgpu_bo_handle_type_dma_buf_fd, &fd));
+    if (!buffer || !buffer->handle || !out_fd) return -EINVAL;
+    struct drm_prime_handle request = {.handle = buffer->handle, .fd = -1,
+                                       .flags = DRM_CLOEXEC | DRM_RDWR};
+    int r = drm_ioctl_arg(buffer->gpu->fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &request);
     if (r) return r;
-    *out_fd = (int)fd;
+    *out_fd = request.fd;
     return 0;
 }
 
 int amdoss_gpu_buffer_map(amdoss_gpu_buffer *buffer, void **out) {
-    if (!buffer || !out || !buffer->bo) return -EINVAL;
-    if (!buffer->mapping) { int r = result(amdgpu_bo_cpu_map(buffer->bo, &buffer->mapping)); if (r) return r; }
+    if (!buffer || !out || !buffer->handle) return -EINVAL;
+    if (!buffer->mapping) {
+        union drm_amdgpu_gem_mmap request;
+        memset(&request, 0, sizeof(request));
+        request.in.handle = buffer->handle;
+        int r = drm_ioctl_arg(buffer->gpu->fd, DRM_IOCTL_AMDGPU_GEM_MMAP, &request);
+        if (r) return r;
+        buffer->mapping = mmap(NULL, buffer->size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                               buffer->gpu->fd, (off_t)request.out.addr_ptr);
+        if (buffer->mapping == MAP_FAILED) {
+            buffer->mapping = NULL;
+            return -errno;
+        }
+    }
     *out = buffer->mapping; return 0;
 }
 
 int amdoss_gpu_buffer_unmap(amdoss_gpu_buffer *buffer) {
-    if (!buffer || !buffer->bo) return -EINVAL;
+    if (!buffer || !buffer->handle) return -EINVAL;
     if (!buffer->mapping) return 0;
-    int r = result(amdgpu_bo_cpu_unmap(buffer->bo));
+    int r = munmap(buffer->mapping, buffer->size) ? -errno : 0;
     if (!r) buffer->mapping = NULL;
     return r;
 }
 
 void amdoss_gpu_buffer_free(amdoss_gpu_buffer *buffer) {
     if (!buffer) return;
-    if (buffer->mapping) (void)amdgpu_bo_cpu_unmap(buffer->bo);
-    unmap_gpu_va(&buffer->va);
-    if (buffer->bo) (void)amdgpu_bo_free(buffer->bo);
+    if (buffer->mapping) (void)munmap(buffer->mapping, buffer->size);
+    unmap_gpu_va(buffer->gpu, &buffer->va);
+    if (buffer->handle) {
+        struct drm_gem_close request = {.handle = buffer->handle};
+        (void)drm_ioctl_arg(buffer->gpu->fd, DRM_IOCTL_GEM_CLOSE, &request);
+    }
     free(buffer);
 }
 
@@ -364,9 +487,8 @@ static int submit_ib(amdoss_gpu *gpu, unsigned ip_type,
         if (!buffers[i] || buffers[i]->gpu != gpu) return -EINVAL;
 
     amdoss_gpu_buffer *ib = NULL;
-    amdgpu_bo_list_handle resources = NULL;
-    amdgpu_context_handle context = NULL;
-    amdgpu_bo_handle bos[65];
+    uint32_t context_id = 0;
+    struct drm_amdgpu_bo_list_entry entries[65];
     void *map = NULL;
     int r = amdoss_gpu_buffer_alloc(gpu, AMDOSS_GPU_PAGE_SIZE, AMDOSS_GPU_HEAP_GTT, &ib);
     if (r) return r;
@@ -377,21 +499,49 @@ static int submit_ib(amdoss_gpu *gpu, unsigned ip_type,
     for (uint64_t i = count; i < ib_bytes / sizeof(uint32_t); ++i) dwords[i] = pad_word;
     r = amdoss_gpu_buffer_unmap(ib);
     if (r) goto done;
-    for (uint32_t i = 0; i < buffer_count; ++i) bos[i] = buffers[i]->bo;
-    bos[buffer_count] = ib->bo;
-    r = result(amdgpu_bo_list_create(gpu->device, buffer_count + 1, bos, NULL, &resources));
+    /* The CS carries the buffer list inline via an AMDGPU_CHUNK_ID_BO_HANDLES
+     * chunk, so no separate DRM_IOCTL_AMDGPU_BO_LIST object is created. */
+    for (uint32_t i = 0; i <= buffer_count; ++i) {
+        entries[i].bo_handle = (i < buffer_count) ? buffers[i]->handle : ib->handle;
+        entries[i].bo_priority = 0;
+    }
+    union drm_amdgpu_ctx ctx_request;
+    memset(&ctx_request, 0, sizeof(ctx_request));
+    ctx_request.in.op = AMDGPU_CTX_OP_ALLOC_CTX;
+    r = drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_CTX, &ctx_request);
     if (r) goto done;
-    r = result(amdgpu_cs_ctx_create(gpu->device, &context));
+    context_id = ctx_request.out.alloc.ctx_id;
+    struct drm_amdgpu_cs_chunk_data chunk_data;
+    memset(&chunk_data, 0, sizeof(chunk_data));
+    chunk_data.ib_data._pad = 0;
+    chunk_data.ib_data.va_start = ib->va.address;
+    chunk_data.ib_data.ib_bytes = ib_bytes;
+    chunk_data.ib_data.ip_type = ip_type;
+    chunk_data.ib_data.ip_instance = 0;
+    chunk_data.ib_data.ring = 0;
+    chunk_data.ib_data.flags = ib_flags;
+    struct drm_amdgpu_cs_chunk chunks[3];
+    memset(chunks, 0, sizeof(chunks));
+    chunks[0].chunk_id = AMDGPU_CHUNK_ID_IB;
+    chunks[0].length_dw = (uint32_t)(sizeof(chunk_data) / sizeof(uint32_t));
+    chunks[0].chunk_data = (uint64_t)(uintptr_t)&chunk_data;
+    struct drm_amdgpu_bo_list_in inline_bo_list = {
+        .bo_number = buffer_count + 1,
+        .bo_info_size = sizeof(struct drm_amdgpu_bo_list_entry),
+        .bo_info_ptr = (uint64_t)(uintptr_t)entries
+    };
+    chunks[1].chunk_id = AMDGPU_CHUNK_ID_BO_HANDLES;
+    chunks[1].length_dw = (uint32_t)(sizeof(inline_bo_list) / sizeof(uint32_t));
+    chunks[1].chunk_data = (uint64_t)(uintptr_t)&inline_bo_list;
+    union drm_amdgpu_cs cs_request;
+    memset(&cs_request, 0, sizeof(cs_request));
+    uint64_t chunk_array[2];
+    for (unsigned i = 0; i < 2; ++i) chunk_array[i] = (uint64_t)(uintptr_t)&chunks[i];
+    cs_request.in.chunks = (uint64_t)(uintptr_t)chunk_array;
+    cs_request.in.num_chunks = 2;
+    cs_request.in.ctx_id = context_id;
+    r = drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_CS, &cs_request);
     if (r) goto done;
-    struct amdgpu_cs_ib_info info = { .flags = ib_flags, .ib_mc_address = ib->va.address,
-        .size = (uint32_t)(ib_bytes / sizeof(uint32_t)) };
-    struct amdgpu_cs_request request = { .ip_type = ip_type, .ring = 0,
-        .resources = resources, .number_of_ibs = 1, .ibs = &info };
-    r = result(amdgpu_cs_submit(context, 0, &request, 1));
-    if (r) goto done;
-    struct amdgpu_cs_fence fence = { .context = context, .ip_type = ip_type,
-        .ring = 0, .fence = request.seq_no };
-    uint32_t expired = 0;
     /* Keep the IB and every buffer alive until completion, including across
      * signals. The kernel scheduler resets a wedged engine and signals. */
     struct timespec start;
@@ -405,21 +555,37 @@ static int submit_ib(amdoss_gpu *gpu, unsigned ip_type,
             if (clock_gettime(CLOCK_MONOTONIC, &now)) { r = -errno; break; }
             uint64_t now_ns = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
             if (now_ns >= deadline) { r = -ETIMEDOUT; break; }
-            r = result(amdgpu_cs_query_fence_status(&fence, deadline - now_ns, 0, &expired));
+            union drm_amdgpu_wait_cs wait_request;
+            memset(&wait_request, 0, sizeof(wait_request));
+            wait_request.in.timeout = deadline;
+            wait_request.in.ip_type = ip_type;
+            wait_request.in.ip_instance = 0;
+            wait_request.in.ring = 0;
+            wait_request.in.ctx_id = context_id;
+            wait_request.in.handle = cs_request.out.handle;
+            r = drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_WAIT_CS, &wait_request);
             if (r == -EINTR) continue;
             if (r) break;
-            if (expired) break;
+            if (!wait_request.out.status) break;
         }
     }
     if (!r) {
-        /* A hung or reset context reports an error after the fence signals. */
-        uint32_t state = 0, hangs = 0;
-        if (!amdgpu_cs_query_reset_state(context, &state, &hangs) && state != AMDGPU_CTX_NO_RESET)
+        union drm_amdgpu_ctx state_request;
+        memset(&state_request, 0, sizeof(state_request));
+        state_request.in.op = AMDGPU_CTX_OP_QUERY_STATE2;
+        state_request.in.ctx_id = context_id;
+        if (!drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_CTX, &state_request) &&
+            (state_request.out.state.flags & AMDGPU_CTX_QUERY2_FLAGS_RESET))
             r = -EIO;
     }
 done:
-    if (context) (void)amdgpu_cs_ctx_free(context);
-    if (resources) (void)amdgpu_bo_list_destroy(resources);
+    if (context_id) {
+        union drm_amdgpu_ctx ctx_request;
+        memset(&ctx_request, 0, sizeof(ctx_request));
+        ctx_request.in.op = AMDGPU_CTX_OP_FREE_CTX;
+        ctx_request.in.ctx_id = context_id;
+        (void)drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_CTX, &ctx_request);
+    }
     amdoss_gpu_buffer_free(ib);
     return r;
 }
@@ -435,7 +601,14 @@ int amdoss_gpu_sdma_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_o
     if (src == dst && src_offset < dst_offset + bytes &&
         dst_offset < src_offset + bytes) return -EINVAL;
     struct drm_amdgpu_info_hw_ip ip = {0};
-    int query = result(amdgpu_query_hw_ip_info(gpu->device, AMDGPU_HW_IP_DMA, 0, &ip));
+    struct drm_amdgpu_info request;
+    memset(&request, 0, sizeof(request));
+    request.return_pointer = (uint64_t)(uintptr_t)&ip;
+    request.return_size = sizeof(ip);
+    request.query = AMDGPU_INFO_HW_IP_INFO;
+    request.query_hw_ip.type = AMDGPU_HW_IP_DMA;
+    request.query_hw_ip.ip_instance = 0;
+    int query = drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_INFO, &request);
     if (query) return query;
     if (ip.hw_ip_version_major != 6 || ip.hw_ip_version_minor != 0 ||
         !(ip.available_rings & 1)) return -ENOTSUP;
@@ -465,7 +638,13 @@ int amdoss_gpu_fill(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset
     /* Match the kernel SDMA 6.0 fill_max_bytes per packet. */
     if (bytes > 0x400000) return -E2BIG;
     struct drm_amdgpu_info_hw_ip ip = {0};
-    int query = result(amdgpu_query_hw_ip_info(gpu->device, AMDGPU_HW_IP_DMA, 0, &ip));
+    struct drm_amdgpu_info request;
+    memset(&request, 0, sizeof(request));
+    request.return_pointer = (uint64_t)(uintptr_t)&ip;
+    request.return_size = sizeof(ip);
+    request.query = AMDGPU_INFO_HW_IP_INFO;
+    request.query_hw_ip.type = AMDGPU_HW_IP_DMA;
+    int query = drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_INFO, &request);
     if (query) return query;
     if (ip.hw_ip_version_major != 6 || ip.hw_ip_version_minor != 0 ||
         !(ip.available_rings & 1)) return -ENOTSUP;
@@ -1371,7 +1550,13 @@ int amdoss_gpu_dispatch(amdoss_gpu *gpu, const struct amdoss_gpu_dispatch *d) {
     }
     if (threads > 1024) return -EINVAL;
     struct drm_amdgpu_info_hw_ip ip = {0};
-    int r = result(amdgpu_query_hw_ip_info(gpu->device, AMDGPU_HW_IP_COMPUTE, 0, &ip));
+    struct drm_amdgpu_info request;
+    memset(&request, 0, sizeof(request));
+    request.return_pointer = (uint64_t)(uintptr_t)&ip;
+    request.return_size = sizeof(ip);
+    request.query = AMDGPU_INFO_HW_IP_INFO;
+    request.query_hw_ip.type = AMDGPU_HW_IP_COMPUTE;
+    int r = drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_INFO, &request);
     if (r) return r;
     if (ip.hw_ip_version_major != 11 || !(ip.available_rings & 1)) return -ENOTSUP;
 

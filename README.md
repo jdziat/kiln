@@ -2,7 +2,7 @@
 
 `amdoss` is a small, open-source C library for Linux systems with AMD GPUs and
 AMD XDNA NPUs. It calls the public kernel driver UAPIs directly: AMDGPU through
-libdrm_amdgpu and XDNA through the AMDXDNA DRM accelerator ABI. It does not
+raw DRM ioctls and XDNA through the AMDXDNA DRM accelerator ABI. It does not
 replace the kernel's `amdgpu` or `amdxdna` drivers, firmware, scheduler, or
 memory manager.
 
@@ -50,7 +50,7 @@ one context before waiting, and checks each output against its own input. The
 the same time. With `-DAMDOSS_ENABLE_HANG_RECOVERY_TEST=ON`, an opt-in
 `npu-recovery` test confirms a fresh context still runs after a firmware
 timeout. The GPU test opens a
-render node discovered through libdrm, allocates GTT and VRAM buffers, and
+render node discovered on the DRM bus, allocates GTT and VRAM buffers, and
 verifies actual SDMA 6.0 copies both within GTT and through VRAM. The GPU
 dispatch test runs a vector-add shader over 100,003 elements on the compute
 queue, checks every result, and checks that nothing is written past the end.

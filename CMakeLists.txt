@@ -3,10 +3,6 @@ project(amdoss VERSION 0.1.0 LANGUAGES C)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
-find_package(PkgConfig REQUIRED)
-# libdrm_amdgpu declares libdrm as a private dependency, so a static link
-# (the default here) needs it listed explicitly.
-pkg_check_modules(DRM_AMDGPU REQUIRED IMPORTED_TARGET libdrm_amdgpu libdrm)
 option(AMDOSS_ENABLE_HANG_RECOVERY_TEST
        "Register the NPU recovery test, which deliberately hangs a hardware queue" OFF)
 add_library(amdoss_npu src/npu.c)
@@ -20,7 +16,6 @@ add_library(amdoss_gpu src/gpu.c)
 add_library(amdoss::gpu ALIAS amdoss_gpu)
 set_target_properties(amdoss_gpu PROPERTIES EXPORT_NAME gpu)
 target_include_directories(amdoss_gpu PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-target_link_libraries(amdoss_gpu PUBLIC PkgConfig::DRM_AMDGPU)
 target_compile_features(amdoss_gpu PUBLIC c_std_11)
 target_compile_options(amdoss_gpu PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
@@ -311,7 +306,6 @@ add_test(NAME npu-config-abi COMMAND amdoss-npu-config-test)
 add_executable(amdoss-gpu-code-object-test tests/gpu_code_object.c)
 target_include_directories(amdoss-gpu-code-object-test PRIVATE include)
 target_compile_options(amdoss-gpu-code-object-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
-target_link_libraries(amdoss-gpu-code-object-test PRIVATE PkgConfig::DRM_AMDGPU)
 add_test(NAME gpu-code-object-abi COMMAND amdoss-gpu-code-object-test)
 add_executable(amdoss-npu-command-test tests/npu_command.c)
 target_include_directories(amdoss-npu-command-test PRIVATE include)
