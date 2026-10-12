@@ -37,7 +37,8 @@ Its bf16 sibling `npu-whole-array-bf16` checks a bf16 GEMM within bf16 tolerance
 The `npu-rope` test runs an 8-column bf16 rotary-position-embedding layer over
 128 rows of 1024 features. The `npu-pipeline` test queues two RoPE commands on
 one context before waiting, and checks each output against its own input. The
-GPU test opens a
+`npu-parallel` test runs two single-column vector_add jobs on two contexts at
+the same time. The GPU test opens a
 The GPU test opens a
 render node discovered through libdrm, allocates GTT and VRAM buffers, and
 verifies actual SDMA 6.0 copies both within GTT and through VRAM. The GPU

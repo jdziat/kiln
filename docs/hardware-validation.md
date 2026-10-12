@@ -331,6 +331,23 @@ PASS: 2 pipelined RoPE commands completed on one NPU context with distinct seque
 This exercises queue depth and per-command fencing rather than the single
 submit-and-wait the layer tests use.
 
+## NPU concurrent hardware contexts
+
+Observed on 2026-10-12 on the same system. The `npu-parallel` CTest creates two
+hardware contexts, configures both with the same single-column
+`vector_scalar_add` PDI, and submits one job per context before waiting on
+either fence. Both commands reach ERT state 4, and each output equals only its
+own input plus one:
+
+```text
+PASS: 2 concurrent NPU contexts each completed their own vector_scalar_add job
+```
+
+Sequence numbers are per-context on this ABI, so both jobs report sequence 0;
+the test does not treat that as sharing. This is what makes `npu-pipeline` and
+`npu-parallel` different: the first queues commands on one context, the second
+runs two contexts at once.
+
 ## Designs that run but are not verified
 
 The bf16 SwiGLU design from `programming_examples/ml/llm_inference/norms` returns
