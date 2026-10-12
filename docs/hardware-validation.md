@@ -211,3 +211,27 @@ transformer layer through the driver, after the int16 GEMM, and shows the NPU
 path handles a row-wise normalization kernel as well as matrix multiplication.
 It is still a small hand-driven layer, not a full model loader or a quantized
 transformer inference path.
+
+## NPU softmax layer
+
+Observed on 2026-10-12 on the same system. The bf16 softmax design from
+`programming_examples/ml/llm_inference/softmax` treats the buffer as 64
+independent rows of 1024 values on one AIE column. Its 15104-byte PDI
+(SHA-256 `8452486129f6d33690c512e69431a4a74615b10ff27337e85b19a4a29fac74e2`)
+and 300-byte instruction stream with patch indices `{0, 1}`
+(SHA-256 `d50ff4dc0b78c8763f509626d53e58b5f1c6b08183a286ed7fdfe4335cbe52f7`)
+are embedded in `tests/npu_softmax_fixture.h`.
+
+The `npu-softmax` CTest fills the input with values bf16 represents exactly,
+submits the design, confirms ERT state 4, and compares every output against a
+scalar softmax whose row sum is 1:
+
+```text
+Submitted sequence 0
+PASS: verified softmax of 64 rows x 1024 bf16 values on the NPU (max abs error 0.000218355, worst row-sum error 0.0069464)
+```
+
+With the int16 GEMM and RMSNorm layers this makes three transformer-scale
+operations that are verified end to end through the driver. They are still
+hand-driven single layers with host-computed reference tensors, not a model
+loader or a full quantized transformer inference path.
