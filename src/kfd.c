@@ -456,6 +456,8 @@ int amdoss_kfd_queue_create(amdoss_kfd *kfd, uint32_t ring_entries, amdoss_kfd_q
   queue->amd_queue->hsa_type = 0;     /* HSA_QUEUE_TYPE_MULTI */
   queue->amd_queue->hsa_features = 1; /* HSA_QUEUE_FEATURE_KERNEL_DISPATCH */
   queue->amd_queue->hsa_base_address = queue->ring->address;
+  /* hsa_queue_t.size counts packets, not bytes (hsa.h: "Maximum number of
+   * packets the queue can hold"); only args.ring_size below is in bytes. */
   queue->amd_queue->hsa_size = queue->ring_entries;
   queue->amd_queue->hsa_id = UINT64_MAX;
   queue->amd_queue->group_segment_aperture_base_hi = (uint32_t)(kfd->aperture.lds_base >> 32);

@@ -27,7 +27,9 @@ typedef struct amdoss_kfd_queue amdoss_kfd_queue;
 /* Open /dev/kfd and bind the calling process to the GPU whose DRM VM is owned
  * by drm_fd (an amdgpu render-node fd, e.g. amdoss_gpu_fd). This must be a
  * render node so the AQL queue and any amdoss_gpu buffers share one address
- * space. kfd_node may be NULL to use /dev/kfd. */
+ * space. kfd_node may be NULL to use /dev/kfd. drm_fd is borrowed: it is not
+ * duplicated or closed by amdoss_kfd, and the caller must keep it open (and
+ * keep its amdoss_gpu open) until amdoss_kfd_close returns. */
 int amdoss_kfd_open(const char *kfd_node, int drm_fd, amdoss_kfd **out_kfd);
 void amdoss_kfd_close(amdoss_kfd *kfd);
 

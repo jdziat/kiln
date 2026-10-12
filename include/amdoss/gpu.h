@@ -219,7 +219,9 @@ int amdoss_gpu_code_object_find_kernel(const amdoss_gpu_code_object *object, con
  * kernel_object field of an AQL dispatch. 0 when the index is invalid. */
 uint64_t amdoss_gpu_code_object_kernel_descriptor(const amdoss_gpu_code_object *object, int index);
 /* The code object's backing buffer, whose GPU address is a valid kernarg
- * destination for an AQL dispatch in the same VM. */
+ * destination for an AQL dispatch in the same VM. The object owns the buffer:
+ * do not pass it to amdoss_gpu_buffer_free; it is released by
+ * amdoss_gpu_code_object_free. */
 amdoss_gpu_buffer *amdoss_gpu_code_object_buffer(const amdoss_gpu_code_object *object);
 
 /* Number of formal parameters and their metadata. Returns a negative errno on
