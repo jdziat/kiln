@@ -345,7 +345,11 @@ completes with ERT state 4 but still does not produce a row-major C. Its runtime
 sequence drains each output tile with strides
 `[<2,131072>,<4,128>,<256,512>,<32,1>]`, so the C buffer is written in a
 design-specific tile order rather than `C[m][n]`. Feeding ones and ramps gives a
-mix of correct, wrong, and NaN regions, which rules out a simple transposed
-reference: only the design's own `TensorTiler2D` tap can describe the layout.
-Verifying it needs a host-side replay of that tiler, which has not been written.
-No workload that depends on this design is claimed to work.
+mix of correct, wrong, and NaN regions. A sharper probe rules out a layout
+problem entirely: with a single 1 at A[0][0], B set to the identity and every
+other A element zero, the correct product has one nonzero element, and any
+reordering of A, B or C still has exactly one. The hardware instead writes 356
+ones (at (0,0), (0,48), (1,1), (1,49), (16,68), ...) and zeros everywhere else.
+The command completes and every C element is written, so the driver path works.
+The duplicated output points at the design or its microkernel. No workload that
+depends on this design is claimed to work.
