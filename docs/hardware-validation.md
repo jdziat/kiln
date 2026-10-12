@@ -283,3 +283,17 @@ PASS: verified 256x256x256 bf16 GEMM on 8 NPU columns (max relative error 0.0073
 
 That gives the driver a verified matmul in both the int8 and bf16 data types the
 LLM designs use. Both are single hand-driven layers, not a complete model.
+
+## Designs that run but are not verified
+
+The bf16 512x512x512 matmul in `programming_examples/ml/llm_inference/matmul`
+completes with ERT state 4 in an 8-column context. Feeding identity matrices
+produces 704 unit values at duplicated column positions, while a correct
+product would give exactly 512 in a single permutation. The design therefore
+expects inputs in a pre-tiled layout, not row-major A and B. Reordering the
+output alone cannot recover the product, so it stays unverified.
+
+The bf16 SwiGLU design from `programming_examples/ml/llm_inference/norms` returns
+ERT state 8 (`ERT_CMD_STATE_NORESPONSE`) in the same 8-column context where
+RMSNorm completes. The firmware stopped responding during the command, and
+the driver reports that failure correctly. The cause has not been diagnosed.
