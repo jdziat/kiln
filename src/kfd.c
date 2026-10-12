@@ -113,6 +113,7 @@ struct amdoss_kfd_queue {
   struct amdoss_kfd_buffer *cwsr;
   struct amdoss_kfd_buffer *scratch;
   uint32_t scratch_per_thread;
+  int timed_out;                 /* a dispatch never signalled; its slot may still be live */
   uint64_t retired_dispatches;   /* dispatch ids known complete; the CP never writes the read pointer back */
   volatile uint64_t *doorbell;   /* within kfd->doorbells */
   uint64_t doorbell_offset;      /* raw args.doorbell_offset from CREATE_QUEUE */
@@ -202,7 +203,8 @@ int amdoss_kfd_open(const char *node, int drm_fd, amdoss_kfd **out) {
   const struct kfd_process_device_apertures *selected = NULL;
   for (uint32_t i = 0; i < apertures.num_of_nodes && i < NUM_OF_SUPPORTED_GPUS; ++i) {
     const struct kfd_process_device_apertures *candidate = &apertures.process_apertures[i];
-    if (kfd_topology_read_u32(candidate->gpu_id, "drm_render_minor", UINT32_MAX) == render_minor) {
+    uint32_t node_minor = kfd_topology_read_u32(candidate->gpu_id, "drm_render_minor", UINT32_MAX);
+    if (node_minor != UINT32_MAX && node_minor == render_minor) {
       selected = candidate;
       break;
     }
@@ -230,7 +232,8 @@ int amdoss_kfd_open(const char *node, int drm_fd, amdoss_kfd **out) {
    * mapping must cover cwsr_size + debug_memory_size. */
   uint32_t simd_count = kfd_topology_read_u32(kfd->gpu_id, "simd_count", 0);
   uint32_t simd_per_cu = kfd_topology_read_u32(kfd->gpu_id, "simd_per_cu", 0);
-  if (simd_per_cu) {
+  uint32_t gfx_version = kfd_topology_read_u32(kfd->gpu_id, "gfx_target_version", 0);
+  if (simd_per_cu && gfx_version >= 100000) {
     uint32_t cu_num = simd_count / simd_per_cu;
     kfd->compute_units = cu_num;
     uint32_t debug = cu_num * 32u * 32u;
@@ -260,7 +263,8 @@ int amdoss_kfd_aperture(const amdoss_kfd *kfd, struct amdoss_kfd_aperture *out) 
 static int kfd_pick_va(amdoss_kfd *kfd, uint64_t size, uint64_t *out_va) {
   if (!kfd->next_va) kfd->next_va = kfd->aperture.gpuvm_base;
   uint64_t va = (kfd->next_va + 0xfffffULL) & ~0xfffffULL;
-  if (va + size - 1 > kfd->aperture.gpuvm_limit) return -ENOSPC;
+  if (!size || va < kfd->next_va || va > kfd->aperture.gpuvm_limit ||
+      size - 1 > kfd->aperture.gpuvm_limit - va) return -ENOSPC;
   *out_va = va;
   kfd->next_va = va + size;
   return 0;
@@ -387,7 +391,11 @@ static int kfd_doorbells(amdoss_kfd *kfd) {
   kfd->buffers = buffer;
   uint64_t offset = AMDOSS_KFD_MMAP_TYPE_DOORBELL | AMDOSS_KFD_MMAP_GPU_ID(kfd->gpu_id);
   void *mapping = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, kfd->fd, (off_t)offset);
-  if (mapping == MAP_FAILED) return -errno;
+  if (mapping == MAP_FAILED) {
+    int rc_map = -errno;
+    amdoss_kfd_buffer_free(buffer);
+    return rc_map;
+  }
   buffer->mapping = mapping;
   buffer->mapping_size = 8192;
   kfd->doorbells = mapping;
@@ -590,6 +598,7 @@ struct aql_dispatch {
 int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatch *d) {
   if (!queue || !d || !queue->kfd || !queue->amd_queue) return -EINVAL;
   if (!d->kernel_object || !d->block[0] || !d->block[1] || !d->block[2]) return -EINVAL;
+  if (queue->timed_out) return -EIO;
   uint64_t threads = 1;
   for (unsigned i = 0; i < 3; ++i) {
     if (!d->grid[i] || d->block[i] > 1024) return -EINVAL;
@@ -600,7 +609,8 @@ int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatc
   if (rc) return rc;
 
   uint64_t dispatch_id = queue->amd_queue->write_dispatch_id;
-  if (dispatch_id - queue->retired_dispatches >= queue->ring_entries) return -EBUSY;
+  if (dispatch_id < queue->retired_dispatches ||
+      dispatch_id - queue->retired_dispatches >= queue->ring_entries) return -EBUSY;
   uint32_t slot = (uint32_t)dispatch_id & queue->ring_mask;
   struct aql_dispatch *packet = (struct aql_dispatch *)&queue->packets[slot * 16];
   memset(packet, 0, 64);
@@ -644,7 +654,12 @@ int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatc
    * decrements it from 1 to 0 when the dispatch retires. */
   unsigned spins = 0;
   while (__atomic_load_n(queue->signal_ptr, __ATOMIC_ACQUIRE) != 0) {
-    if (++spins > 200000000u) return -ETIMEDOUT;
+    if (++spins > 200000000u) {
+      /* The packet may still be executing and the CP may still write the
+       * signal, so the slot and signal cannot be reused: retire the queue. */
+      queue->timed_out = 1;
+      return -ETIMEDOUT;
+    }
     __asm__ __volatile__("pause");
   }
   queue->retired_dispatches = dispatch_id + 1;
