@@ -284,6 +284,38 @@ PASS: verified 256x256x256 bf16 GEMM on 8 NPU columns (max relative error 0.0073
 That gives the driver a verified matmul in both the int8 and bf16 data types the
 LLM designs use. Both are single hand-driven layers, not a complete model.
 
+The same whole-array example was then built at full LLM scale
+(`-M 4096 -K 4096 -N 4096 -m 64 -k 64 -n 64 --n-aie-cols 8 --dtype_in i8`,
+int32 output). Its partition also declares `column_width: 8`. The 121888-byte
+PDI and 33552-byte instruction stream carry patch indices `{0, 1, 2}` with the
+three 16 MiB buffers typed as `memref<16777216xi8>` for A and B and
+`memref<16777216xi32>` for C:
+
+```text
+npu_gemm_4096_i8.pdi        260567df41ce7c8e19fc8522e66ef3cd9a88d39578c26da0763445f5e3b0ca74
+npu_gemm_4096_i8.insts.bin  6659c5bc6f1d34300769854b9696b43031d6078b735c02eee63635dd212000e4
+```
+
+A 4096^3 scalar reference is too slow to run inline, so `npu-gemm-4096` checks
+every output with Freivalds' method: for random 64-bit vectors r drawn per
+round, C*r must equal A*(B*r) modulo 2^64 for all 4096 rows. Any wrong output
+entry survives a round with probability about 2^-64, and the test also computes
+4096 randomly chosen and corner output entries exactly against a scalar
+integer reference. It requests an 8-column context, confirms ERT state 4, and
+reports the measured time:
+
+```text
+Submitted sequence 0
+NPU time 0.022 s (6154.2 int8 GOPS including submit and fence wait)
+PASS: verified 4096x4096x4096 int8 GEMM on 8 NPU columns (4096 exact samples, 3 Freivalds rounds)
+```
+
+This is the same design family as the 256^3 case, scaled to the full 4096
+dimension, and it is the largest verified workload so far. Like the smaller
+whole-array GEMM it is a single hand-driven layer with C stored row-major, not
+a model loader, and the GOPS number includes submission and fence wait rather
+than being a sustained-throughput measurement.
+
 ## NPU RoPE layer
 
 The bf16 RoPE design from `programming_examples/ml/llm_inference/norms` was

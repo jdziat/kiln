@@ -44,6 +44,9 @@ target_compile_options(amdoss-npu-whole-array-test PRIVATE -Wall -Wextra -Wpedan
 add_executable(amdoss-npu-whole-array-bf16-test tests/npu_whole_array_bf16.c)
 target_link_libraries(amdoss-npu-whole-array-bf16-test PRIVATE amdoss_npu m)
 target_compile_options(amdoss-npu-whole-array-bf16-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-npu-gemm-4096-test tests/npu_gemm_4096.c)
+target_link_libraries(amdoss-npu-gemm-4096-test PRIVATE amdoss_npu)
+target_compile_options(amdoss-npu-gemm-4096-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-npu-rope-test tests/npu_rope.c)
 target_link_libraries(amdoss-npu-rope-test PRIVATE amdoss_npu m)
 target_compile_options(amdoss-npu-rope-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -162,6 +165,10 @@ set_tests_properties(npu-whole-array PROPERTIES
   SKIP_RETURN_CODE 77)
 add_test(NAME npu-whole-array-bf16 COMMAND amdoss-npu-whole-array-bf16-test)
 set_tests_properties(npu-whole-array-bf16 PROPERTIES
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  SKIP_RETURN_CODE 77)
+add_test(NAME npu-gemm-4096 COMMAND amdoss-npu-gemm-4096-test)
+set_tests_properties(npu-gemm-4096 PROPERTIES
   ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
   SKIP_RETURN_CODE 77)
 add_test(NAME npu-rope COMMAND amdoss-npu-rope-test)
