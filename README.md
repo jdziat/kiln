@@ -145,8 +145,8 @@ python3 examples/npu_compute.py build/libamdoss_npu.so \
 ```
 
 It patches those addresses into the command stream, submits the register map
-built from them, waits on the fence, and checks that the output buffer was
-written. The `vector_scalar_add` design is checked end to end this way on the
-Strix Halo NPU; the `vector_scalar_mul` command stream also runs to completion
-(with `--skip-check`), but its output is not yet verified because that design
-references a fourth descriptor the host runtime normally fills in.
+built from them, waits on the fence, and checks the buffer named by
+`--output-index`. Three MLIR-AIE designs are verified end to end on the Strix
+Halo NPU: `vector_scalar_add`, `vector_scalar_mul` (seeded through `--init`
+and checked with `--expect-u16`), and the one-column `passthrough_dmas`
+16 MiB copy (checked with `--expect-copy`).

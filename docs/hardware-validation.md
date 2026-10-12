@@ -126,3 +126,22 @@ submits an ERT_START_NPU command with a two-buffer register map, waits for the
 fence, checks ERT state 4, and compares every output element against input + 1.
 This proves the AIE cores execute a compiled compute design through the
 library; it does not prove general model inference.
+
+The design-independent `examples/npu_compute.py` was then run against three
+built designs on the same day. `vector_scalar_add` used `--buffers 4096,4096`
+and reported 4096 output bytes changed. `vector_scalar_mul`, whose runtime
+sequence is `memref<4096xi16>, memref<1xi32>, memref<4096xi16>` and whose patch
+indices are `{0, 1, 2, 4}`, was run with
+`--patches 0=8192,1=4,2=8192,4=64 --output-index 2`:
+
+```text
+PASS: NPU ran the design; 4096 output words are 0x6967
+PASS: NPU ran the design; 4096 output words are 0xcdcd
+```
+
+The first run seeded the factor buffer with 3 and the 0xCD fill multiplied to
+0x6967 across every output word; the second seeded it with 1 and left the fill
+unchanged. The one-column `passthrough_dmas` design, whose runtime sequence is
+three `memref<4194304xi32>` arguments and whose patch indices are `{0, 2}`, was
+run with `--patches 0=16777216,2=16777216 --fill 0=0x5A --output-index 2
+--expect-copy 0` and reported all 16777216 bytes copied from buffer 0.

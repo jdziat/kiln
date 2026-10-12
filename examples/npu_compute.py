@@ -13,8 +13,9 @@ Usage:
 
 The buffer sizes are byte lengths in the order the design references them. Each
 buffer is a SHMEM object addressed by its CPU mapping, which is how shared
-virtual addressing reaches these buffers. The script then checks that the last
-buffer was written, or that it is all zero when --expect-zero-output is given.
+virtual addressing reaches these buffers. The script then checks the buffer
+named by --output-index (the highest patch index by default) for a change, or
+that it is all zero when --expect-zero-output is given.
 """
 import argparse
 import ctypes as C
@@ -62,7 +63,22 @@ def main():
                         help="explicit 'index=size' pairs for designs whose patch "
                              "indices are not contiguous, e.g. 0=8192,2=8192")
     parser.add_argument("--expect-zero-output", action="store_true",
-                        help="require the last buffer to be all zero afterwards")
+                        help="require the output buffer to be all zero afterwards")
+    parser.add_argument("--output-index", type=int,
+                        help="buffer index to check for output "
+                             "(default: the highest patch index)")
+    parser.add_argument("--init", action="append", default=[],
+                        metavar="INDEX=VALUE",
+                        help="write a 32-bit little-endian VALUE at the start "
+                             "of buffer INDEX, for designs with scalar inputs")
+    parser.add_argument("--fill", action="append", default=[],
+                        metavar="INDEX=BYTE",
+                        help="fill buffer INDEX with a repeating byte")
+    parser.add_argument("--expect-copy", type=int, metavar="INDEX",
+                        help="require the output to equal buffer INDEX")
+    parser.add_argument("--expect-u16", type=lambda x: int(x, 0),
+                        help="require every 16-bit word of the output to "
+                             "equal this value")
     parser.add_argument("--skip-check", action="store_true",
                         help="only require the command to finish, without "
                              "checking the output buffer")
@@ -89,6 +105,11 @@ def main():
     # share a harmless one-byte allocation.
     slot_count = max(indices) + 1
     sizes = [by_index.get(i, 0) for i in range(slot_count)]
+    output_index = args.output_index
+    if output_index is None:
+        output_index = max(indices)
+    if not 0 <= output_index < slot_count or not sizes[output_index]:
+        raise SystemExit(f"output index {output_index} has no buffer size")
 
     lib = C.CDLL(str(Path(args.library).resolve()))
     ptr, u32, u64, size = C.c_void_p, C.c_uint32, C.c_uint64, C.c_size_t
@@ -140,6 +161,19 @@ def main():
         for length, addr in zip(sizes, addresses_):
             if length:
                 C.memset(addr, 0xCD, length)
+        for pair in args.fill:
+            index_text, _, byte_text = pair.partition("=")
+            index = int(index_text)
+            if not 0 <= index < slot_count or not sizes[index]:
+                raise SystemExit(f"--fill index {index} has no buffer")
+            C.memset(addresses_[index], int(byte_text, 0) & 0xFF, sizes[index])
+        for pair in args.init:
+            index_text, _, value_text = pair.partition("=")
+            index = int(index_text)
+            if not 0 <= index < slot_count or sizes[index] < 4:
+                raise SystemExit(f"--init index {index} needs a 4-byte buffer")
+            C.memmove(addresses_[index],
+                      struct.pack("<I", int(value_text, 0) & 0xFFFFFFFF), 4)
 
         word_count = size(len(instructions) // 4)
         words = (u32 * word_count.value).from_buffer_copy(instructions)
@@ -170,10 +204,38 @@ def main():
               "submit")
         check(wait(device, context.value, seq.value, 30000), "wait")
 
-        out_len = sizes[max(indices)]
-        result = bytes(C.string_at(addresses_[-1], out_len))
+        out_len = sizes[output_index]
+        result = bytes(C.string_at(addresses_[output_index], out_len))
         if args.skip_check:
             print(f"PASS: NPU command completed; output check skipped")
+        elif args.expect_u16 is not None:
+            want = args.expect_u16 & 0xFFFF
+            words = struct.unpack("<%dH" % (out_len // 2), result[:out_len & ~1])
+            if len(words) != out_len // 2 or any(w != want for w in words):
+                bad = next((i for i, w in enumerate(words) if w != want), None)
+                raise RuntimeError(
+                    f"expected every 16-bit output word to be 0x{want:04x}; "
+                    f"word {bad} is 0x{words[bad]:04x}" if bad is not None
+                    else f"output length {out_len} is not a whole number of words")
+            print(f"PASS: NPU ran the design; {len(words)} output words "
+                  f"are 0x{want:04x}")
+        elif args.expect_copy is not None:
+            source_index = args.expect_copy
+            if not 0 <= source_index < slot_count or not sizes[source_index]:
+                raise SystemExit(f"--expect-copy index {source_index} has no buffer")
+            if sizes[source_index] != out_len:
+                raise SystemExit(
+                    f"--expect-copy needs equal sizes; buffer {source_index} "
+                    f"is {sizes[source_index]} bytes and the output is {out_len}")
+            source = bytes(C.string_at(addresses_[source_index], out_len))
+            if result != source:
+                bad = next(i for i, (a, b) in enumerate(zip(result, source))
+                           if a != b)
+                raise RuntimeError(
+                    f"output differs from buffer {source_index} at byte {bad}: "
+                    f"got 0x{result[bad]:02x}, expected 0x{source[bad]:02x}")
+            print(f"PASS: NPU ran the design; {out_len} bytes copied from "
+                  f"buffer {source_index}")
         elif args.expect_zero_output:
             if any(result):
                 raise RuntimeError("expected a zero output buffer")
