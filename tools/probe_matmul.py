@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Run an MLIR-AIE design with caller-supplied A/B and dump C.
+
+Uses the same shared-virtual-addressing convention as examples/npu_compute.py:
+SHMEM buffer CPU mappings are the device addresses patched into the stream.
+"""
+import argparse
+import ctypes as C
+import os
+from pathlib import Path
+
+import numpy as np
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("library")
+    p.add_argument("pdi")
+    p.add_argument("instructions")
+    p.add_argument("--rows", type=int, required=True)
+    p.add_argument("--inner", type=int, required=True)
+    p.add_argument("--cols", type=int, required=True)
+    p.add_argument("--columns", type=int, default=8)
+    p.add_argument("--dump", required=True)
+    p.add_argument("--repeat", type=int, default=1)
+    p.add_argument("--mode", default="random",
+                   choices=["random", "zeros", "ones", "impulse", "rowcol",
+                            "colrow", "ktile", "bident"])
+    p.add_argument("--ktile", type=int, default=0,
+                   help="which k tile to fill in rowcol mode")
+    p.add_argument("--b-layout", default="kn", choices=["kn", "nk"])
+    p.add_argument("--impulse", default="0,0,0,0",
+                   help="i,j,p,q: A[i,p]=1 and B[p,q]=1 in impulse mode")
+    args = p.parse_args()
+
+    lib = C.CDLL(str(Path(args.library).resolve()))
+    ptr, u32, u64, size = C.c_void_p, C.c_uint32, C.c_uint64, C.c_size_t
+
+    def bind(name, types, result=C.c_int):
+        fn = getattr(lib, "amdoss_npu_" + name)
+        fn.argtypes, fn.restype = types, result
+        return fn
+
+    open_device = bind("open", [C.POINTER(ptr), C.c_char_p])
+    close = bind("close", [ptr], None)
+    create = bind("buffer_create", [ptr, size, C.c_int, C.POINTER(ptr)])
+    mapping = bind("buffer_map", [ptr], ptr)
+    address = bind("buffer_device_address", [ptr], u64)
+    handle = bind("buffer_handle", [ptr], u32)
+    sync = bind("buffer_sync", [ptr, C.c_int, size, size])
+    context_create = bind("context_create", [ptr, u32, u32, C.POINTER(u32)])
+    context_destroy = bind("context_destroy", [ptr, u32])
+    configure = bind("context_configure", [ptr, u32, C.c_void_p, size])
+    command = bind("command_build_npu", [ptr, ptr, u32, C.POINTER(u32), size])
+    command_state = bind("command_state", [ptr, C.POINTER(u32)])
+    submit = bind("submit", [ptr, u32, u32, C.POINTER(u32), size, C.POINTER(u64)])
+    wait = bind("wait", [ptr, u32, u64, u32])
+    resolve = bind("transaction_resolve_ddr_patches",
+                   [C.POINTER(u32), C.POINTER(size), C.POINTER(u64), size, u64])
+
+    class CU(C.Structure):
+        _fields_ = [("pdi", ptr), ("function", u32)]
+
+    def check(code, op):
+        if code:
+            raise OSError(-code, f"{op}: {os.strerror(-code)}")
+
+    pdi_data = Path(args.pdi).read_bytes()
+    instructions = Path(args.instructions).read_bytes()
+    M, K, N = args.rows, args.inner, args.cols
+    ab_bytes = M * K * 2
+    c_bytes = M * N * 2
+
+    rng = np.random.default_rng(20261012)
+    if args.mode == "zeros":
+        a = np.zeros((M, K), dtype=np.float32)
+        b = np.zeros((K, N), dtype=np.float32)
+    elif args.mode == "ones":
+        a = np.ones((M, K), dtype=np.float32)
+        b = np.ones((K, N), dtype=np.float32)
+    elif args.mode == "impulse":
+        a = np.zeros((M, K), dtype=np.float32)
+        b = np.zeros((K, N), dtype=np.float32)
+        i, j, pp, q = (int(x) for x in args.impulse.split(","))
+        a[i, pp] = 1.0
+        b[j, q] = 1.0
+    elif args.mode == "rowcol":
+        # A[0,:] = 1, B[:,0] = 1 -> C[0,0] must be K
+        a = np.zeros((M, K), dtype=np.float32)
+        b = np.zeros((K, N), dtype=np.float32)
+        a[0, :] = 1.0
+        b[:, 0] = 1.0
+    elif args.mode == "ktile":
+        # Fill one 64-element k tile; C[0,0] must be 64.
+        a = np.zeros((M, K), dtype=np.float32)
+        b = np.zeros((K, N), dtype=np.float32)
+        a[0, args.ktile * 64:(args.ktile + 1) * 64] = 1.0
+        b[args.ktile * 64:(args.ktile + 1) * 64, 0] = 1.0
+    elif args.mode == "bident":
+        # B = identity, so a correct design must return C = A exactly.
+        a = rng.integers(-4, 5, size=(M, K)).astype(np.float32)
+        b = np.eye(K, N, dtype=np.float32)
+    elif args.mode == "colrow":
+        # A[:,0] = 1, B[0,:] = 1 -> C[:,0] must be K
+        a = np.zeros((M, K), dtype=np.float32)
+        b = np.zeros((K, N), dtype=np.float32)
+        a[:, 0] = 1.0
+        b[0, :] = 1.0
+    else:
+        a = rng.integers(-4, 5, size=(M, K)).astype(np.float32)
+        b = rng.integers(-4, 5, size=(K, N)).astype(np.float32)
+    a_bf = (((a.view(np.uint32) + 0x8000) & 0xFFFF0000) >> 16).astype(np.uint16)
+    b_bf = (((b.view(np.uint32) + 0x8000) & 0xFFFF0000) >> 16).astype(np.uint16)
+    if args.b_layout == "nk":
+        b_bf = np.ascontiguousarray(b_bf.T)
+
+    device, context = ptr(), u32()
+    check(open_device(C.byref(device), None), "open")
+    try:
+        def allocate(length, kind, data=None):
+            bo = ptr()
+            check(create(device, length, kind, C.byref(bo)), "allocate")
+            if data is not None:
+                C.memmove(mapping(bo), data, length)
+            return bo
+
+        pdi = allocate(len(pdi_data), 3, pdi_data)
+        check(context_create(device, args.columns, 0, C.byref(context)), "context")
+        check(configure(device, context, C.byref(CU(pdi, 0)), 1), "configure")
+
+        a_bo = allocate(ab_bytes, 1, a_bf.tobytes())
+        b_bo = allocate(ab_bytes, 1, b_bf.tobytes())
+        c_bo = allocate(c_bytes, 1)
+        C.memset(mapping(c_bo), 0xCD, c_bytes)
+        command_bo = allocate(4096, 4)
+
+        addresses = [mapping(x) for x in (a_bo, b_bo, c_bo)]
+        word_count = size(len(instructions) // 4)
+        words = (u32 * word_count.value).from_buffer_copy(instructions)
+        addr_array = (u64 * len(addresses))(*addresses)
+        check(resolve(words, C.byref(word_count), addr_array, len(addresses), 0x80000000),
+              "resolve DDR patches")
+        patched = bytes(words)[:word_count.value * 4]
+        instruction = allocate(len(patched), 3, patched)
+
+        for bo, length in ((a_bo, ab_bytes), (b_bo, ab_bytes), (c_bo, c_bytes)):
+            check(sync(bo, 0, 0, length), "sync input")
+        check(sync(instruction, 0, 0, len(patched)), "sync instruction")
+
+        instr_addr = address(instruction)
+        registers = [3, 0, instr_addr & 0xFFFFFFFF, instr_addr >> 32,
+                     len(patched) // 4]
+        for addr in addresses:
+            registers += [addr & 0xFFFFFFFF, addr >> 32]
+        args_array = (u32 * len(registers))(*registers)
+        check(command(command_bo, instruction, 0, args_array, len(registers)), "build command")
+
+        handles = (u32 * 4)(handle(instruction), handle(a_bo), handle(b_bo), handle(c_bo))
+        snapshots = {}
+        for run in range(args.repeat):
+            C.memset(mapping(c_bo), 0xCD, c_bytes)
+            check(sync(c_bo, 0, 0, c_bytes), "reset output")
+            seq = u64()
+            check(submit(device, context.value, handle(command_bo), handles, 4, C.byref(seq)),
+                  "submit")
+            check(wait(device, context.value, seq.value, 60000), "wait")
+            check(sync(c_bo, 1, 0, c_bytes), "read output")
+            state = u32()
+            check(command_state(command_bo, C.byref(state)), "state")
+            print("run", run, "ERT state", state.value)
+            c_bytes_out = C.string_at(mapping(c_bo), c_bytes)
+            snapshots[f"C{run}"] = np.frombuffer(c_bytes_out, dtype=np.uint16).reshape(M, N).copy()
+        np.savez(args.dump, A=a_bf, B=b_bf, **snapshots)
+        print("dumped", args.dump)
+    finally:
+        if context.value:
+            context_destroy(device, context)
+        close(device)
+
+
+if __name__ == "__main__":
+    main()
+

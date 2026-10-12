@@ -179,10 +179,12 @@ and checked with `--expect-u16`), and the one-column `passthrough_dmas`
 `--columns N` requests an N-column hardware context so the runner can drive
 whole-array designs. The bf16 512x512x512 LLM matmul from
 `programming_examples/ml/llm_inference/matmul` occupies all 8 columns and runs
-to ERT completion through this path with `--columns 8`; its C buffer is stored
-in the design's own tile layout, so result verification still needs that
-design's reference tiler. The `npu-rmsnorm` and `npu-rope` layers are fully
-verified because their layouts are plain row-major.
+to ERT completion through this path with `--columns 8`, but it computes wrong
+values: with `B = I` it should return `A`, and it returns NaN and out-of-range
+numbers instead. That is a design or microkernel defect, not an output-layout
+question (see `tools/probe_matmul.py` and the hardware validation notes). The
+`npu-rmsnorm` and `npu-rope` layers are fully verified because their layouts
+are plain row-major.
 The `npu-gemm-4096` CTest runs the whole-array int8 GEMM at 4096x4096x4096 on
 all eight columns and checks the full int32 output with Freivalds' method plus
 4096 exact samples; see [hardware validation](docs/hardware-validation.md).

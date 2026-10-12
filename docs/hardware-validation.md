@@ -453,16 +453,38 @@ not a model.
 
 ## Designs that run but are not verified
 
-The 512x512x512 bf16 matmul from `programming_examples/ml/llm_inference/matmul`
-completes with ERT state 4 but still does not produce a row-major C. Its runtime
-sequence drains each output tile with strides
-`[<2,131072>,<4,128>,<256,512>,<32,1>]`, so the C buffer is written in a
-design-specific tile order rather than `C[m][n]`. Feeding ones and ramps gives a
-mix of correct, wrong, and NaN regions. A sharper probe rules out a layout
-problem entirely: with a single 1 at A[0][0], B set to the identity and every
-other A element zero, the correct product has one nonzero element, and any
-reordering of A, B or C still has exactly one. The hardware instead writes 356
-ones (at (0,0), (0,48), (1,1), (1,49), (16,68), ...) and zeros everywhere else.
-The command completes and every C element is written, so the driver path works.
-The duplicated output points at the design or its microkernel. No workload that
-depends on this design is claimed to work.
+The bf16 matmul from `programming_examples/ml/llm_inference/matmul` completes
+with ERT state 4 but does not compute a correct product. Its runtime sequence
+drains each output tile with strides
+`[<2,131072>,<4,128>,<256,512>,<32,1>]`, so C lands in a design-specific tile
+order rather than `C[m][n]`. That reordering alone would not change which values
+appear in C, so the failure is testable without knowing the layout.
+
+`tools/probe_matmul.py` runs a design with caller-supplied A and B and dumps A,
+B and C. It is validated two ways against designs this project already trusts:
+the 256x256x256 bf16 whole-array GEMM reproduces its scalar product, and feeding
+`B = I` to it returns exactly `C = A` (every element, for random integer A).
+Because the identity is symmetric, `C = A` also holds under the `C = A * B^T`
+convention some designs use, so this probe is layout-independent.
+
+The same probe on the 512x512x512 and 1024x1024x1024 bf16 matmul designs fails
+even that test. With random integer A in `[-4, 4]` and `B = I`, the correct
+result is a permutation of A, so every C element must lie in `[-4, 4]`. The
+hardware instead returns NaN and finite values far outside that range:
+
+```text
+512x512x512  (n=32 and n=64 builds): C range -61..60,  ~10% of entries equal A, NaN present
+1024x1024x1024:                      C range -4.2e37..1.0e34, ~10% of entries equal A, NaN present
+```
+
+Feeding `A = 1, B = 1` (each C element must be K) gives mixes of 0, 256, 512,
+base values, and NaN. Re-submitting the identical command three times with the
+same inputs gives different bytes each time (only 77-88% of elements agree), so
+the result is not even deterministic. Command completion and argument-BO
+liveness are fine, and the repo's own `examples/npu_compute.py` also reports a
+clean ERT completion for the same artifact, so this is not the submit path.
+
+Conclusion: this design or its microkernel is broken at the value level, not
+merely in output ordering. No workload that depends on the LLM matmul xclbin is
+claimed to work. The hand-written whole-array GEMMs remain the only verified
+matrix-multiply path.
