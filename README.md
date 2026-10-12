@@ -146,5 +146,7 @@ python3 examples/npu_compute.py build/libamdoss_npu.so \
 
 It patches those addresses into the command stream, submits the register map
 built from them, waits on the fence, and checks that the output buffer was
-written. Both `vector_scalar_add` and the `vector_scalar_mul` design's command
-stream have been run through it on this Strix Halo system.
+written. The `vector_scalar_add` design is checked end to end this way on the
+Strix Halo NPU; the `vector_scalar_mul` command stream also runs to completion
+(with `--skip-check`), but its output is not yet verified because that design
+references a fourth descriptor the host runtime normally fills in.
