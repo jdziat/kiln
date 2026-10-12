@@ -70,6 +70,48 @@ int main(void)
   if (!found) { fprintf(stderr, "created context %u not in query result\n", context); goto fail; }
   printf("context %u enumerated among %zu hw contexts\n", context, got);
 
+  /* Clock metadata, the power sensor, and the preempt state pair. The
+   * force-preempt state is toggled and then restored so the smoke test does
+   * not leave the device configured differently. */
+  struct amdoss_npu_clocks clocks;
+  rc = amdoss_npu_clocks(npu, &clocks);
+  if (rc) { fprintf(stderr, "clocks: %s\n", strerror(-rc)); goto fail; }
+  printf("clocks: %s %u MHz, %s %u MHz\n", clocks.mp_npu_clock.name,
+         clocks.mp_npu_clock.freq_mhz, clocks.h_clock.name, clocks.h_clock.freq_mhz);
+  struct amdoss_npu_sensor sensor;
+  rc = amdoss_npu_sensor(npu, &sensor);
+  if (rc) { fprintf(stderr, "sensor: %s\n", strerror(-rc)); goto fail; }
+  printf("sensor: %s = %u %s (unitm %d, type %u)\n", sensor.label, sensor.input,
+         sensor.units, sensor.unitm, sensor.type);
+  int preempt = 0;
+  rc = amdoss_npu_force_preempt_get(npu, &preempt);
+  if (rc) { fprintf(stderr, "force preempt get: %s\n", strerror(-rc)); goto fail; }
+  /* SET_STATE is DRM_ROOT_ONLY on the amdxdna driver, so the write path needs
+   * root. When we are not root, verify the get path and skip the toggle. */
+  int toggle_rc = amdoss_npu_force_preempt_set(npu, !preempt);
+  if (toggle_rc == -EACCES) {
+    printf("force preempt %d; set needs root, skipped toggle\n", preempt);
+  } else if (toggle_rc) {
+    fprintf(stderr, "force preempt set: %s\n", strerror(-toggle_rc));
+    goto fail;
+  } else {
+    int toggled = 0;
+    rc = amdoss_npu_force_preempt_get(npu, &toggled);
+    if (rc || toggled == preempt) {
+      fprintf(stderr, "force preempt toggle did not stick (rc=%d)\n", rc);
+      goto fail;
+    }
+    if (amdoss_npu_force_preempt_set(npu, preempt)) {
+      fprintf(stderr, "force preempt restore failed\n");
+      goto fail;
+    }
+    printf("force preempt %d, toggled to %d and restored as root\n", preempt, toggled);
+  }
+  int fb_preempt = 0;
+  rc = amdoss_npu_frame_boundary_preempt_get(npu, &fb_preempt);
+  if (rc) { fprintf(stderr, "frame boundary preempt get: %s\n", strerror(-rc)); goto fail; }
+  printf("frame boundary preempt %d\n", fb_preempt);
+
   rc = amdoss_npu_context_destroy(npu, context);
   if (rc) { fprintf(stderr, "context destroy: %s\n", strerror(-rc)); goto fail; }
   amdoss_npu_close(npu);

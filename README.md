@@ -93,6 +93,10 @@ one exists, decoding its ErrorNum, Driver, Severity, Module and Class fields.
 `amdoss_npu_query_contexts` enumerates every hardware context across all
 clients via the driver's query ABI and reports each context's id, start column,
 width, pid, and submission/completion counters.
+`amdoss_npu_clocks` returns the MP-NPU and H clock rates,
+`amdoss_npu_sensor` decodes the device's power sensor, and
+`amdoss_npu_force_preempt_get`/`_set` and the frame-boundary pair read and write
+the driver's preemption state (the setters are root-only).
 The GPU API
 adds device discovery, allocation, mapping, and a fenced SDMA 6.0 linear copy
 path for the current Strix Halo GPU. `amdoss_gpu_copy` chunks larger ranges

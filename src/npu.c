@@ -262,6 +262,96 @@ int amdoss_npu_query_contexts(amdoss_npu *npu, struct amdoss_npu_hwctx *out,
   return 0;
 }
 
+int amdoss_npu_clocks(amdoss_npu *npu, struct amdoss_npu_clocks *out)
+{
+  if (!npu || !out)
+    return -EINVAL;
+  struct amdxdna_drm_query_clock_metadata clocks = {0};
+  int rc = info_query(npu->fd, DRM_AMDXDNA_QUERY_CLOCK_METADATA, &clocks,
+                      sizeof(clocks));
+  if (rc)
+    return rc;
+  memset(out, 0, sizeof(*out));
+  memcpy(out->mp_npu_clock.name, clocks.mp_npu_clock.name,
+         sizeof(out->mp_npu_clock.name));
+  out->mp_npu_clock.freq_mhz = clocks.mp_npu_clock.freq_mhz;
+  memcpy(out->h_clock.name, clocks.h_clock.name, sizeof(out->h_clock.name));
+  out->h_clock.freq_mhz = clocks.h_clock.freq_mhz;
+  return 0;
+}
+
+int amdoss_npu_sensor(amdoss_npu *npu, struct amdoss_npu_sensor *out)
+{
+  if (!npu || !out)
+    return -EINVAL;
+  struct amdxdna_drm_query_sensor sensor = {0};
+  int rc = info_query(npu->fd, DRM_AMDXDNA_QUERY_SENSORS, &sensor, sizeof(sensor));
+  if (rc)
+    return rc;
+  memset(out, 0, sizeof(*out));
+  memcpy(out->label, sensor.label, sizeof(out->label));
+  out->input = sensor.input;
+  out->max = sensor.max;
+  out->average = sensor.average;
+  out->highest = sensor.highest;
+  memcpy(out->status, sensor.status, sizeof(out->status));
+  memcpy(out->units, sensor.units, sizeof(out->units));
+  out->unitm = sensor.unitm;
+  out->type = sensor.type;
+  return 0;
+}
+
+static int attribute_state_get(int fd, uint32_t param, int *enabled)
+{
+  struct amdxdna_drm_attribute_state state = {0};
+  int rc = info_query(fd, param, &state, sizeof(state));
+  if (rc)
+    return rc;
+  *enabled = state.state ? 1 : 0;
+  return 0;
+}
+
+static int attribute_state_set(int fd, uint32_t param, int enabled)
+{
+  struct amdxdna_drm_attribute_state state = {.state = (uint8_t)(enabled ? 1 : 0)};
+  struct amdxdna_drm_set_state set = {
+    .param = param,
+    .buffer_size = sizeof(state),
+    .buffer = (uintptr_t)&state,
+  };
+  return call_ioctl(fd, DRM_IOCTL_AMDXDNA_SET_STATE, &set);
+}
+
+int amdoss_npu_force_preempt_get(amdoss_npu *npu, int *enabled)
+{
+  if (!npu || !enabled)
+    return -EINVAL;
+  return attribute_state_get(npu->fd, DRM_AMDXDNA_GET_FORCE_PREEMPT_STATE, enabled);
+}
+
+int amdoss_npu_force_preempt_set(amdoss_npu *npu, int enabled)
+{
+  if (!npu)
+    return -EINVAL;
+  return attribute_state_set(npu->fd, DRM_AMDXDNA_SET_FORCE_PREEMPT, enabled);
+}
+
+int amdoss_npu_frame_boundary_preempt_get(amdoss_npu *npu, int *enabled)
+{
+  if (!npu || !enabled)
+    return -EINVAL;
+  return attribute_state_get(npu->fd, DRM_AMDXDNA_GET_FRAME_BOUNDARY_PREEMPT_STATE,
+                             enabled);
+}
+
+int amdoss_npu_frame_boundary_preempt_set(amdoss_npu *npu, int enabled)
+{
+  if (!npu)
+    return -EINVAL;
+  return attribute_state_set(npu->fd, DRM_AMDXDNA_SET_FRAME_BOUNDARY_PREEMPT,
+                             enabled);
+}
+
 static void close_bo(int fd, uint32_t handle)
 {
   struct drm_gem_close close_arg = {.handle = handle};

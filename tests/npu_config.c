@@ -6,6 +6,10 @@
 static int sync_calls, config_calls, create_calls, fail_sync, fail_config;
 static int fail_async_error, fail_context_query;
 static int context_query_calls;
+static uint8_t force_preempt_state, frame_boundary_preempt_state;
+static uint32_t last_set_state_param;
+static uint8_t last_set_state_value;
+static int set_state_calls;
 static struct amdxdna_qos_info last_qos;
 static unsigned last_tiles;
 
@@ -41,6 +45,19 @@ _Static_assert(offsetof(struct amdoss_npu_hwctx, command_submissions) ==
 _Static_assert(offsetof(struct amdoss_npu_hwctx, errors) ==
                    offsetof(struct amdxdna_drm_query_hwctx, errors),
                "errors offset");
+_Static_assert(sizeof(struct amdoss_npu_sensor) == sizeof(struct amdxdna_drm_query_sensor),
+               "sensor size mismatch");
+_Static_assert(offsetof(struct amdoss_npu_sensor, input) ==
+                   offsetof(struct amdxdna_drm_query_sensor, input),
+               "sensor input offset");
+_Static_assert(offsetof(struct amdoss_npu_sensor, unitm) ==
+                   offsetof(struct amdxdna_drm_query_sensor, unitm),
+               "sensor unitm offset");
+_Static_assert(sizeof(struct amdoss_npu_clocks) == sizeof(struct amdxdna_drm_query_clock_metadata),
+               "clocks size mismatch");
+_Static_assert(sizeof(struct amdoss_npu_clock) ==
+                   sizeof(struct amdxdna_drm_query_clock),
+               "clock size mismatch");
 
 int __wrap_ioctl(int fd, unsigned long request, ...)
 {
@@ -51,6 +68,41 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
   if (fd != 123) mismatch = 1;
   if (request == DRM_IOCTL_AMDXDNA_GET_INFO) {
     struct amdxdna_drm_get_info *info = arg;
+    if (info->param == DRM_AMDXDNA_QUERY_CLOCK_METADATA &&
+        info->buffer_size == sizeof(struct amdxdna_drm_query_clock_metadata)) {
+      struct amdxdna_drm_query_clock_metadata *clk =
+          (struct amdxdna_drm_query_clock_metadata *)(uintptr_t)info->buffer;
+      memset(clk, 0, sizeof(*clk));
+      memcpy(clk->mp_npu_clock.name, "MP-NPU Clock", 13);
+      clk->mp_npu_clock.freq_mhz = 1800;
+      memcpy(clk->h_clock.name, "H Clock", 8);
+      clk->h_clock.freq_mhz = 1300;
+      return 0;
+    }
+    if (info->param == DRM_AMDXDNA_QUERY_SENSORS &&
+        info->buffer_size == sizeof(struct amdxdna_drm_query_sensor)) {
+      struct amdxdna_drm_query_sensor *sensor =
+          (struct amdxdna_drm_query_sensor *)(uintptr_t)info->buffer;
+      memset(sensor, 0, sizeof(*sensor));
+      memcpy(sensor->label, "Total Power", 12);
+      memcpy(sensor->units, "mW", 3);
+      sensor->input = 0xffffffffu; /* driver's "unknown" sentinel */
+      sensor->unitm = -3;
+      sensor->type = AMDXDNA_SENSOR_TYPE_POWER;
+      return 0;
+    }
+    if (info->param == DRM_AMDXDNA_GET_FORCE_PREEMPT_STATE &&
+        info->buffer_size == sizeof(struct amdxdna_drm_attribute_state)) {
+      ((struct amdxdna_drm_attribute_state *)(uintptr_t)info->buffer)->state =
+          force_preempt_state;
+      return 0;
+    }
+    if (info->param == DRM_AMDXDNA_GET_FRAME_BOUNDARY_PREEMPT_STATE &&
+        info->buffer_size == sizeof(struct amdxdna_drm_attribute_state)) {
+      ((struct amdxdna_drm_attribute_state *)(uintptr_t)info->buffer)->state =
+          frame_boundary_preempt_state;
+      return 0;
+    }
     if (info->param == DRM_AMDXDNA_QUERY_HW_CONTEXTS) {
       ++context_query_calls;
       if (fail_context_query) { errno = EACCES; return -1; }
@@ -135,6 +187,23 @@ int __wrap_ioctl(int fd, unsigned long request, ...)
   if (request == DRM_IOCTL_AMDXDNA_DESTROY_HWCTX) {
     struct amdxdna_drm_destroy_hwctx *destroy = arg;
     if (destroy->handle != 11) mismatch = 1;
+    return 0;
+  }
+  if (request == DRM_IOCTL_AMDXDNA_SET_STATE) {
+    struct amdxdna_drm_set_state *set = arg;
+    ++set_state_calls;
+    last_set_state_param = set->param;
+    const struct amdxdna_drm_attribute_state *state =
+        (const struct amdxdna_drm_attribute_state *)(uintptr_t)set->buffer;
+    if (set->buffer_size != sizeof(*state))
+      mismatch = 1;
+    last_set_state_value = state->state;
+    if (set->param == DRM_AMDXDNA_SET_FORCE_PREEMPT)
+      force_preempt_state = state->state;
+    else if (set->param == DRM_AMDXDNA_SET_FRAME_BOUNDARY_PREEMPT)
+      frame_boundary_preempt_state = state->state;
+    else
+      mismatch = 1;
     return 0;
   }
   if (request == DRM_IOCTL_SYNCOBJ_DESTROY)
@@ -243,6 +312,46 @@ int main(void)
   CHECK(amdoss_npu_query_contexts(&npu, ctxs, &nctx) == -EACCES);
   fail_context_query = 0;
   CHECK(context_query_calls == 4);
+
+  /* Clock metadata, sensors, and the preempt state get/set pairs. */
+  struct amdoss_npu_clocks clocks;
+  CHECK(amdoss_npu_clocks(NULL, &clocks) == -EINVAL);
+  CHECK(amdoss_npu_clocks(&npu, NULL) == -EINVAL);
+  CHECK(amdoss_npu_clocks(&npu, &clocks) == 0);
+  CHECK(!strcmp(clocks.mp_npu_clock.name, "MP-NPU Clock") &&
+        clocks.mp_npu_clock.freq_mhz == 1800);
+  CHECK(!strcmp(clocks.h_clock.name, "H Clock") && clocks.h_clock.freq_mhz == 1300);
+
+  struct amdoss_npu_sensor sensor;
+  CHECK(amdoss_npu_sensor(NULL, &sensor) == -EINVAL);
+  CHECK(amdoss_npu_sensor(&npu, NULL) == -EINVAL);
+  CHECK(amdoss_npu_sensor(&npu, &sensor) == 0);
+  CHECK(!strcmp(sensor.label, "Total Power") && !strcmp(sensor.units, "mW"));
+  CHECK(sensor.unitm == -3 && sensor.type == AMDOSS_NPU_SENSOR_POWER);
+
+  int enabled = -1;
+  CHECK(amdoss_npu_force_preempt_get(NULL, &enabled) == -EINVAL);
+  CHECK(amdoss_npu_force_preempt_get(&npu, NULL) == -EINVAL);
+  CHECK(amdoss_npu_force_preempt_set(NULL, 1) == -EINVAL);
+  force_preempt_state = 0;
+  CHECK(amdoss_npu_force_preempt_get(&npu, &enabled) == 0 && enabled == 0);
+  CHECK(amdoss_npu_force_preempt_set(&npu, 1) == 0);
+  CHECK(last_set_state_param == DRM_AMDXDNA_SET_FORCE_PREEMPT &&
+        last_set_state_value == 1 && force_preempt_state == 1);
+  CHECK(amdoss_npu_force_preempt_get(&npu, &enabled) == 0 && enabled == 1);
+
+  int fb = -1;
+  CHECK(amdoss_npu_frame_boundary_preempt_get(NULL, &fb) == -EINVAL);
+  CHECK(amdoss_npu_frame_boundary_preempt_get(&npu, NULL) == -EINVAL);
+  CHECK(amdoss_npu_frame_boundary_preempt_set(NULL, 1) == -EINVAL);
+  frame_boundary_preempt_state = 0;
+  CHECK(amdoss_npu_frame_boundary_preempt_get(&npu, &fb) == 0 && fb == 0);
+  CHECK(amdoss_npu_frame_boundary_preempt_set(&npu, 1) == 0);
+  CHECK(last_set_state_param == DRM_AMDXDNA_SET_FRAME_BOUNDARY_PREEMPT &&
+        frame_boundary_preempt_state == 1);
+  CHECK(amdoss_npu_frame_boundary_preempt_set(&npu, 0) == 0);
+  CHECK(frame_boundary_preempt_state == 0);
+  CHECK(set_state_calls == 3);
 
   CHECK(!mismatch);
   return 0;

@@ -441,6 +441,44 @@ zero, as the 2.23.0 ABI leaves them reserved. The query is exercised without
 hardware by the `npu-config-abi` test, which wraps the ioctl to pin the record
 layout and the `-ENOSPC`/discovery/error paths.
 
+## NPU clocks, power sensor, and preemption state
+
+Observed on 2026-10-12 on the same system. Three more public `GET_INFO`
+queries are now exposed. `amdoss_npu_clocks` decodes
+`DRM_AMDXDNA_QUERY_CLOCK_METADATA` into the MP-NPU and H clock names and rates;
+`amdoss_npu_sensor` decodes `DRM_AMDXDNA_QUERY_SENSORS`; and
+`amdoss_npu_force_preempt_get`/`_set` plus the frame-boundary pair read and
+write `DRM_AMDXDNA_GET_*_PREEMPT_STATE` and `DRM_AMDXDNA_SET_*_PREEMPT`. The
+`npu-smoke` test runs all of them on hardware:
+
+```text
+clocks: MP-NPU Clock 1267 MHz, H Clock 1800 MHz
+sensor: Total Power = 4294967295 mW (unitm -3, type 0)
+force preempt 0; set needs root, skipped toggle
+frame boundary preempt 0
+```
+
+The two clock rates are live (1267 MHz for MP-NPU, 1800 MHz for H here). The
+sensor claim is narrower: this 2.23.0 driver hard-codes a single `Total Power`
+sensor whose `input` is the `0xffffffff` "unknown" sentinel rather than a real
+milliwatt reading, so the value is reported as the driver provides it and not
+treated as a live power measurement.
+
+`DRM_IOCTL_AMDXDNA_SET_STATE` is `DRM_ROOT_ONLY` in the driver. Without root the
+get paths succeed but the setters return `-EACCES`, and the smoke test prints
+that it skipped the toggle. Running the same test with `sudo` restores the
+state it changes:
+
+```text
+force preempt 0, toggled to 1 and restored as root
+```
+
+The `npu-config-abi` test wraps `GET_INFO` and `SET_STATE` to pin the record
+layouts (static asserts against `struct amdxdna_drm_query_sensor`,
+`struct amdxdna_drm_query_clock_metadata`, and the clock entries) and to check
+that the setters carry the requested param and a packed
+`struct amdxdna_drm_attribute_state`.
+
 ## NPU recovery after a firmware timeout
 
 Observed on 2026-10-12 on the same system. Destroying a context whose command

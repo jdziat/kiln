@@ -165,6 +165,48 @@ struct amdoss_npu_hwctx {
 int amdoss_npu_query_contexts(amdoss_npu *npu, struct amdoss_npu_hwctx *out,
                               size_t *count);
 
+/* A named clock exposed by the driver (name is NUL-terminated, up to 15 chars). */
+struct amdoss_npu_clock {
+  char name[16];
+  uint32_t freq_mhz;
+  uint32_t pad;
+};
+struct amdoss_npu_clocks {
+  struct amdoss_npu_clock mp_npu_clock;
+  struct amdoss_npu_clock h_clock;
+};
+/* DRM_AMDXDNA_QUERY_CLOCK_METADATA: the current MP-NPU and H clock rates. */
+int amdoss_npu_clocks(amdoss_npu *npu, struct amdoss_npu_clocks *out);
+
+/* A single device sensor. input/max/average/highest are in units scaled by
+ * pow(10, unitm); on this driver only a Total Power sensor is exposed, with
+ * unitm == -3 (milliwatts) and input currently the driver's "unknown"
+ * sentinel rather than a live reading. */
+struct amdoss_npu_sensor {
+  char label[64];
+  uint32_t input;
+  uint32_t max;
+  uint32_t average;
+  uint32_t highest;
+  char status[64];
+  char units[16];
+  int8_t unitm;
+  uint8_t type;
+  uint8_t pad[6];
+};
+/* DRM_AMDXDNA_QUERY_SENSORS. Only AMDOSS_NPU_SENSOR_POWER is defined today. */
+#define AMDOSS_NPU_SENSOR_POWER 0
+int amdoss_npu_sensor(amdoss_npu *npu, struct amdoss_npu_sensor *out);
+
+/* DRM_AMDXDNA_GET_FORCE_PREEMPT_STATE / DRM_AMDXDNA_SET_FORCE_PREEMPT. */
+int amdoss_npu_force_preempt_get(amdoss_npu *npu, int *enabled);
+int amdoss_npu_force_preempt_set(amdoss_npu *npu, int enabled);
+
+/* DRM_AMDXDNA_GET_FRAME_BOUNDARY_PREEMPT_STATE /
+ * DRM_AMDXDNA_SET_FRAME_BOUNDARY_PREEMPT. */
+int amdoss_npu_frame_boundary_preempt_get(amdoss_npu *npu, int *enabled);
+int amdoss_npu_frame_boundary_preempt_set(amdoss_npu *npu, int enabled);
+
 #ifdef __cplusplus
 }
 #endif
