@@ -27,7 +27,9 @@ copy. The `npu-gemm` test runs an embedded int16 64x64x64 matrix multiplication
 and checks all 4096 results. The `npu-rmsnorm` test runs an embedded bf16
 128x1024 RMSNorm transformer layer. The `npu-softmax` test runs an embedded bf16
 softmax over 64 rows of 1024 values. Both check every output against a scalar
-reference. The GPU test opens a
+reference. The `npu-whole-array` test runs an 8-column int8 256x256x256 GEMM
+whole-array design and checks every output, exercising a multi-column context.
+The GPU test opens a
 render node discovered through libdrm, allocates GTT and VRAM buffers, and
 verifies actual SDMA 6.0 copies both within GTT and through VRAM. The GPU
 dispatch test runs a vector-add shader over 100,003 elements on the compute
@@ -164,3 +166,10 @@ to ERT completion through this path with `--columns 8`; its C buffer is stored
 in the design's own tile layout, so result verification still needs that
 design's reference tiler. The `npu-rmsnorm` layer is fully verified because its
 layout is plain row-major.
+
+## Large fixtures
+
+Tests too large to embed as C arrays ship as binary files under `tests/fixtures/`
+and are read by `tests/npu_fixture_file.h`. CTest sets
+`AMDOSS_TEST_FIXTURES_DIR` for them, and running a test by hand can either set
+that variable or run from the repository root.

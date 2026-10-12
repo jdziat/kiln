@@ -235,3 +235,32 @@ With the int16 GEMM and RMSNorm layers this makes three transformer-scale
 operations that are verified end to end through the driver. They are still
 hand-driven single layers with host-computed reference tensors, not a model
 loader or a full quantized transformer inference path.
+
+## NPU whole-array multi-column GEMM
+
+Observed on 2026-10-12 on the same system. An int8 256x256x256 whole-array
+design with a 64x64x64 microkernel was built for npu2 with
+`whole_array.py --dev npu2 -M 256 -K 256 -N 256 -m 64 -k 64 -n 64 --n-aie-cols
+4 --dtype_in i8`. Its partition declares `column_width: 8`, so the design needs
+all eight AIE columns. The 64160-byte PDI and 1632-byte instruction stream with
+patch indices `{0, 1, 2}` are stored as binary fixtures under `tests/fixtures/`
+rather than embedded as C arrays:
+
+```text
+npu_whole_array_i8.pdi        bc9e2797a73992a8c98bb2dffc8896a3b57aba35500663c1f27653d21a6ba7b4
+npu_whole_array_i8.insts.bin  d234b1dee707db02602c697fec252a70cc8a60cbbdf78fba80af2268e239a13c
+```
+
+The `npu-whole-array` CTest requests an 8-column context, fills A and B with
+small integers, submits the design, confirms ERT state 4, and compares every
+one of the 65536 int16 outputs against a scalar integer reference:
+
+```text
+Submitted sequence 0
+PASS: verified 256x256x256 int8 GEMM on 8 NPU columns
+```
+
+This is the first multi-column design verified end to end through the driver.
+Unlike the LLM-scale bf16 matmul, whose C buffer uses a design-specific tile
+layout, this whole-array design stores C row-major, so the driver's output can
+be checked exactly. It is still one hand-driven layer, not a model loader.
