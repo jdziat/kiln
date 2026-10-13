@@ -13,15 +13,16 @@ static char *read_all(FILE *f, size_t *len) {
     size_t cap = 4096, n = 0;
     char *buf = malloc(cap);
     while (buf) {
-        size_t got = fread(buf + n, 1, cap - n - 1, f);
-        n += got;
-        if (got == 0) break;
-        if (n + 1 >= cap) {
+        if (n + 1 >= cap) {   /* keep room for at least one byte and the NUL */
             char *grown = realloc(buf, cap *= 2);
             if (!grown) { free(buf); return NULL; }
             buf = grown;
         }
+        size_t got = fread(buf + n, 1, cap - n - 1, f);
+        n += got;
+        if (got == 0) break;
     }
+    if (buf && ferror(f)) { free(buf); return NULL; }
     if (buf) { buf[n] = 0; *len = n; }
     return buf;
 }
@@ -40,7 +41,7 @@ int main(int argc, char **argv) {
     size_t len = 0;
     char *source = read_all(f, &len);
     if (f != stdin) fclose(f);
-    if (!source) { fprintf(stderr, "%s: out of memory\n", in); return 1; }
+    if (!source) { fprintf(stderr, "%s: cannot read input\n", in); return 1; }
 
     unsigned char *image = NULL;
     size_t size = 0;
@@ -56,6 +57,7 @@ int main(int argc, char **argv) {
     int bad = fwrite(image, 1, size, o) != size;
     if (fclose(o) || bad) {
         perror(out);
+        remove(out);   /* never leave a truncated code object behind */
         free(image);
         return 1;
     }

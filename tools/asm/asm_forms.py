@@ -227,14 +227,16 @@ def main():
         seen = {}
         for c in cases:
             mn = c.split()[0]
-            if mn in seen:
-                continue
             try:
                 w = derive2.enc(c)[0]
             except Exception as e:
                 sys.stderr.write("skip %s\n" % c)
                 continue
-            seen[mn] = opof(form, w)
+            op = opof(form, w)
+            if mn in seen and seen[mn] != op:
+                raise SystemExit("%s: cases disagree on the opcode (0x%X vs 0x%X)"
+                                 % (mn, seen[mn], op))
+            seen[mn] = op
         print("/* %s */" % form)
         for mn in sorted(seen):
             print('    { "%s", 0x%X },' % (mn, seen[mn]))

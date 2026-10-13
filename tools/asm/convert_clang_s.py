@@ -57,8 +57,13 @@ def main():
     print("; Converted from clang output by tools/asm/convert_clang_s.py.")
     print(".target gfx1151")
     for name, kern in kernels.items():
+        if name not in descs:
+            raise SystemExit("%s: no .amdhsa_kernel block" % name)
         d = descs[name]
-        body = re.search(r"^%s:.*?\n(.*?)^\.Lfunc_end\d+:" % re.escape(name), text, re.S | re.M).group(1)
+        found = re.search(r"^%s:.*?\n(.*?)^\.Lfunc_end\d+:" % re.escape(name), text, re.S | re.M)
+        if not found:
+            raise SystemExit("%s: kernel body not found" % name)
+        body = found.group(1)
         print()
         print(".kernel %s" % name)
         dims = [a for a, k in (("x", "x"), ("y", "y"), ("z", "z")) if d.get("system_sgpr_workgroup_id_" + k)]

@@ -58,6 +58,7 @@ static int named_sgpr(const char *name, uint32_t *out) {
 
 static int parse_operand(const char *tok, struct operand *out) {
     memset(out, 0, sizeof(*out));
+    if (strlen(tok) >= sizeof(out->text)) return -ENAMETOOLONG;
     snprintf(out->text, sizeof(out->text), "%s", tok);
     if (tok[0] == 'v' && tok[1] == '[') {
         unsigned base = 0;
@@ -351,16 +352,12 @@ static int enc_vop2(const char *m, const struct operand *o, int n, uint32_t w[3]
         uint32_t mask;
         if (sgpr_code(&o[3], &mask) || mask != 106) return -EINVAL;
     }
-    /* o[1] is SRC0 (any operand form); o[2] is VSRC1 (VGPR or inline). */
+    /* o[1] is SRC0 (any operand form); o[2] is VSRC1, which is VGPR only. */
     uint32_t src0, vsrc1, lit = 0;
     int need_lit = vop_src(&o[1], &src0, &lit);
     if (need_lit < 0) return need_lit;
-    if (o[2].kind == OP_VGPR) vsrc1 = o[2].value;
-    else if (o[2].kind == OP_LITERAL && o[2].value <= 255) vsrc1 = o[2].value;
-    else if (o[2].kind == OP_LITERAL) {
-        /* v_cndmask/v_add_co_ci style: no; keep the integer-inline path only. */
-        return -EINVAL;
-    } else return -EINVAL;
+    if (o[2].kind != OP_VGPR) return -EINVAL;
+    vsrc1 = o[2].value;
     w[0] = vop2(op, o[0].value, src0, vsrc1);
     if (need_lit) { w[1] = lit; return 2; }
     return 1;
@@ -390,9 +387,8 @@ static int enc_vopc(const char *m, const struct operand *o, int n, uint32_t w[3]
     }
     uint32_t src0, vsrc1;
     if (vop_srcn(&o[idx], &src0)) return -EINVAL;
-    if (o[idx + 1].kind == OP_VGPR) vsrc1 = o[idx + 1].value;
-    else if (o[idx + 1].kind == OP_LITERAL && o[idx + 1].value <= 255) vsrc1 = o[idx + 1].value;
-    else return -EINVAL;
+    if (o[idx + 1].kind != OP_VGPR) return -EINVAL;   /* VSRC1 is VGPR only */
+    vsrc1 = o[idx + 1].value;
     w[0] = vopc(op, src0, vsrc1);
     return 1;
 }
@@ -777,9 +773,10 @@ static int extract_mods(char *s, struct mods *md) {
         char *word = p;
         while (*p && ((*p != ' ' && *p != '\t') || depth)) {
             if (*p == '[' || *p == '(') ++depth;
-            else if (*p == ']' || *p == ')') --depth;
+            else if ((*p == ']' || *p == ')') && --depth < 0) return -EINVAL;
             ++p;
         }
+        if (depth) return -EINVAL;   /* unclosed bracket */
         size_t len = (size_t)(p - word);
         char buf[48];
         int taken = 1;
@@ -830,6 +827,7 @@ static const char *canonical_mnemonic(const char *m) {
 
 int amdoss_asm_encode(const char *text, uint32_t words[3]) {
     char line[MAX_LINE];
+    if (strlen(text) >= sizeof(line)) return -E2BIG;
     snprintf(line, sizeof(line), "%s", text);
     char *p = line;
     while (*p == ' ' || *p == '\t') ++p;
@@ -878,7 +876,8 @@ int amdoss_asm_encode(const char *text, uint32_t words[3]) {
 
 /* ---- two-pass assembly ---- */
 
-enum { MAX_LABELS = 512, LABEL_NAME = 128 };
+/* A label name must fit in struct operand's text so a branch can name it. */
+enum { MAX_LABELS = 512, LABEL_NAME = 64 };
 
 struct asm_label { char name[LABEL_NAME]; size_t offset; };
 
@@ -968,6 +967,7 @@ static int assemble_pass(char *buf, struct asm_label *labels, int *nlabels,
                 *q = 0;
                 if (!resolve) {
                     if (*nlabels >= MAX_LABELS) return diag_fail(diag, lineno, p, -E2BIG);
+                    if (strlen(p) >= LABEL_NAME) return diag_fail(diag, lineno, p, -ENAMETOOLONG);
                     size_t existing;
                     if (!label_lookup(labels, *nlabels, p, &existing))
                         return diag_fail(diag, lineno, p, -EEXIST);

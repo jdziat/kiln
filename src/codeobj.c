@@ -453,10 +453,13 @@ static int apply_directive(struct parsed_kernel *pk, char *line, unsigned lineno
     if (!strcmp(word, ".workgroup_id")) {
         if (!a1 || a4) return co_fail(diag, -EINVAL, lineno, word, ".workgroup_id takes one to three of x, y, z");
         for (char *d = a1; d; d = (d == a1) ? a2 : (d == a2) ? a3 : NULL) {
-            if (!strcmp(d, "x")) k->flags |= AMDOSS_CO_WORKGROUP_ID_X;
-            else if (!strcmp(d, "y")) k->flags |= AMDOSS_CO_WORKGROUP_ID_Y;
-            else if (!strcmp(d, "z")) k->flags |= AMDOSS_CO_WORKGROUP_ID_Z;
+            uint32_t bit;
+            if (!strcmp(d, "x")) bit = AMDOSS_CO_WORKGROUP_ID_X;
+            else if (!strcmp(d, "y")) bit = AMDOSS_CO_WORKGROUP_ID_Y;
+            else if (!strcmp(d, "z")) bit = AMDOSS_CO_WORKGROUP_ID_Z;
             else return co_fail(diag, -EINVAL, lineno, d, "unknown workgroup id dimension");
+            if (k->flags & bit) return co_fail(diag, -EINVAL, lineno, d, "workgroup id dimension repeated");
+            k->flags |= bit;
         }
         return 0;
     }

@@ -17,13 +17,15 @@ def main():
         seen = {}
         for c in cases:
             mn = c.split()[0]
-            if mn in seen:
-                continue
             try:
                 w = derive2.enc(c)[0]
             except Exception:
                 continue
-            seen[mn] = opof(form, w)
+            op = opof(form, w)
+            if mn in seen and seen[mn] != op:
+                raise SystemExit("%s: cases disagree on the opcode (0x%X vs 0x%X)"
+                                 % (mn, seen[mn], op))
+            seen[mn] = op
         name = {"sop1": "sop1_defs", "sop2": "sop2_defs", "sopc": "sopc_defs",
                 "vop1": "vop1_defs", "vop2": "vop2_defs", "vopc": "vopc_defs",
                 "vop3": "vop3_defs", "vop3p": "vop3p_defs"}[form]

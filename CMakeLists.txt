@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(amdoss VERSION 0.1.0 LANGUAGES C)
+enable_testing()
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -141,7 +142,7 @@ set(AMDOSS_KERNEL_OUTPUTS)
 foreach(name vadd pair scratch local grid2d matvec)
     set(out ${CMAKE_CURRENT_BINARY_DIR}/${name}.co)
     add_custom_command(OUTPUT ${out}
-        COMMAND amdoss-as -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/${name}.amdoss.s
+        COMMAND $<TARGET_FILE:amdoss-as> -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/${name}.amdoss.s
         DEPENDS amdoss-as ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/${name}.amdoss.s
         COMMENT "Assembling kernel ${name} with amdoss-as")
     list(APPEND AMDOSS_KERNEL_OUTPUTS ${out})
@@ -194,7 +195,6 @@ add_dependencies(amdoss-gpu-matvec-test amdoss-kernel-code)
 target_link_libraries(amdoss-gpu-matvec-test PRIVATE amdoss_gpu)
 target_compile_options(amdoss-gpu-matvec-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
-enable_testing()
 add_test(NAME npu-smoke COMMAND amdoss-npu-smoke)
 add_test(NAME npu-passthrough COMMAND amdoss-npu-passthrough-test)
 add_test(NAME npu-gemm COMMAND amdoss-npu-gemm-test)

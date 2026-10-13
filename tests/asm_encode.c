@@ -8,6 +8,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 struct asm_case { const char *text; uint32_t count; uint32_t words[3]; };
 
@@ -87,8 +88,39 @@ static int check(const struct asm_case *cases, size_t count, const char *label) 
     return failures;
 }
 
+/* Inputs llvm-mc also rejects. Each must fail rather than encode something
+ * plausible: a constant in VSRC1, two different SOP literals, an atomic
+ * whose glc does not match its returning form, and malformed text. */
+static int check_rejects(void) {
+    static const char *const bad[] = {
+        "v_add_f32_e32 v0, v1, 5",
+        "v_cmp_eq_u32_e32 vcc_lo, v0, 5",
+        "s_add_u32 s0, 0x12345, 0x12346",
+        "global_atomic_add_u32 v2, v0, v1, s[0:1]",
+        "global_atomic_add_u32 v0, v1, s[0:1] glc",
+        "v_mov_b32_e32 v[0:1, v2",
+        "v_mov_b32_e32 v0], v2",
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        uint32_t w[3];
+        if (amdoss_asm_encode(bad[i], w) >= 0) {
+            fprintf(stderr, "FAIL accepted: %s\n", bad[i]);
+            ++failures;
+        }
+    }
+    char longline[600];
+    memset(longline, 'v', sizeof(longline) - 1);
+    longline[sizeof(longline) - 1] = 0;
+    uint32_t w[3];
+    if (amdoss_asm_encode(longline, w) >= 0) { fprintf(stderr, "FAIL accepted an overlong line\n"); ++failures; }
+    if (!failures) printf("PASS: %zu invalid instructions rejected\n", sizeof(bad) / sizeof(bad[0]) + 1);
+    return failures;
+}
+
 int main(void) {
     int failures = 0;
+    failures += check_rejects();
     failures += check(asm_cases, sizeof(asm_cases) / sizeof(asm_cases[0]), "hand-written");
     failures += check(kernel_cases, sizeof(kernel_cases) / sizeof(kernel_cases[0]), "compiled-kernel");
     failures += check_assemble();

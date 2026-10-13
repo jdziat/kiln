@@ -40,7 +40,11 @@ def disasm_each(pairs):
         by = [int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]+)", m.group(2))]
         ws = tuple(int.from_bytes(bytes(by[i:i + 4]), "little") for i in range(0, len(by), 4))
         decoded.setdefault(ws, m.group(1))
-    texts = [decoded.get(tuple(words)) or decoded.get(tuple(words[:1])) for words in pairs]
+    # A one-word decode is a fallback only for probes whose second word is
+    # zero; otherwise it would name a different, shorter instruction.
+    texts = [decoded.get(tuple(words)) or
+             (decoded.get(tuple(words[:1])) if all(w == 0 for w in words[1:]) else None)
+             for words in pairs]
     _ENCODED.update(gfx11_mc.enc_batch([t for t in texts if t and t not in _ENCODED]))
     return [t if t and reproduces(t, words) else None for t, words in zip(texts, pairs)]
 
@@ -83,6 +87,10 @@ def pick(cands, prefix):
         if not text or not text.startswith(prefix):
             continue
         mnem, roles, extra, mods = roles_of(text)
+        # Only the address-mode keywords may print without a register role;
+        # any other operand would be dropped from roles[].
+        if any(e not in ("off",) for e in extra):
+            continue
         if sorted(roles) == sorted(f for f in fields if f) and len(set(roles)) == len(roles):
             return mnem, roles, extra, mods, text
     return None
