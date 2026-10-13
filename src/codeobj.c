@@ -275,7 +275,7 @@ int amdoss_co_build(uint32_t mach, const struct amdoss_co_kernel *kernels, uint3
         int n = amdoss_asm_assemble_diag(kernels[i].code, code, cap, &ad);
         if (n < 0) {
             unsigned line = ad.line ? ad.line + (kernels[i].first_line ? kernels[i].first_line - 1 : 0) : 0;
-            r = co_fail(diag, n, line, ad.text, "kernel %s: cannot assemble (%d)", kernels[i].name, n);
+            r = co_fail(diag, n, line, ad.text, "kernel %s: %s", kernels[i].name, ad.message);
             free(code);
             goto done;
         }

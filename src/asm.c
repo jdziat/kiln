@@ -18,6 +18,7 @@ enum op_kind { OP_NONE, OP_VGPR, OP_VPAIR, OP_SGPR, OP_SPAIR, OP_LITERAL, OP_LAB
 struct operand {
     enum op_kind kind;
     uint32_t value;
+    uint32_t count;     /* registers named by a v[a:b] or s[a:b] range */
     char text[64];
 };
 
@@ -27,6 +28,13 @@ struct mods {
     long long offset;              /* offset:N */
     uint32_t offset0, offset1;     /* offset0:N offset1:N (DS two-address forms) */
 };
+
+/* Why the last encode on this thread failed, for amdoss_asm_diag.message.
+ * Encoders call reject() at the point they know the reason. */
+static _Thread_local const char *last_reason;
+
+static int reject(const char *why) { last_reason = why; return -EINVAL; }
+static int reject_range(const char *why) { last_reason = why; return -ERANGE; }
 
 static void skip_space(const char **p) { while (**p == ' ' || **p == '\t') ++(*p); }
 
@@ -56,41 +64,79 @@ static int named_sgpr(const char *name, uint32_t *out) {
     return -ENOENT;
 }
 
+/* Parse "a:b]" after the '[' of a register range. */
+static int parse_range(const char *s, unsigned limit, struct operand *out) {
+    char *end;
+    unsigned long lo = strtoul(s, &end, 10);
+    if (end == s || *end != ':') return reject("malformed register range");
+    const char *hs = end + 1;
+    unsigned long hi = strtoul(hs, &end, 10);
+    if (end == hs || end[0] != ']' || end[1]) return reject("malformed register range");
+    if (hi < lo || hi > limit) return reject_range("register range out of bounds");
+    out->value = (uint32_t)lo;
+    out->count = (uint32_t)(hi - lo + 1);
+    return 0;
+}
+
+/* A token that names a number: optional sign, then a digit or '.'. Words
+ * such as "inf" and "nan" are not numbers in assembly source. */
+static int looks_numeric(const char *t) {
+    if (*t == '-' || *t == '+') ++t;
+    return (*t >= '0' && *t <= '9') || (*t == '.' && t[1] >= '0' && t[1] <= '9');
+}
+
 static int parse_operand(const char *tok, struct operand *out) {
     memset(out, 0, sizeof(*out));
-    if (strlen(tok) >= sizeof(out->text)) return -ENAMETOOLONG;
+    if (strlen(tok) >= sizeof(out->text)) return reject("operand too long");
     snprintf(out->text, sizeof(out->text), "%s", tok);
+    out->count = 1;
     if (tok[0] == 'v' && tok[1] == '[') {
-        unsigned base = 0;
-        if (sscanf(tok + 2, "%u:", &base) != 1) return -EINVAL;
-        out->kind = OP_VPAIR; out->value = base; return 0;
+        out->kind = OP_VPAIR;
+        return parse_range(tok + 2, 255, out);
     }
     if (tok[0] == 's' && tok[1] == '[') {
-        unsigned base = 0;
-        if (sscanf(tok + 2, "%u:", &base) != 1) return -EINVAL;
-        out->kind = OP_SPAIR; out->value = base; return 0;
+        out->kind = OP_SPAIR;
+        int r = parse_range(tok + 2, 105, out);
+        if (r) return r;
+        /* GFX11 SGPR tuples are aligned to two registers, or four for
+         * tuples of four or more. */
+        unsigned align = out->count >= 4 ? 4 : out->count >= 2 ? 2 : 1;
+        if (out->value % align) return reject("misaligned SGPR range");
+        return 0;
     }
     if (tok[0] == 'v' && tok[1] >= '0' && tok[1] <= '9') {
         char *end = NULL;
         unsigned long n = strtoul(tok + 1, &end, 10);
-        if (*end || n > 255) return -EINVAL;
+        if (*end) return reject("malformed VGPR");
+        if (n > 255) return reject_range("VGPR index out of range");
         out->kind = OP_VGPR; out->value = (uint32_t)n; return 0;
     }
     if (tok[0] == 's' && tok[1] >= '0' && tok[1] <= '9') {
         char *end = NULL;
         unsigned long n = strtoul(tok + 1, &end, 10);
-        if (*end || n > 127) return -EINVAL;
+        if (*end) return reject("malformed SGPR");
+        if (n > 105) return reject_range("SGPR index out of range");
         out->kind = OP_SGPR; out->value = (uint32_t)n; return 0;
     }
     uint32_t code = 0;
     if (!named_sgpr(tok, &code)) { out->kind = OP_SGPR; out->value = code; return 0; }
-    out->kind = OP_LITERAL;
-    char *end = NULL;
-    errno = 0;
-    long long v = strtoll(tok, &end, 0);
-    if (!errno && end != tok && *end == 0) { out->value = (uint32_t)v; return 0; }
-    float f = strtof(tok, &end);
-    if (end != tok && *end == 0) { memcpy(&out->value, &f, 4); return 0; }
+    if (looks_numeric(tok)) {
+        out->kind = OP_LITERAL;
+        char *end = NULL;
+        errno = 0;
+        long long v = strtoll(tok, &end, 0);
+        if (end != tok && *end == 0) {
+            /* A 32-bit field holds -2^31..2^32-1; anything wider would be
+             * silently truncated. */
+            if (errno || v < -2147483648LL || v > 0xFFFFFFFFLL)
+                return reject_range("literal does not fit in 32 bits");
+            out->value = (uint32_t)v;
+            return 0;
+        }
+        float f = strtof(tok, &end);
+        if (end != tok && *end == 0) { memcpy(&out->value, &f, 4); return 0; }
+        return reject("malformed number");
+    }
     out->kind = OP_LABEL;
     return 0;
 }
@@ -100,49 +146,36 @@ static int sgpr_code(const struct operand *o, uint32_t *out) {
     *out = o->value; return 0;
 }
 
-/* VOP src: SGPR 0..127, integer inline 128..192, negative inline 193..208,
- * float inline 240..247, VGPR 256..511, 255 = literal (returns 1). */
-static int vop_src(const struct operand *o, uint32_t *out, uint32_t *lit) {
-    if (o->kind == OP_VGPR) { *out = 256u + o->value; return 0; }
-    if (o->kind == OP_VPAIR) { *out = 256u + o->value; return 0; }
-    if (o->kind == OP_SGPR) { *out = o->value; return 0; }
-    if (o->kind == OP_LITERAL) {
-        uint32_t v = o->value;
-        if (v <= 64) { *out = 128u + v; return 0; }
-        if (v >= 0xfffffff0u) { *out = 192u + (0u - v); return 0; }   /* -1..-16 */
-        /* The GFX11 float inline set is 0.5, -0.5, 1, -1, 2, -2, 4, -4 and
-         * the reciprocal pi/4 constant (0x3e22f983), in that order at 240..248. */
-        if (v == 0x3f000000u) { *out = 240u; return 0; }
-        if (v == 0xbf000000u) { *out = 241u; return 0; }
-        if (v == 0x3f800000u) { *out = 242u; return 0; }
-        if (v == 0xbf800000u) { *out = 243u; return 0; }
-        if (v == 0x40000000u) { *out = 244u; return 0; }
-        if (v == 0xc0000000u) { *out = 245u; return 0; }
-        if (v == 0x40800000u) { *out = 246u; return 0; }
-        if (v == 0xc0800000u) { *out = 247u; return 0; }
-        if (v == 0x3e22f983u) { *out = 248u; return 0; }
-        *out = 255u; *lit = v; return 1;
-    }
-    return -EINVAL;
+/* GFX11 inline constants: 0..64 at 128..192, -1..-16 at 193..208, and the
+ * float set 0.5, -0.5, 1, -1, 2, -2, 4, -4, 1/(2*pi) at 240..248. Returns 1
+ * and the operand code when v is inline, else 0. */
+static int inline_constant(uint32_t v, uint32_t *code) {
+    static const uint32_t floats[] = { 0x3f000000u, 0xbf000000u, 0x3f800000u,
+                                       0xbf800000u, 0x40000000u, 0xc0000000u,
+                                       0x40800000u, 0xc0800000u, 0x3e22f983u };
+    if (v <= 64) { *code = 128u + v; return 1; }
+    if (v >= 0xfffffff0u) { *code = 192u + (0u - v); return 1; }
+    for (uint32_t i = 0; i < sizeof(floats) / sizeof(*floats); ++i)
+        if (v == floats[i]) { *code = 240u + i; return 1; }
+    return 0;
 }
 
-/* VOP src0/src1 in VOP2/VOPC: no literal; SGPR/VGPR/integer inline. */
+/* VOP src: SGPR 0..127, inline constants, VGPR 256..511, or 255 with a
+ * trailing literal (returns 1). */
+static int vop_src(const struct operand *o, uint32_t *out, uint32_t *lit) {
+    if (o->kind == OP_VGPR || o->kind == OP_VPAIR) { *out = 256u + o->value; return 0; }
+    if (o->kind == OP_SGPR || o->kind == OP_SPAIR) { *out = o->value; return 0; }
+    if (o->kind != OP_LITERAL) return reject("expected a register or constant");
+    if (inline_constant(o->value, out)) return 0;
+    *out = 255u; *lit = o->value; return 1;
+}
+
+/* VOP2/VOPC src0 where no literal word is available. */
 static int vop_srcn(const struct operand *o, uint32_t *out) {
-    if (o->kind == OP_VGPR) { *out = 256u + o->value; return 0; }
-    if (o->kind == OP_VPAIR) { *out = 256u + o->value; return 0; }
-    if (o->kind == OP_SGPR) { *out = o->value; return 0; }
-    if (o->kind == OP_LITERAL) {
-        uint32_t v = o->value;
-        if (v <= 64) { *out = 128u + v; return 0; }
-        if (v >= 0xfffffff0u) { *out = 192u + (0u - v); return 0; }   /* -1..-16 */
-        static const uint32_t floats[] = { 0x3f000000u, 0xbf000000u, 0x3f800000u,
-                                           0xbf800000u, 0x40000000u, 0xc0000000u,
-                                           0x40800000u, 0xc0800000u, 0x3e22f983u };
-        for (uint32_t i = 0; i < 9; ++i)
-            if (v == floats[i]) { *out = 240u + i; return 0; }
-        return -EINVAL;
-    }
-    return -EINVAL;
+    uint32_t lit;
+    int r = vop_src(o, out, &lit);
+    if (r < 0) return r;
+    return r ? reject("a literal is not allowed here") : 0;
 }
 
 static uint32_t sop1(uint32_t op, uint32_t sdst, uint32_t ss0) {
@@ -165,16 +198,9 @@ static uint32_t sopk(uint32_t op, uint32_t sdst, uint32_t imm) {
  * everything else uses the 255 escape with a trailing literal word. */
 static int sop_src(const struct operand *o, uint32_t *code, uint32_t *lit) {
     if (sgpr_code(o, code) == 0) return 0;
-    if (o->kind != OP_LITERAL) return -EINVAL;
-    uint32_t v = o->value;
-    if (v <= 64) { *code = 128u + v; return 0; }
-    if (v >= 0xfffffff0u) { *code = 192u + (0u - v); return 0; }
-    static const uint32_t floats[] = { 0x3f000000u, 0xbf000000u, 0x3f800000u,
-                                       0xbf800000u, 0x40000000u, 0xc0000000u,
-                                       0x40800000u, 0xc0800000u, 0x3e22f983u };
-    for (uint32_t i = 0; i < 9; ++i)
-        if (v == floats[i]) { *code = 240u + i; return 0; }
-    *code = 255u; *lit = v; return 1;
+    if (o->kind != OP_LITERAL) return reject("expected an SGPR or constant");
+    if (inline_constant(o->value, code)) return 0;
+    *code = 255u; *lit = o->value; return 1;
 }
 static uint32_t vop1(uint32_t op, uint32_t vdst, uint32_t src0) {
     return (0x3Fu << 25) | (vdst << 17) | ((op & 0xFFu) << 9) | (src0 & 0x1FFu);
@@ -215,19 +241,21 @@ static uint32_t table_op(const struct name_op *t, size_t n, const char *name, in
 static int enc_sop1(const char *m, const struct operand *o, int n, uint32_t w[3]) {
     int found; uint32_t op = table_op(sop1_defs, sizeof(sop1_defs) / sizeof(*sop1_defs), m, &found);
     if (!found) return 0;
-    if (n != 2 && n != 1) return -EINVAL;
     uint32_t sdst, ss0 = 0;
+    int src_only = !strcmp(m, "s_setpc_b64") || !strcmp(m, "s_rfe_b64");
+    int dst_only = !strcmp(m, "s_getpc_b64");
+    if (n != (src_only || dst_only ? 1 : 2)) return reject("wrong number of operands");
     /* s_setpc_b64 and s_rfe_b64 have no destination: their one operand is
      * the source, and the destination field stays zero. */
-    if (n == 1 && (!strcmp(m, "s_setpc_b64") || !strcmp(m, "s_rfe_b64"))) {
+    if (src_only) {
         uint32_t lit0 = 0;
         int nl = sop_src(&o[0], &ss0, &lit0);
-        if (nl != 0) return nl < 0 ? nl : -EINVAL;
+        if (nl != 0) return nl < 0 ? nl : reject("source must be an SGPR pair");
         w[0] = sop1(op, 0, ss0);
         return 1;
     }
-    if (sgpr_code(&o[0], &sdst)) return -EINVAL;
-    if (n == 1) { w[0] = sop1(op, sdst, 0); return 1; }
+    if (sgpr_code(&o[0], &sdst)) return reject("destination must be an SGPR");
+    if (dst_only) { w[0] = sop1(op, sdst, 0); return 1; }
     uint32_t lit = 0;
     int need_lit = sop_src(&o[1], &ss0, &lit);
     if (need_lit < 0) return need_lit;
@@ -239,9 +267,9 @@ static int enc_sop1(const char *m, const struct operand *o, int n, uint32_t w[3]
 static int enc_sop2(const char *m, const struct operand *o, int n, uint32_t w[3]) {
     int found; uint32_t op = table_op(sop2_defs, sizeof(sop2_defs) / sizeof(*sop2_defs), m, &found);
     if (!found) return 0;
-    if (n != 3) return -EINVAL;
+    if (n != 3) return reject("wrong number of operands");
     uint32_t sdst, ss0, ss1;
-    if (sgpr_code(&o[0], &sdst)) return -EINVAL;
+    if (sgpr_code(&o[0], &sdst)) return reject("destination must be an SGPR");
     /* SOP2 word layout: sdst[22:16], ss0[15:8] = third operand, ss1[7:0] = second. */
     uint32_t lit = 0;
     int need_lit = sop_src(&o[1], &ss1, &lit);
@@ -251,7 +279,7 @@ static int enc_sop2(const char *m, const struct operand *o, int n, uint32_t w[3]
     if (need_lit2 < 0) return need_lit2;
     /* SOP2 has room for one literal; two operands may share it only when
      * they are the same value. */
-    if (need_lit && need_lit2 && lit != lit2) return -EINVAL;
+    if (need_lit && need_lit2 && lit != lit2) return reject("only one unique literal is allowed");
     w[0] = sop2(op, sdst, ss0, ss1);
     if (need_lit || need_lit2) { w[1] = need_lit ? lit : lit2; return 2; }
     return 1;
@@ -260,14 +288,14 @@ static int enc_sop2(const char *m, const struct operand *o, int n, uint32_t w[3]
 static int enc_sopc(const char *m, const struct operand *o, int n, uint32_t w[3]) {
     int found; uint32_t op = table_op(sopc_defs, sizeof(sopc_defs) / sizeof(*sopc_defs), m, &found);
     if (!found) return 0;
-    if (n != 2) return -EINVAL;
+    if (n != 2) return reject("wrong number of operands");
     uint32_t ss0, ss1;
     uint32_t lit = 0, lit2 = 0;
     int need_lit = sop_src(&o[0], &ss0, &lit);
     if (need_lit < 0) return need_lit;
     int need_lit2 = sop_src(&o[1], &ss1, &lit2);
     if (need_lit2 < 0) return need_lit2;
-    if (need_lit && need_lit2 && lit != lit2) return -EINVAL;
+    if (need_lit && need_lit2 && lit != lit2) return reject("only one unique literal is allowed");
     w[0] = sopc(op, ss0, ss1);
     if (need_lit || need_lit2) { w[1] = need_lit ? lit : lit2; return 2; }
     return 1;
@@ -282,28 +310,28 @@ static int enc_vop1(const char *m, const struct operand *o, int n, uint32_t w[3]
      * prefix: [31:24]=0x5E, vdst[23:17], 0[16], vsrc1[15:9], src0-VGPR
      * flag[8], src0 code[7:0]. */
     if (!strcmp(m, "v_cvt_pkrtz_f16_f32_e32")) {
-        if (n != 3 || o[0].kind != OP_VGPR || o[2].kind != OP_VGPR) return -EINVAL;
+        if (n != 3 || o[0].kind != OP_VGPR || o[2].kind != OP_VGPR) return reject("expected vdst, src0, vsrc1");
         uint32_t src0, is_vgpr = 0;
         if (o[1].kind == OP_VGPR) { src0 = o[1].value; is_vgpr = 1; }
         else if (o[1].kind == OP_SGPR) src0 = o[1].value;
-        else return -EINVAL;
+        else return reject("src0 must be a register");
         w[0] = (0x5Eu << 24) | (o[0].value << 17) | (o[2].value << 9) |
                (is_vgpr << 8) | (src0 & 0xFFu);
         return 1;
     }
-    if (n < 1 || n > 2) return -EINVAL;
+    if (n < 1 || n > 2) return reject("wrong number of operands");
     /* v_readfirstlane_b32 writes an SGPR; every other VOP1 writes a VGPR. */
     if (!strcmp(m, "v_readfirstlane_b32_e32") || !strcmp(m, "v_readfirstlane_b32")) {
         uint32_t sdst;
-        if (n != 2 || sgpr_code(&o[0], &sdst)) return -EINVAL;
+        if (n != 2 || sgpr_code(&o[0], &sdst)) return reject("expected an SGPR destination and one source");
         uint32_t src0 = 0, lit = 0;
         int need_lit = vop_src(&o[1], &src0, &lit);
         if (need_lit < 0) return need_lit;
-        if (need_lit) return -EINVAL;
+        if (need_lit) return reject("a literal is not allowed here");
         w[0] = vop1(op, sdst, src0);
         return 1;
     }
-    if (o[0].kind != OP_VGPR) return -EINVAL;
+    if (o[0].kind != OP_VGPR) return reject("destination must be a VGPR");
     uint32_t src0 = 0, lit = 0;
     int need_lit = 0;
     if (n == 2) { int r = vop_src(&o[1], &src0, &lit); if (r < 0) return r; need_lit = r; }
@@ -319,11 +347,16 @@ static int enc_vop2(const char *m, const struct operand *o, int n, uint32_t w[3]
      * take a 32-bit literal K in the word after the instruction. */
     int is_fmamk = !strcmp(m, "v_fmamk_f32"), is_fmaak = !strcmp(m, "v_fmaak_f32");
     if (is_fmamk || is_fmaak) {
-        if (n != 4 || o[0].kind != OP_VGPR) return -EINVAL;
+        if (n != 4 || o[0].kind != OP_VGPR) return reject("expected vdst, src0, K, vsrc1 (fmamk) or vdst, src0, vsrc1, K (fmaak)");
         const struct operand *kop = &o[is_fmamk ? 2 : 3], *vop = &o[is_fmamk ? 3 : 2];
-        if (kop->kind != OP_LITERAL || vop->kind != OP_VGPR) return -EINVAL;
-        uint32_t src0, unused = 0;
-        if (vop_src(&o[1], &src0, &unused) != 0) return -EINVAL;
+        if (kop->kind != OP_LITERAL) return reject("K must be a constant");
+        if (vop->kind != OP_VGPR) return reject("vsrc1 must be a VGPR");
+        uint32_t src0, src0_lit = 0;
+        int r = vop_src(&o[1], &src0, &src0_lit);
+        if (r < 0) return r;
+        /* src0 may itself be a literal only if it is K: both share the one
+         * literal word. */
+        if (r && src0_lit != kop->value) return reject("only one unique literal is allowed");
         w[0] = vop2(op, o[0].value, src0, vop->value);
         w[1] = kop->value;
         return 2;
@@ -334,11 +367,12 @@ static int enc_vop2(const char *m, const struct operand *o, int n, uint32_t w[3]
     int is_ci = !strcmp(m, "v_add_co_ci_u32_e32") || !strcmp(m, "v_sub_co_ci_u32_e32") ||
                 !strcmp(m, "v_subrev_co_ci_u32_e32");
     if (is_ci) {
-        if (n != 5 || o[0].kind != OP_VGPR || o[3].kind != OP_VGPR) return -EINVAL;
+        if (n != 5) return reject("expected vdst, vcc_lo, src0, vsrc1, vcc_lo");
+        if (o[0].kind != OP_VGPR || o[3].kind != OP_VGPR) return reject("vdst and vsrc1 must be VGPRs");
         uint32_t sdst, src0, ssrc2;
-        if (sgpr_code(&o[1], &sdst) || sdst != 106) return -EINVAL;
-        if (vop_srcn(&o[2], &src0)) return -EINVAL;
-        if (sgpr_code(&o[4], &ssrc2) || ssrc2 != 106) return -EINVAL;
+        if (sgpr_code(&o[1], &sdst) || sdst != 106) return reject("the e32 carry-out is implicitly vcc_lo");
+        if (vop_srcn(&o[2], &src0)) return reject("src0 must be a register or inline constant");
+        if (sgpr_code(&o[4], &ssrc2) || ssrc2 != 106) return reject("the e32 carry-in is implicitly vcc_lo");
         w[0] = vop2(op, o[0].value, src0, o[3].value);
         return 1;
     }
@@ -346,17 +380,17 @@ static int enc_vop2(const char *m, const struct operand *o, int n, uint32_t w[3]
     /* v_cndmask_b32_e32 carries a 4th, ignored mask operand (implicit VCC). */
     int is_cndmask = !strcmp(m, "v_cndmask_b32_e32");
     if (is_cndmask) want = 4;
-    if (n != want) return -EINVAL;
-    if (o[0].kind != OP_VGPR) return -EINVAL;
+    if (n != want) return reject("wrong number of operands");
+    if (o[0].kind != OP_VGPR) return reject("destination must be a VGPR");
     if (is_cndmask) {
         uint32_t mask;
-        if (sgpr_code(&o[3], &mask) || mask != 106) return -EINVAL;
+        if (sgpr_code(&o[3], &mask) || mask != 106) return reject("the e32 mask is implicitly vcc_lo");
     }
     /* o[1] is SRC0 (any operand form); o[2] is VSRC1, which is VGPR only. */
     uint32_t src0, vsrc1, lit = 0;
     int need_lit = vop_src(&o[1], &src0, &lit);
     if (need_lit < 0) return need_lit;
-    if (o[2].kind != OP_VGPR) return -EINVAL;
+    if (o[2].kind != OP_VGPR) return reject("vsrc1 must be a VGPR");
     vsrc1 = o[2].value;
     w[0] = vop2(op, o[0].value, src0, vsrc1);
     if (need_lit) { w[1] = lit; return 2; }
@@ -377,20 +411,45 @@ static int enc_vopc(const char *m, const struct operand *o, int n, uint32_t w[3]
     if (!found) return 0;
     int idx = 0;
     if (is_cmpx) {
-        if (n != 2) return -EINVAL;   /* sources only; EXEC_LO is implicit */
+        if (n != 2) return reject("v_cmpx_*_e32 takes two sources; exec_lo is implicit");
     } else {
-        if (n != 3) return -EINVAL;
+        if (n != 3) return reject("wrong number of operands");
         uint32_t sdst;
-        if (sgpr_code(&o[0], &sdst)) return -EINVAL;
-        if (sdst != 106) return -EINVAL;  /* e32 writes VCC implicitly */
+        if (sgpr_code(&o[0], &sdst) || sdst != 106) return reject("the e32 compare writes vcc_lo implicitly");
         idx = 1;
     }
     uint32_t src0, vsrc1;
-    if (vop_srcn(&o[idx], &src0)) return -EINVAL;
-    if (o[idx + 1].kind != OP_VGPR) return -EINVAL;   /* VSRC1 is VGPR only */
+    if (vop_srcn(&o[idx], &src0)) return reject("src0 must be a register or inline constant");
+    if (o[idx + 1].kind != OP_VGPR) return reject("vsrc1 must be a VGPR");
     vsrc1 = o[idx + 1].value;
     w[0] = vopc(op, src0, vsrc1);
     return 1;
+}
+
+/* VOP3 forms that write a VGPR result and an SGPR carry or mask. */
+static int vop3_two_dest(const char *m) {
+    static const char *const names[] = {
+        "v_add_co_u32", "v_sub_co_u32", "v_subrev_co_u32",
+        "v_add_co_ci_u32_e64", "v_sub_co_ci_u32_e64", "v_subrev_co_ci_u32_e64",
+        "v_mad_u64_u32", "v_mad_i64_i32", "v_div_scale_f32", "v_div_scale_f64",
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i)
+        if (!strcmp(m, names[i])) return 1;
+    return 0;
+}
+
+/* A VOP3 source: any operand form. Literals share one trailing word, so
+ * every literal source must carry the same value. */
+static int vop3_src(const struct operand *o, uint32_t *code, uint32_t *lit, int *have_lit) {
+    uint32_t v = 0;
+    int r = vop_src(o, code, &v);
+    if (r < 0) return r;
+    if (r) {
+        if (*have_lit && *lit != v) return reject("only one unique literal is allowed");
+        *lit = v;
+        *have_lit = 1;
+    }
+    return 0;
 }
 
 static int enc_vop3(const char *m, const struct operand *o, int n, uint32_t w[3]) {
@@ -403,48 +462,44 @@ static int enc_vop3(const char *m, const struct operand *o, int n, uint32_t w[3]
         if (found) op |= 0x80u;
     }
     if (!found) return 0;
-    if (n < 2 || n > 5) return -EINVAL;
+    if (n < 2 || n > 5) return reject("wrong number of operands");
     /* VOP3 compare forms occupy opcodes 0x000-0x0FF. The v_cmp_* family
      * writes an explicit SGPR mask (the first operand); the v_cmpx_* family
      * writes the implicit EXEC mask and has no mask operand, so its first
      * operand is the source. Both carry the mask in word0[7:0]. */
     int is_cmp = op < 0x100u;
-    int is_cmpx = is_cmp && strstr(m, "cmpx_") != NULL;
+    int is_cmpx = is_cmp && !strncmp(m, "v_cmpx_", 7);
     uint32_t vdst = 0, sdst = 0, src0 = 0, src1 = 0, src2 = 0, lit = 0;
+    int have_lit = 0;
     int idx = 0;
     if (is_cmp && !is_cmpx) {
-        if (sgpr_code(&o[idx], &sdst)) return -EINVAL;
+        if (sgpr_code(&o[idx], &sdst)) return reject("compare destination must be an SGPR");
         ++idx;
     } else if (is_cmpx) {
         sdst = 0x7E;   /* implicit EXEC_LO destination */
     } else {
         if (o[idx].kind == OP_VGPR || o[idx].kind == OP_VPAIR) vdst = o[idx].value;
         else if (!strcmp(m, "v_readlane_b32") && o[idx].kind == OP_SGPR) vdst = o[idx].value;
-        else return -EINVAL;
+        else return reject("destination must be a VGPR");
         ++idx;
-        /* The two-destination integer VALU forms (carry-out and carry-in)
-         * take an explicit sdst after vdst: v_add_co_u32, v_sub_co_u32,
-         * v_add_co_ci_u32_e64, v_sub_co_ci_u32_e64. Plain VOP3 ops do not. */
-        int two_dest = strstr(m, "co_") != NULL || !strncmp(m, "v_mad_u64_", 10) ||
-                       !strncmp(m, "v_mad_i64_", 10);
-        if (two_dest && idx + 1 < n && (o[idx].kind == OP_SGPR || o[idx].kind == OP_SPAIR)) {
+        /* The two-destination forms take an explicit SGPR after vdst. */
+        if (vop3_two_dest(m)) {
+            if (idx >= n || (o[idx].kind != OP_SGPR && o[idx].kind != OP_SPAIR))
+                return reject("second destination must be an SGPR");
             sdst = o[idx].value;
             ++idx;
         }
     }
-    int r = vop_src(&o[idx], &src0, &lit);
-    if (r < 0) return r;
-    int need_lit = r;
-    ++idx;
-    if (idx < n) { if (vop_srcn(&o[idx], &src1)) return -EINVAL; ++idx; }
-    if (idx < n) {
-        if (o[idx].kind == OP_SGPR || o[idx].kind == OP_SPAIR) src2 = o[idx].value;
-        else if (vop_srcn(&o[idx], &src2)) return -EINVAL;
-        ++idx;
+    if (idx >= n) return reject("missing source operand");
+    uint32_t *srcs[3] = { &src0, &src1, &src2 };
+    for (int s = 0; idx < n; ++s, ++idx) {
+        if (s == 3) return reject("too many operands");
+        int r = vop3_src(&o[idx], srcs[s], &lit, &have_lit);
+        if (r) return r;
     }
     w[0] = vop3_w0(op, vdst, sdst);
     w[1] = vop3_w1(src0, src1, src2);
-    if (need_lit) { w[2] = lit; return 3; }
+    if (have_lit) { w[2] = lit; return 3; }
     return 2;
 }
 
@@ -458,58 +513,117 @@ static int enc_vop3(const char *m, const struct operand *o, int n, uint32_t w[3]
 static int enc_vop3p(const char *m, const struct operand *o, int n, uint32_t w[3]) {
     int found; uint32_t op = table_op(vop3p_defs, sizeof(vop3p_defs) / sizeof(*vop3p_defs), m, &found);
     if (!found) return 0;
+    if (op > 0x7Fu) return reject("VOP3P opcode does not fit its 7-bit field");
+    /* WMMA reads and writes register tuples; the packed and dot forms write
+     * one VGPR. op_sel/neg modifiers are not modelled: their text never
+     * parses as a source, so an instruction that uses them is rejected. */
     int is_wmma = !strncmp(m, "v_wmma_", 7);
-    if (n < 3 || n > 4) return -EINVAL;
-    if (o[0].kind != OP_VGPR && o[0].kind != OP_VPAIR) return -EINVAL;
-    uint32_t src[3] = { 0, 0, 0 };
+    if (n < 3 || n > 4) return reject("wrong number of operands");
+    if (is_wmma ? o[0].kind != OP_VPAIR : o[0].kind != OP_VGPR)
+        return reject(is_wmma ? "WMMA destination must be a VGPR range" : "destination must be one VGPR");
+    uint32_t src[3] = { 0, 0, 0 }, lit = 0;
+    int have_lit = 0;
     for (int i = 1; i < n; ++i) {
-        if (is_wmma && o[i].kind != OP_VPAIR) return -EINVAL;
-        if (vop_srcn(&o[i], &src[i - 1])) return -EINVAL;
+        if (is_wmma && o[i].kind != OP_VPAIR) return reject("WMMA sources must be VGPR ranges");
+        int r = vop3_src(&o[i], &src[i - 1], &lit, &have_lit);
+        if (r) return r;
     }
-    w[0] = (0xCCu << 24) | ((op & 0x7Fu) << 16) | (1u << 14) | (o[0].value & 0xFFu);
+    w[0] = (0xCCu << 24) | (op << 16) | (1u << 14) | o[0].value;
     w[1] = vop3_w1(src[0], src[1], src[2]) | (3u << 27);
+    if (have_lit) { w[2] = lit; return 3; }
     return 2;
 }
 
+/* A 16-bit SOPP/SOPK immediate: an unsigned 0..0xFFFF or a signed
+ * -0x8000..-1 value, as llvm-mc accepts. */
+static int imm16(const struct operand *o, uint32_t *out) {
+    if (o->kind != OP_LITERAL) return reject("expected a constant");
+    int32_t v = (int32_t)o->value;
+    if (o->value > 0xFFFFu && (v < -0x8000 || v > -1))
+        return reject_range("immediate does not fit in 16 bits");
+    *out = o->value & 0xFFFFu;
+    return 0;
+}
+
+/* s_sendmsg message ids GFX11 accepts by name (others by number). */
+static int sendmsg_id(const char *text, uint32_t *out) {
+    static const struct name_op msgs[] = {
+        { "MSG_INTERRUPT", 1 }, { "MSG_HS_TESSFACTOR", 2 }, { "MSG_DEALLOC_VGPRS", 3 },
+        { "MSG_STALL_WAVE_GEN", 5 }, { "MSG_HALT_WAVES", 6 }, { "MSG_GS_ALLOC_REQ", 9 },
+        { "MSG_RTN_GET_DOORBELL", 128 }, { "MSG_RTN_GET_DDID", 129 },
+        { "MSG_RTN_GET_TMA", 130 }, { "MSG_RTN_GET_REALTIME", 131 },
+        { "MSG_RTN_SAVE_WAVE", 132 }, { "MSG_RTN_GET_TBA", 133 },
+    };
+    const char *open = strchr(text, '(');
+    size_t len = strlen(text);
+    if (strncmp(text, "sendmsg(", 8) || !open || text[len - 1] != ')')
+        return reject("expected sendmsg(NAME)");
+    char name[32];
+    size_t nlen = len - 9;
+    if (nlen >= sizeof(name)) return reject("unknown message");
+    memcpy(name, text + 8, nlen); name[nlen] = 0;
+    int found;
+    *out = table_op(msgs, sizeof(msgs) / sizeof(*msgs), name, &found);
+    return found ? 0 : reject("unknown message");
+}
+
+/* Parse "name(N)" counter text from s_waitcnt; v must be <= max. */
+static int waitcnt_field(const char *t, const char *name, uint32_t max, uint32_t *v) {
+    size_t nl = strlen(name);
+    if (strncmp(t, name, nl) || t[nl] != '(') return 0;
+    char *end;
+    errno = 0;
+    unsigned long x = strtoul(t + nl + 1, &end, 0);
+    if (errno || end == t + nl + 1 || *end != ')' || end[1]) return reject("malformed counter");
+    if (x > max) return reject_range("counter value too large");
+    *v = (uint32_t)x;
+    return 1;
+}
+
+static int is_branch(const char *m) {
+    return !strcmp(m, "s_branch") || !strncmp(m, "s_cbranch_", 10);
+}
+
 static int enc_sopp(const char *m, const struct operand *o, int n, uint32_t w[3]) {
-    uint32_t imm = 0;
-    if (n >= 1 && o[0].kind == OP_LITERAL) imm = o[0].value;
     static const struct name_op defs[] = {
         { "s_nop", 0x00 }, { "s_setkill", 0x01 }, { "s_sethalt", 0x02 },
-        { "s_sleep", 0x03 }, { "s_trap", 0x10 }, { "s_barrier", 0x3D },
-        { "s_endpgm", 0x30 }, { "s_branch", 0x20 },
+        { "s_sleep", 0x03 }, { "s_clause", 0x05 }, { "s_trap", 0x10 },
+        { "s_setprio", 0x35 }, { "s_branch", 0x20 },
         { "s_cbranch_scc0", 0x21 }, { "s_cbranch_scc1", 0x22 },
         { "s_cbranch_vccz", 0x23 }, { "s_cbranch_vccnz", 0x24 },
         { "s_cbranch_execz", 0x25 }, { "s_cbranch_execnz", 0x26 },
         { "s_cbranch_cdbgsys", 0x27 },
-        { "s_sendmsg", 0x36 },
     };
-    int found; uint32_t op = table_op(defs, sizeof(defs) / sizeof(*defs), m, &found);
+    static const struct name_op bare[] = {
+        { "s_endpgm", 0x30 }, { "s_barrier", 0x3D }, { "s_code_end", 0x1F },
+        { "s_icache_inv", 0x3C }, { "s_wait_idle", 0x0A },
+    };
+    int found;
+    uint32_t op = table_op(bare, sizeof(bare) / sizeof(*bare), m, &found);
     if (found) {
-        if (n >= 1 && o[0].kind != OP_LITERAL && o[0].kind != OP_LABEL)
-            return -EINVAL;
-        if (!strcmp(m, "s_sendmsg")) {
-            /* The operand is text like "sendmsg(MSG_DEALLOC_VGPRS)". */
-            const char *p = o[0].text;
-            if (strstr(p, "DEALLOC_VGPRS")) imm = 3;
-            else if (strstr(p, "INTERRUPT")) imm = 1;
-            else if (strstr(p, "SYSTEM_DOWN")) imm = 3;
-            else imm = 0;
+        if (n) return reject("takes no operands");
+        w[0] = sopp(op, 0);
+        return 1;
+    }
+    op = table_op(defs, sizeof(defs) / sizeof(*defs), m, &found);
+    if (found) {
+        if (n != 1) return reject("takes one operand");
+        uint32_t imm = 0;
+        /* A branch may name a label; the second assembly pass patches the
+         * displacement, so encode zero for now. */
+        if (!(o[0].kind == OP_LABEL && is_branch(m))) {
+            int r = imm16(&o[0], &imm);
+            if (r) return r;
         }
         w[0] = sopp(op, imm);
         return 1;
     }
-    if (!strcmp(m, "s_clause")) {
-        if (n != 1 || o[0].kind != OP_LITERAL) return -EINVAL;
-        w[0] = sopp(0x05, o[0].value & 0xFFFFu);
-        return 1;
-    }
-    if (!strcmp(m, "s_code_end")) { w[0] = sopp(0x1F, 0); return 1; }
-    if (!strcmp(m, "s_icache_inv")) { w[0] = sopp(0x3C, 0); return 1; }
-    if (!strcmp(m, "s_wait_idle")) { w[0] = sopp(0x0A, 0); return 1; }
-    if (!strcmp(m, "s_setprio")) {
-        if (n != 1 || o[0].kind != OP_LITERAL) return -EINVAL;
-        w[0] = sopp(0x35, o[0].value & 0xFFFFu);
+    if (!strcmp(m, "s_sendmsg")) {
+        if (n != 1) return reject("takes one operand");
+        uint32_t imm;
+        int r = o[0].kind == OP_LITERAL ? imm16(&o[0], &imm) : sendmsg_id(o[0].text, &imm);
+        if (r) return r;
+        w[0] = sopp(0x36, imm);
         return 1;
     }
     /* s_delay_alu instid0(X) [| instskip(Y)] [| instid1(Z)]:
@@ -526,76 +640,73 @@ static int enc_sopp(const char *m, const struct operand *o, int n, uint32_t w[3]
             { "SAME", 0 }, { "NEXT", 1 }, { "SKIP_1", 2 }, { "SKIP_2", 3 },
             { "SKIP_3", 4 }, { "SKIP_4", 5 },
         };
-        uint32_t imm2 = 0;
+        static const struct { const char *name; const struct name_op *t; size_t n; unsigned shift; } fields[] = {
+            { "instid0", ids, sizeof(ids) / sizeof(*ids), 0 },
+            { "instskip", skips, sizeof(skips) / sizeof(*skips), 4 },
+            { "instid1", ids, sizeof(ids) / sizeof(*ids), 7 },
+        };
+        if (n < 1 || n > 3) return reject("expected instid0(..) [| instskip(..)] [| instid1(..)]");
+        uint32_t imm = 0, seen = 0;
         for (int i = 0; i < n; ++i) {
             const char *t = o[i].text;
-            const char *open = strchr(t, '(');
-            const char *close = open ? strchr(open, ')') : NULL;
-            if (!open || !close) return -EINVAL;
-            char arg[32];
-            size_t len = (size_t)(close - open - 1);
-            if (len >= sizeof(arg)) return -EINVAL;
-            memcpy(arg, open + 1, len); arg[len] = 0;
-            int f2;
-            if (!strncmp(t, "instid0", 7)) {
-                uint32_t v = table_op(ids, sizeof(ids) / sizeof(*ids), arg, &f2);
-                if (!f2) return -EINVAL;
-                imm2 |= v;
-            } else if (!strncmp(t, "instskip", 8)) {
-                uint32_t v = table_op(skips, sizeof(skips) / sizeof(*skips), arg, &f2);
-                if (!f2) return -EINVAL;
-                imm2 |= v << 4;
-            } else if (!strncmp(t, "instid1", 7)) {
-                uint32_t v = table_op(ids, sizeof(ids) / sizeof(*ids), arg, &f2);
-                if (!f2) return -EINVAL;
-                imm2 |= v << 7;
-            } else return -EINVAL;
+            size_t len = strlen(t);
+            int matched = 0;
+            for (unsigned f = 0; f < 3 && !matched; ++f) {
+                size_t fl = strlen(fields[f].name);
+                if (strncmp(t, fields[f].name, fl) || t[fl] != '(' || t[len - 1] != ')') continue;
+                if (seen & (1u << f)) return reject("delay field repeated");
+                char arg[32];
+                size_t al = len - fl - 2;
+                if (al >= sizeof(arg)) return reject("unknown delay value");
+                memcpy(arg, t + fl + 1, al); arg[al] = 0;
+                int ok;
+                uint32_t v = table_op(fields[f].t, fields[f].n, arg, &ok);
+                if (!ok) return reject("unknown delay value");
+                imm |= v << fields[f].shift;
+                seen |= 1u << f;
+                matched = 1;
+            }
+            if (!matched) return reject("unknown delay field");
         }
-        w[0] = sopp(0x07, imm2);
+        w[0] = sopp(0x07, imm);
         return 1;
     }
     if (!strcmp(m, "s_waitcnt")) {
-        if (n == 1 && o[0].kind == OP_LITERAL) { w[0] = sopp(0x09, o[0].value & 0xFFFFu); return 1; }
-        /* Default counts ignore the counter (max). The operand text carries
-         * "vmcnt(N)", "lgkmcnt(N)" and/or "expcnt(N)" fragments. */
+        if (n == 1 && o[0].kind == OP_LITERAL) {
+            uint32_t imm;
+            int r = imm16(&o[0], &imm);
+            if (r) return r;
+            w[0] = sopp(0x09, imm);
+            return 1;
+        }
+        /* Counters left unnamed keep their maximum, which means "don't wait".
+         * Each token is "vmcnt(N)", "expcnt(N)" or "lgkmcnt(N)", separated by
+         * spaces, '&' or ','. */
         uint32_t vm = 0x3F, lgkm = 0x3F, exp = 7;
-        /* The whole operand text may contain several counters, e.g.
-         * "vmcnt(2) & lgkmcnt(3)"; scan each of the recorded tokens. */
+        if (n < 1) return reject("expected counters");
         for (int i = 0; i < n; ++i) {
-            const char *p = o[i].text;
-            while ((p = strchr(p, '(')) != NULL) {
-                const char *name = p;
-                while (name > o[i].text && name[-1] != ' ' && name[-1] != '&') --name;
-                uint32_t val = (uint32_t)strtoul(p + 1, NULL, 0);
-                if (!strncmp(name, "vmcnt", 5)) vm = val;
-                else if (!strncmp(name, "lgkmcnt", 7)) lgkm = val;
-                else if (!strncmp(name, "expcnt", 6)) exp = val;
-                ++p;
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%s", o[i].text);
+            for (char *t = strtok(buf, " &"); t; t = strtok(NULL, " &")) {
+                int r = waitcnt_field(t, "vmcnt", 63, &vm);
+                if (!r) r = waitcnt_field(t, "lgkmcnt", 63, &lgkm);
+                if (!r) r = waitcnt_field(t, "expcnt", 7, &exp);
+                if (r < 0) return r;
+                if (!r) return reject("unknown counter");
             }
         }
-        w[0] = sopp(0x09, (exp & 7u) | ((lgkm & 0x3Fu) << 4) | ((vm & 0x3Fu) << 10));
+        w[0] = sopp(0x09, exp | (lgkm << 4) | (vm << 10));
         return 1;
     }
     return 0;
 }
 
 static int enc_sopk(const char *m, const struct operand *o, int n, uint32_t w[3]) {
-    /* s_waitcnt_vmcnt/vscnt/expcnt/lgkmcnt take an ignored SGPR and a count. */
+    /* s_waitcnt_vmcnt/vscnt/expcnt/lgkmcnt take a null SGPR and a count. */
     static const struct name_op waitcnt_defs[] = {
         { "s_waitcnt_vscnt", 0x18 }, { "s_waitcnt_vmcnt", 0x19 },
         { "s_waitcnt_expcnt", 0x1A }, { "s_waitcnt_lgkmcnt", 0x1B },
     };
-    int wf;
-    uint32_t wop = table_op(waitcnt_defs, sizeof(waitcnt_defs) / sizeof(*waitcnt_defs), m, &wf);
-    if (wf) {
-        if (n != 2 || o[1].kind != OP_LITERAL) return -EINVAL;
-        w[0] = sopk(wop, 0x7C, o[1].value & 0xFFFFu);
-        return 1;
-    }
-    if (n < 1 || n > 2) return 0;
-    uint32_t sdst = 0, imm = 0;
-    if (sgpr_code(&o[0], &sdst)) return 0;
-    if (n == 2 && o[1].kind == OP_LITERAL) imm = o[1].value;
     static const struct name_op defs[] = {
         { "s_addk_i32", 0x0F }, { "s_mulk_i32", 0x10 },
         { "s_cmpk_eq_i32", 0x03 }, { "s_cmpk_lg_i32", 0x04 },
@@ -605,8 +716,16 @@ static int enc_sopk(const char *m, const struct operand *o, int n, uint32_t w[3]
         { "s_cmpk_ge_u32", 0x0C }, { "s_cmpk_lt_u32", 0x0D },
         { "s_cmpk_le_u32", 0x0E },
     };
-    int found; uint32_t op = table_op(defs, sizeof(defs) / sizeof(*defs), m, &found);
-    if (!found) return 0;
+    int is_wait, found;
+    uint32_t op = table_op(waitcnt_defs, sizeof(waitcnt_defs) / sizeof(*waitcnt_defs), m, &is_wait);
+    if (!is_wait) op = table_op(defs, sizeof(defs) / sizeof(*defs), m, &found);
+    if (!is_wait && !found) return 0;
+    if (n != 2) return reject("expected an SGPR and a 16-bit constant");
+    uint32_t sdst, imm;
+    if (sgpr_code(&o[0], &sdst)) return reject("first operand must be an SGPR");
+    if (is_wait && sdst != 124) return reject("the counter register must be null");
+    int r = imm16(&o[1], &imm);
+    if (r) return r;
     w[0] = sopk(op, sdst, imm);
     return 1;
 }
@@ -641,18 +760,19 @@ static int enc_smem(const char *m, const struct operand *o, int n, const struct 
      * word1: soffset[31:25], 21-bit signed immediate offset[20:0]. */
     w[0] = (0x3Du << 26) | ((uint32_t)def->op << 18) | (md->glc << 14) | (md->dlc << 13);
     w[1] = 0;
-    if (!def->has_args) return n == 0 ? 2 : -EINVAL;
-    if (n != 3) return -EINVAL;
-    if (o[0].kind != OP_SGPR && o[0].kind != OP_SPAIR) return -EINVAL;
-    if (o[1].kind != OP_SPAIR) return -EINVAL;
+    if (!def->has_args) return n == 0 ? 2 : reject("takes no operands");
+    if (n != 3) return reject("expected sdata, sbase, offset");
+    if (o[0].kind != OP_SGPR && o[0].kind != OP_SPAIR) return reject("sdata must be SGPRs");
+    if (o[1].kind != OP_SPAIR || o[1].count != (strstr(m, "buffer") ? 4u : 2u))
+        return reject("sbase must be an aligned SGPR pair (a quad for buffer loads)");
     uint32_t offset = 0, soffset = 124u;   /* 124 is "null": no SGPR offset */
     if (o[2].kind == OP_SGPR) soffset = o[2].value;
     else if (o[2].kind == OP_LITERAL) {
         int32_t v = (int32_t)o[2].value;
-        if (v < -0x100000 || v > 0xFFFFF) return -ERANGE;
+        if (v < -0x100000 || v > 0xFFFFF) return reject_range("SMEM offset out of range");
         offset = (uint32_t)v & 0x1FFFFFu;
-    } else return -EINVAL;
-    w[0] |= ((o[0].value & 0x7Fu) << 6) | ((o[1].value / 2) & 0x3Fu);
+    } else return reject("offset must be an SGPR or constant");
+    w[0] |= (o[0].value << 6) | (o[1].value / 2);
     w[1] = (soffset << 25) | offset;
     return 2;
 }
@@ -670,29 +790,30 @@ static int enc_flat(const char *m, const struct operand *o, int n, const struct 
     unsigned skip = 0;
     int atomic = def->roles[0] == ROLE_VDST && strstr(m, "_atomic") != NULL;
     if (atomic && nreg == (int)def->nroles - 1) skip = 1;
-    else if (nreg != (int)def->nroles) return -EINVAL;
-    if (atomic && (skip ? md->glc : !md->glc)) return -EINVAL;
+    else if (nreg != (int)def->nroles) return reject("wrong number of operands");
+    if (atomic && skip && md->glc) return reject("a non-returning atomic must not use glc");
+    if (atomic && !skip && !md->glc) return reject("a returning atomic must use glc");
 
     uint32_t field[5] = { 0 }, sve = 0, saddr = 0x7Cu;   /* 0x7C: address is all in VADDR */
     for (unsigned i = skip; i < def->nroles; ++i) {
         const struct operand *op = &o[i - skip];
         unsigned role = def->roles[i];
         if (role == ROLE_VADDR && def->seg == 1 && is_off(op)) continue;   /* scratch via SADDR only */
-        if (!vgpr_like(op)) return -EINVAL;
+        if (!vgpr_like(op)) return reject("expected a VGPR");
         field[role] = op->value;
         if (role == ROLE_VADDR && def->seg == 1) sve = 1;
     }
     if (has_saddr) {
         const struct operand *s = &o[nreg];
         if (s->kind == OP_SGPR || s->kind == OP_SPAIR) saddr = s->value;
-        else if (!is_off(s)) return -EINVAL;
+        else if (!is_off(s)) return reject("saddr must be an SGPR pair or off");
     }
     uint32_t offset;
     if (def->seg == 0) {
-        if (md->offset < 0 || md->offset > 0xFFF) return -ERANGE;
+        if (md->offset < 0 || md->offset > 0xFFF) return reject_range("flat offset out of range");
         offset = (uint32_t)md->offset;
     } else {
-        if (md->offset < -4096 || md->offset > 4095) return -ERANGE;
+        if (md->offset < -4096 || md->offset > 4095) return reject_range("offset out of range");
         offset = (uint32_t)md->offset & 0x1FFFu;
     }
     /* word0: [31:26]=0x37, op[25:18], seg[17:16], slc[15], glc[14], dlc[13],
@@ -710,18 +831,19 @@ static int enc_ds(const char *m, const struct operand *o, int n, const struct mo
     for (size_t i = 0; i < sizeof(ds_defs) / sizeof(*ds_defs); ++i)
         if (!strcmp(m, ds_defs[i].name)) { def = &ds_defs[i]; break; }
     if (!def) return 0;
-    if (n != (int)def->nroles) return -EINVAL;
+    if (n != (int)def->nroles) return reject("wrong number of operands");
     uint32_t field[5] = { 0 };
     for (int i = 0; i < n; ++i) {
-        if (!vgpr_like(&o[i])) return -EINVAL;
+        if (!vgpr_like(&o[i])) return reject("expected a VGPR");
         field[def->roles[i]] = o[i].value;
     }
     uint32_t offset;
     if (def->two_offsets) {
-        if (md->offset0 > 0xFF || md->offset1 > 0xFF) return -ERANGE;
+        if (md->offset) return reject("two-address DS forms take offset0/offset1");
         offset = (md->offset1 << 8) | md->offset0;
     } else {
-        if (md->offset < 0 || md->offset > 0xFFFF) return -ERANGE;
+        if (md->offset0 || md->offset1) return reject("offset0/offset1 need a two-address DS form");
+        if (md->offset < 0 || md->offset > 0xFFFF) return reject_range("DS offset out of range");
         offset = (uint32_t)md->offset;
     }
     /* word0: [31:26]=0x36, op[25:18], gds[17], offset[15:0] (or offset1[15:8],
@@ -736,26 +858,26 @@ static int enc_mubuf(const char *m, const struct operand *o, int n, const struct
                      uint32_t w[3]) {
     const struct mem_def *def = find_mem(mubuf_defs, sizeof(mubuf_defs) / sizeof(*mubuf_defs), m);
     if (!def) return 0;
-    if (md->offset < 0 || md->offset > 0xFFF) return -ERANGE;
+    if (md->offset < 0 || md->offset > 0xFFF) return reject_range("MUBUF offset out of range");
     /* word0: [31:26]=0x38, op[25:18], slc[12], dlc[13], glc[14], offset[11:0].
      * word1: SOFFSET[31:24], IDXEN[23], OFFEN[22], SRSRC[20:16], VDATA[15:8], VADDR[7:0]. */
     w[0] = (0x38u << 26) | ((uint32_t)def->op << 18) | (md->glc << 14) | (md->dlc << 13) |
            (md->slc << 12) | (uint32_t)md->offset;
     w[1] = 0;
-    if (!def->has_args) return n == 0 ? 2 : -EINVAL;
-    if (n != 4) return -EINVAL;
-    if (!vgpr_like(&o[0])) return -EINVAL;
+    if (!def->has_args) return n == 0 ? 2 : reject("takes no operands");
+    if (n != 4) return reject("expected vdata, vaddr, srsrc, soffset");
+    if (!vgpr_like(&o[0])) return reject("vdata must be VGPRs");
     uint32_t vaddr = 0;
     if (is_off(&o[1])) {
-        if (md->offen || md->idxen) return -EINVAL;
+        if (md->offen || md->idxen) return reject("offen/idxen need a VGPR address");
     } else if (vgpr_like(&o[1])) {
-        if (!md->offen && !md->idxen) return -EINVAL;
+        if (!md->offen && !md->idxen) return reject("a VGPR address needs offen or idxen");
         vaddr = o[1].value;
-    } else return -EINVAL;
-    if (o[2].kind != OP_SPAIR || o[2].value % 4) return -EINVAL;
+    } else return reject("vaddr must be a VGPR or off");
+    if (o[2].kind != OP_SPAIR || o[2].count != 4) return reject("srsrc must be an aligned SGPR quad");
     uint32_t soffset, lit = 0;
     int r = sop_src(&o[3], &soffset, &lit);
-    if (r) return r < 0 ? r : -EINVAL;
+    if (r) return r < 0 ? r : reject("soffset must be an SGPR or inline constant");
     w[1] = (soffset << 24) | (md->idxen << 23) | (md->offen << 22) | ((o[2].value >> 2) << 16) |
            (o[0].value << 8) | vaddr;
     return 2;
@@ -773,10 +895,10 @@ static int extract_mods(char *s, struct mods *md) {
         char *word = p;
         while (*p && ((*p != ' ' && *p != '\t') || depth)) {
             if (*p == '[' || *p == '(') ++depth;
-            else if ((*p == ']' || *p == ')') && --depth < 0) return -EINVAL;
+            else if ((*p == ']' || *p == ')') && --depth < 0) return reject("unbalanced brackets");
             ++p;
         }
-        if (depth) return -EINVAL;   /* unclosed bracket */
+        if (depth) return reject("unbalanced brackets");
         size_t len = (size_t)(p - word);
         char buf[48];
         int taken = 1;
@@ -795,9 +917,9 @@ static int extract_mods(char *s, struct mods *md) {
                 char *val = strchr(buf, ':') + 1;
                 errno = 0;
                 long long v = strtoll(val, &endp, 0);
-                if (errno || endp == val || *endp) return -EINVAL;
+                if (errno || endp == val || *endp) return reject("malformed offset");
                 if (buf[6] == ':') md->offset = v;
-                else if (v < 0 || v > 0xFF) return -ERANGE;
+                else if (v < 0 || v > 0xFF) return reject_range("offset0/offset1 out of range");
                 else if (buf[6] == '0') md->offset0 = (uint32_t)v;
                 else md->offset1 = (uint32_t)v;
             } else taken = 0;
@@ -825,9 +947,12 @@ static const char *canonical_mnemonic(const char *m) {
     return m;
 }
 
+const char *amdoss_asm_last_error(void) { return last_reason ? last_reason : "invalid instruction"; }
+
 int amdoss_asm_encode(const char *text, uint32_t words[3]) {
     char line[MAX_LINE];
-    if (strlen(text) >= sizeof(line)) return -E2BIG;
+    last_reason = NULL;
+    if (strlen(text) >= sizeof(line)) { last_reason = "line too long"; return -E2BIG; }
     snprintf(line, sizeof(line), "%s", text);
     char *p = line;
     while (*p == ' ' || *p == '\t') ++p;
@@ -836,7 +961,7 @@ int amdoss_asm_encode(const char *text, uint32_t words[3]) {
     size_t mn = 0;
     while (*p && *p != ' ' && *p != '\t' && mn + 1 < sizeof(mnem)) mnem[mn++] = *p++;
     mnem[mn] = 0;
-    if (!mn) return -EINVAL;
+    if (!mn) return reject("missing mnemonic");
     const char *canonical = canonical_mnemonic(mnem);
     if (canonical != mnem) snprintf(mnem, sizeof(mnem), "%s", canonical);
 
@@ -851,7 +976,8 @@ int amdoss_asm_encode(const char *text, uint32_t words[3]) {
         char tok[96];
         const char *save = q;
         if (next_token(&q, tok, sizeof(tok))) { q = save; break; }
-        if (parse_operand(tok, &ops[nops])) return -EINVAL;
+        int pr = parse_operand(tok, &ops[nops]);
+        if (pr) return pr;
         ++nops;
     }
 
@@ -871,6 +997,7 @@ int amdoss_asm_encode(const char *text, uint32_t words[3]) {
     if ((r = enc_mubuf(mnem, ops, nops, &md, words))) return r;
     if ((r = enc_sopk(mnem, ops, nops, words))) return r;
     if ((r = enc_sopp(mnem, ops, nops, words))) return r;
+    last_reason = "unknown mnemonic";
     return -ENOSYS;
 }
 
@@ -920,10 +1047,12 @@ static int is_branch_mnemonic(const char *line) {
     return !strncmp(line, "s_branch", 8) || !strncmp(line, "s_cbranch", 9);
 }
 
-static int diag_fail(struct amdoss_asm_diag *diag, unsigned line, const char *text, int err) {
+static int diag_fail(struct amdoss_asm_diag *diag, unsigned line, const char *text, int err,
+                     const char *why) {
     if (diag) {
         diag->line = line;
         snprintf(diag->text, sizeof(diag->text), "%s", text);
+        snprintf(diag->message, sizeof(diag->message), "%s", why);
     }
     return err;
 }
@@ -960,17 +1089,17 @@ static int assemble_pass(char *buf, struct asm_label *labels, int *nlabels,
              * the program. */
             if (*p == '.' && !is_label) {
                 if (!strcmp(p, ".text")) break;
-                return diag_fail(diag, lineno, p, -EINVAL);
+                return diag_fail(diag, lineno, p, -EINVAL, "unsupported directive");
             }
 
             if (is_label) {
                 *q = 0;
                 if (!resolve) {
-                    if (*nlabels >= MAX_LABELS) return diag_fail(diag, lineno, p, -E2BIG);
-                    if (strlen(p) >= LABEL_NAME) return diag_fail(diag, lineno, p, -ENAMETOOLONG);
+                    if (*nlabels >= MAX_LABELS) return diag_fail(diag, lineno, p, -E2BIG, "too many labels");
+                    if (strlen(p) >= LABEL_NAME) return diag_fail(diag, lineno, p, -ENAMETOOLONG, "label name too long");
                     size_t existing;
                     if (!label_lookup(labels, *nlabels, p, &existing))
-                        return diag_fail(diag, lineno, p, -EEXIST);
+                        return diag_fail(diag, lineno, p, -EEXIST, "duplicate label");
                     snprintf(labels[*nlabels].name, LABEL_NAME, "%s", p);
                     labels[*nlabels].offset = *nwords * 4;
                     ++*nlabels;
@@ -981,22 +1110,22 @@ static int assemble_pass(char *buf, struct asm_label *labels, int *nlabels,
 
             uint32_t w[3] = { 0, 0, 0 };
             int n = amdoss_asm_encode(p, w);
-            if (n < 0) return diag_fail(diag, lineno, p, n);
+            if (n < 0) return diag_fail(diag, lineno, p, n, amdoss_asm_last_error());
 
             if (resolve && is_branch_mnemonic(p)) {
                 char name[LABEL_NAME];
                 if (branch_label_operand(p, name, sizeof(name))) {
                     size_t target;
                     int r = label_lookup(labels, *nlabels, name, &target);
-                    if (r) return diag_fail(diag, lineno, p, r);
+                    if (r) return diag_fail(diag, lineno, p, r, "undefined label");
                     int64_t disp = ((int64_t)target - (int64_t)(*nwords * 4 + 4)) / 4;
-                    if (disp < -32768 || disp > 32767) return diag_fail(diag, lineno, p, -ERANGE);
+                    if (disp < -32768 || disp > 32767) return diag_fail(diag, lineno, p, -ERANGE, "branch target out of range");
                     w[0] = (w[0] & 0xFFFF0000u) | ((uint32_t)disp & 0xFFFFu);
                 }
             }
 
             if (out) {
-                if ((*nwords + (size_t)n) * 4 > out_size) return diag_fail(diag, lineno, p, -ENOSPC);
+                if ((*nwords + (size_t)n) * 4 > out_size) return diag_fail(diag, lineno, p, -ENOSPC, "output buffer too small");
                 for (int i = 0; i < n; ++i) {
                     uint32_t v = w[i];
                     unsigned char *dst = out + (*nwords + (size_t)i) * 4;
@@ -1017,7 +1146,7 @@ static int assemble_pass(char *buf, struct asm_label *labels, int *nlabels,
 
 int amdoss_asm_assemble_diag(const char *text, unsigned char *out, size_t out_size,
                              struct amdoss_asm_diag *diag) {
-    if (diag) { diag->line = 0; diag->text[0] = 0; }
+    if (diag) { diag->line = 0; diag->text[0] = 0; diag->message[0] = 0; }
     if (!text || !out) return -EINVAL;
     size_t len = strlen(text);
     char *sizing = malloc(len + 1);
@@ -1031,11 +1160,11 @@ int amdoss_asm_assemble_diag(const char *text, unsigned char *out, size_t out_si
     size_t words = 0;
     int r = assemble_pass(sizing, labels, &nlabels, NULL, 0, &words, 0, diag);
     if (r) goto done;
-    if (words * 4 > out_size) { r = -ENOSPC; goto done; }
+    if (words * 4 > out_size) { r = diag_fail(diag, 0, "", -ENOSPC, "output buffer too small"); goto done; }
     size_t written = 0;
     r = assemble_pass(resolving, labels, &nlabels, out, out_size, &written, 1, diag);
     if (r) goto done;
-    if (written != words) { r = -EIO; goto done; }
+    if (written != words) { r = diag_fail(diag, 0, "", -EIO, "passes disagree on code size"); goto done; }
     r = (int)(words * 4);
 done:
     free(sizing);

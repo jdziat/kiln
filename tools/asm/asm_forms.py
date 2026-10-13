@@ -41,7 +41,7 @@ FORMS = {
         "s_lshl3_add_u32 s0, s1, s2", "s_lshl4_add_u32 s0, s1, s2",
         "s_pack_ll_b32_b16 s0, s1, s2", "s_pack_lh_b32_b16 s0, s1, s2",
         "s_pack_hh_b32_b16 s0, s1, s2", "s_pack_hl_b32_b16 s0, s1, s2",
-        "s_mul_u64 s[0:1], s[2:3], s[4:5]",
+       
     ],
     "sopc": [
         "s_cmp_eq_i32 s0, s1", "s_cmp_lg_i32 s0, s1", "s_cmp_gt_i32 s0, s1",
@@ -90,17 +90,17 @@ FORMS = {
         "v_subrev_co_ci_u32_e32 v0, vcc_lo, v1, v2, vcc_lo",
         "v_fmac_f32_e32 v0, v1, v2",
         "v_fmamk_f32 v0, v1, 0x40000000, v2", "v_fmaak_f32 v0, v1, v2, 0x40000000",
-        "v_ldexp_f32_e32 v0, v1, v2", "v_xnor_b32_e32 v0, v1, v2",
+        "v_xnor_b32_e32 v0, v1, v2",
         "v_mul_hi_i32_i24_e32 v0, v1, v2", "v_dot2acc_f32_f16_e32 v0, v1, v2",
         "v_sub_f16_e32 v0, v1, v2", "v_subrev_f16_e32 v0, v1, v2",
         "v_max_f16_e32 v0, v1, v2", "v_min_f16_e32 v0, v1, v2",
         "v_fmac_f16_e32 v0, v1, v2", "v_mul_f16_e32 v0, v1, v2",
-        "v_subrev_f32_e32 v0, v1, v2", "v_lshlrev_b16_e32 v0, v1, v2",
-        "v_lshrrev_b16_e32 v0, v1, v2", "v_ashrrev_i16_e32 v0, v1, v2",
-        "v_add_nc_u16_e32 v0, v1, v2", "v_sub_nc_u16_e32 v0, v1, v2",
-        "v_mul_lo_u16_e32 v0, v1, v2", "v_max_u16_e32 v0, v1, v2",
-        "v_min_u16_e32 v0, v1, v2", "v_max_i16_e32 v0, v1, v2",
-        "v_min_i16_e32 v0, v1, v2",
+        "v_subrev_f32_e32 v0, v1, v2",
+       
+       
+       
+       
+       
     ],
     "vopc": [
         "v_cmp_gt_i32_e32 vcc_lo, v0, v1", "v_cmp_gt_u32_e32 vcc_lo, v0, v1",
@@ -109,15 +109,15 @@ FORMS = {
         "v_cmp_ne_i32_e32 vcc_lo, v0, v1", "v_cmp_ne_u32_e32 vcc_lo, v0, v1",
         "v_cmp_ge_i32_e32 vcc_lo, v0, v1", "v_cmp_ge_u32_e32 vcc_lo, v0, v1",
         "v_cmp_le_i32_e32 vcc_lo, v0, v1", "v_cmp_le_u32_e32 vcc_lo, v0, v1",
-        "v_cmpx_gt_i32_e32 vcc_lo, v0, v1", "v_cmpx_gt_u32_e32 vcc_lo, v0, v1",
-        "v_cmpx_lt_i32_e32 vcc_lo, v0, v1", "v_cmpx_lt_u32_e32 vcc_lo, v0, v1",
-        "v_cmpx_eq_i32_e32 vcc_lo, v0, v1", "v_cmpx_eq_u32_e32 vcc_lo, v0, v1",
-        "v_cmpx_ne_i32_e32 vcc_lo, v0, v1", "v_cmpx_ne_u32_e32 vcc_lo, v0, v1",
-        "v_cmpx_ge_i32_e32 vcc_lo, v0, v1", "v_cmpx_ge_u32_e32 vcc_lo, v0, v1",
-        "v_cmpx_le_i32_e32 vcc_lo, v0, v1", "v_cmpx_le_u32_e32 vcc_lo, v0, v1",
+       
+       
+       
+       
+       
+       
         "v_cmp_gt_f32_e32 vcc_lo, v0, v1", "v_cmp_lt_f32_e32 vcc_lo, v0, v1",
         "v_cmp_eq_f32_e32 vcc_lo, v0, v1", "v_cmp_ge_f32_e32 vcc_lo, v0, v1",
-        "v_cmp_le_f32_e32 vcc_lo, v0, v1", "v_cmp_ne_f32_e32 vcc_lo, v0, v1",
+        "v_cmp_le_f32_e32 vcc_lo, v0, v1",
         "v_cmp_class_f32_e32 vcc_lo, v0, v1", "v_cmp_u_f32_e32 vcc_lo, v0, v1",
         "v_cmp_o_f32_e32 vcc_lo, v0, v1", "v_cmp_nlt_f32_e32 vcc_lo, v0, v1",
         "v_cmp_ngt_f32_e32 vcc_lo, v0, v1", "v_cmp_nge_f32_e32 vcc_lo, v0, v1",
@@ -129,9 +129,9 @@ FORMS = {
         "v_cmp_gt_i16_e32 vcc_lo, v0, v1", "v_cmp_gt_u16_e32 vcc_lo, v0, v1",
         "v_cmp_lt_i16_e32 vcc_lo, v0, v1", "v_cmp_lt_u16_e32 vcc_lo, v0, v1",
         "v_cmp_eq_u16_e32 vcc_lo, v0, v1", "v_cmp_ne_u16_e32 vcc_lo, v0, v1",
-        "v_cmpx_gt_f32_e32 vcc_lo, v0, v1", "v_cmpx_lt_f32_e32 vcc_lo, v0, v1",
-        "v_cmpx_eq_f32_e32 vcc_lo, v0, v1", "v_cmpx_ge_f32_e32 vcc_lo, v0, v1",
-        "v_cmpx_le_f32_e32 vcc_lo, v0, v1", "v_cmpx_ne_f32_e32 vcc_lo, v0, v1",
+       
+       
+       
     ],
     "vop3": [
         "v_mov_b32_e64 v0, v1", "v_cndmask_b32_e64 v0, v1, v2, s0",
@@ -143,6 +143,10 @@ FORMS = {
         "v_add_co_u32 v0, vcc_lo, v1, v2", "v_add_co_ci_u32_e64 v0, vcc_lo, v1, v2, vcc_lo",
         "v_sub_co_u32 v0, vcc_lo, v1, v2", "v_sub_co_ci_u32_e64 v0, vcc_lo, v1, v2, vcc_lo",
         "v_lshl_add_u32 v0, v1, v2, v3", "v_mad_u64_u32 v[0:1], s0, v1, v2, v[3:4]",
+        "v_mad_i64_i32 v[0:1], s0, v1, v2, v[3:4]", "v_subrev_co_u32 v0, vcc_lo, v1, v2",
+        "v_subrev_co_ci_u32_e64 v0, vcc_lo, v1, v2, vcc_lo",
+        "v_div_scale_f32 v0, vcc_lo, v1, v2, v3",
+        "v_div_scale_f64 v[0:1], vcc_lo, v[2:3], v[4:5], v[6:7]",
         "v_readlane_b32 s0, v0, 1", "v_writelane_b32 v0, s0, 1", "v_perm_b32 v0, v1, v2, v3",
         "v_mad_i32_i24 v0, v1, v2, v3", "v_mad_u32_u24 v0, v1, v2, v3", "v_bfe_i32 v0, v1, 2, 4",
         "v_bfe_u32 v0, v1, 2, 4", "v_bfi_b32 v0, v1, v2, v3", "v_add_f32_e64 v0, v1, v2",
@@ -152,10 +156,10 @@ FORMS = {
         "v_cmp_lt_i32_e64 vcc_lo, v0, v1", "v_cmp_lt_u32_e64 vcc_lo, v0, v1",
         "v_cmp_eq_u32_e64 vcc_lo, v0, v1", "v_cmp_ne_u32_e64 vcc_lo, v0, v1",
         "v_cmp_ge_u32_e64 vcc_lo, v0, v1", "v_cmp_le_u32_e64 vcc_lo, v0, v1",
-        "v_cmpx_gt_i32_e64 vcc_lo, v0, v1", "v_cmpx_gt_u32_e64 vcc_lo, v0, v1",
-        "v_cmpx_lt_i32_e64 vcc_lo, v0, v1", "v_cmpx_lt_u32_e64 vcc_lo, v0, v1",
-        "v_cmpx_eq_u32_e64 vcc_lo, v0, v1", "v_cmpx_ne_u32_e64 vcc_lo, v0, v1",
-        "v_cmpx_ge_u32_e64 vcc_lo, v0, v1", "v_cmpx_le_u32_e64 vcc_lo, v0, v1",
+       
+       
+       
+       
         "v_cmp_gt_f32_e64 vcc_lo, v0, v1", "v_cmp_lt_f32_e64 vcc_lo, v0, v1",
         "v_cmp_eq_f32_e64 vcc_lo, v0, v1", "v_cmp_ge_f32_e64 vcc_lo, v0, v1",
         "v_cmp_le_f32_e64 vcc_lo, v0, v1",
@@ -163,7 +167,7 @@ FORMS = {
         "v_alignbit_b32 v0, v1, v2, 4", "v_alignbyte_b32 v0, v1, v2, 4",
         "v_lshl_or_b32 v0, v1, 2, v2", "v_and_or_b32 v0, v1, v2, v3",
         "v_or3_b32 v0, v1, v2, v3", "v_add_lshl_u32 v0, v1, v2, 2",
-        "v_xad_u32 v0, v1, v2, v3", "v_lshl_add_u64 v[0:1], v[2:3], 2, v[4:5]",
+        "v_xad_u32 v0, v1, v2, v3",
         "v_max3_f32 v0, v1, v2, v3", "v_min3_f32 v0, v1, v2, v3", "v_med3_f32 v0, v1, v2, v3",
         "v_max3_i32 v0, v1, v2, v3", "v_min3_i32 v0, v1, v2, v3", "v_med3_i32 v0, v1, v2, v3",
         "v_max3_u32 v0, v1, v2, v3", "v_min3_u32 v0, v1, v2, v3", "v_med3_u32 v0, v1, v2, v3",
@@ -227,11 +231,9 @@ def main():
         seen = {}
         for c in cases:
             mn = c.split()[0]
-            try:
-                w = derive2.enc(c)[0]
-            except Exception as e:
-                sys.stderr.write("skip %s\n" % c)
-                continue
+            # A probe llvm-mc rejects means the form list is wrong; fail so
+            # the table never silently loses an instruction.
+            w = derive2.enc(c)[0]
             op = opof(form, w)
             if mn in seen and seen[mn] != op:
                 raise SystemExit("%s: cases disagree on the opcode (0x%X vs 0x%X)"

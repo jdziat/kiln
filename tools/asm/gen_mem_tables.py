@@ -116,7 +116,6 @@ def ds_table():
             mnem, roles, extra, mods, text = got
             rows.append((mnem, op, roles, "offset0:" in mods))
             TEXTS.append(text)
-            TEXTS.append(got[4])
     return rows
 
 
@@ -154,11 +153,13 @@ def mubuf_table():
             pairs.append([w0, w1]); keys.append((op, noargs))
     texts = disasm_each(pairs)
     rows = {}
+    # tbuffer_* share the MUBUF opcode space but take a format operand the
+    # encoder does not model, so only buffer_* rows enter the table.
     for (op, noargs), t in zip(keys, texts):
-        if not t or not t.startswith(("buffer_", "tbuffer_")):
+        if not t or not t.startswith("buffer_"):
             continue
         has_args = " " in t
-        if has_args == (not noargs) and op not in rows and t.startswith("buffer_"):
+        if has_args == (not noargs) and op not in rows:
             rows[op] = (t.split()[0], has_args)
             TEXTS.append(t)
     return [(n, op, int(a)) for op, (n, a) in sorted(rows.items())]

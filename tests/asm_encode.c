@@ -88,33 +88,80 @@ static int check(const struct asm_case *cases, size_t count, const char *label) 
     return failures;
 }
 
-/* Inputs llvm-mc also rejects. Each must fail rather than encode something
- * plausible: a constant in VSRC1, two different SOP literals, an atomic
- * whose glc does not match its returning form, and malformed text. */
-static int check_rejects(void) {
-    static const char *const bad[] = {
-        "v_add_f32_e32 v0, v1, 5",
-        "v_cmp_eq_u32_e32 vcc_lo, v0, 5",
-        "s_add_u32 s0, 0x12345, 0x12346",
-        "global_atomic_add_u32 v2, v0, v1, s[0:1]",
-        "global_atomic_add_u32 v0, v1, s[0:1] glc",
-        "v_mov_b32_e32 v[0:1, v2",
-        "v_mov_b32_e32 v0], v2",
-    };
+/* Inputs llvm-mc also rejects (each was checked against llvm-mc-18 for
+ * gfx1151). Each must fail rather than encode something plausible. */
+static const char *const mc_rejects[] = {
+    "v_add_f32_e32 v0, v1, 5",
+    "v_cmp_eq_u32_e32 vcc_lo, v0, 5",
+    "s_add_u32 s0, 0x12345, 0x12346",
+    "global_atomic_add_u32 v2, v0, v1, s[0:1]",
+    "global_atomic_add_u32 v0, v1, s[0:1] glc",
+    "v_mov_b32_e32 v[0:1, v2",
+    "v_mov_b32_e32 v0], v2",
+    "s_clause 0x10000",
+    "s_mov_b32 s0, 0x100000000",
+    "s_mov_b32 s0, -2147483649",
+    "s_mov_b64 s[1:2], s[2:3]",
+    "s_load_b64 s[0:1], s[1:2], 0",
+    "s_load_b128 s[2:5], s[0:1], 0",
+    "s_waitcnt_vmcnt s5, 3",
+    "s_addk_i32 s0, 0x10000",
+    "s_waitcnt vmcnt(64)",
+    "s_waitcnt expcnt(8)",
+    "s_sendmsg sendmsg(MSG_BOGUS)",
+    "s_sendmsg sendmsg(MSG_SAVEWAVE)",
+    "v_mov_b32 v0, v256",
+    "s_mov_b32 s0, s106",
+    "v_fma_f32 v0, 0x1234, v1, 0x1235",
+    "v_fmamk_f32 v0, 0x1234, 0x1235, v1",
+    "v_dot2_f32_f16 v[0:1], v1, v2, v3",
+    "ds_write2_b32 v0, v1, v2 offset:4",
+    "ds_write_b32 v0, v1 offset0:4",
+    "s_mov_b32 s0",
+    "s_getpc_b64 s[0:1], s[2:3]",
+};
+
+/* Inputs llvm-mc accepts only by truncating a value or reading a word as a
+ * symbol. amdoss rejects them so source never means something other than
+ * what it says. */
+static const char *const strict_rejects[] = {
+    "s_nop 0x10000",
+    "s_setprio 0x10000",
+    "v_mov_b32 v0, inf",
+    "s_delay_alu instid0(VALU_DEP_1) | instid0(VALU_DEP_2)",
+    "s_endpgm 1",
+};
+
+static int reject_all(const char *const *bad, size_t count) {
     int failures = 0;
-    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+    for (size_t i = 0; i < count; ++i) {
         uint32_t w[3];
         if (amdoss_asm_encode(bad[i], w) >= 0) {
             fprintf(stderr, "FAIL accepted: %s\n", bad[i]);
             ++failures;
+        } else if (!*amdoss_asm_last_error()) {
+            fprintf(stderr, "FAIL no reason given: %s\n", bad[i]);
+            ++failures;
         }
     }
+    return failures;
+}
+
+static int check_rejects(void) {
+    int failures = reject_all(mc_rejects, sizeof(mc_rejects) / sizeof(*mc_rejects));
+    failures += reject_all(strict_rejects, sizeof(strict_rejects) / sizeof(*strict_rejects));
     char longline[600];
     memset(longline, 'v', sizeof(longline) - 1);
     longline[sizeof(longline) - 1] = 0;
-    uint32_t w[3];
-    if (amdoss_asm_encode(longline, w) >= 0) { fprintf(stderr, "FAIL accepted an overlong line\n"); ++failures; }
-    if (!failures) printf("PASS: %zu invalid instructions rejected\n", sizeof(bad) / sizeof(bad[0]) + 1);
+    uint32_t words[3];
+    if (amdoss_asm_encode(longline, words) >= 0) {
+        fprintf(stderr, "FAIL accepted an overlong line\n");
+        ++failures;
+    }
+    if (!failures)
+        printf("PASS: %zu invalid instructions rejected\n",
+               sizeof(mc_rejects) / sizeof(*mc_rejects) +
+               sizeof(strict_rejects) / sizeof(*strict_rejects) + 1);
     return failures;
 }
 

@@ -29,7 +29,11 @@ int amdoss_asm_assemble(const char *text, unsigned char *out, size_t out_size);
 struct amdoss_asm_diag {
     unsigned line;
     char text[96];
+    char message[96];   /* why the line was rejected */
 };
+
+/* Why the most recent amdoss_asm_encode call on this thread failed. */
+const char *amdoss_asm_last_error(void);
 
 /* As amdoss_asm_assemble, and on failure fills diag (when non-NULL) with the
  * line that could not be assembled. ".text" is the only directive accepted;
