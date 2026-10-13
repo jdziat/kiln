@@ -277,8 +277,15 @@ static int last_dma(const unsigned char *cdo, size_t size, uint64_t *addr) {
     for (size_t pos = 20; pos + 4 <= size;) {
         uint32_t h = u32(cdo + pos), n = h >> 16;
         pos += 4;
-        if (n == 255) { n = u32(cdo + pos); pos += 4; }
-        if ((h & 0xffff) == 0x105) { *addr = (uint64_t)u32(cdo + pos) << 32 | u32(cdo + pos + 4); ++count; }
+        if (n == 255) {
+            if (pos + 4 > size) break;
+            n = u32(cdo + pos);
+            pos += 4;
+        }
+        if ((h & 0xffff) == 0x105 && pos + 8 <= size) {
+            *addr = (uint64_t)u32(cdo + pos) << 32 | u32(cdo + pos + 4);
+            ++count;
+        }
         pos += (size_t)n * 4;
     }
     return count;

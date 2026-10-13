@@ -1001,7 +1001,7 @@ static int parse_ir(struct model *m, const char *s, size_t size) {
                 return fail("DMA region is attached to the wrong tile type");
             /* The region body spans to the matching close brace on its own
              * line. Find "{" then scan to the line that is just "}". */
-            const char *lb = strchr(p, '{');
+            const char *lb = memchr(p, '{', (size_t)((nl ? nl : end) - p));
             if (!lb) { if (!nl) break; p = nl + 1; continue; }
             const char *body = lb + 1;
             const char *region_end = region_close(lb, end);
@@ -1213,6 +1213,8 @@ static int push_start_queue(struct buf *b, const struct region *reg, const struc
     if (reg->row == ROW_SHIM && st->dir == 0) q |= 1u << 31;
     int rc = write64(b, base + ctrl + 4, q);
     if (rc) return rc;
+    /* XAie_DmaChannelEnable's masked write goes out with a zero mask; the
+     * vendor CDOs carry exactly this word, so it is reproduced as is. */
     return mask_write64(b, base + ctrl, 0, 1);
 }
 
