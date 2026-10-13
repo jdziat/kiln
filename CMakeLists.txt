@@ -6,7 +6,7 @@ include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 option(AMDOSS_ENABLE_HANG_RECOVERY_TEST
        "Register the NPU recovery test, which deliberately hangs a hardware queue" OFF)
-add_library(amdoss_npu src/npu.c src/npu_pdi.c src/npu_asm.c)
+add_library(amdoss_npu src/npu.c src/npu_pdi.c src/npu_asm.c src/npu_cdo.c)
 add_library(amdoss::npu ALIAS amdoss_npu)
 set_target_properties(amdoss_npu PROPERTIES EXPORT_NAME npu)
 target_include_directories(amdoss_npu PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
@@ -58,11 +58,30 @@ target_compile_options(amdoss-aie2p-as PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-npu-pdi tools/amdoss_npu_pdi.c)
 target_link_libraries(amdoss-npu-pdi PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-pdi PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-npu-cdo tools/amdoss_npu_cdo.c)
+target_link_libraries(amdoss-npu-cdo PRIVATE amdoss_npu)
+target_compile_options(amdoss-npu-cdo PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-npu-pdi-test tests/npu_pdi.c)
 target_link_libraries(amdoss-npu-pdi-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-pdi-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME npu-pdi COMMAND amdoss-npu-pdi-test)
 set_tests_properties(npu-pdi PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+add_executable(amdoss-npu-cdo-test tests/npu_cdo.c)
+target_link_libraries(amdoss-npu-cdo-test PRIVATE amdoss_npu)
+target_compile_options(amdoss-npu-cdo-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME npu-cdo COMMAND amdoss-npu-cdo-test)
+set_tests_properties(npu-cdo PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+add_test(NAME npu-kernel-build-cli
+         COMMAND ${CMAKE_COMMAND}
+                 -DAS=$<TARGET_FILE:amdoss-aie2p-as>
+                 -DCDO=$<TARGET_FILE:amdoss-npu-cdo>
+                 -DPDI=$<TARGET_FILE:amdoss-npu-pdi>
+                 -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/vector_scalar_add.s
+                 -DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/npu_vector_add_cdo/input_physical.mlir
+                 -DELFS=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/npu_vector_add_cdo/elfs.bin
+                 -DREF=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/npu_vector_add.pdi
+                 -DOUT=${CMAKE_CURRENT_BINARY_DIR}/npu-kernel-build
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/kernel_build.cmake)
 
 add_executable(amdoss-npu-asm-test tests/npu_asm.c)
 target_link_libraries(amdoss-npu-asm-test PRIVATE amdoss_npu)

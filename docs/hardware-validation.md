@@ -1020,33 +1020,40 @@ uses separate split-and-align rules for them.
 
 ## In-repo AIE2P kernel toolchain
 
-amdoss also builds the NPU core programs themselves, so an end-to-end kernel
-needs no MLIR-AIE, no `xchesscc` and no vendor runtime. Three pieces replace the
-usual `aiecc | xchesscc | bootgen` pipeline:
+amdoss also builds the NPU core programs and their array configuration, so an
+end-to-end kernel needs no MLIR-AIE runtime, no `xchesscc`, no bootgen and no
+vendor runtime. These pieces replace the usual `aiecc | xchesscc | bootgen`
+pipeline after physical placement:
 
 | Piece | Files | Job |
 | --- | --- | --- |
 | Assembler | `include/amdoss/npu_asm.h`, `src/npu_asm.c`, `src/aie2p_tables.h` | Encode AIE2P VLIW bundles and resolve labels |
 | ELF writer | same | Wrap code in an `EM_AIE` (264) ELF32 the loader understands |
 | ELF-to-CDO emitter | `include/amdoss/npu_pdi.h`, `src/npu_pdi.c` | Lower a core ELF into the `elfs` CDO |
+| Physical-IR lowerer | `include/amdoss/npu_cdo.h`, `src/npu_cdo.c`, `src/aie2p_ss_tables.h` | Lower locks, DMA BDs, queues, stream switches and cascade control into the `init` CDO, and core starts into the `enable` CDO |
 | CLI | `tools/amdoss_aie2p_as.c` (`amdoss-aie2p-as`) | Assemble a `.s` file to raw bytes or an ELF |
+| CDO CLI | `tools/amdoss_npu_cdo.c` (`amdoss-npu-cdo`) | Write `elfs`, `init` and `enable` CDOs |
 
-`amdoss-npu-pdi` then packs that `elfs` CDO with the `init` and `enable` CDOs
-into a PDI, and the NPU loader consumes the result.
+`amdoss-npu-pdi` packs the three CDOs into a PDI, and the NPU loader consumes
+the result.
 
 ```sh
 amdoss-aie2p-as -o core.elf core.s                 # ELF32 EM_AIE
 amdoss-aie2p-as --raw -o core.bin core.s           # just program memory
-amdoss-npu-pdi -o image.pdi core_elfs.cdo init.cdo enable.cdo
+amdoss-npu-cdo --elfs elfs.cdo --core 0,2=core.elf \
+  --init init.cdo --enable enable.cdo input_physical.mlir
+amdoss-npu-pdi -o image.pdi elfs.cdo init.cdo enable.cdo
 ```
 
-The C API is three entry points:
+The C API is:
 
 ```c
 int amdoss_aie2p_encode(const char *bundle, uint8_t out[16]);
 int amdoss_aie2p_assemble(const char *source, uint8_t **out, size_t *out_size, unsigned *error_line);
 int amdoss_aie2p_write_elf(const uint8_t *code, size_t size, void **out, size_t *out_size);
 int amdoss_aie2p_elfs_cdo(const struct amdoss_aie2p_elf *elfs, size_t count, void **out, size_t *out_size);
+int amdoss_npu_cdo_generate(enum amdoss_npu_cdo_kind kind, const char *mlir, size_t size,
+                            void **out, size_t *out_size);
 ```
 
 ### Source format
@@ -1094,6 +1101,8 @@ west interface is always the adjacent column). The tile address is
 | --- | --- |
 | `npu-asm` | Two committed instruction corpora, the vector-add program, label and `.p2align` handling, rejection of bad mnemonics and out-of-range immediates, the ELF header/segment, and the `elfs` CDO |
 | `npu-pdi` | Rebuilds all 11 PDI fixtures plus the vector-add PDI from its CDOs |
+| `npu-cdo` | Regenerates the vector-add and passthrough `init` and `enable` CDOs from physical IR and checks invalid IR is refused |
+| `npu-kernel-build-cli` | Assembles vector-add, writes all three CDOs with `amdoss-npu-cdo`, packs them, and requires the vendor PDI byte for byte |
 
 `tests/fixtures/aie2p/enc_corpus.tsv` holds 1,601 unique bundles taken from 946
 real AIE2P ELFs, and `forms_corpus.tsv` holds 797 synthetic samples covering
@@ -1107,3 +1116,28 @@ LLVM-AIE install, only when bumping LLVM-AIE.
 The `npu-asm` test assembles the vector-add core, wraps it in an ELF, lowers it
 to a CDO, and requires a byte-identical match, which pins the tile addressing,
 DMA-channel reset sequence and NOP alignment against the vendor build.
+### The physical-IR lowerer
+
+`amdoss_npu_cdo_generate` reads MLIR-AIE physical IR after tile placement,
+buffer allocation, BD-id assignment and routing. It follows
+`AIERTControl::addInitConfig`: compute cores are reset and their locks cleared,
+explicit lock initial values are written, then compute-tile DMA regions,
+memory-tile DMA regions and shim DMA regions are lowered. Each region walks its
+basic blocks in MLIR-AIE's depth-first order, writes every BD, then writes and
+enables each start queue. Stream-switch circuits, packet masters and rules,
+shim mux selections and cascade direction registers follow.
+
+BD fields come from the AIE2P register definitions. Lengths and base addresses
+are converted from elements to 32-bit words, access dimensions are reversed so
+the innermost loop is DMA dimension 0, and memory-tile buffers and locks in the
+west, local or east tile get the 0, 1 or 2 neighbour offsets used by the
+hardware. Unsupported IR, such as non-AIE2P coordinates, buffer initial values,
+duplicate BDs in one block, or packet routing through an undefined arbiter,
+is rejected with an error message.
+
+
+During development the lowerer also reproduced all 40 local MLIR-AIE NPU2
+builds under `programming_examples`, including GEMM, attention, softmax,
+RMSNorm, RoPE and SwiGLU, byte for byte for both `init` and `enable` CDOs. The
+committed fixtures cover a compute-tile design and a shim-to-memory-tile
+passthrough design so the default build stays small and hermetic.
