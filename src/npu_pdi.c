@@ -202,7 +202,8 @@ static int load_segment(struct words *b, unsigned column, unsigned row,
         free(copy);
         return rc;
     }
-    if (paddr < AIE2P_DATA_BASE || memsz > AIE2P_DATA_BASE + 4 * AIE2P_DATA_SIZE - paddr) return -EINVAL;
+    if (paddr < AIE2P_DATA_BASE || paddr >= AIE2P_DATA_BASE + 4 * AIE2P_DATA_SIZE ||
+        memsz > AIE2P_DATA_BASE + 4 * AIE2P_DATA_SIZE - paddr) return -EINVAL;
     size_t done = 0;
     while (done < memsz) {
         uint32_t addr = paddr + (uint32_t)done;

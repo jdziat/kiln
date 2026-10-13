@@ -221,6 +221,8 @@ def main():
     starts = []
     pos = 0
     for c in class_list:
+        if not class_members[c]:
+            raise ValueError("register class %s has no AIE2P registers" % c)
         starts.append((pos, len(class_members[c])))
         w("  " + ", ".join(str(reg_index[x]) for x in class_members[c]) + ",")
         pos += len(class_members[c])

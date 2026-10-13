@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 
 
@@ -63,6 +64,9 @@ def main():
     # Encode one sample per source so a form LLVM-AIE's parser rejects (some
     # TableGen strings are emitter-only spellings) is dropped individually.
     lines = encode_all(opt.llvm_aie_bin, lines)
+    # Forms LLVM-AIE's parser rejects are dropped; report how many so a
+    # systematic bad sample (wrong register pick, say) is visible.
+    print("%d samples encoded" % len(lines), file=sys.stderr)
     with open(opt.output, "w") as f:
         for h, x in lines:
             f.write(h + "\t" + x + "\n")
