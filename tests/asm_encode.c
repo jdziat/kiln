@@ -139,7 +139,7 @@ static int reject_all(const char *const *bad, size_t count) {
         if (amdoss_asm_encode(bad[i], w) >= 0) {
             fprintf(stderr, "FAIL accepted: %s\n", bad[i]);
             ++failures;
-        } else if (!*amdoss_asm_last_error()) {
+        } else if (!strcmp(amdoss_asm_last_error(), "invalid instruction")) {
             fprintf(stderr, "FAIL no reason given: %s\n", bad[i]);
             ++failures;
         }

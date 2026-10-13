@@ -79,5 +79,7 @@ def enc_batch(lines):
     encs = re.findall(r";\s*encoding:\s*\[([^\]]*)\]", p.stdout)
     if len(encs) != len(lines) - len(bad):
         raise RuntimeError("llvm-mc encoded %d of %d accepted lines" % (len(encs), len(lines) - len(bad)))
-    good_lines = [i for i in range(1, len(lines) + 1) if i not in bad]
-    return {lines[i - 1]: _words(e) for i, e in zip(good_lines, encs) if i not in warned}
+    # llvm-mc still prints an encoding for a warned line, so the zip pairs
+    # every accepted line with its own encoding before warned ones are dropped.
+    accepted = [i for i in range(1, len(lines) + 1) if i not in bad]
+    return {lines[i - 1]: _words(e) for i, e in zip(accepted, encs) if i not in warned}

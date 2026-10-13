@@ -96,6 +96,8 @@ static int parse_operand(const char *tok, struct operand *out) {
     }
     if (tok[0] == 's' && tok[1] == '[') {
         out->kind = OP_SPAIR;
+        /* s105 is the last SGPR GFX11 addresses by index; codes above it
+         * name vcc, m0, exec and other special registers. */
         int r = parse_range(tok + 2, 105, out);
         if (r) return r;
         /* GFX11 SGPR tuples are aligned to two registers, or four for
@@ -763,7 +765,7 @@ static int enc_smem(const char *m, const struct operand *o, int n, const struct 
     if (!def->has_args) return n == 0 ? 2 : reject("takes no operands");
     if (n != 3) return reject("expected sdata, sbase, offset");
     if (o[0].kind != OP_SGPR && o[0].kind != OP_SPAIR) return reject("sdata must be SGPRs");
-    if (o[1].kind != OP_SPAIR || o[1].count != (strstr(m, "buffer") ? 4u : 2u))
+    if (o[1].kind != OP_SPAIR || o[1].count != (!strncmp(m, "s_buffer_", 9) ? 4u : 2u))
         return reject("sbase must be an aligned SGPR pair (a quad for buffer loads)");
     uint32_t offset = 0, soffset = 124u;   /* 124 is "null": no SGPR offset */
     if (o[2].kind == OP_SGPR) soffset = o[2].value;
