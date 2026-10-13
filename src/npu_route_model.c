@@ -4,6 +4,11 @@
 static int is_in(enum npu_bundle b, unsigned mask) { return (mask >> b) & 1u; }
 #define B(x) (1u << (x))
 
+static int valid(int cols, int col, int row, enum npu_bundle bundle) {
+    return cols > 0 && cols <= 8 && col >= 0 && col < cols &&
+           row >= 0 && row < 6 && (unsigned)bundle < NPU_BUNDLE_COUNT;
+}
+
 static int edge_ports(int cols, int col, enum npu_bundle bundle) {
     if (bundle == NPU_WEST) return col ? 4 : 0;
     if (bundle == NPU_EAST) return col + 1 < cols ? 4 : 0;
@@ -21,6 +26,7 @@ static int shim_mux_ports(enum npu_bundle bundle, int source) {
 }
 
 int npu_route_source_ports(int cols, int col, int row, enum npu_bundle bundle) {
+    if (!valid(cols, col, row, bundle)) return 0;
     int edge = edge_ports(cols, col, bundle);
     int n = 0;
     if (row == 1) {
@@ -53,6 +59,7 @@ int npu_route_source_ports(int cols, int col, int row, enum npu_bundle bundle) {
 }
 
 int npu_route_dest_ports(int cols, int col, int row, enum npu_bundle bundle) {
+    if (!valid(cols, col, row, bundle)) return 0;
     int edge = edge_ports(cols, col, bundle);
     int n = 0;
     if (row == 1) {
@@ -108,6 +115,9 @@ int npu_route_legal(int cols, int col, int row, enum npu_bundle src, int src_ch,
         return 0;
     }
     if (row == 0) {
+        /* These endpoints exist only in the combined routing graph. */
+        unsigned virtual_ports = B(NPU_DMA) | B(NPU_NOC) | B(NPU_PLIO);
+        if (is_in(src, virtual_ports) || is_in(dst, virtual_ports)) return 0;
         if (src == NPU_TILE_CONTROL) return dst != NPU_TILE_CONTROL;
         if (is_in(src, B(NPU_FIFO) | B(NPU_SOUTH)))
             return is_in(dst, B(NPU_TILE_CONTROL) | B(NPU_FIFO) | B(NPU_SOUTH) |
@@ -132,4 +142,17 @@ int npu_route_legal(int cols, int col, int row, enum npu_bundle src, int src_ch,
         return is_in(dst, B(NPU_FIFO) | B(NPU_SOUTH));
     }
     return 0;
+}
+
+int npu_route_edge(int cols, int col, int row, enum npu_bundle src, int src_ch,
+                   enum npu_bundle dst, int dst_ch) {
+    if (src_ch < 0 || dst_ch < 0 ||
+        src_ch >= npu_route_source_ports(cols, col, row, src) ||
+        dst_ch >= npu_route_dest_ports(cols, col, row, dst))
+        return 0;
+    if (row == 0) {
+        unsigned virtual_ports = B(NPU_DMA) | B(NPU_NOC) | B(NPU_PLIO);
+        if (is_in(src, virtual_ports) || is_in(dst, virtual_ports)) return 1;
+    }
+    return npu_route_legal(cols, col, row, src, src_ch, dst, dst_ch);
 }
