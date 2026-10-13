@@ -137,6 +137,18 @@ static int check_labels(void) {
     rc = amdoss_aie2p_assemble("  jl #nowhere\n", &d, &ds, &line);
     if (rc != -ENOENT) { fprintf(stderr, "FAIL undefined label: rc=%d\n", rc); fail = 1; }
     free(d);
+
+    /* A forward label used as a data immediate and a duplicate label. */
+    uint8_t *e = NULL, *g = NULL;
+    size_t es = 0, gs = 0;
+    rc = amdoss_aie2p_assemble("  movxm p0, #end\n  nop\nend:\n  nop\n", &e, &es, &line);
+    if (!rc) rc = amdoss_aie2p_assemble("  movxm p0, #0x8\n  nop\n  nop\n", &g, &gs, &line);
+    if (rc || es != gs || memcmp(e, g, es)) { fprintf(stderr, "FAIL forward data label\n"); fail = 1; }
+    free(e); free(g);
+    e = NULL;
+    rc = amdoss_aie2p_assemble("a:\n  nop\na:\n  nop\n", &e, &es, &line);
+    if (rc != -EEXIST || e) { fprintf(stderr, "FAIL duplicate label: rc=%d\n", rc); fail = 1; }
+    free(e);
     return fail;
 }
 

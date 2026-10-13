@@ -26,7 +26,7 @@ static char *read_text(const char *path) {
     int failed = ferror(f);
     fclose(f);
     if (failed) { free(buf); errno = EIO; return NULL; }
-    if (!buf && !(buf = malloc(1))) return NULL;
+    if (!buf && !(buf = malloc(1))) { errno = ENOMEM; return NULL; }
     buf[size] = 0;
     return buf;
 }
@@ -47,7 +47,11 @@ int main(int argc, char **argv) {
         return 2;
     }
     char *src = read_text(in);
-    if (!src) { perror(in); return 1; }
+    if (!src) {
+        int err = errno;
+        fprintf(stderr, "%s: %s\n", err == ENOMEM ? argv[0] : in, strerror(err ? err : EIO));
+        return 1;
+    }
     uint8_t *code = NULL, *file = NULL;
     size_t code_size = 0, file_size = 0;
     unsigned line = 0;

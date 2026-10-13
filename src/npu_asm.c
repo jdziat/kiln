@@ -107,6 +107,9 @@ static int encode_imm(const struct aie2p_operand *op, int64_t imm, uint64_t *val
         const struct aie2p_field *f = &aie2p_fields[op->first_field + i];
         if (f->from + f->width > field) field = f->from + f->width;
     }
+    /* No AIE2P immediate is wider than 48 bits; keeping every bound below 62
+     * keeps the shifts below defined for int64_t. */
+    if (field > 62 || op->imm_bits > 48) return -EINVAL;
     if (op->imm_step > 1) {
         /* immxstep immediates are multiples of a power of two; refuse any
          * other step rather than silently scaling by the next power of two. */
@@ -164,7 +167,8 @@ static int match_inst(const struct aie2p_inst *in, const struct token *tok, int 
     uint64_t value[2] = {in->fixed, 0};
     int64_t imm_seen[32];
     int reg_seen[32];
-    for (int i = 0; i < 32; ++i) { reg_seen[i] = -1; imm_seen[i] = 0; }
+    int imm_known[32];
+    for (int i = 0; i < 32; ++i) { reg_seen[i] = -1; imm_seen[i] = 0; imm_known[i] = 0; }
     for (int i = 0; i < count; ++i) {
         const char *pt = pattern[i].text;
         const char *name = pt[0] == '#' ? pt + 1 : pt;
@@ -191,6 +195,7 @@ static int match_inst(const struct aie2p_inst *in, const struct token *tok, int 
             int rc = encode_imm(o, imm, &encoded);
             if (rc) return rc;
             imm_seen[op] = imm;
+            imm_known[op] = 1;
         }
         for (unsigned f = 0; f < o->fields; ++f) {
             const struct aie2p_field *fd = &aie2p_fields[o->first_field + f];
@@ -206,7 +211,7 @@ static int match_inst(const struct aie2p_inst *in, const struct token *tok, int 
         uint64_t encoded;
         if (src->kind == AIE2P_OP_REG) {
             if (reg_seen[o->tied] < 0 || encode_reg(o, reg_seen[o->tied], &encoded)) return -ENOENT;
-        } else if (encode_imm(o, imm_seen[o->tied], &encoded)) {
+        } else if (!imm_known[o->tied] || encode_imm(o, imm_seen[o->tied], &encoded)) {
             return -ENOENT;
         }
         for (unsigned f = 0; f < o->fields; ++f) {
@@ -242,7 +247,7 @@ int amdoss_aie2p_encode(const char *bundle, uint8_t out[AMDOSS_AIE2P_MAX_BUNDLE]
     last_error[0] = 0;
     if (!bundle || !out) return fail(-EINVAL, "missing argument", NULL);
     char copy[512];
-    if (strlen(bundle) >= sizeof copy) return fail(-E2BIG, "bundle too long", NULL);
+    if (memchr(bundle, 0, sizeof copy) == NULL) return fail(-E2BIG, "bundle too long", NULL);
     strcpy(copy, bundle);
     uint64_t slot_bits[AIE2P_SLOT_COUNT][2];
     int used = 0, present[AIE2P_SLOT_COUNT] = {0};
@@ -274,15 +279,12 @@ int amdoss_aie2p_encode(const char *bundle, uint8_t out[AMDOSS_AIE2P_MAX_BUNDLE]
             bits[1] = slot_bits[f->slot][1];
         } else {
             /* Fill an unused slot with that slot's NOP. */
-            char nop[16];
             int slot;
-            snprintf(nop, sizeof nop, "nop%c", aie2p_slot_names[f->slot][0] == 'n' ? '\0' :
-                     !strcmp(aie2p_slot_names[f->slot], "alu") ? 'x' :
-                     !strcmp(aie2p_slot_names[f->slot], "lng") ? 'x' :
-                     !strcmp(aie2p_slot_names[f->slot], "mv") ? 'm' : aie2p_slot_names[f->slot][2] == 'a' ? 'a' :
-                     aie2p_slot_names[f->slot][2] == 'b' ? 'b' : aie2p_slot_names[f->slot][0]);
-            if (!strcmp(aie2p_slot_names[f->slot], "lng")) strcpy(nop, "nopxm");
-            int rc = encode_slot(nop, &slot, bits);
+            /* Each slot's NOP, indexed like aie2p_slot_names:
+             * alu lda ldb lng mv nop st vec. */
+            static const char *const slot_nop[AIE2P_SLOT_COUNT] = {
+                "nopx", "nopa", "nopb", "nopxm", "nopm", "nop", "nops", "nopv"};
+            int rc = encode_slot(slot_nop[f->slot], &slot, bits);
             if (rc) return rc;
         }
         for (unsigned b = 0; b < f->width; ++b)
@@ -292,8 +294,8 @@ int amdoss_aie2p_encode(const char *bundle, uint8_t out[AMDOSS_AIE2P_MAX_BUNDLE]
     return fmt->size;
 }
 
-struct label { char name[TOKEN_SIZE]; size_t offset; };
-struct program { uint8_t *code; size_t size, cap; struct label *labels; size_t nlabels, label_cap; };
+struct label { char name[TOKEN_SIZE]; size_t offset; int pass; };
+struct program { uint8_t *code; size_t size, cap; struct label *labels; size_t nlabels, label_cap; int moved, seen_pass; };
 
 static int append_bytes(struct program *p, const uint8_t *bytes, size_t n) {
     if (n > SIZE_MAX - p->size) return -EOVERFLOW;
@@ -341,9 +343,26 @@ static int add_label(struct program *p, const char *name, size_t offset) {
     return 0;
 }
 
-/* Replace "#label" with "#0x..." once label addresses are known. In the first
- * pass unknown labels become #0; every AIE2P bundle has a fixed size for a
- * given slot set, so this does not move later labels. */
+/* Define a label on the first layout pass, or update its offset on later
+ * passes and note whether it moved. A name seen twice in one pass is a
+ * duplicate. */
+static int place_label(struct program *p, const char *name, size_t offset, int final) {
+    struct label *l = (struct label *)find_label(p, name);
+    if (!l) {
+        if (final) return fail(-EINVAL, "label appeared in the final pass: %s", name);
+        p->moved = 1;
+        int rc = add_label(p, name, offset);
+        if (!rc) p->labels[p->nlabels - 1].pass = p->seen_pass;
+        return rc;
+    }
+    if (l->pass == p->seen_pass) return fail(-EEXIST, "duplicate label: %s", name);
+    l->pass = p->seen_pass;
+    if (l->offset != offset) { l->offset = offset; p->moved = 1; }
+    return 0;
+}
+
+/* Replace "#label" with "#0x..." using the current layout. On a layout pass
+ * a forward label not yet seen reads as #0; later passes correct it. */
 static int substitute_labels(const struct program *p, const char *in, char *out, size_t cap, int final) {
     size_t n = 0;
     while (*in) {
@@ -357,6 +376,7 @@ static int substitute_labels(const struct program *p, const char *in, char *out,
             }
             name[len] = 0;
             const struct label *l = find_label(p, name);
+            if (n >= cap) return fail(-E2BIG, "line too long", NULL);
             if (!l && final) return fail(-ENOENT, "undefined label: %s", name);
             int w = snprintf(out + n, cap - n, "#0x%zx", l ? l->offset : 0);
             if (w < 0 || (size_t)w >= cap - n) return fail(-E2BIG, "line too long", NULL);
@@ -387,6 +407,8 @@ static int assemble_pass(struct program *p, const char *source, int final, unsig
     unsigned line_no = 0;
     const char *cursor = source;
     p->size = 0;
+    p->moved = 0;
+    ++p->seen_pass;
     while (*cursor) {
         const char *e = strchr(cursor, '\n');
         size_t len = e ? (size_t)(e - cursor) : strlen(cursor);
@@ -410,7 +432,7 @@ static int assemble_pass(struct program *p, const char *source, int final, unsig
             while (q < colon && !isspace((unsigned char)*q)) ++q;
             if (q != colon) break;
             *colon = 0;
-            if (!final && (rc = add_label(p, s, p->size))) return rc;
+            if ((rc = place_label(p, s, p->size, final))) return rc;
             s = colon + 1;
             while (isspace((unsigned char)*s)) ++s;
         }
@@ -444,11 +466,17 @@ int amdoss_aie2p_assemble(const char *source, uint8_t **out, size_t *out_size, u
     last_error[0] = 0;
     if (!source || !out || !out_size) return fail(-EINVAL, "missing argument", NULL);
     struct program p = {0};
+    /* Pass 0 collects labels. A label's value can change the size of a
+     * bundle that uses it, which moves later labels, so lay out again until
+     * no label moves; then emit with every label defined. */
     int rc = assemble_pass(&p, source, 0, error_line);
+    for (int round = 0; !rc && p.moved && round < 16; ++round) rc = assemble_pass(&p, source, 0, error_line);
+    if (!rc && p.moved) rc = fail(-ELOOP, "label layout does not converge", NULL);
     if (!rc) rc = assemble_pass(&p, source, 1, error_line);
+    if (!rc && p.moved) rc = fail(-ELOOP, "label layout does not converge", NULL);
     free(p.labels);
     if (rc) { free(p.code); return rc; }
-    if (!p.code && (rc = append_bytes(&p, NULL, 0))) return rc;
+    if (!p.code && (rc = append_bytes(&p, NULL, 0))) { free(p.code); return rc; }
     *out = p.code;
     *out_size = p.size;
     return 0;
