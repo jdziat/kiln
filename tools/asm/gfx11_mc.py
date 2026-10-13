@@ -72,13 +72,12 @@ def enc_batch(lines):
                        input="".join("\t" + x + "\n" for x in lines),
                        capture_output=True, text=True)
     bad = {int(m.group(1)) for m in re.finditer(r"<stdin>:(\d+):\d+: error", p.stderr)}
-    # A warning means llvm-mc changed or reinterpreted the probe; its
-    # encoding would not describe the text we record, so refuse it.
-    warned = re.search(r"<stdin>:\d+:\d+: warning.*", p.stderr)
-    if warned:
-        raise RuntimeError("llvm-mc warned: %s" % warned.group(0))
+    # A warning means llvm-mc reinterpreted the probe, so its encoding would
+    # not describe the recorded text. Treat that line as rejected; the other
+    # lines in the batch are unaffected.
+    warned = {int(m.group(1)) for m in re.finditer(r"<stdin>:(\d+):\d+: warning", p.stderr)}
     encs = re.findall(r";\s*encoding:\s*\[([^\]]*)\]", p.stdout)
-    good = [x for i, x in enumerate(lines, 1) if i not in bad]
-    if len(encs) != len(good):
-        raise RuntimeError("llvm-mc encoded %d of %d accepted lines" % (len(encs), len(good)))
-    return {x: _words(e) for x, e in zip(good, encs)}
+    if len(encs) != len(lines) - len(bad):
+        raise RuntimeError("llvm-mc encoded %d of %d accepted lines" % (len(encs), len(lines) - len(bad)))
+    good_lines = [i for i in range(1, len(lines) + 1) if i not in bad]
+    return {lines[i - 1]: _words(e) for i, e in zip(good_lines, encs) if i not in warned}
