@@ -118,6 +118,7 @@ static int encode_imm(const struct aie2p_operand *op, int64_t imm, uint64_t *val
         while ((1u << zeros) < op->imm_step) ++zeros;
         int64_t min, max;
         unsigned bits = op->imm_bits + zeros;
+        if (bits > 62) return -EINVAL;
         if (op->imm_negative) { min = -(INT64_C(1) << bits); max = -(int64_t)op->imm_step; }
         else if (op->imm_unsigned) { min = 0; max = (INT64_C(1) << bits) - 1; }
         else { min = -(INT64_C(1) << (bits - 1)); max = (INT64_C(1) << (bits - 1)) - 1; }

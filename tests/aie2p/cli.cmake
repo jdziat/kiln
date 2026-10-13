@@ -1,0 +1,13 @@
+# Run amdoss-aie2p-as the way a user would and check its output and errors.
+execute_process(COMMAND ${AS} --raw -o ${OUT} ${SRC} RESULT_VARIABLE rc)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "amdoss-aie2p-as failed: ${rc}")
+endif()
+execute_process(COMMAND ${CMAKE_COMMAND} -E compare_files ${OUT} ${REF} RESULT_VARIABLE rc)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "assembled code differs from the vendor .text")
+endif()
+execute_process(COMMAND ${AS} --bogus -o ${OUT} ${SRC} RESULT_VARIABLE rc ERROR_VARIABLE err)
+if(NOT rc EQUAL 2 OR NOT err MATCHES "unknown option")
+  message(FATAL_ERROR "unknown option was not refused: ${rc} ${err}")
+endif()

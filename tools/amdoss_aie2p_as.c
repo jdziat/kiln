@@ -71,14 +71,25 @@ int main(int argc, char **argv) {
         free(code);
         return 1;
     }
-    FILE *f = fopen(out, "wb");
-    int ok = f != NULL, err = f ? 0 : errno;
+    /* Write next to the target and rename, so a failed write leaves any
+     * previous output untouched. */
+    size_t tmp_len = strlen(out) + sizeof ".tmp";
+    char *tmp = malloc(tmp_len);
+    FILE *f = NULL;
+    int ok = tmp != NULL, err = tmp ? 0 : ENOMEM;
+    if (ok) {
+        snprintf(tmp, tmp_len, "%s.tmp", out);
+        f = fopen(tmp, "wb");
+        if (!f) { ok = 0; err = errno; }
+    }
     if (ok && fwrite(file, 1, file_size, f) != file_size) { ok = 0; err = errno; }
     if (f && fclose(f) && ok) { ok = 0; err = errno; }
+    if (ok && rename(tmp, out)) { ok = 0; err = errno; }
     if (!ok) {
         fprintf(stderr, "%s: %s\n", out, strerror(err ? err : EIO));
-        if (f) remove(out); /* only a file this run created or truncated */
+        if (f) remove(tmp);
     }
+    free(tmp);
     free(code);
     free(file);
     return ok ? 0 : 1;

@@ -24,12 +24,20 @@ def main():
     io = J["!instanceof"]
     regs = {r: J[r]["AsmName"] for r in io["Register"] if J[r].get("Namespace") == "AIE2P"}
 
-    def members(c):
+    def members(c, seen=()):
+        if c in seen:
+            raise SystemExit("register class %s contains itself" % c)
         out = []
         for a in J[c]["MemberList"]["args"]:
             n = a[0]["def"]
-            out += [regs[n]] if n in regs else members(n)
+            out += [regs[n]] if n in regs else members(n, seen + (c,))
         return out
+
+    def last_member(c):
+        m = members(c)
+        if not m:
+            raise SystemExit("register class %s has no AIE2P registers" % c)
+        return m[-1]
 
     insts = sorted(n for n in io["Instruction"]
                    if J[n].get("Namespace") == "AIE2P" and J[n].get("Slot")
@@ -48,9 +56,9 @@ def main():
             rec = J[typ]
             sc = rec["!superclasses"]
             if "RegisterOperand" in sc:
-                return members(rec["RegClass"]["def"])[-1]
+                return last_member(rec["RegClass"]["def"])
             if "RegisterClass" in sc:
-                return members(typ)[-1]
+                return last_member(typ)
             method = rec.get("EncoderMethod") or ""
             # getSImmOpValueXStep<bits, step, /*offset=*/o, isNegative, isUnsigned>
             step = re.search(r"XStep<\d+, (\d+), /\*offset=\*/-?\d+, (\d+)", method)

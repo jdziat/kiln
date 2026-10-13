@@ -69,6 +69,15 @@ target_link_libraries(amdoss-npu-asm-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-asm-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME npu-asm COMMAND amdoss-npu-asm-test)
 set_tests_properties(npu-asm PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+# The CLI end to end: assemble the vector-add core and compare with the
+# vendor .text, then check that a bad option is refused.
+add_test(NAME npu-aie2p-as-cli
+         COMMAND ${CMAKE_COMMAND}
+                 -DAS=$<TARGET_FILE:amdoss-aie2p-as>
+                 -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/vector_scalar_add.s
+                 -DREF=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/aie2p/vector_scalar_add_text.bin
+                 -DOUT=${CMAKE_CURRENT_BINARY_DIR}/vector_scalar_add.bin
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/cli.cmake)
 
 add_executable(amdoss-npu-smoke tests/npu_smoke.c)
 target_link_libraries(amdoss-npu-smoke PRIVATE amdoss_npu)

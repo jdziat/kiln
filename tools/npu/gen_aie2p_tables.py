@@ -237,6 +237,8 @@ def main():
     for method in sorted(encoders):
         encoder_start[method] = (len(rules), len(encoders[method]))
         for rc, reg, shift, tag in encoders[method]:
+            if not rc and not reg:
+                raise ValueError("encoder %s has a rule with no class or register" % method)
             if (rc and rc not in class_id) or (reg and reg not in reg_index):
                 raise ValueError("encoder %s names unknown class/register %s" % (method, rc or reg))
             rules.append((class_id[rc] if rc else 0xffff, reg_index[reg] if reg else 0xffff, shift, tag))
@@ -288,6 +290,7 @@ def main():
     w("static const struct aie2p_format aie2p_formats[] = {")
     for size, mask, n, fixed, sf in formats:
         if fixed >> 128:
+            # fixed_lo/fixed_hi hold the 128-bit bundle; nothing is wider.
             raise ValueError("format %s has fixed bits above 128" % n)
         fs = ", ".join("{%d, %d, %d}" % x for x in sf)
         w("  {%s, %d, 0x%x, UINT64_C(0x%x), UINT64_C(0x%x), %d, {%s}}," % (
