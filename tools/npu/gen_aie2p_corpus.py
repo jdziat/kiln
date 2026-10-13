@@ -51,6 +51,7 @@ def main():
             if "RegisterClass" in sc:
                 return members(typ)[-1]
             method = rec.get("EncoderMethod") or ""
+            # getSImmOpValueXStep<bits, step, /*offset=*/o, isNegative, isUnsigned>
             step = re.search(r"XStep<\d+, (\d+), /\*offset=\*/-?\d+, (\d+)", method)
             if not step:
                 raise SystemExit("no XStep encoder for %s in %s" % (name, n))

@@ -121,6 +121,8 @@ static int encode_imm(const struct aie2p_operand *op, int64_t imm, uint64_t *val
         if (imm % op->imm_step) return -EDOM;
         if (imm < min || imm > max) return -ERANGE;
         imm >>= zeros;
+    } else if (!field) {
+        return -EINVAL;  /* an immediate with no encoding bits */
     } else if (field < 64) {
         /* Plain immediates are accepted when they fit the field either as a
          * signed or an unsigned number, matching llvm-mc's generic Imm

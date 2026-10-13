@@ -127,9 +127,10 @@ def main():
             if m:
                 info = ("imm", None, None, tuple(int(x) for x in m.groups()))
             else:
-                # A plain Operand with no EncoderMethod takes the field-width
-                # path in the assembler (imm_step 1 ignores imm_bits), so the
-                # default here is only a placeholder.
+                # A plain Operand with no EncoderMethod is llvm-mc's generic
+                # Imm: the assembler range-checks it against the width of its
+                # encoding fields (signed or unsigned), so it carries no
+                # immxstep parameters.
                 if method:
                     raise ValueError("unsupported encoder %s for %s" % (method, name))
                 info = ("imm", None, None, (0, 1, 0, 0, 0))

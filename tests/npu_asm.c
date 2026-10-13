@@ -276,15 +276,19 @@ static int last_dma(const unsigned char *cdo, size_t size, uint64_t *addr) {
  * north or east (local) data memory, 64 KiB each. Build ELFs with one data
  * segment and check where the payload lands and which neighbours are refused. */
 static int check_data_memory(void) {
-    static const struct { uint32_t paddr; uint8_t column, row; int rc; uint64_t dst; } cases[] = {
-        { 0x70010, 1, 3, 0, (UINT64_C(1) << 25) | (UINT64_C(3) << 20) | 0x10 },  /* east = own tile */
-        { 0x40020, 1, 3, 0, (UINT64_C(1) << 25) | (UINT64_C(2) << 20) | 0x20 },  /* south */
-        { 0x50000, 1, 3, 0, (UINT64_C(0) << 25) | (UINT64_C(3) << 20) },         /* west */
-        { 0x60000, 1, 3, 0, (UINT64_C(1) << 25) | (UINT64_C(4) << 20) },         /* north */
-        { 0x40000, 1, 2, -EINVAL, 0 },  /* south of row 2 is the memory tile */
-        { 0x50000, 0, 3, -EINVAL, 0 },  /* no column west of 0 */
-        { 0x60000, 1, 5, -EINVAL, 0 },  /* no compute row north of 5 */
-        { 0x30000, 1, 3, -EINVAL, 0 },  /* between program and data memory */
+    static const struct { uint32_t paddr; uint8_t column, row; int rc, writes; uint64_t dst; } cases[] = {
+        { 0x70010, 1, 3, 0, 1, (UINT64_C(1) << 25) | (UINT64_C(3) << 20) | 0x10 },  /* east = own tile */
+        { 0x40020, 1, 3, 0, 1, (UINT64_C(1) << 25) | (UINT64_C(2) << 20) | 0x20 },  /* south */
+        { 0x50000, 1, 3, 0, 1, (UINT64_C(0) << 25) | (UINT64_C(3) << 20) },         /* west */
+        { 0x60000, 1, 3, 0, 1, (UINT64_C(1) << 25) | (UINT64_C(4) << 20) },         /* north */
+        { 0x40000, 1, 2, -EINVAL, 0, 0 },  /* south of row 2 is the memory tile */
+        { 0x50000, 0, 3, -EINVAL, 0, 0 },  /* no column west of 0 */
+        { 0x60000, 1, 5, -EINVAL, 0, 0 },  /* no compute row north of 5 */
+        { 0x30000, 1, 3, -EINVAL, 0, 0 },  /* between program and data memory */
+        /* 0x4fff8 + 16 crosses from south into west. XAie's loader re-resolves
+         * the neighbour per 64 KiB window, so the last 8 bytes go to offset 0
+         * of the west tile (column 0). */
+        { 0x4fff8, 1, 3, 0, 2, (UINT64_C(0) << 25) | (UINT64_C(3) << 20) },
     };
     static const uint8_t payload[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     int fail = 0;
@@ -299,7 +303,7 @@ static int check_data_memory(void) {
         size_t cdo_size = 0;
         int rc = amdoss_aie2p_elfs_cdo(&e, 1, &cdo, &cdo_size);
         uint64_t dst = 0;
-        if (rc != cases[i].rc || (!rc && (last_dma(cdo, cdo_size, &dst) != 1 || dst != cases[i].dst))) {
+        if (rc != cases[i].rc || (!rc && (last_dma(cdo, cdo_size, &dst) != cases[i].writes || dst != cases[i].dst))) {
             fprintf(stderr, "FAIL data memory case %zu: rc=%d dst=0x%llx\n", i, rc, (unsigned long long)dst);
             fail = 1;
         }
