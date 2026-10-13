@@ -50,6 +50,36 @@ static int check_assemble(void) {
         fprintf(stderr, "FAIL undefined label accepted\n");
         return 1;
     }
+    /* SOPK branch targets resolve to the displacement from the next word. */
+    static const char sopk[] =
+        "s_call_b64 s[0:1], .Lret\n"
+        "s_subvector_loop_begin s0, .Lend\n"
+        "s_subvector_loop_end s0, .Lend\n"
+        "s_branch .Lret\n"
+        ".Lret:\n"
+        "s_endpgm\n"
+        ".Lend:\n"
+        "s_endpgm\n";
+    static const uint32_t sopk_want[] = {
+        0xBA000003u, 0xBB000003u, 0xBB800002u, 0xBFA00000u, 0xBFB00000u, 0xBFB00000u,
+    };
+    n = amdoss_asm_assemble(sopk, out, sizeof(out));
+    if (n != (int)sizeof(sopk_want)) {
+        fprintf(stderr, "FAIL sopk labels returned %d\n", n);
+        return 1;
+    }
+    for (size_t i = 0; i < sizeof(sopk_want) / sizeof(*sopk_want); ++i) {
+        uint32_t got = (uint32_t)out[i * 4] | ((uint32_t)out[i * 4 + 1] << 8) |
+                       ((uint32_t)out[i * 4 + 2] << 16) | ((uint32_t)out[i * 4 + 3] << 24);
+        if (got != sopk_want[i]) {
+            fprintf(stderr, "FAIL sopk label word %zu: %08X, want %08X\n", i, got, sopk_want[i]);
+            return 1;
+        }
+    }
+    if (amdoss_asm_assemble("s_call_b64 s[0:1], nowhere\n", out, sizeof(out)) >= 0) {
+        fprintf(stderr, "FAIL undefined sopk label accepted\n");
+        return 1;
+    }
     if (amdoss_asm_assemble(src, out, 8) >= 0) {
         fprintf(stderr, "FAIL undersized output accepted\n");
         return 1;

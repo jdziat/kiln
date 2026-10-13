@@ -1440,6 +1440,35 @@ static int is_branch_mnemonic(const char *line) {
     return !strncmp(line, "s_branch", 8) || !strncmp(line, "s_cbranch", 9);
 }
 
+/* SOPK branch targets: s_call_b64 and the two subvector loop instructions.
+ * Like s_branch, a label is resolved in the second pass; a plain number is
+ * accepted as a word displacement. */
+static int is_sopk_branch_mnemonic(const char *line) {
+    return !strncmp(line, "s_call_b64", 10) || !strncmp(line, "s_subvector_loop_begin", 22) ||
+           !strncmp(line, "s_subvector_loop_end", 20);
+}
+
+/* Find the comma-separated operand that is a label, wherever it sits. */
+static int label_operand(const char *line, char *name, size_t name_size) {
+    const char *p = line;
+    while (*p && *p != ' ' && *p != '\t') ++p;
+    for (;;) {
+        char tok[192];
+        const char *q = p;
+        if (next_token(&q, tok, sizeof(tok))) return 0;
+        struct operand o;
+        if (!parse_operand(tok, &o) && o.kind == OP_LABEL) {
+            if (strlen(o.text) >= name_size) return -ENAMETOOLONG;
+            memcpy(name, o.text, strlen(o.text) + 1);
+            return 1;
+        }
+        const char *comma = strchr(tok, ',');
+        if (comma) { p = q - (strlen(tok) - (size_t)(comma - tok)); continue; }
+        p = q;
+        if (!*p) return 0;
+    }
+}
+
 static int diag_fail(struct amdoss_asm_diag *diag, unsigned line, const char *text, int err,
                      const char *why) {
     if (diag) {
@@ -1508,6 +1537,22 @@ static int assemble_pass(char *buf, struct asm_label *labels, int *nlabels,
             if (resolve && is_branch_mnemonic(p)) {
                 char name[LABEL_NAME];
                 int lr = branch_label_operand(p, name, sizeof(name));
+                if (lr < 0) return diag_fail(diag, lineno, p, lr, "label name too long");
+                if (lr > 0) {
+                    size_t target;
+                    int r = label_lookup(labels, *nlabels, name, &target);
+                    if (r) return diag_fail(diag, lineno, p, r, "undefined label");
+                    int64_t disp = ((int64_t)target - (int64_t)(*nwords * 4 + 4)) / 4;
+                    if (disp < -32768 || disp > 32767) return diag_fail(diag, lineno, p, -ERANGE, "branch target out of range");
+                    w[0] = (w[0] & 0xFFFF0000u) | ((uint32_t)disp & 0xFFFFu);
+                }
+            }
+            /* SOPK branch targets are the low 16 bits, relative to the next
+             * instruction. s_call_b64 names an SGPR pair first, so the label
+             * is found by scanning operands rather than assuming a position. */
+            if (resolve && is_sopk_branch_mnemonic(p)) {
+                char name[LABEL_NAME];
+                int lr = label_operand(p, name, sizeof(name));
                 if (lr < 0) return diag_fail(diag, lineno, p, lr, "label name too long");
                 if (lr > 0) {
                     size_t target;
