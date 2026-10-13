@@ -1003,3 +1003,17 @@ ABI facts the queue depends on, each learned from a hang or a wrong result:
 
 References: ROCR 6.4.0 (`amd_blit_kernel.cpp`, `amd_aql_queue.cpp`) and the
 amdgpu 6.16 KFD sources.
+
+## In-repo PDI packaging
+
+amdoss_npu_pdi_build() and amdoss-npu-pdi package AIE CDO files into the PDI
+layout that the NPU firmware loads. The npu-pdi test rebuilds all 11 PDI
+fixtures from their partitions and rebuilds npu_vector_add.pdi from the
+original MLIR-AIE elfs, init and enable CDOs in
+tests/fixtures/npu_vector_add_cdo/; every output is byte-identical.
+
+Bootgen normalizes each source CDO independently: zero high address words turn
+64-bit writes into 32-bit writes, existing NOPs stay, and NOP padding aligns
+each DMA_WRITE payload to its destination address modulo 16 bytes, counted
+from that CDO's own header. NPI-space DMA writes are rejected because bootgen
+uses separate split-and-align rules for them.
