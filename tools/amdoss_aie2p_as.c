@@ -37,8 +37,10 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--raw")) raw = 1;
-        else if (!in) in = argv[i];
-        else in = NULL, i = argc;
+        else if (strcmp(argv[i], "-o") == 0) { fprintf(stderr, "%s: -o needs an argument\n", argv[0]); return 2; }
+        else if (*argv[i] == '-' && argv[i][1]) { fprintf(stderr, "%s: unknown option %s\n", argv[0], argv[i]); return 2; }
+        else if (in) { fprintf(stderr, "%s: unexpected argument %s\n", argv[0], argv[i]); return 2; }
+        else in = argv[i];
     }
     if (!in || !out) {
         fprintf(stderr, "usage: %s [--raw] -o output input.s\n", argv[0]);
@@ -52,7 +54,8 @@ int main(int argc, char **argv) {
     int rc = amdoss_aie2p_assemble(src, &code, &code_size, &line);
     free(src);
     if (rc) {
-        fprintf(stderr, "%s:%u: %s\n", in, line, amdoss_aie2p_last_error()[0] ? amdoss_aie2p_last_error() : strerror(-rc));
+        const char *why = amdoss_aie2p_last_error();
+        fprintf(stderr, "%s:%u: %s\n", in, line, why[0] ? why : rc < 0 ? strerror(-rc) : "assembly failed");
         return 1;
     }
     if (raw) {
@@ -60,7 +63,7 @@ int main(int argc, char **argv) {
         file_size = code_size;
         code = NULL;
     } else if ((rc = amdoss_aie2p_write_elf(code, code_size, &file, &file_size))) {
-        fprintf(stderr, "%s: %s\n", out, strerror(-rc));
+        fprintf(stderr, "%s: %s\n", out, amdoss_aie2p_last_error());
         free(code);
         return 1;
     }

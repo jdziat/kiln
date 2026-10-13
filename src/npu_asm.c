@@ -108,6 +108,9 @@ static int encode_imm(const struct aie2p_operand *op, int64_t imm, uint64_t *val
         if (f->from + f->width > field) field = f->from + f->width;
     }
     if (op->imm_step > 1) {
+        /* immxstep immediates are multiples of a power of two; refuse any
+         * other step rather than silently scaling by the next power of two. */
+        if (op->imm_step & (op->imm_step - 1)) return -EINVAL;
         unsigned zeros = 0;
         while ((1u << zeros) < op->imm_step) ++zeros;
         int64_t min, max;
@@ -454,13 +457,14 @@ static void le32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = (u
 
 int amdoss_aie2p_write_elf(const uint8_t *code, size_t code_size, uint8_t **out, size_t *out_size) {
     enum { EHDR = 52, PHDR = 32, TEXT = 0x80, PROGRAM_MEMORY = 16384, EM_AIE = 264 };
+    last_error[0] = 0;
     if (out) *out = NULL;
     if (out_size) *out_size = 0;
-    if (!out || !out_size || (!code && code_size)) return -EINVAL;
-    if (code_size > PROGRAM_MEMORY) return -EFBIG;
+    if (!out || !out_size || (!code && code_size)) return fail(-EINVAL, "invalid arguments", NULL);
+    if (code_size > PROGRAM_MEMORY) return fail(-EFBIG, "program exceeds the 16 KiB program memory", NULL);
     size_t size = TEXT + code_size;
     uint8_t *elf = calloc(1, size);
-    if (!elf) return -ENOMEM;
+    if (!elf) return fail(-ENOMEM, "out of memory", NULL);
     memcpy(elf, "\177ELF\1\1\1", 7);
     le16(elf + 16, 2);              /* ET_EXEC */
     le16(elf + 18, EM_AIE);

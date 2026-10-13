@@ -177,10 +177,15 @@ static int check_elf(void) {
         fail |= memcmp(elf + 0x80, code, size);
     }
     if (fail) fprintf(stderr, "FAIL elf: header/segment validation\n");
-    /* Oversized code must be refused rather than silently truncated. */
-    if (amdoss_aie2p_write_elf(code, 16385, &elf, &elf_size) != -EFBIG) {
+    /* Oversized code must be refused rather than silently truncated. Back it
+     * with a real buffer so the call stays defined whatever the check order. */
+    uint8_t *big = calloc(1, 16385);
+    free(elf);
+    elf = NULL;
+    if (!big || amdoss_aie2p_write_elf(big, 16385, &elf, &elf_size) != -EFBIG) {
         fprintf(stderr, "FAIL elf: oversized program accepted\n"); fail = 1;
     }
+    free(big);
     free(elf);
     free(code);
     return fail;
@@ -225,6 +230,85 @@ static int check_elfs_cdo(const char *dir) {
     return fail;
 }
 
+/* MLIR-AIE's two-column SwiGLU: eight compute tiles (columns 0-1, rows 2-5)
+ * in the core declaration order, which is the order the vendor CDO uses. */
+static int check_multi_tile(const char *dir) {
+    struct amdoss_aie2p_elf tiles[8];
+    unsigned char *bufs[8] = {0};
+    int fail = 0;
+    for (int i = 0; i < 8; ++i) {
+        char name[64];
+        tiles[i].column = (uint8_t)(i / 4);
+        tiles[i].row = (uint8_t)(2 + i % 4);
+        snprintf(name, sizeof name, "aie2p/swiglu_8x/core_%d_%d.elf", i / 4, 2 + i % 4);
+        bufs[i] = read_file(dir, name, &tiles[i].size);
+        tiles[i].data = bufs[i];
+        fail |= !bufs[i];
+    }
+    void *cdo = NULL;
+    size_t cdo_size = 0, ref_size = 0;
+    unsigned char *ref = read_file(dir, "aie2p/swiglu_8x/elfs.bin", &ref_size);
+    if (!fail && ref) {
+        int rc = amdoss_aie2p_elfs_cdo(tiles, 8, &cdo, &cdo_size);
+        fail = rc || cdo_size != ref_size || memcmp(cdo, ref, ref_size);
+    } else fail = 1;
+    if (fail) fprintf(stderr, "FAIL multi-tile elfs CDO: %zu bytes, expected %zu\n", cdo_size, ref_size);
+    free(cdo);
+    free(ref);
+    for (int i = 0; i < 8; ++i) free(bufs[i]);
+    return fail;
+}
+
+/* Count DMA_WRITE commands in a CDO and record the last destination. */
+static int last_dma(const unsigned char *cdo, size_t size, uint64_t *addr) {
+    int count = 0;
+    for (size_t pos = 20; pos + 4 <= size;) {
+        uint32_t h = u32(cdo + pos), n = h >> 16;
+        pos += 4;
+        if (n == 255) { n = u32(cdo + pos); pos += 4; }
+        if ((h & 0xffff) == 0x105) { *addr = (uint64_t)u32(cdo + pos) << 32 | u32(cdo + pos + 4); ++count; }
+        pos += (size_t)n * 4;
+    }
+    return count;
+}
+
+/* The XAie loader rule: p_paddr 0x40000-0x7ffff selects the south, west,
+ * north or east (local) data memory, 64 KiB each. Build ELFs with one data
+ * segment and check where the payload lands and which neighbours are refused. */
+static int check_data_memory(void) {
+    static const struct { uint32_t paddr; uint8_t column, row; int rc; uint64_t dst; } cases[] = {
+        { 0x70010, 1, 3, 0, (UINT64_C(1) << 25) | (UINT64_C(3) << 20) | 0x10 },  /* east = own tile */
+        { 0x40020, 1, 3, 0, (UINT64_C(1) << 25) | (UINT64_C(2) << 20) | 0x20 },  /* south */
+        { 0x50000, 1, 3, 0, (UINT64_C(0) << 25) | (UINT64_C(3) << 20) },         /* west */
+        { 0x60000, 1, 3, 0, (UINT64_C(1) << 25) | (UINT64_C(4) << 20) },         /* north */
+        { 0x40000, 1, 2, -EINVAL, 0 },  /* south of row 2 is the memory tile */
+        { 0x50000, 0, 3, -EINVAL, 0 },  /* no column west of 0 */
+        { 0x60000, 1, 5, -EINVAL, 0 },  /* no compute row north of 5 */
+        { 0x30000, 1, 3, -EINVAL, 0 },  /* between program and data memory */
+    };
+    static const uint8_t payload[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    int fail = 0;
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        uint8_t *elf = NULL;
+        size_t elf_size = 0;
+        if (amdoss_aie2p_write_elf(payload, sizeof payload, &elf, &elf_size)) return 1;
+        uint32_t p = cases[i].paddr;
+        for (int k = 0; k < 4; ++k) elf[52 + 12 + k] = (uint8_t)(p >> (8 * k));
+        struct amdoss_aie2p_elf e = { cases[i].column, cases[i].row, elf, elf_size };
+        void *cdo = NULL;
+        size_t cdo_size = 0;
+        int rc = amdoss_aie2p_elfs_cdo(&e, 1, &cdo, &cdo_size);
+        uint64_t dst = 0;
+        if (rc != cases[i].rc || (!rc && (last_dma(cdo, cdo_size, &dst) != 1 || dst != cases[i].dst))) {
+            fprintf(stderr, "FAIL data memory case %zu: rc=%d dst=0x%llx\n", i, rc, (unsigned long long)dst);
+            fail = 1;
+        }
+        free(cdo);
+        free(elf);
+    }
+    return fail;
+}
+
 int main(void) {
     const char *dir = getenv("AMDOSS_TEST_FIXTURES_DIR");
     if (!dir) dir = "tests/fixtures";
@@ -236,6 +320,8 @@ int main(void) {
     failures += check_rejects();
     failures += check_elf();
     failures += check_elfs_cdo(dir);
+    failures += check_multi_tile(dir);
+    failures += check_data_memory();
     if (failures) { fprintf(stderr, "%d failure(s)\n", failures); return 1; }
     printf("aie2p assembler and CDO emitter ok\n");
     return 0;

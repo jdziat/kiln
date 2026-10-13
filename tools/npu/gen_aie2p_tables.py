@@ -126,10 +126,13 @@ def main():
             m = re.match(r"getSImmOpValueXStep<(\d+), (\d+), /\*offset=\*/(-?\d+), (\d+), (\d+)>", method)
             if m:
                 info = ("imm", None, None, tuple(int(x) for x in m.groups()))
-            elif not method:
-                info = ("imm", None, None, (0, 1, 0, 0, 0))
             else:
-                raise ValueError("unsupported encoder %s for %s" % (method, name))
+                # A plain Operand with no EncoderMethod takes the field-width
+                # path in the assembler (imm_step 1 ignores imm_bits), so the
+                # default here is only a placeholder.
+                if method:
+                    raise ValueError("unsupported encoder %s for %s" % (method, name))
+                info = ("imm", None, None, (0, 1, 0, 0, 0))
         else:
             raise ValueError("unsupported operand type " + name)
         operand_types[name] = info
@@ -231,7 +234,9 @@ def main():
     for method in sorted(encoders):
         encoder_start[method] = (len(rules), len(encoders[method]))
         for rc, reg, shift, tag in encoders[method]:
-            rules.append((class_id.get(rc, 0xffff), reg_index.get(reg, 0xffff), shift, tag))
+            if (rc and rc not in class_id) or (reg and reg not in reg_index):
+                raise ValueError("encoder %s names unknown class/register %s" % (method, rc or reg))
+            rules.append((class_id[rc] if rc else 0xffff, reg_index[reg] if reg else 0xffff, shift, tag))
     w("struct aie2p_encode_rule { uint16_t cls, reg; int8_t shift; uint16_t tag; };")
     w("static const struct aie2p_encode_rule aie2p_encode_rules[] = {")
     for x in rules:
@@ -279,6 +284,8 @@ def main():
     w("  uint8_t slots; struct aie2p_slot_field field[8]; };")
     w("static const struct aie2p_format aie2p_formats[] = {")
     for size, mask, n, fixed, sf in formats:
+        if fixed >> 128:
+            raise ValueError("format %s has fixed bits above 128" % n)
         fs = ", ".join("{%d, %d, %d}" % x for x in sf)
         w("  {%s, %d, 0x%x, UINT64_C(0x%x), UINT64_C(0x%x), %d, {%s}}," % (
             c_string(n), size, mask, fixed & ((1 << 64) - 1), fixed >> 64, len(sf), fs))

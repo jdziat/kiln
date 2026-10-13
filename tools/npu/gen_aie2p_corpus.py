@@ -52,9 +52,11 @@ def main():
                 return members(typ)[-1]
             method = rec.get("EncoderMethod") or ""
             step = re.search(r"XStep<\d+, (\d+), /\*offset=\*/-?\d+, (\d+)", method)
-            if step and step.group(2) == "1":
+            if not step:
+                raise SystemExit("no XStep encoder for %s in %s" % (name, n))
+            if step.group(2) == "1":
                 return "-" + step.group(1)
-            return step.group(1) if step else "1"
+            return step.group(1)
         text = re.sub(r"\$\{(\w+)\}|\$(\w+)", operand, text)
         lines.append((n, re.sub(r"\s+", " ", text.replace("\t", " ")).strip()))
     # Encode one sample per source so a form LLVM-AIE's parser rejects (some

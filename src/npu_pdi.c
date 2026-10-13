@@ -140,6 +140,10 @@ enum {
     AIE2P_DMA_S2MM1 = 0x1de08, AIE2P_DMA_MM2S0 = 0x1de10, AIE2P_DMA_MM2S1 = 0x1de18,
     EM_AIE = 264, PT_LOAD = 1
 };
+/* Strix (AIE2P) array geometry from XAie's xaie_lite_hwcfg.h: shim row 0,
+ * memory tile row 1, compute rows 2-5, eight columns. The driver reports
+ * the same 8x6 array (AMDXDNA_QUERY_AIE_METADATA). */
+enum { AIE2P_COLUMNS = 8, AIE2P_ROWS = 6, AIE2P_FIRST_CORE_ROW = 2 };
 
 static uint64_t tile_address(unsigned column, unsigned row) {
     return (uint64_t)column << 25 | (uint64_t)row << 20;
@@ -204,10 +208,13 @@ static int load_segment(struct words *b, unsigned column, unsigned row,
         uint32_t addr = paddr + (uint32_t)done;
         unsigned direction = addr / AIE2P_DATA_SIZE, c = column, r = row;
         switch (direction) {
-        case 4: if (r < 3) return -EINVAL; --r; break; /* south */
-        case 5: if (!c) return -EINVAL; --c; break;    /* west */
-        case 6: ++r; break;                             /* north */
-        case 7: break;                                  /* east is local */
+        /* XAie refuses a neighbour that is not a compute tile, so south of
+         * the first compute row (the memory tile) and north of the last are
+         * errors, as is a west neighbour off the array. */
+        case 4: if (r <= AIE2P_FIRST_CORE_ROW) return -EINVAL; --r; break; /* south */
+        case 5: if (!c) return -EINVAL; --c; break;                        /* west */
+        case 6: if (r + 1 >= AIE2P_ROWS) return -EINVAL; ++r; break;       /* north */
+        case 7: break;                                                     /* east is local */
         default: return -EINVAL;
         }
         uint32_t offset = addr & (AIE2P_DATA_SIZE - 1);
@@ -227,7 +234,7 @@ static int load_segment(struct words *b, unsigned column, unsigned row,
 static int load_elf(struct words *b, const struct amdoss_aie2p_elf *e) {
     const unsigned char *p = e->data;
     if (!p || e->size < 52 || memcmp(p, "\177ELF\1\1", 6) || get16(p + 18) != EM_AIE ||
-        e->row < 2 || e->column > 127 || e->row > 31) return -EINVAL;
+        e->row < AIE2P_FIRST_CORE_ROW || e->row >= AIE2P_ROWS || e->column >= AIE2P_COLUMNS) return -EINVAL;
     uint32_t phoff = get32(p + 28);
     uint16_t phentsize = get16(p + 42), phnum = get16(p + 44);
     if (phentsize < 32 || phoff > e->size || (size_t)phnum * phentsize > e->size - phoff) return -EINVAL;
