@@ -52,7 +52,9 @@ int main(int argc, char **argv) {
         return 1;
     }
     FILE *o = fopen(out, "wb");
-    if (!o || fwrite(image, 1, size, o) != size || fclose(o)) {
+    if (!o) { perror(out); free(image); return 1; }
+    int bad = fwrite(image, 1, size, o) != size;
+    if (fclose(o) || bad) {
         perror(out);
         free(image);
         return 1;

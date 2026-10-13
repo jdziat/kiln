@@ -108,7 +108,7 @@ static int vop_src(const struct operand *o, uint32_t *out, uint32_t *lit) {
     if (o->kind == OP_LITERAL) {
         uint32_t v = o->value;
         if (v <= 64) { *out = 128u + v; return 0; }
-        if (v >= 0xffffffc0u) { *out = 128u + 64u + (0u - v); return 0; }
+        if (v >= 0xfffffff0u) { *out = 192u + (0u - v); return 0; }   /* -1..-16 */
         /* The GFX11 float inline set is 0.5, -0.5, 1, -1, 2, -2, 4, -4 and
          * the reciprocal pi/4 constant (0x3e22f983), in that order at 240..248. */
         if (v == 0x3f000000u) { *out = 240u; return 0; }
@@ -133,7 +133,7 @@ static int vop_srcn(const struct operand *o, uint32_t *out) {
     if (o->kind == OP_LITERAL) {
         uint32_t v = o->value;
         if (v <= 64) { *out = 128u + v; return 0; }
-        if (v >= 0xffffffc0u) { *out = 128u + 64u + (0u - v); return 0; }
+        if (v >= 0xfffffff0u) { *out = 192u + (0u - v); return 0; }   /* -1..-16 */
         static const uint32_t floats[] = { 0x3f000000u, 0xbf000000u, 0x3f800000u,
                                            0xbf800000u, 0x40000000u, 0xc0000000u,
                                            0x40800000u, 0xc0800000u, 0x3e22f983u };
@@ -248,6 +248,9 @@ static int enc_sop2(const char *m, const struct operand *o, int n, uint32_t w[3]
     uint32_t lit2 = 0;
     int need_lit2 = sop_src(&o[2], &ss0, &lit2);
     if (need_lit2 < 0) return need_lit2;
+    /* SOP2 has room for one literal; two operands may share it only when
+     * they are the same value. */
+    if (need_lit && need_lit2 && lit != lit2) return -EINVAL;
     w[0] = sop2(op, sdst, ss0, ss1);
     if (need_lit || need_lit2) { w[1] = need_lit ? lit : lit2; return 2; }
     return 1;
@@ -263,6 +266,7 @@ static int enc_sopc(const char *m, const struct operand *o, int n, uint32_t w[3]
     if (need_lit < 0) return need_lit;
     int need_lit2 = sop_src(&o[1], &ss1, &lit2);
     if (need_lit2 < 0) return need_lit2;
+    if (need_lit && need_lit2 && lit != lit2) return -EINVAL;
     w[0] = sopc(op, ss0, ss1);
     if (need_lit || need_lit2) { w[1] = need_lit ? lit : lit2; return 2; }
     return 1;
@@ -486,7 +490,7 @@ static int enc_sopp(const char *m, const struct operand *o, int n, uint32_t w[3]
     };
     int found; uint32_t op = table_op(defs, sizeof(defs) / sizeof(*defs), m, &found);
     if (found) {
-        if (o[0].kind != OP_LITERAL && o[0].kind != OP_LABEL && n >= 1)
+        if (n >= 1 && o[0].kind != OP_LITERAL && o[0].kind != OP_LABEL)
             return -EINVAL;
         if (!strcmp(m, "s_sendmsg")) {
             /* The operand is text like "sendmsg(MSG_DEALLOC_VGPRS)". */
@@ -665,10 +669,13 @@ static int enc_flat(const char *m, const struct operand *o, int n, const struct 
     if (!def) return 0;
     int has_saddr = def->seg != 0;
     int nreg = n - (has_saddr ? 1 : 0);
-    /* Atomics list a destination only in their returning (glc) form. */
+    /* Atomics list a destination only in their returning form, which must
+     * set glc; the non-returning form must not. */
     unsigned skip = 0;
-    if (nreg == (int)def->nroles - 1 && def->roles[0] == ROLE_VDST && strstr(m, "_atomic")) skip = 1;
+    int atomic = def->roles[0] == ROLE_VDST && strstr(m, "_atomic") != NULL;
+    if (atomic && nreg == (int)def->nroles - 1) skip = 1;
     else if (nreg != (int)def->nroles) return -EINVAL;
+    if (atomic && (skip ? md->glc : !md->glc)) return -EINVAL;
 
     uint32_t field[5] = { 0 }, sve = 0, saddr = 0x7Cu;   /* 0x7C: address is all in VADDR */
     for (unsigned i = skip; i < def->nroles; ++i) {

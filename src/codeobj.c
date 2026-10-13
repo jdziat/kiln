@@ -135,7 +135,7 @@ static void put_descriptor(struct bytes *b, const struct amdoss_co_kernel *k,
      * field is blocks minus one, like the VGPR count, and clang fills it in
      * from the kernel's total SGPR count. k->sgpr_count is that total, the
      * number the metadata note calls .sgpr_count. */
-    uint32_t sgpr_blocks = (k->sgpr_count + 7) / 8 - 1;
+    uint32_t sgpr_blocks = k->sgpr_count ? (k->sgpr_count + 7) / 8 - 1 : 0;
     /* FLOAT_DENORM 32/16-64 = 3, DX10_CLAMP, IEEE_MODE, WGP mode, memory
      * ordered: the defaults clang selects for compute kernels. */
     uint32_t rsrc1 = 0x60af0000u | vgpr_blocks | (sgpr_blocks << 6);
@@ -221,13 +221,18 @@ static int validate(const struct amdoss_co_kernel *k, struct amdoss_co_diag *dia
             return co_fail(diag, -EINVAL, 0, k->name, "kernel name is not a C identifier");
     if (k->vgpr_count < 1 || k->vgpr_count > 256)
         return co_fail(diag, -ERANGE, 0, k->name, "vgpr_count must be 1..256");
+    if (k->sgpr_count > 106)
+        return co_fail(diag, -ERANGE, 0, k->name, "sgpr_count must be at most 106");
     if (k->arg_count > MAX_ARGS || (k->arg_count && !k->args))
         return co_fail(diag, -EINVAL, 0, k->name, "too many or missing kernel arguments");
     for (uint32_t i = 0; i < k->arg_count; ++i) {
         const struct amdoss_co_arg *a = &k->args[i];
         if (a->kind < AMDOSS_CO_ARG_BY_VALUE || a->kind > AMDOSS_CO_ARG_LOCAL_BUFFER || !a->size)
             return co_fail(diag, -EINVAL, 0, k->name, "argument %u has a bad kind or size", i);
-        if (a->offset % (a->size > 8 ? 8 : a->size) && (a->size & (a->size - 1)) == 0)
+        /* Natural alignment: the size rounded up to a power of two, capped at 8. */
+        uint32_t align = 1;
+        while (align < a->size && align < 8) align <<= 1;
+        if (a->offset % align)
             return co_fail(diag, -EINVAL, 0, k->name, "argument %u is misaligned", i);
     }
     return 0;
@@ -446,7 +451,7 @@ static int apply_directive(struct parsed_kernel *pk, char *line, unsigned lineno
     if (!strcmp(word, ".queue_ptr")) { k->flags |= AMDOSS_CO_QUEUE_PTR; return 0; }
     if (!strcmp(word, ".dispatch_id")) { k->flags |= AMDOSS_CO_DISPATCH_ID; return 0; }
     if (!strcmp(word, ".workgroup_id")) {
-        if (!a1) return co_fail(diag, -EINVAL, lineno, word, ".workgroup_id needs x, y or z");
+        if (!a1 || a4) return co_fail(diag, -EINVAL, lineno, word, ".workgroup_id takes one to three of x, y, z");
         for (char *d = a1; d; d = (d == a1) ? a2 : (d == a2) ? a3 : NULL) {
             if (!strcmp(d, "x")) k->flags |= AMDOSS_CO_WORKGROUP_ID_X;
             else if (!strcmp(d, "y")) k->flags |= AMDOSS_CO_WORKGROUP_ID_Y;

@@ -137,21 +137,15 @@ target_compile_options(amdoss-gpu-npu-pipeline-test PRIVATE -Wall -Wextra -Wpeda
 # need neither clang nor ld.lld. The v4/v5 variants exist to exercise the
 # loader against the layouts clang emits; they are built only when clang is
 # available.
-function(amdoss_add_kernel name)
+set(AMDOSS_KERNEL_OUTPUTS)
+foreach(name vadd pair scratch local grid2d matvec)
     set(out ${CMAKE_CURRENT_BINARY_DIR}/${name}.co)
     add_custom_command(OUTPUT ${out}
         COMMAND amdoss-as -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/${name}.amdoss.s
         DEPENDS amdoss-as ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/${name}.amdoss.s
         COMMENT "Assembling kernel ${name} with amdoss-as")
-    set(AMDOSS_KERNEL_OUTPUTS ${AMDOSS_KERNEL_OUTPUTS} ${out} PARENT_SCOPE)
-endfunction()
-
-amdoss_add_kernel(vadd)
-amdoss_add_kernel(pair)
-amdoss_add_kernel(scratch)
-amdoss_add_kernel(local)
-amdoss_add_kernel(grid2d)
-amdoss_add_kernel(matvec)
+    list(APPEND AMDOSS_KERNEL_OUTPUTS ${out})
+endforeach()
 
 find_program(CLANG_EXECUTABLE NAMES clang-18 clang-17 clang)
 find_program(LLD_EXECUTABLE NAMES ld.lld-18 ld.lld-17 ld.lld)
