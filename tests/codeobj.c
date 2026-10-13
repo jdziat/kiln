@@ -145,15 +145,19 @@ static int check_errors(void) {
     const char *vgpr_over = ".target gfx1151\n.kernel k\n  .vgprs 4\n  v_mov_b32 v1, 0\n"
                             "  global_load_b64 v[3:4], v1, s[0:1]\n  s_endpgm\n.end_kernel\n";
     CHECK(amdoss_co_assemble_source(vgpr_over, &img, &size, &diag) == -ERANGE);
+    CHECK(img == NULL && size == 0);
     CHECK(diag.line == 5 && strstr(diag.message, "v4"));
     const char *sgpr_over = ".target gfx1151\n.kernel k\n  .vgprs 4\n  .sgprs 8\n"
                             "  s_mov_b32 s8, 0\n  s_endpgm\n.end_kernel\n";
     CHECK(amdoss_co_assemble_source(sgpr_over, &img, &size, &diag) == -ERANGE);
+    CHECK(img == NULL && size == 0);
     const char *lds_over = ".target gfx1151\n.kernel k\n  .vgprs 4\n  .lds 65540\n  s_endpgm\n.end_kernel\n";
     CHECK(amdoss_co_assemble_source(lds_over, &img, &size, &diag) == -ERANGE);
+    CHECK(img == NULL && size == 0);
     const char *wg_over = ".target gfx1151\n.kernel k\n  .vgprs 4\n  .max_workgroup_size 2048\n"
                           "  s_endpgm\n.end_kernel\n";
     CHECK(amdoss_co_assemble_source(wg_over, &img, &size, &diag) == -ERANGE);
+    CHECK(img == NULL && size == 0);
     /* Special registers, labels and named fields are not numbered GPRs, and
      * the top register of an allocation is in range. */
     const char *in_range = ".target gfx1151\n.kernel k\n  .vgprs 4\n  .sgprs 8\n"
