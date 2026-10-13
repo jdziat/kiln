@@ -29,7 +29,7 @@ def args(dag):
 
 
 def c_string(s):
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\t", "\\t") + '"'
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r") + '"'
 
 
 def parse_encoders(path):
@@ -183,6 +183,8 @@ def main():
                 fixed |= b << pos
             elif isinstance(b, dict):
                 fields.setdefault(b["var"], []).append((b["index"], pos))
+            else:
+                raise ValueError("unexpected bit %r in composite %s" % (b, n))
         slot_fields = []
         mask = 0
         for typ, name in args(r["InOperandList"]):

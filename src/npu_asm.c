@@ -477,7 +477,7 @@ int amdoss_aie2p_assemble(const char *source, uint8_t **out, size_t *out_size, u
     if (!rc && p.moved) rc = fail(-ELOOP, "label layout does not converge", NULL);
     free(p.labels);
     if (rc) { free(p.code); return rc; }
-    if (!p.code && (rc = append_bytes(&p, NULL, 0))) { free(p.code); return rc; }
+    if (!p.code && !(p.code = malloc(1))) return -ENOMEM;
     *out = p.code;
     *out_size = p.size;
     return 0;

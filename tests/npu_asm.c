@@ -65,7 +65,11 @@ static int check_corpus(const char *dir, const char *name) {
         if (nl) *nl = 0;
         if (*line && *line != '#') {
             char *tab = strchr(line, '\t');
-            if (tab) {
+            if (!tab) {
+                fprintf(stderr, "FAIL %s: line without a tab: '%s'\n", name, line);
+                ++total;
+                ++bad;
+            } else {
                 *tab++ = 0;
                 uint8_t want[AMDOSS_AIE2P_MAX_BUNDLE];
                 int w = hex(line, want, sizeof want);
@@ -83,6 +87,10 @@ static int check_corpus(const char *dir, const char *name) {
         line = nl ? nl + 1 : NULL;
     }
     free(text);
+    if (total == 0) {
+        fprintf(stderr, "FAIL %s: no bundles checked\n", name);
+        return 1;
+    }
     if (bad) fprintf(stderr, "FAIL %s: %d/%d bundles mismatched\n", name, bad, total);
     return bad;
 }

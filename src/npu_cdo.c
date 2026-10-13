@@ -984,6 +984,7 @@ static int parse_ir(struct model *m, const char *s, size_t size) {
             {
                 unsigned c, r;
                 if (tile_lookup(m, tsym, &c, &r)) return fail("core: unknown tile %s", tsym);
+                if (tile_kind(r) != 2) return fail("core: %s is not a compute tile", tsym);
                 if (m->n_core >= MAX_CORES) return fail("too many cores");
                 m->core[m->n_core++] = (struct core_tile){c, r};
             }
