@@ -169,7 +169,7 @@ llvm-readobj and `amdoss_gpu_code_object_load` parse.
 
 | Test | What it checks |
 | --- | --- |
-| `asm-encode` | Every corpus instruction encodes to llvm-mc's words |
+| `asm-encode` | Every corpus instruction, including the DPP forms, encodes to llvm-mc's words |
 | `codeobj-toolchain` | Assembled kernels match clang's machine code, descriptors, and error paths |
 
 `tests/codeobj.c` assembles each `tests/kernels/*.amdoss.s`, compares the
@@ -199,6 +199,7 @@ python3 tools/asm/gen_asm_tables.py > src/asm_tables.h
 python3 tools/asm/gen_mod_tables.py > src/asm_mod_tables.h
 python3 tools/asm/gen_mem_tables.py > src/asm_mem_tables.h
 python3 tools/asm/gen_asm_corpus.py > tests/asm_corpus.h
+python3 tools/asm/gen_dpp_corpus.py > tests/dpp_corpus.h
 python3 tools/asm/gen_kernel_corpus.py /tmp/amdoss-kernel-asm > tests/asm_kernel_corpus.h
 
 # 3. Rebuild the fixtures and re-seed the kernel sources if the instruction
@@ -235,12 +236,19 @@ come from clang's `.sgpr_count`/`.vgpr_count` metadata, so they move with it.
   to watch when regenerating.
 - **Instruction coverage.** Every ALU opcode llvm-mc decodes for gfx1151 is
   in the tables, and `tests/asm_corpus.h` checks each one in the operand
-  shape llvm-mc prints it, plus the modifier forms above: 4,469 encodings
+  shape llvm-mc prints it, plus the modifier forms above: 6,035 encodings
   byte for byte. Forms that gfx1151 lacks (`v_lshl_add_u64`, `s_mul_u64`,
   the GFX12 VOP3P ops) do not decode on gfx1151 and so are not in the
-  tables; the assembler refuses them. The DPP and SDWA operand forms and
-  the export, image (MIMG) and LDS-direct encodings are not implemented and
-  are refused too; none of them is needed by compute kernels on this target.
+  tables; the assembler refuses them.
+- **DPP.** The data-parallel cross-lane forms are implemented for every
+  VOP1, VOP2, VOPC and VOP3 opcode llvm-mc accepts a `_dpp` suffix for, on
+  gfx1151, and `tests/dpp_corpus.h` checks 579 encodings byte for byte,
+  including every `quad_perm`, each `row_*` select, both masks, the
+  `bound_ctrl`/`fi` flags, source modifiers and all four encoding classes.
+  The `_dpp` suffix is optional, as in llvm-mc, and the masks default to
+  `0xf`. SDWA, the export, image (MIMG) and LDS-direct encodings are not
+  implemented and are refused; none of them is needed by compute kernels on
+  this target, and llvm-mc rejects SDWA for gfx1151 outright.
 - **clang and lld.** Only the optional `vadd_v4` and `vadd_v5` loader tests
   need them, behind `AMDOSS_HAVE_CLANG_KERNELS`. Everything else, including
   the kernel build and the toolchain tests, is self-contained.

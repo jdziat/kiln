@@ -169,6 +169,21 @@ static int check_errors(void) {
     img = NULL;
     CHECK(amdoss_co_target_mach("gfx1151") == 0x4a && amdoss_co_target_mach("nope") < 0);
     CHECK(!strcmp(amdoss_co_target_name(0x41), "gfx1100") && !amdoss_co_target_name(0x99));
+
+    /* A kernel whose body uses DPP instructions assembles and lands the
+     * same words the assembler produced on their own. */
+    const char *dpp = ".target gfx1151\n.kernel k\n  .vgprs 8\n  .sgprs 8\n"
+                      "  v_mov_b32_dpp v0, v1 quad_perm:[1,0,0,0] row_mask:0xf bank_mask:0xf\n"
+                      "  v_add_f32_dpp v2, v2, v3 quad_perm:[0,1,2,3] row_mask:0xa bank_mask:0x5\n"
+                      "  s_endpgm\n.end_kernel\n";
+    CHECK(amdoss_co_assemble_source(dpp, &img, &size, &diag) == 0);
+    uint64_t klen;
+    const unsigned char *code = symbol_bytes(img, size, "k", &klen);
+    CHECK(code && klen == 20);   /* two DPP instructions plus s_endpgm */
+    CHECK(rd32(code + 0) == 0x7E0002FAu && rd32(code + 4) == 0xFF000101u);
+    CHECK(rd32(code + 8) == 0x060406FAu && rd32(code + 12) == 0xA500E402u);
+    free(img);
+    img = NULL;
     return 0;
 }
 

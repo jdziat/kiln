@@ -32,6 +32,11 @@ struct mods {
      * so an encoder that has no such field can refuse it. */
     uint32_t clamp, omod, op_sel, op_sel_hi, neg_lo, neg_hi;
     int omod_set, op_sel_set, op_sel_hi_set, neg_lo_set, neg_hi_set;
+    /* DPP control: the 9-bit control word, the row/bank masks, and the two
+     * flag bits. dpp_set records that the instruction named a DPP control at
+     * all, so an encoder that has no DPP form can refuse it. */
+    uint32_t dpp_ctrl, dpp_row_mask, dpp_bank_mask, dpp_bound_ctrl, dpp_fi;
+    int dpp_set, dpp_rm_set, dpp_bm_set;
 };
 
 /* Why the last encode on this thread failed, for amdoss_asm_diag.message.
@@ -292,6 +297,7 @@ static uint32_t table_op(const struct name_op *t, size_t n, const char *name, in
 
 static int imm16(const struct operand *o, uint32_t *out);
 static int sendmsg_id(const char *text, uint32_t *out);
+static int parse_dpp_mod(const char *buf, struct mods *md);
 
 static int enc_sop1(const char *m, const struct operand *o, int n, uint32_t w[3]) {
     int found; uint32_t op = table_op(sop1_defs, sizeof(sop1_defs) / sizeof(*sop1_defs), m, &found);
@@ -467,9 +473,9 @@ static int enc_vopc(const char *m, const struct operand *o, int n, uint32_t w[3]
     int found; uint32_t op = table_op(vopc_defs, sizeof(vopc_defs) / sizeof(*vopc_defs), m, &found);
     /* The v_cmpx_* e32 forms share the v_cmp_* e32 opcode with bit 24 set and
      * write EXEC_LO implicitly, so they take one fewer operand. */
-    char cmpname[64];
     int is_cmpx = 0;
     if (!found && !strncmp(m, "v_cmpx_", 7)) {
+        char cmpname[64];
         snprintf(cmpname, sizeof(cmpname), "v_cmp_%s", m + 7);
         op = table_op(vopc_defs, sizeof(vopc_defs) / sizeof(*vopc_defs), cmpname, &found);
         if (found) { op |= 0x100u; is_cmpx = 1; }
@@ -666,6 +672,71 @@ static int enc_vop3p(const char *m, const struct operand *o, int n, const struct
            (md->op_sel << 11) | (neg_hi << 8) | o[0].value;
     w[1] = vop3_w1(src[0], src[1], src[2]) | ((op_sel_hi & 3u) << 27) | (neg_lo << 29);
     if (have_lit) { w[2] = lit; return 3; }
+    return 2;
+}
+
+/* DPP (data-parallel primitives) add a cross-lane select to a VOP1, VOP2,
+ * VOPC or VOP3 opcode. The 32-bit forms keep their ordinary first word but
+ * replace the SRC0 field with the 0x0FA marker; the 64-bit forms keep their
+ * two VOP3 words and add a third. The SRC0 VGPR index and the DPP control
+ * then live in the next word: [7:0] src0, [16:8] control, [18] fi, [19]
+ * bound_ctrl, [20..23] the four source sign/abs bits, [27:24] bank_mask and
+ * [31:28] row_mask. All DPP sources must be VGPRs. */
+static uint32_t dpp_word(uint32_t src0, uint32_t mod, const struct mods *md) {
+    uint32_t control = md->dpp_ctrl | (md->dpp_fi << 10) | (md->dpp_bound_ctrl << 11) | (mod << 12);
+    uint32_t rm = md->dpp_rm_set ? md->dpp_row_mask : 0xF;
+    uint32_t bm = md->dpp_bm_set ? md->dpp_bank_mask : 0xF;
+    return src0 | (control << 8) | (bm << 24) | (rm << 28);
+}
+
+static int enc_dpp(const char *m, const struct operand *o, int n, const struct mods *md, uint32_t w[3]) {
+    if (!md->dpp_set) return reject("DPP needs a quad_perm or row_* control");
+    if (md->op_sel_set || md->op_sel_hi_set || md->neg_lo_set || md->neg_hi_set)
+        return reject("DPP takes no op_sel, neg_lo or neg_hi");
+    int r;
+    char name[64];
+    size_t ml = strlen(m);
+    /* The _dpp suffix is optional: llvm-mc infers DPP from the control. */
+    if (ml >= 5 && !strcmp(m + ml - 4, "_dpp")) ml -= 4;
+    snprintf(name, sizeof(name), "%.*s", (int)ml, m);
+    if (ml >= 8 && !strcmp(name + ml - 4, "_e64")) {
+        r = enc_vop3(name, o, n, md, w);
+        if (r == 0) {
+            name[strlen(name) - 4] = 0;   /* v_fma_f32 has no _e64 table entry */
+            r = enc_vop3(name, o, n, md, w);
+        }
+        if (r <= 0) return r;
+        uint32_t src0 = w[1] & 0x1FFu;
+        if (src0 < 256u) return reject("DPP sources must be VGPRs");
+        w[1] = (w[1] & ~0x1FFu) | 0x0FAu;
+        w[2] = dpp_word(src0 - 256u, 0, md);
+        return 3;
+    }
+    snprintf(name, sizeof(name), "%.*s_e32", (int)ml, m);
+    if (md->clamp || md->omod_set) return reject("only the _e64 DPP form takes clamp or an output modifier");
+    uint32_t src0;
+    uint32_t mod = 0;
+    /* Each class returns 0 when it does not know the opcode, so the first
+     * nonzero result decides: a negative one is that class's operand error. */
+    int cls = 0;
+    if ((r = enc_vop1(name, o, n, w)) != 0) cls = 1;
+    else if ((r = enc_vop2(name, o, n, w)) != 0) cls = 2;
+    else if ((r = enc_vopc(name, o, n, w)) != 0) cls = 3;
+    if (r < 0) return r;
+    if (!cls) return reject("no DPP form for this instruction");
+    if (cls == 1) {
+        if (o[0].neg || o[0].abs || o[1].neg || o[1].abs) return reject("this DPP form takes no source modifier");
+    } else if (cls == 2) {
+        if (o[0].neg || o[0].abs) return reject("a destination takes no source modifier");
+        mod = (o[1].neg << 0) | (o[1].abs << 1) | (o[2].neg << 2) | (o[2].abs << 3);
+    } else {
+        for (int i = 0; i < n; ++i)
+            if (o[i].neg || o[i].abs) return reject("a compare DPP form takes no source modifier");
+    }
+    src0 = w[0] & 0x1FFu;
+    if (src0 < 256u) return reject("DPP sources must be VGPRs");
+    w[0] = (w[0] & ~0x1FFu) | 0x0FAu;
+    w[1] = dpp_word(src0 - 256u, mod, md);
     return 2;
 }
 
@@ -1210,6 +1281,12 @@ static int extract_mods(char *s, struct mods *md) {
             else if (!strcmp(buf, "gds")) md->gds = 1;
             else if (!strcmp(buf, "offen")) md->offen = 1;
             else if (!strcmp(buf, "idxen")) md->idxen = 1;
+            else if (!strncmp(buf, "quad_perm:[", 11) || !strncmp(buf, "row_", 4) ||
+                     !strncmp(buf, "bank_mask:", 10) || !strncmp(buf, "row_mask:", 9) ||
+                     !strcmp(buf, "bound_ctrl:0") || !strcmp(buf, "bound_ctrl:1") ||
+                     !strcmp(buf, "fi:0") || !strcmp(buf, "fi:1")) {
+                if (parse_dpp_mod(buf, md)) return -EINVAL;
+            }
             else if (!strcmp(buf, "clamp")) md->clamp = 1;
             else if (!strcmp(buf, "mul:2")) { md->omod = 1; md->omod_set = 1; }
             else if (!strcmp(buf, "mul:4")) { md->omod = 2; md->omod_set = 1; }
@@ -1236,7 +1313,7 @@ static int extract_mods(char *s, struct mods *md) {
             }
             else if (!strncmp(buf, "offset:", 7) || !strncmp(buf, "offset0:", 8) ||
                      !strncmp(buf, "offset1:", 8)) {
-                char *val = strchr(buf, ':') + 1;
+                const char *val = strchr(buf, ':') + 1;
                 errno = 0;
                 long long v = strtoll(val, &endp, 0);
                 if (errno || endp == val || *endp) return reject("malformed offset");
@@ -1251,6 +1328,79 @@ static int extract_mods(char *s, struct mods *md) {
     }
     *out = 0;
     while (out > s && (out[-1] == ' ' || out[-1] == '\t')) *--out = 0;
+    return 0;
+}
+
+/* DPP control modifiers: quad_perm:[a,b,c,d], the row_* / wave_* selects,
+ * row_mask/bank_mask and the bound_ctrl / fi flags. Fills the struct mods
+ * fields. Returns 0 on success. */
+static int parse_dpp_mod(const char *buf, struct mods *md) {
+    if (!strncmp(buf, "row_mask:", 9)) {
+        char *end;
+        errno = 0;
+        unsigned long v = strtoul(buf + 9, &end, 0);
+        if (errno || end == buf + 9 || *end || v > 0xF) return reject_range("row_mask must be 0..0xf");
+        md->dpp_row_mask = (uint32_t)v;
+        md->dpp_rm_set = 1;
+        return 0;
+    }
+    if (!strncmp(buf, "bank_mask:", 10)) {
+        char *end;
+        errno = 0;
+        unsigned long v = strtoul(buf + 10, &end, 0);
+        if (errno || end == buf + 10 || *end || v > 0xF) return reject_range("bank_mask must be 0..0xf");
+        md->dpp_bank_mask = (uint32_t)v;
+        md->dpp_bm_set = 1;
+        return 0;
+    }
+    if (!strcmp(buf, "bound_ctrl:1") || !strcmp(buf, "bound_ctrl:0")) {
+        md->dpp_bound_ctrl = buf[11] - '0';
+        return 0;
+    }
+    if (!strcmp(buf, "fi:1") || !strcmp(buf, "fi:0")) {
+        md->dpp_fi = buf[3] - '0';
+        return 0;
+    }
+    if (!strncmp(buf, "quad_perm:[", 11)) {
+        if (md->dpp_set) return reject("only one DPP control per instruction");
+        unsigned p[4];
+        const char *v = buf + 11;
+        for (int i = 0; i < 4; ++i) {
+            if (*v < '0' || *v > '3') return reject("quad_perm needs four lanes in 0..3");
+            p[i] = (unsigned)(*v - '0');
+            ++v;
+            if (i < 3) { if (*v != ',') return reject("malformed quad_perm"); ++v; }
+        }
+        if (v[0] != ']' || v[1]) return reject("malformed quad_perm");
+        md->dpp_ctrl = p[0] | (p[1] << 2) | (p[2] << 4) | (p[3] << 6);
+        md->dpp_set = 1;
+        return 0;
+    }
+    if (!strcmp(buf, "row_mirror")) { md->dpp_ctrl = 0x140; goto selected; }
+    if (!strcmp(buf, "row_half_mirror")) { md->dpp_ctrl = 0x141; goto selected; }
+    {
+        static const struct { const char *name; uint32_t base; } rows[] = {
+            { "row_shl:", 0x100 }, { "row_shr:", 0x110 }, { "row_ror:", 0x120 },
+            { "row_share:", 0x150 }, { "row_xmask:", 0x160 },
+        };
+        for (size_t i = 0; i < sizeof(rows) / sizeof(*rows); ++i) {
+            size_t nl = strlen(rows[i].name);
+            if (strncmp(buf, rows[i].name, nl)) continue;
+            char *end;
+            errno = 0;
+            unsigned long n = strtoul(buf + nl, &end, 0);
+            if (errno || end == buf + nl || *end) return reject("malformed row select");
+            /* row_shl/shr/ror take 1..15; row_share and row_xmask take 0..15. */
+            unsigned long lo = rows[i].base == 0x150 || rows[i].base == 0x160 ? 0 : 1;
+            if (n < lo || n > 15) return reject_range("row select out of range");
+            md->dpp_ctrl = rows[i].base + (uint32_t)n;
+            goto selected;
+        }
+    }
+    return reject("unknown DPP control");
+selected:
+    if (md->dpp_set) return reject("only one DPP control per instruction");
+    md->dpp_set = 1;
     return 0;
 }
 
@@ -1322,6 +1472,14 @@ static int encode_line(const char *text, uint32_t words[3]) {
 
     words[0] = words[1] = 0;
     int r;
+    /* A DPP instruction names a quad_perm/row_* control; its mnemonic may
+     * also carry the explicit _dpp suffix. */
+    size_t mlen = strlen(mnem);
+    int dpp_form = md.dpp_set || (mlen > 4 && !strcmp(mnem + mlen - 4, "_dpp"));
+    if (dpp_form) {
+        if ((r = enc_dpp(mnem, ops, nops, &md, words))) return r;
+        return -EINVAL;
+    }
     /* Only VOP3 and VOP3P carry source and output modifiers. */
     int valu_mods = md.clamp || md.omod_set || md.op_sel_set || md.op_sel_hi_set ||
                     md.neg_lo_set || md.neg_hi_set;

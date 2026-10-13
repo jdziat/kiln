@@ -14,6 +14,7 @@ struct asm_case { const char *text; uint32_t count; uint32_t words[3]; };
 
 #include "asm_corpus.h"
 #include "asm_kernel_corpus.h"
+#include "dpp_corpus.h"
 
 /* Multi-instruction assembly with labels. The expected words come from
  * llvm-mc + ld.lld on the same source: forward and backward branches, a
@@ -160,6 +161,15 @@ static const char *const strict_rejects[] = {
     "v_mov_b32 v0, inf",
     "s_delay_alu instid0(VALU_DEP_1) | instid0(VALU_DEP_2)",
     "s_endpgm 1",
+    "v_mov_b32_dpp v0, v1 quad_perm:[0,1,2,4] row_mask:0xf bank_mask:0xf",
+    "v_mov_b32_dpp v0, v1 row_mask:0xf bank_mask:0xf",
+    "v_mov_b32_dpp v0, v1 row_shl:0 row_mask:0xf bank_mask:0xf",
+    "v_mov_b32_dpp v0, v1 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf bound_ctrl:2",
+    "v_mov_b32_dpp v0, v1 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf fi:2",
+    "v_mov_b32_dpp v0, s1 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf",
+    "v_mov_b32_dpp v0, v1 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf row_shr:2",
+    "v_pk_add_f32_dpp v0, v1, v2 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf",
+    "v_mov_b32_sdwa v0, v1 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD",
 };
 
 static int reject_all(const char *const *bad, size_t count) {
@@ -200,6 +210,7 @@ int main(void) {
     failures += check_rejects();
     failures += check(asm_cases, sizeof(asm_cases) / sizeof(asm_cases[0]), "hand-written");
     failures += check(kernel_cases, sizeof(kernel_cases) / sizeof(kernel_cases[0]), "compiled-kernel");
+    failures += check(dpp_cases, sizeof(dpp_cases) / sizeof(dpp_cases[0]), "DPP");
     failures += check_assemble();
     return failures ? 1 : 0;
 }
