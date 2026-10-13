@@ -1033,6 +1033,7 @@ pipeline after physical placement:
 | Physical-IR lowerer | `include/amdoss/npu_cdo.h`, `src/npu_cdo.c`, `src/aie2p_ss_tables.h` | Lower locks, DMA BDs, queues, stream switches and cascade control into the `init` CDO, and core starts into the `enable` CDO |
 | CLI | `tools/amdoss_aie2p_as.c` (`amdoss-aie2p-as`) | Assemble a `.s` file to raw bytes or an ELF |
 | CDO CLI | `tools/amdoss_npu_cdo.c` (`amdoss-npu-cdo`) | Write `elfs`, `init` and `enable` CDOs |
+| Instruction-stream lowerer | `include/amdoss/npu_insts.h`, `src/npu_insts.c`, `tools/amdoss_npu_insts.c` (`amdoss-npu-insts`) | Lower the `aiex.npu.*` runtime sequence in `npu_insts.mlir` to the `insts.bin` the firmware runs after the PDI loads |
 
 `amdoss-npu-pdi` packs the three CDOs into a PDI, and the NPU loader consumes
 the result.
@@ -1103,6 +1104,7 @@ west interface is always the adjacent column). The tile address is
 | `npu-pdi` | Rebuilds all 11 PDI fixtures plus the vector-add PDI from its CDOs |
 | `npu-cdo` | Regenerates the vector-add and passthrough `init` and `enable` CDOs from physical IR and checks invalid IR is refused |
 | `npu-kernel-build-cli` | Assembles vector-add, writes all three CDOs with `amdoss-npu-cdo`, packs them, and requires the vendor PDI byte for byte |
+| `npu-insts` | Regenerates the vector-add and passthrough `insts.bin` from `npu_insts.mlir` and checks malformed input is refused |
 
 `tests/fixtures/aie2p/enc_corpus.tsv` holds 1,601 unique bundles taken from 946
 real AIE2P ELFs, and `forms_corpus.tsv` holds 797 synthetic samples covering
@@ -1141,3 +1143,15 @@ builds under `programming_examples`, including GEMM, attention, softmax,
 RMSNorm, RoPE and SwiGLU, byte for byte for both `init` and `enable` CDOs. The
 committed fixtures cover a compute-tile design and a shim-to-memory-tile
 passthrough design so the default build stays small and hermetic.
+
+### The instruction-stream lowerer
+
+`amdoss_npu_insts_generate` ports `AIETranslateNpuToBinary`. It reads the
+`npu_insts.mlir` file aiecc leaves next to an app, where each runtime-sequence
+op is already an `aiex.npu.write32`, `maskwrite32`, `blockwrite`,
+`address_patch`, `sync`, `load_pdi` or `preempt`. It emits the transaction
+header (rows, device generation, columns, memory-tile rows, op count, byte
+size) followed by one record per op, with `memref.global` constants inlined
+into the blockwrite payloads. Of the 45 `npu_insts.mlir` files in the local
+MLIR-AIE tree, 44 match a vendor instruction file byte for byte. The remaining
+one, the 11264-wide SwiGLU, has no vendor stream beside it to compare with.
