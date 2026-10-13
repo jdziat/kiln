@@ -126,3 +126,143 @@ int amdoss_npu_pdi_build(const struct amdoss_npu_cdo *cdos, size_t count,
 done:
     free(b.v); return rc;
 }
+
+/* ---- ELF images to CDO ----
+ * AIE2P tile address: column << 25 | row << 20. In a compute tile, program
+ * memory is mapped at 0x20000 and the 64 KiB data memories of the tile and
+ * its south, west, north and east neighbours appear at 0x40000, 0x50000,
+ * 0x60000 and 0x70000 in the core's view. AIE2P is not checkerboarded, so
+ * the west interface is always the adjacent column. */
+enum {
+    AIE2P_PROGRAM_MEMORY = 0x20000, AIE2P_PROGRAM_SIZE = 16384,
+    AIE2P_DATA_BASE = 0x40000, AIE2P_DATA_SIZE = 0x10000,
+    AIE2P_CORE_CONTROL = 0x32000, AIE2P_DMA_S2MM0 = 0x1de00,
+    AIE2P_DMA_S2MM1 = 0x1de08, AIE2P_DMA_MM2S0 = 0x1de10, AIE2P_DMA_MM2S1 = 0x1de18,
+    EM_AIE = 264, PT_LOAD = 1
+};
+
+static uint64_t tile_address(unsigned column, unsigned row) {
+    return (uint64_t)column << 25 | (uint64_t)row << 20;
+}
+
+static int cdo_cmd(struct words *b, uint32_t op, const uint32_t *args, uint32_t n) {
+    int rc = reserve(b, (size_t)n + 2);
+    if (rc) return rc;
+    header(b, op, n);
+    for (uint32_t i = 0; i < n; ++i) b->v[b->n++] = args[i];
+    return 0;
+}
+
+static int mask_write(struct words *b, uint64_t addr, uint32_t mask, uint32_t value) {
+    uint32_t a[4] = {(uint32_t)(addr >> 32), (uint32_t)addr, mask, value};
+    return cdo_cmd(b, 0x107, a, 4);
+}
+
+/* cdo_driver.c places a NOP before each DMA write so that the payload of the
+ * DMA command is 16-byte aligned in the CDO file, counting the 20-byte header.
+ */
+static int dma_write(struct words *b, uint64_t addr, const unsigned char *data, size_t bytes) {
+    size_t words = (bytes + 3) / 4;
+    if (words > UINT32_MAX - 2) return -EOVERFLOW;
+    int rc = reserve(b, words + 8);
+    if (rc) return rc;
+    size_t hdr = 5 + b->n;
+    size_t payload = hdr + (words + 2 >= 255 ? 2 : 1) + 2;
+    unsigned pad = (unsigned)((4 - payload % 4) % 4);
+    if (pad) {
+        header(b, 0x111, pad - 1);
+        for (unsigned i = 1; i < pad; ++i) b->v[b->n++] = 0;
+    }
+    header(b, 0x105, (uint32_t)words + 2);
+    b->v[b->n++] = (uint32_t)(addr >> 32);
+    b->v[b->n++] = (uint32_t)addr;
+    for (size_t i = 0; i < words; ++i) {
+        unsigned char w[4] = {0};
+        size_t left = bytes - i * 4;
+        memcpy(w, data + i * 4, left < 4 ? left : 4);
+        b->v[b->n++] = get32(w);
+    }
+    return 0;
+}
+
+static uint16_t get16(const unsigned char *p) { return (uint16_t)(p[0] | p[1] << 8); }
+
+static int load_segment(struct words *b, unsigned column, unsigned row,
+                        uint32_t paddr, const unsigned char *data, size_t filesz, size_t memsz) {
+    if (paddr < AIE2P_PROGRAM_SIZE) {
+        if (memsz > AIE2P_PROGRAM_SIZE - paddr) return -EFBIG;
+        unsigned char *copy = calloc(1, memsz ? memsz : 1);
+        if (!copy) return -ENOMEM;
+        memcpy(copy, data, filesz);
+        int rc = dma_write(b, tile_address(column, row) + AIE2P_PROGRAM_MEMORY + paddr, copy, memsz);
+        free(copy);
+        return rc;
+    }
+    if (paddr < AIE2P_DATA_BASE || memsz > AIE2P_DATA_BASE + 4 * AIE2P_DATA_SIZE - paddr) return -EINVAL;
+    size_t done = 0;
+    while (done < memsz) {
+        uint32_t addr = paddr + (uint32_t)done;
+        unsigned direction = addr / AIE2P_DATA_SIZE, c = column, r = row;
+        switch (direction) {
+        case 4: if (r < 3) return -EINVAL; --r; break; /* south */
+        case 5: if (!c) return -EINVAL; --c; break;    /* west */
+        case 6: ++r; break;                             /* north */
+        case 7: break;                                  /* east is local */
+        default: return -EINVAL;
+        }
+        uint32_t offset = addr & (AIE2P_DATA_SIZE - 1);
+        size_t chunk = memsz - done;
+        if (chunk > AIE2P_DATA_SIZE - offset) chunk = AIE2P_DATA_SIZE - offset;
+        unsigned char *copy = calloc(1, chunk);
+        if (!copy) return -ENOMEM;
+        if (done < filesz) memcpy(copy, data + done, filesz - done < chunk ? filesz - done : chunk);
+        int rc = dma_write(b, tile_address(c, r) + offset, copy, chunk);
+        free(copy);
+        if (rc) return rc;
+        done += chunk;
+    }
+    return 0;
+}
+
+static int load_elf(struct words *b, const struct amdoss_aie2p_elf *e) {
+    const unsigned char *p = e->data;
+    if (!p || e->size < 52 || memcmp(p, "\177ELF\1\1", 6) || get16(p + 18) != EM_AIE ||
+        e->row < 2 || e->column > 127 || e->row > 31) return -EINVAL;
+    uint32_t phoff = get32(p + 28);
+    uint16_t phentsize = get16(p + 42), phnum = get16(p + 44);
+    if (phentsize < 32 || phoff > e->size || (size_t)phnum * phentsize > e->size - phoff) return -EINVAL;
+    uint64_t tile = tile_address(e->column, e->row);
+    int rc = mask_write(b, tile + AIE2P_CORE_CONTROL, 1, 0);
+    static const uint32_t channels[] = {AIE2P_DMA_MM2S0, AIE2P_DMA_MM2S1, AIE2P_DMA_S2MM0, AIE2P_DMA_S2MM1};
+    for (unsigned i = 0; !rc && i < 4; ++i) rc = mask_write(b, tile + channels[i], 2, 2);
+    for (unsigned i = 0; !rc && i < phnum; ++i) {
+        const unsigned char *ph = p + phoff + (size_t)i * phentsize;
+        if (get32(ph) != PT_LOAD) continue;
+        uint32_t off = get32(ph + 4), paddr = get32(ph + 12), filesz = get32(ph + 16), memsz = get32(ph + 20);
+        if (filesz > memsz || off > e->size || filesz > e->size - off) return -EINVAL;
+        if (memsz) rc = load_segment(b, e->column, e->row, paddr, p + off, filesz, memsz);
+    }
+    for (unsigned i = 0; !rc && i < 4; ++i) rc = mask_write(b, tile + channels[i], 2, 0);
+    return rc;
+}
+
+int amdoss_aie2p_elfs_cdo(const struct amdoss_aie2p_elf *elfs, size_t count, void **out, size_t *out_size) {
+    if (out) *out = NULL;
+    if (out_size) *out_size = 0;
+    if (!out || !out_size || (!elfs && count)) return -EINVAL;
+    struct words b = {0};
+    /* MLIR-AIE's CDO generator starts every file with a one-word NOP. */
+    int rc = cdo_cmd(&b, 0x111, NULL, 0);
+    for (size_t i = 0; !rc && i < count; ++i) rc = load_elf(&b, &elfs[i]);
+    if (rc) { free(b.v); return rc; }
+    unsigned char *file = malloc(20 + b.n * 4);
+    if (!file) { free(b.v); return -ENOMEM; }
+    uint32_t h[5] = {4, 0x004f4443, 0x200, (uint32_t)b.n, 0};
+    checksum(h, 5);
+    for (unsigned i = 0; i < 5; ++i) put32(file + 4 * i, h[i]);
+    for (size_t i = 0; i < b.n; ++i) put32(file + 20 + 4 * i, b.v[i]);
+    *out = file;
+    *out_size = 20 + b.n * 4;
+    free(b.v);
+    return 0;
+}

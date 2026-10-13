@@ -1017,3 +1017,93 @@ Bootgen normalizes each source CDO independently: zero high address words turn
 each DMA_WRITE payload to its destination address modulo 16 bytes, counted
 from that CDO's own header. NPI-space DMA writes are rejected because bootgen
 uses separate split-and-align rules for them.
+
+## In-repo AIE2P kernel toolchain
+
+amdoss also builds the NPU core programs themselves, so an end-to-end kernel
+needs no MLIR-AIE, no `xchesscc` and no vendor runtime. Three pieces replace the
+usual `aiecc | xchesscc | bootgen` pipeline:
+
+| Piece | Files | Job |
+| --- | --- | --- |
+| Assembler | `include/amdoss/npu_asm.h`, `src/npu_asm.c`, `src/aie2p_tables.h` | Encode AIE2P VLIW bundles and resolve labels |
+| ELF writer | same | Wrap code in an `EM_AIE` (264) ELF32 the loader understands |
+| ELF-to-CDO emitter | `include/amdoss/npu_pdi.h`, `src/npu_pdi.c` | Lower a core ELF into the `elfs` CDO |
+| CLI | `tools/amdoss_aie2p_as.c` (`amdoss-aie2p-as`) | Assemble a `.s` file to raw bytes or an ELF |
+
+`amdoss-npu-pdi` then packs that `elfs` CDO with the `init` and `enable` CDOs
+into a PDI, and the NPU loader consumes the result.
+
+```sh
+amdoss-aie2p-as -o core.elf core.s                 # ELF32 EM_AIE
+amdoss-aie2p-as --raw -o core.bin core.s           # just program memory
+amdoss-npu-pdi -o image.pdi core_elfs.cdo init.cdo enable.cdo
+```
+
+The C API is three entry points:
+
+```c
+int amdoss_aie2p_encode(const char *bundle, uint8_t out[16]);
+int amdoss_aie2p_assemble(const char *source, uint8_t **out, size_t *out_size, unsigned *error_line);
+int amdoss_aie2p_write_elf(const uint8_t *code, size_t size, void **out, size_t *out_size);
+int amdoss_aie2p_elfs_cdo(const struct amdoss_aie2p_elf *elfs, size_t count, void **out, size_t *out_size);
+```
+
+### Source format
+
+One VLIW bundle per line, slots separated by `;`, matching LLVM-AIE's textual
+syntax. Labels end with `:` and a `#name` operand is replaced by that label's
+byte offset. `.p2align N` pads the code so far with NOP bundles to a `2^N`
+byte boundary, and `//` starts a comment.
+
+```asm
+__start:
+  mova r1, #0x1; nopb ; nops ; movxm p1, #0x78000; nopv
+  jl #main
+main:
+  lda r7, [p2], #4; add r7, r7, #0x1
+```
+
+`tests/aie2p/vector_scalar_add.s` is the full MLIR-AIE vector-scalar-add core
+program converted from objdump, and assembling it reproduces the vendor
+`main_core_0_2.elf` `.text` byte for byte.
+
+### The encoding tables
+
+`src/aie2p_tables.h` is generated from LLVM-AIE's AIE2P TableGen records and the
+`AIE2PMCCodeEmitterGen.inc` code emitter. It holds every AIE2P instruction form,
+VLIW bundle format and register, so the encoder is table driven and data-only.
+The header is committed, so building the assembler needs neither LLVM-AIE nor
+`llvm-tblgen`; regenerate it with `tools/npu/gen_aie2p_tables.py` only when
+LLVM-AIE changes.
+
+### The ELF-to-CDO emitter
+
+`amdoss_aie2p_elfs_cdo` turns one or more core ELFs into the `elfs` CDO. For
+each ELF it disables the core, resets the four DMA channels, writes every
+`PT_LOAD` segment to the tile, then releases the resets. A segment whose
+physical address is below the 16 KiB program memory goes there; anything else is
+data memory addressed relative to the core, following the XAie loader's rules
+(direction 4 south, 5 west, 6 north, 7 east; AIE2P is not checkerboarded, so the
+west interface is always the adjacent column). The tile address is
+`column << 25 | row << 20`.
+
+### Tests and reproducibility
+
+| Test | What it checks |
+| --- | --- |
+| `npu-asm` | Two committed instruction corpora, the vector-add program, label and `.p2align` handling, rejection of bad mnemonics and out-of-range immediates, the ELF header/segment, and the `elfs` CDO |
+| `npu-pdi` | Rebuilds all 11 PDI fixtures plus the vector-add PDI from its CDOs |
+
+`tests/fixtures/aie2p/enc_corpus.tsv` holds 1,601 unique bundles taken from 946
+real AIE2P ELFs, and `forms_corpus.tsv` holds 797 synthetic samples covering
+every TableGen instruction form. Both were encoded with LLVM-AIE, and the test
+re-encodes them in-repo and compares. They are committed for the same reason
+the GFX11 corpora are: the normal build stays hermetic and needs no vendor
+toolchain. Regenerate them with `tools/npu/gen_aie2p_corpus.py`, which needs an
+LLVM-AIE install, only when bumping LLVM-AIE.
+
+`tests/fixtures/npu_vector_add_cdo/elfs.bin` is the vendor `main_aie_cdo_elfs.bin`.
+The `npu-asm` test assembles the vector-add core, wraps it in an ELF, lowers it
+to a CDO, and requires a byte-identical match, which pins the tile addressing,
+DMA-channel reset sequence and NOP alignment against the vendor build.

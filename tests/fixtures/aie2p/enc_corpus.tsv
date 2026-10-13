@@ -1,0 +1,1601 @@
+0000	nop
+0270100400601171	movs p3, p2; mov m0, r16
+02701005006011b1	movs p5, p2; mov m0, r20
+0270100700601171	movs p3, p2; mov m0, r28
+0270108500601171	movs p3, p2; mov m1, r20
+02701086006011f0	movs p7, p0; mov m1, r24
+02705085006011f0	movs p7, p0; mov m1, r21
+027050b000600110	movs p0, r0; mov p1, r1
+027060b00060e12e	movs m1, r23; mov p1, p0
+02709004016081b2	movs p5, r20; mov m2, r18
+02709086006081b3	movs p5, r28; mov m1, r26
+02709087006001b1	movs p5, r8; mov m1, r30
+0270990301c03218	vconv.bf16.fp32 wl1, bmll3; vconv.fp32.bf16 bmll2, wl3
+0270b90200c01218	vconv.bf16.fp32 wl1, bmll1; vbcst.16 x0, r1
+0270d084006011f0	movs p7, p0; mov m1, r19
+0270f0b203b087f8	st lr, [sp, #-60]; mov p7, sp
+040100000400	jl #0x800
+040100000a00	jl #0x1400
+040100080400	jl #0x810
+040100080600	jl #0xc10
+040100080a00	jl #0x1410
+040100100600	jl #0xc20
+040100180300	jl #0x630
+040100180600	jl #0xc30
+040100180a00	jl #0x1430
+040100200300	jl #0x640
+040100200700	jl #0xe40
+040100300300	jl #0x660
+040100300400	jl #0x860
+040100380200	jl #0x470
+040100380300	jl #0x670
+040100380400	jl #0x870
+040100400400	jl #0x880
+040100480400	jl #0x890
+040100480a00	jl #0x1490
+040100500200	jl #0x4a0
+040100500400	jl #0x8a0
+040100580400	jl #0x8b0
+040100580600	jl #0xcb0
+040100600200	jl #0x4c0
+040100700200	jl #0x4e0
+040100780200	jl #0x4f0
+040100780500	jl #0xaf0
+040100780e00	jl #0x1cf0
+040100781a00	jl #0x34f0
+040100800300	jl #0x700
+040100880100	jl #0x310
+040100880200	jl #0x510
+040100880400	jl #0x910
+040100900400	jl #0x920
+040100900800	jl #0x1120
+040100980400	jl #0x930
+040100a00400	jl #0x940
+040100a00800	jl #0x1140
+040100a80300	jl #0x750
+040100a80900	jl #0x1350
+040100b00100	jl #0x360
+040100b00400	jl #0x960
+040100b00600	jl #0xd60
+040100b00900	jl #0x1360
+040100b80500	jl #0xb70
+040100c00500	jl #0xb80
+040100c00900	jl #0x1380
+040100c00c00	jl #0x1980
+040100c01800	jl #0x3180
+040100c80200	jl #0x590
+040100c80800	jl #0x1190
+040100d00100	jl #0x3a0
+040100d00200	jl #0x5a0
+040100d00500	jl #0xba0
+040100d00e00	jl #0x1da0
+040100d01a00	jl #0x35a0
+040100d80200	jl #0x5b0
+040100d80300	jl #0x7b0
+040100e00300	jl #0x7c0
+040100f00300	jl #0x7e0
+040100f00600	jl #0xde0
+040100f00900	jl #0x13e0
+040100f80100	jl #0x3f0
+040100f80300	jl #0x7f0
+08091420	vmac dm0, dm0, x10, y0,r4
+08096823	vmac dm3, dm3, x4, y0,r4
+08211010	vmac dm0, dm0, x8, x1,r2
+08211018	vmac dm0, dm0, x8, x1,r3
+08214612	vmac dm2, dm2, x3, x1,r2
+0821461a	vmac dm2, dm2, x3, x1,r3
+08412711	vmac dm1, dm1, x3, x10,r2
+08412719	vmac dm1, dm1, x3, x10,r3
+08419114	vmac dm4, dm4, x8, x10,r2
+0841911c	vmac dm4, dm4, x8, x10,r3
+08492821	vmac dm1, dm1, x4, y1,r4
+08493424	vmac dm4, dm1, x10, y1,r4
+08c93421	vmac dm1, dm1, x10, y3,r4
+0931920000000000005b012000f02c00	nopa ; nopb ; nops ; nopxm ; vmac dm2, dm2, x3, x1,r2
+0931d20000000000005b012000f02c00	nopa ; nopb ; nops ; nopxm ; vmac dm2, dm2, x3, x1,r3
+093a890000000000005b01e8107e9ba3	vlda x3, [p5], #0x40; vldb x1, [p7], m0; nops ; nopxm ; vmac dm1, dm1, x3, x10,r2
+093ac90000000000005b01e8107e9ba3	vlda x3, [p5], #0x40; vldb x1, [p7], m0; nops ; nopxm ; vmac dm1, dm1, x3, x10,r3
+0981800000000000005b016815f22c00	nopa ; vldb x10, [p1], m0; nops ; nopxm ; vmac dm0, dm0, x8, x1,r2
+0981c00000000000005b016815f22c00	nopa ; vldb x10, [p1], m0; nops ; nopxm ; vmac dm0, dm0, x8, x1,r3
+098aa40000000000005b01683cfc2c00	nopa ; vldb x8, [p6], #0x40; nops ; nopxm ; vmac dm4, dm4, x8, x10,r2
+098ae40000000000005b01683cfc2c00	nopa ; vldb x8, [p6], #0x40; nops ; nopxm ; vmac dm4, dm4, x8, x10,r3
+0b6400a905060000005b012000f02c00	nopa ; nopb ; nops ; nopx ; vextbcst.128 x0, x1, #0x2; vmac.f dm0, dm0, x6, x4, r4
+0b6480a805060000005b012000f02c00	nopa ; nopb ; nops ; nopx ; vextbcst.128 x0, x1, #0x2; vmac.f dm0, dm0, x6, x4, r2
+0b64c0a805060000005b012000f02c00	nopa ; nopb ; nops ; nopx ; vextbcst.128 x0, x1, #0x2; vmac.f dm0, dm0, x6, x4, r3
+0b9b09b9f94e09e0055b012000001c00	mova r28, #0x0; nopb ; nops ; movx r30, #0x80; vextbcstshfl.64 x5, x3, r23, r29; vmac.f dm1, dm1, x9, x11, r4
+0b9b89b8994c59b0375b012000f02c00	nopa ; nopb ; nops ; add r27, r27, #0x2; vextbcstshfl.64 x5, x3, r4, r29; vmac.f dm1, dm1, x9, x11, r2
+0b9bc9b8b94c5980315b012000f02c00	nopa ; nopb ; nops ; add r24, r24, #0x2; vextbcstshfl.64 x5, x3, r5, r29; vmac.f dm1, dm1, x9, x11, r3
+0c6b8b0f1b00	mova r27, #0x0; st r13, [sp, #-60]
+0c6b930f0200	mova r2, #0x0; st r13, [sp, #-56]
+0c6b930f1b00	mova r27, #0x0; st r13, [sp, #-56]
+0cab8b0f0200	mova r2, #0x0; st r14, [sp, #-60]
+0ceb320de103	mova r1, #0x1f; st r11, [sp, #-360]
+0ceb830f0200	mova r2, #0x0; st r15, [sp, #-64]
+0e412711af34000ba42400f02c00	nopa ; nopb ; add r18, r18, #0x2; nopm ; vmac dm1, dm1, x3, x10,r2
+1200002000000000	mova r0, #0x0; nopb ; nopx
+1200002000000001	mova r0, #0x8; nopb ; nopx
+1200002000f02c00	nopa ; nopb ; nopx
+1288002600f02c00	nopa ; nopb ; rel #0x30, r8
+1400e1ba85ff	vlda bmlh0, [sp, #-0x40]; add.nc lc, r1, #0x0
+18000000	mova r0, #0x0
+18000010	nopx
+18000100	mova r0, #0x1
+18000400	mova r0, #0x4
+18001010	event #0
+18001012	event #1
+18002810	ret lr
+1800701d	add.nc lc, r0, #0x0
+1800771d	add.nc lc, r14, #0x0
+1800fe07	mova r0, #-0x2
+18025010	sel.eqz r8, r1, r0, r27
+1802c010	sel.eqz r0, r3, r0, r27
+1802e008	vmov mcd, x0
+18036714	add r19, r17, #-0x40
+1803eb14	add r21, r19, #-0x40
+18040110	inv r0, r0
+18068214	mac r1, r1, r18, r0
+18068f14	mac r7, r7, r18, r16
+18070210	add r1, r0, #0x1
+18070811	add r4, r4, #0x1
+18071813	add r12, r12, #0x1
+18074a11	add r5, r5, #0x1
+18075a13	add r13, r13, #0x1
+18076611	add r19, r5, #0x1
+18078410	add r2, r2, #0x1
+18078c11	add r6, r6, #0x1
+18079412	add r10, r10, #0x1
+18079c13	add r14, r14, #0x1
+1807c410	add r2, r3, #0x1
+18080000	mova r1, #0x0
+18080016	rel #0x30, r0
+18083c00	mova r1, #0x3c
+18086016	rel #0x33, r0
+180a0011	sel.nez r0, r4, r0, r27
+180a0014	sel.nez r0, r16, r0, r27
+180a5010	sel.nez r8, r1, r0, r27
+180ac010	sel.nez r0, r3, r0, r27
+180ac810	sel.nez r4, r3, r0, r27
+180b2014	add r16, r16, #0x2
+180b5a13	add r13, r13, #0x2
+180b6214	add r17, r17, #0x2
+180bce11	add r7, r7, #0x2
+180bd612	add r11, r11, #0x2
+180bde13	add r15, r15, #0x2
+180d0010	movx r0, #0x3
+180e8210	msc r1, r1, r2, r0
+180e8710	msc r3, r3, r2, r16
+18100f00	mova r2, #0xf
+18103f00	mova r2, #0x3f
+18104910	abs r4, r1
+1810e907	mova r2, #-0x17
+1811a107	lda r8, [sp, #-96]
+1811a506	lda r8, [sp, #-348]
+1811b407	lda r0, [sp, #-76]
+1811cd07	lda r8, [sp, #-52]
+1811d107	lda r8, [sp, #-48]
+1811d507	lda r8, [sp, #-44]
+1811d907	lda r8, [sp, #-40]
+1811dd07	lda r8, [sp, #-36]
+1811e107	lda r8, [sp, #-32]
+1811e507	lda r8, [sp, #-28]
+1811ea07	lda r16, [sp, #-24]
+18139c13	add r14, r14, #0x4
+1813d612	add r11, r11, #0x4
+1816400b	vconv.bf16.fp32 wl6, bmll0
+1816400c	vconv.bf16.fp32 wl8, bmll0
+1816410c	vconv.bf16.fp32 wl8, bmll2
+1816410d	vconv.bf16.fp32 wl10, bmll2
+1816420a	vconv.bf16.fp32 wl4, bmll4
+1816420d	vconv.bf16.fp32 wl10, bmll4
+18166110	mac r16, r16, r1, r17
+18168714	mac r3, r3, r18, r17
+1816c109	vconv.bf16.fp32 wl3, bmll2
+18182216	acq #0x31, r1
+18184216	acq #0x32, r1
+18198307	lda p6, [sp, #-128]
+18198706	lda p6, [sp, #-380]
+1819c307	lda p6, [sp, #-64]
+1819c707	lda p6, [sp, #-60]
+181a0010	sel.nez r0, r0, r1, r27
+181a1810	sel.nez r12, r0, r1, r27
+181a1a10	sel.nez r13, r0, r1, r27
+181ac210	sel.nez r1, r3, r1, r27
+181b5a13	add r13, r13, #0x6
+18201700	mova r4, #0x17
+18224210	sel.eqz r1, r1, r2, r27
+18231c0b	vst.conv.bf16.fp32 cml0, [p3], #0x40
+18231c0c	vst.conv.bf16.fp32 cml0, [p4], #0x40
+18231d0b	vst.conv.bf16.fp32 cml2, [p3], #0x40
+18231e0c	vst.conv.bf16.fp32 cml4, [p4], #0x40
+18235a13	add r13, r13, #0x8
+18239c13	add r14, r14, #0x8
+1823de13	add r15, r15, #0x8
+18240138	vldb wl4, [p0, dj0]
+1824023e	vldb wl8, [p6, dj0]
+18264611	mac r3, r3, r5, r2
+18270811	add r4, r4, #0x9
+1828a007	mova r5, #-0x60
+182a5010	sel.nez r8, r1, r2, r27
+182ac210	sel.nez r1, r3, r2, r27
+18300210	clz r1, r0
+18300c11	clz r6, r4
+18304214	clz r1, r17
+1830c810	clz r4, r3
+18319d07	lda r9, [sp, #-100]
+1831a106	lda r9, [sp, #-352]
+1831b807	lda r1, [sp, #-72]
+1831c907	lda r9, [sp, #-56]
+1831cd07	lda r9, [sp, #-52]
+1831d107	lda r9, [sp, #-48]
+1831d507	lda r9, [sp, #-44]
+1831d907	lda r9, [sp, #-40]
+1831dd07	lda r9, [sp, #-36]
+1831e107	lda r9, [sp, #-32]
+1831e407	lda r1, [sp, #-28]
+18320010	sel.eqz r0, r0, r3, r27
+18324210	sel.eqz r1, r1, r3, r27
+18328410	sel.eqz r2, r2, r3, r27
+18340a3f	vldb x8, [p7], m0
+18341d38	vldb x4, [p0], #0x40
+18360909	vconv.bfp16ebs8.fp32 ex2, dm2
+1836090a	vconv.bfp16ebs8.fp32 ex4, dm2
+18390010	movx r0, #0xe
+1839a407	lda lr, [sp, #-92]
+1839a806	lda lr, [sp, #-344]
+1839c407	lda lr, [sp, #-60]
+1839d407	lda lr, [sp, #-44]
+1839d807	lda lr, [sp, #-40]
+1839dc07	lda lr, [sp, #-36]
+1839e007	lda lr, [sp, #-32]
+1839e407	lda lr, [sp, #-28]
+1839e807	lda lr, [sp, #-24]
+183a0010	sel.nez r0, r0, r3, r27
+183a4411	sel.nez r2, r5, r3, r27
+183a9810	sel.nez r12, r2, r3, r27
+18434210	add r1, r1, #0x10
+184a5e10	sel.nez r15, r1, r4, r27
+18519907	lda r10, [sp, #-104]
+18519d06	lda r10, [sp, #-356]
+1851bc07	lda r2, [sp, #-68]
+1851c907	lda r10, [sp, #-56]
+1851cd07	lda r10, [sp, #-52]
+1851d107	lda r10, [sp, #-48]
+1851d507	lda r10, [sp, #-44]
+1851d907	lda r10, [sp, #-40]
+1851dd07	lda r10, [sp, #-36]
+1851e407	lda r2, [sp, #-28]
+1851e807	lda r2, [sp, #-24]
+1851ec07	lda r2, [sp, #-20]
+1858e107	mova r11, #-0x1f
+185a4210	sel.nez r1, r1, r5, r27
+185ac610	sel.nez r3, r3, r5, r27
+185f0610	add r3, r0, #0x17
+18631e0c	vst.conv.bf16.fp32 cmh4, [p4], #0x40
+18638e11	add r7, r6, #0x18
+18664e14	mac r7, r7, r17, r6
+186a0811	sel.nez r4, r4, r6, r27
+18719507	lda r11, [sp, #-108]
+18719906	lda r11, [sp, #-360]
+1871ab07	lda r27, [sp, #-88]
+1871b307	lda r27, [sp, #-80]
+1871c007	lda r3, [sp, #-64]
+1871c507	lda r11, [sp, #-60]
+1871c907	lda r11, [sp, #-56]
+1871cd07	lda r11, [sp, #-52]
+1871d107	lda r11, [sp, #-48]
+1871d507	lda r11, [sp, #-44]
+1871d907	lda r11, [sp, #-40]
+1871e707	lda r27, [sp, #-28]
+1871e807	lda r3, [sp, #-24]
+1871eb07	lda r27, [sp, #-24]
+1871ef07	lda r27, [sp, #-20]
+1871f307	lda r27, [sp, #-16]
+18740939	vldb x5, [p1], m0
+18741d3f	vldb x5, [p7], #0x40
+187f711d	add.nc lc, r2, #-0x2
+1880701d	add.nc lc, r1, #0x0
+18820010	sel.eqz r0, r0, r8, r27
+18825010	sel.eqz r8, r1, r8, r27
+18830811	add r4, r4, #0x20
+18834a11	add r5, r5, #0x20
+18836010	add r16, r1, #0x20
+18841210	invsqrt r9, r0
+18880016	rel #0x30, r8
+18882216	acq #0x31, r8
+18884016	rel #0x32, r8
+18884216	acq #0x32, r8
+18886016	rel #0x33, r8
+18886216	acq #0x33, r8
+18888216	acq #0x34, r8
+1888a016	rel #0x35, r8
+18919107	lda r12, [sp, #-112]
+18919506	lda r12, [sp, #-364]
+1891ac07	lda r4, [sp, #-84]
+1891c107	lda r12, [sp, #-64]
+1891c507	lda r12, [sp, #-60]
+1891c907	lda r12, [sp, #-56]
+1891cd07	lda r12, [sp, #-52]
+1891d107	lda r12, [sp, #-48]
+1891d507	lda r12, [sp, #-44]
+1891f407	lda r4, [sp, #-12]
+18961009	vconv.bf16.fp32 x2, cml1
+1896410d	vconv.bf16.fp32 wl10, bmll3
+1896c008	vconv.bf16.fp32 wl1, bmll1
+18980016	rel #0x30, r9
+18982216	acq #0x31, r9
+18984016	rel #0x32, r9
+18986016	rel #0x33, r9
+18986216	acq #0x33, r9
+18988216	acq #0x34, r9
+1898a016	rel #0x35, r9
+1898a216	acq #0x35, r9
+1899c307	lda p7, [sp, #-64]
+18a20010	sel.eqz r0, r0, r10, r27
+18a31c0b	vst.conv.bf16.fp32 cml1, [p3], #0x40
+18a31d0c	vst.conv.bf16.fp32 cml3, [p4], #0x40
+18a40039	vldb wl2, [p1, dj0]
+18a41c09	vst.srs.2x cml1, s0, srssign1, [p1], #0x40
+18a80016	rel #0x30, r10
+18a84016	rel #0x32, r10
+18a88016	rel #0x34, r10
+18a8a016	rel #0x35, r10
+18ac1d3b	vldb.unpack y3, unpacksign1, [p3], #0x40
+18b00211	extend.u16 r1, r4
+18b00214	extend.u16 r1, r16
+18b08011	extend.u16 r0, r6
+18b18d07	lda r13, [sp, #-116]
+18b19106	lda r13, [sp, #-368]
+18b1c107	lda r13, [sp, #-64]
+18b1c507	lda r13, [sp, #-60]
+18b1c907	lda r13, [sp, #-56]
+18b1cd07	lda r13, [sp, #-52]
+18b1d107	lda r13, [sp, #-48]
+18b1f807	lda r5, [sp, #-8]
+18b20010	sel.eqz r0, r0, r11, r27
+18b24210	sel.eqz r1, r1, r11, r27
+18b80016	rel #0x30, r11
+18b82216	acq #0x31, r11
+18b84016	rel #0x32, r11
+18b84216	acq #0x32, r11
+18b8a016	rel #0x35, r11
+18ba4210	sel.nez r1, r1, r11, r27
+18ba8411	sel.nez r2, r6, r11, r27
+18ca0010	sel.nez r0, r0, r12, r27
+18d18907	lda r14, [sp, #-120]
+18d18d06	lda r14, [sp, #-372]
+18d1c107	lda r14, [sp, #-64]
+18d1c507	lda r14, [sp, #-60]
+18d1c907	lda r14, [sp, #-56]
+18d1cd07	lda r14, [sp, #-52]
+18d24210	sel.eqz r1, r1, r13, r27
+18df4b11	add r5, r5, #-0x9
+18e30b11	add r5, r4, #-0x8
+18e31c0b	vst.conv.bf16.fp32 cmh1, [p3], #0x40
+18e31d0c	vst.conv.bf16.fp32 cmh3, [p4], #0x40
+18e34d11	add r6, r5, #-0x8
+18e38b11	add r5, r6, #-0x8
+18e41e39	vldb wl11, [p1], #0x20
+18ea0013	sel.nez r0, r12, r14, r27
+18eac013	sel.nez r0, r15, r14, r27
+18f04a11	nez r5, r5
+18f18507	lda r15, [sp, #-124]
+18f18906	lda r15, [sp, #-376]
+18f1c107	lda r15, [sp, #-64]
+18f1c507	lda r15, [sp, #-60]
+18f1c907	lda r15, [sp, #-56]
+18f1ec07	lda r7, [sp, #-20]
+18f41d39	vldb x7, [p1], #0x40
+18f94010	movx r0, #0x7e
+18f9c017	movx r0, #-0x2
+18fa0411	sel.nez r2, r4, r15, r27
+18fa4013	sel.nez r0, r13, r15, r27
+18fa4210	sel.nez r1, r1, r15, r27
+18ff0110	add r0, r0, #-0x1
+18ff9d13	add r14, r14, #-0x1
+1c5b0880a603	vldb x4, [p0], #0x40; lshl r2, r0, r2
+22090820e6224802	vmov wl4, wh4; vmac dm0, dm0, x4, y0,r4
+22091520e6225405	vmov wl10, wh10; vmac dm0, dm0, x10, y4,r4
+2209282102d088a3	vst bmhl0, [p5], #0x40; vmac dm1, dm1, x4, y0,r4
+2215e80102809423	vst.srs.2x cml1, s0, srssign1, [p1], #0x40; vmul dm1, y2, y0,r0
+22211010e5322500	ltu r19, r18, r5; vmac dm0, dm0, x8, x1,r2
+22211018e5522900	ltu r21, r20, r5; vmac dm0, dm0, x8, x1,r3
+2241911485112300	add r17, r17, r3; vmac dm4, dm4, x8, x10,r2
+2241911c05322700	add r19, r19, r4; vmac dm4, dm4, x8, x10,r3
+2249482202d0c8a0	vst bmhl4, [p5, #0x0]; vmac dm2, dm2, x4, y1,r4
+22c9482202d084a3	vst bmlh0, [p5], #0x40; vmac dm2, dm2, x4, y3,r4
+2400eebad452	or r11, r10, r10; add.nc lc, r14, #0x0
+24ffe2ea8024	add r18, r4, #0x1; add.nc lc, r2, #-0x1
+2615e801a200706c3a000300	mova r3, #0x0; vldb x4, [p0], #0x40; mov crsrsmode, #0x0; vmul dm1, y2, y0,r0
+261c0000e24a032000f02c00	nopa ; nopb ; nopm ; nopv
+264127195b40292000f02c00	nopa ; nopb ; add r20, r20, #0x2; vmac dm1, dm1, x3, x10,r3
+2c0000000100	mova r1, #0x0; nopx
+2c0000002300	mova r3, #0x1; nopx
+2c0000b00302	vmov x0, scd; nopx
+2c0000d08640	lda r1, [p2, #0]; nopx
+2c0000f02c00	nopa ; nopx
+2c00202473d0	lda p7, [sp, #-384]; event #1
+2c00202473f8	lda p7, [sp, #-64]; event #1
+2c0050f02c00	nopa ; ret lr
+2c018a010602	mova r6, #0x10; add r2, r3, r16
+2c0196023100	mova r17, #0x1; add r5, r5, r16
+2c0204400300	mova p0, #0x0; movx r1, #0x0
+2c0208001b00	mova r27, #0x0; movx r2, #0x0
+2c0210001b00	mova r27, #0x0; movx r4, #0x0
+2c0228001b00	mova r27, #0x0; movx r10, #0x0
+2c0234001b00	mova r27, #0x0; movx r13, #0x0
+2c0238001b00	mova r27, #0x0; movx r14, #0x0
+2c023c001b00	mova r27, #0x0; movx r15, #0x0
+2c025c001840	mova r24, #0x200; movx r23, #0x0
+2c0a04008207	mova r2, #0x3c; movx r1, #0x1
+2c0e84d0c223	lda r16, [p1], #4; add r1, r1, #0x1
+2c0e9cd3da43	lda r22, [p2], #4; add r7, r7, #0x1
+2c118afd2c00	nopa ; ne r2, r27, r16
+2c140006c21f	mova r2, #0xfe; sel.nez r0, r12, r0, r27
+2c1608014100	mova r1, #0x2; add r2, r2, #0x2
+2c168cd1d243	lda r20, [p2], #4; add r3, r3, #0x2
+2c1c96010603	mova r6, #0x18; msc r5, r5, r3, r16
+2c20010025e0	mova r5, #-0xff; extend.u8 r0, r0
+2c2144f32c00	nopa ; add r17, r6, r1
+2c219cf22c00	nopa ; add r7, r5, r1
+2c2310070300	mova r3, #0x0; sub r4, r14, r1
+2c248c012100	mova r1, #0x1; sel.eqz r3, r3, r1, r27
+2c2638078100	mova r1, #0x4; add r14, r14, #0x4
+2c26bc078100	mova r1, #0x4; add r15, r15, #0x4
+2c291401e3ff	mova r3, #-0x1; and r5, r2, r1
+2c2b28000300	mova r3, #0x0; or r10, r0, r1
+2c2b6c010300	mova r3, #0x0; or r27, r2, r1
+2c3001fc2c00	nopa ; rel #0x30, r9
+2c3400006200	mova r2, #0x3; sel.nez r0, r0, r1, r27
+2c340000e101	mova r1, #0xf; sel.nez r0, r0, r1, r27
+2c340000e103	mova r1, #0x1f; sel.nez r0, r0, r1, r27
+2c3409070400	mova r4, #0x0; sel.nez r2, r14, r9, r27
+2c41f2fd2c00	nopa ; add r28, r27, r18
+2c4638070c01	mova r12, #0x8; add r14, r14, #0x8
+2c46bc070001	mova r0, #0x8; add r15, r15, #0x8
+2c4984000501	mova r5, #0x8; and r1, r1, r2
+2c518af22c00	nopa ; ne r2, r5, r18
+2c59ec012400	mova r4, #0x1; ltu r27, r3, r2
+2c5b25070300	mova r3, #0x0; lshl r9, r14, r10
+2c5b94fd2c00	nopa ; lshl r5, r27, r2
+2c5bde7abd22	vlda.conv.fp32.bf16 cmh3, [p1, #0x40]; lshl r23, r21, r18
+2c6485f02c00	nopa ; sel.eqz r1, r1, r11, r27
+2c6d8c02e402	mova r4, #0x17; xor r3, r5, r3
+2c7909250efe	lda r3, [sp, #-16]; ltu r2, r10, r11
+2c7b01002d00	mova r13, #0x1; lshl r0, r0, r11
+2c7b8c000100	mova r1, #0x0; lshl r3, r1, r3
+2c7b8c0026fc	mova r6, #-0x1f; lshl r3, r1, r3
+2c818c0645e0	mova r5, #-0xfe; add r3, r13, r4
+2c8485f02c00	nopa ; sel.eqz r1, r1, r12, r27
+2c9b40b80302	vmov x0, scd; lshl r16, r16, r4
+2c9f8c0107fe	mova r7, #-0x10; mul r3, r3, r4
+2ca108010600	mova r6, #0x0; add r2, r2, r5
+2ca9ecf02c00	nopa ; and r27, r1, r5
+2cc693002201	mova r2, #0x9; add r4, r1, #-0x8
+2cc69b002201	mova r2, #0x9; add r6, r1, #-0x8
+2ce994f02c00	nopa ; and r5, r1, r7
+2e15e80190720400002000f02c00	nopa ; nopb ; nopx ; vst.srs.2x cml1, s0, srssign1, [p1], #0x40; vmul dm1, y2, y0,r0
+34f3e28aa603	vldb x4, [p0], #0x40; add.nc lc, r2, #-0xd
+3c2017b89a20	vlda bmhl1, [p1, #0x0]; paddb [p4], m0
+3c583cf20ce1	padda [p7], m0; vldb.unpack y4, unpacksign1, [p1], #0x40
+3c58787293e3	vlda x2, [p7], #0x40; vldb.unpack y0, unpacksign1, [p1], #0xc0
+3cc83c349703	vlda wl2, [p0], #0x20; vldb wl9, [p2], #0x20
+3ce838fc0c21	padda [p1], m0; vldb x1, [p6], #0x40
+3ce838fc0c25	padda [p1], m1; vldb x1, [p6], #0x40
+3ce83cfe0c25	padda [p1], m1; vldb x9, [p7], #0x40
+44002000807f	movxm r0, #0x7f800000
+440020010001	movxm r2, #0x1000000
+440020010080	movxm r2, #-0x80000000
+440020020080	movxm r4, #-0x80000000
+440020024000	movxm r4, #0x400000
+440020034000	movxm r6, #0x400000
+44002008807f	movxm r16, #0x7f800000
+44002009807f	movxm r18, #0x7f800000
+440028000000	movxm r0, #0x400
+44003f300000	movxm r0, #0x3f80
+4400a000c07f	movxm r1, #0x7fc00000
+4400a001004f	movxm r3, #0x4f000000
+4400a0018000	movxm r3, #0x800000
+4400a001807f	movxm r3, #0x7f800000
+4400a0030001	movxm r7, #0x1000000
+4400a0030080	movxm r7, #-0x80000000
+4400a0088000	movxm r17, #0x800000
+4400be300000	movxm r1, #0x3f00
+4400c0400700	movxm p0, #0x74000
+4400c0420700	movxm p1, #0x74000
+4400c0440700	movxm p2, #0x74000
+4400c0800700	movxm p0, #0x78000
+4400c0820700	movxm p1, #0x78000
+4400c0840700	movxm p2, #0x78000
+4400c0a00700	movxm p0, #0x7a000
+4400c0c00700	movxm p0, #0x7c000
+4400c0c20700	movxm p1, #0x7c000
+4400c0c40700	movxm p2, #0x7c000
+4400c2720700	movxm p1, #0x77100
+4400c8000700	movxm p0, #0x70400
+4400c8020700	movxm p1, #0x70400
+4400c8040700	movxm p2, #0x70400
+4400c8100700	movxm p0, #0x71400
+4400c8120700	movxm p1, #0x71400
+4400c8140700	movxm p2, #0x71400
+4400c8200700	movxm p0, #0x72400
+4400c8260700	movxm p3, #0x72400
+4400c8300700	movxm p0, #0x73400
+4400ca500700	movxm p0, #0x75500
+4400ca540700	movxm p2, #0x75500
+4400ca600700	movxm p0, #0x76500
+4400d0440700	movxm p2, #0x74800
+4400d8020700	movxm p1, #0x70c00
+4400d8040700	movxm p2, #0x70c00
+4400d8100700	movxm p0, #0x71c00
+4400d8120700	movxm p1, #0x71c00
+4400d8160700	movxm p3, #0x71c00
+4400d8200700	movxm p0, #0x72c00
+4400da000700	movxm p0, #0x70d00
+4400da020700	movxm p1, #0x70d00
+4400da040700	movxm p2, #0x70d00
+4400da200700	movxm p0, #0x72d00
+4400da220700	movxm p1, #0x72d00
+4400da240700	movxm p2, #0x72d00
+4400da400700	movxm p0, #0x74d00
+4400da420700	movxm p1, #0x74d00
+4400da440700	movxm p2, #0x74d00
+4400da500700	movxm p0, #0x75d00
+4400da620700	movxm p1, #0x76d00
+4400da800700	movxm p0, #0x78d00
+4400da820700	movxm p1, #0x78d00
+4400da920700	movxm p1, #0x79d00
+4400daa00700	movxm p0, #0x7ad00
+4400dab00700	movxm p0, #0x7bd00
+4400e0090700	movxm sp, #0x70000
+4400ec010000	movxm ls, #0x600
+4400ed060000	movxm le, #0x680
+4400ee060000	movxm le, #0x700
+4400ef010000	movxm ls, #0x780
+4420e5160000	movxm le, #0x1290
+4420ef060000	movxm le, #0x790
+4440e5160000	movxm le, #0x12a0
+4440eb060000	movxm le, #0x5a0
+4440ed060000	movxm le, #0x6a0
+4440ee060000	movxm le, #0x720
+4440f5060000	movxm le, #0xaa0
+4458abc62737	movxm r13, #0x3727c5ac
+4460ee060000	movxm le, #0x730
+4460ef060000	movxm le, #0x7b0
+4460f5060000	movxm le, #0xab0
+446626f10475	movxm r2, #0x7504f333
+4472bf300000	movxm r1, #0x3fb9
+4480e5160000	movxm le, #0x12c0
+4480ea010000	movxm ls, #0x540
+4480f5060000	movxm le, #0xac0
+44a0e5160000	movxm le, #0x12d0
+44c0ea010000	movxm ls, #0x560
+44e0e9060000	movxm le, #0x4f0
+44e0ec060000	movxm le, #0x670
+44e0ef060000	movxm le, #0x7f0
+44febff0ff7f	movxm r1, #0x7fffffff
+44febff17f00	movxm r3, #0x7fffff
+44febff1ff7f	movxm r3, #0x7fffffff
+4601721b3757d55c32f62c00	nopa ; ltu r25, r24, r5; vextbcstshfl.64 x10, x10, r21, r29; vmac.f dm3, dm3, x9, x0, r3
+48018714	vmac.f dm4, dm4, x3, x8, r2
+4801871c	vmac.f dm4, dm4, x3, x8, r3
+48018724	vmac.f dm4, dm4, x3, x8, r4
+4801e203	vmul.f dm3, x1, x0, r0
+4801e303	vmul.f dm3, x1, x8, r0
+4801e802	vmul.f dm2, x4, x0, r0
+4801e849	vmul.f dm1, x4, x0, r9
+4801f463	vmul.f dm3, x10, x0, r12
+48210610	vmac.f dm0, dm0, x3, x1, r2
+48210618	vmac.f dm0, dm0, x3, x1, r3
+48210620	vmac.f dm0, dm0, x3, x1, r4
+48217411	vmac.f dm1, dm3, x10, x1, r2
+48217419	vmac.f dm1, dm3, x10, x1, r3
+48217421	vmac.f dm1, dm3, x10, x1, r4
+4821e501	vmul.f dm1, x2, x9, r0
+483f8463	vsub.f dm3, dm4, dm1, r12
+4841e049	vmul.f dm1, x0, x2, r9
+4841e704	vmul.f dm4, x3, x10, r0
+4841f04c	vmul.f dm4, x8, x2, r9
+4841f062	vmul.f dm2, x8, x2, r12
+4861e502	vmul.f dm2, x2, x11, r0
+4881e812	vmul.f dm2, x4, x4, r2
+48890620	vmac.f dm0, dm0, ex3, ex4, r4
+48896423	vmac.f dm3, dm3, ex2, ex4, r4
+48a1f223	vmul.f dm3, x9, x5, r4
+48c1ec60	vmul.f dm0, x6, x6, r12
+48c92621	vmac.f dm1, dm1, ex3, ex6, r4
+48c98424	vmac.f dm4, dm4, ex2, ex6, r4
+48e1f221	vmul.f dm1, x9, x7, r4
+48e1f624	vmul.f dm4, x11, x7, r4
+4942123906280100005b015879f62c00	nopa ; vldb.unpack y1, unpacksign1, [p3], #0xc0; nops ; nopx ; vshuffle x4, x10, x0, r3; vmac dm2, dm2, x4, y1,r4
+4946120100000000005b012000f02c00	nopa ; nopb ; nops ; nopxm ; vmac dm2, dm2, x4, y3,r4
+49481b3906680100005b01587872d3e3	vlda x10, [p7], #0x40; vldb.unpack y0, unpacksign1, [p1], #0xc0; nops ; nopx ; vshuffle x5, x10, x0, r3; vmac dm3, dm3, x4, y4,r4
+4956090100000000005b01583bf62c00	nopa ; vldb.unpack y3, unpacksign1, [p3], #0x40; nops ; nopxm ; vmac dm1, dm1, x5, y3,r4
+4958007911250100005b01683dfc2c00	nopa ; vldb x10, [p6], #0x40; nops ; nopx ; vmov wl4, wh5; vmac dm0, dm0, x5, y4,r4
+4b241b39429d0200003609eb3bf22c00	nopa ; vldb x7, [p1], #0x40; vconv.bfp16ebs8.fp32 ex6, dm2; nopx ; vshuffle x10, x7, x5, r1; vmac.f dm3, dm3, ex2, ex4, r4
+4b34003902a60200003689e93c7ea5a3	vlda.conv.fp32.bf16 cml2, [p5], #0x40; vldb x9, [p7], #0x40; vconv.bfp16ebs8.fp32 ex3, dm2; nopx ; vshuffle x10, x9, x8, r1; vmac.f dm0, dm0, ex3, ex4, r4
+4e0172133767d54cf82600f02c00	nopa ; nopb ; ltu r28, r27, r4; vextbcstshfl.64 x10, x10, r25, r29; vmac.f dm3, dm3, x9, x0, r2
+4e01722337635500002000f02c00	nopa ; nopb ; nopx ; vextbcstshfl.64 x10, x10, r24, r29; vmac.f dm3, dm3, x9, x0, r4
+4e6133113793290000683cfa2c00	nopa ; vldb x8, [p5], #0x40; nopx ; vextbcstshfl.64 x5, x3, r4, r29; vmac.f dm1, dm1, x9, x11, r2
+4e6133193797290000683cfa2c00	nopa ; vldb x8, [p5], #0x40; nopx ; vextbcstshfl.64 x5, x3, r5, r29; vmac.f dm1, dm1, x9, x11, r3
+4e61332137df290000683cfa2c00	nopa ; vldb x8, [p5], #0x40; nopx ; vextbcstshfl.64 x5, x3, r23, r29; vmac.f dm1, dm1, x9, x11, r4
+5200002000b082fc	st r0, [sp, #-28]; nopb ; nopx
+5200002000b0a2fa	st r8, [sp, #-44]; nopb ; nopx
+5200002000b0eefd	st r27, [sp, #-20]; nopb ; nopx
+58030118	vextbcst.16 x0, x0, #0x0
+58033c18	vextbcst.128 x0, x7, #0x0
+5803ac1d	vextbcst.128 x11, x5, #0x0
+5c0000b007d5	st lr, [sp, #-344]; nopx
+5c0000b00ef8	st r3, [sp, #-64]; nopx
+5c0000b00efd	st r3, [sp, #-24]; nopx
+5c0000b016ff	st r5, [sp, #-8]; nopx
+5c0000b02efa	st r11, [sp, #-48]; nopx
+5c0000b06ef6	st r27, [sp, #-80]; nopx
+5c0000b06efd	st r27, [sp, #-24]; nopx
+5c0000b08afd	st r2, [sp, #-20]; nopx
+5c0000b0a2fb	st r8, [sp, #-36]; nopx
+5c0000b0a6f3	st r9, [sp, #-100]; nopx
+5c0000b0a6fa	st r9, [sp, #-44]; nopx
+5c0000b0a6fb	st r9, [sp, #-36]; nopx
+5c01b0b796fc	st r5, [sp, #-28]; add r12, r15, r0
+5c09c6b036f9	st r13, [sp, #-56]; and r17, r1, r16
+5c0e04318603	st r1, [p0], #4; add r1, r2, #0x1
+5c0e04328603	st r1, [p0], #4; add r1, r4, #0x1
+5c0e04338603	st r1, [p0], #4; add r1, r6, #0x1
+5c0e04388603	st r1, [p0], #4; add r1, r16, #0x1
+5c0e1c389e63	st r7, [p3], #4; add r7, r16, #0x1
+5c0e1c399e63	st r7, [p3], #4; add r7, r18, #0x1
+5c0e1c3a9e63	st r7, [p3], #4; add r7, r20, #0x1
+5c0e1c3b9e63	st r7, [p3], #4; add r7, r22, #0x1
+5c0e84318603	st r1, [p0], #4; add r1, r3, #0x1
+5c0e84328603	st r1, [p0], #4; add r1, r5, #0x1
+5c0e84338600	st r1, [p0, #0]; add r1, r7, #0x1
+5c0e9c389e63	st r7, [p3], #4; add r7, r17, #0x1
+5c0e9c399e63	st r7, [p3], #4; add r7, r19, #0x1
+5c0e9c3a9e60	st r7, [p3, #0]; add r7, r21, #0x1
+5c1384b0b2d2	st r12, [sp, #-364]; ge r1, r1, r0
+5c1640d89483	vst bmlh1, [p4], #0x40; add r16, r16, #0x2
+5c2039b0baf8	st r14, [sp, #-60]; extend.u8 r14, r0
+5c208db1baf8	st r14, [sp, #-60]; extend.u8 r3, r3
+5c2d00b126fb	st r9, [sp, #-40]; xor r0, r2, r1
+5c4981b02efa	st r11, [sp, #-48]; and r0, r1, r10
+5c59093282c0	st r0, [p6, #0]; ltu r2, r4, r10
+5c599c319e62	st r7, [p3, #4]; ltu r7, r3, r2
+5c7405648151	movs p2, r12; sel.nez r1, r8, r11, r27
+5c740564a151	movs p2, r13; sel.nez r1, r8, r11, r27
+5c7b0cb1b2f9	st r12, [sp, #-52]; lshl r3, r2, r3
+5c89a0b2a2fb	st r8, [sp, #-36]; and r8, r5, r4
+5ca100d0ac82	vst bmhh2, [p4, #0x40]; add r0, r0, r5
+5cb405648151	movs p2, r12; sel.nez r1, r8, r13, r27
+5cb998b13ef8	st r15, [sp, #-64]; ltu r6, r3, r5
+5cd91cb207fc	st lr, [sp, #-32]; ltu r7, r4, r6
+5cd94cd89883	vst bmhl1, [p4], #0x40; ltu r19, r16, r6
+5ce920b0a2fb	st r8, [sp, #-36]; and r8, r0, r7
+62010310460b3c00	vextbcst.128 x0, x7, #0x2; vmac.f dm0, dm0, x1, x8, r2
+62010318460b3c00	vextbcst.128 x0, x7, #0x2; vmac.f dm0, dm0, x1, x8, r3
+62010320460b3c00	vextbcst.128 x0, x7, #0x2; vmac.f dm0, dm0, x1, x8, r4
+6201041046073c04	vextbcst.128 x8, x7, #0x1; vmac.f dm0, dm0, x2, x0, r2
+6201041846073c04	vextbcst.128 x8, x7, #0x1; vmac.f dm0, dm0, x2, x0, r3
+6201042046073c04	vextbcst.128 x8, x7, #0x1; vmac.f dm0, dm0, x2, x0, r4
+62010810460fbc03	vextbcst.128 x7, x7, #0x3; vmac.f dm0, dm0, x4, x0, r2
+62010818460fbc03	vextbcst.128 x7, x7, #0x3; vmac.f dm0, dm0, x4, x0, r3
+62010820460fbc03	vextbcst.128 x7, x7, #0x3; vmac.f dm0, dm0, x4, x0, r4
+62010a1046070c02	vextbcst.128 x4, x1, #0x1; vmac.f dm0, dm0, x5, x0, r2
+62010a10460f8c00	vextbcst.128 x1, x1, #0x3; vmac.f dm0, dm0, x5, x0, r2
+62010a1846070c02	vextbcst.128 x4, x1, #0x1; vmac.f dm0, dm0, x5, x0, r3
+62010a18460f8c00	vextbcst.128 x1, x1, #0x3; vmac.f dm0, dm0, x5, x0, r3
+62010a2046070c02	vextbcst.128 x4, x1, #0x1; vmac.f dm0, dm0, x5, x0, r4
+62010a20460f8c00	vextbcst.128 x1, x1, #0x3; vmac.f dm0, dm0, x5, x0, r4
+6201351266739e01	vextbcstshfl.64 x3, x3, r25, r29; vmac.f dm2, dm1, x10, x8, r2
+6201351a66739d01	vextbcstshfl.64 x3, x3, r21, r29; vmac.f dm2, dm1, x10, x8, r3
+6201352266339e01	vextbcstshfl.64 x3, x3, r24, r29; vmac.f dm2, dm1, x10, x8, r4
+620169136673d504	vextbcstshfl.64 x9, x10, r21, r29; vmac.f dm3, dm3, x4, x8, r2
+6201691b6673d404	vextbcstshfl.64 x9, x10, r17, r29; vmac.f dm3, dm3, x4, x8, r3
+6201692366f3d404	vextbcstshfl.64 x9, x10, r19, r29; vmac.f dm3, dm3, x4, x8, r4
+62017213460fac02	vextbcst.128 x5, x5, #0x3; vmac.f dm3, dm3, x9, x0, r2
+6201721366335601	vextbcstshfl.64 x2, x10, r24, r29; vmac.f dm3, dm3, x9, x0, r2
+6201721b460fac02	vextbcst.128 x5, x5, #0x3; vmac.f dm3, dm3, x9, x0, r3
+6201721b66335501	vextbcstshfl.64 x2, x10, r20, r29; vmac.f dm3, dm3, x9, x0, r3
+62017223460fac02	vextbcst.128 x5, x5, #0x3; vmac.f dm3, dm3, x9, x0, r4
+6201722366b35501	vextbcstshfl.64 x2, x10, r22, r29; vmac.f dm3, dm3, x9, x0, r4
+6221061066044405	vshuffle x10, x8, x8, r1; vmac.f dm0, dm0, x3, x1, r2
+6221061866084405	vshuffle x10, x8, x8, r2; vmac.f dm0, dm0, x3, x1, r3
+62210620660c4405	vshuffle x10, x8, x8, r3; vmac.f dm0, dm0, x3, x1, r4
+623d0400c6061001	vshift x2, x2, x0, r1; vadd.f dm0, dm0, dm1, r0
+623d0400c60a1001	vshift x2, x2, x0, r2; vadd.f dm0, dm0, dm1, r0
+623d0400c61e1000	vshift x0, x2, x0, r7; vadd.f dm0, dm0, dm1, r0
+623d0400e6920000	vmov bmll0, x0; vadd.f dm0, dm0, dm1, r0
+623d0400e6920400	vmov bmll0, x2; vadd.f dm0, dm0, dm1, r0
+623d0460047097fe	vlda x2, [sp, #-0xc0]; vadd.f dm0, dm0, dm1, r12
+623d0460c60a0100	vshift x0, x0, x2, r2; vadd.f dm0, dm0, dm1, r12
+623d0460c60e0100	vshift x0, x0, x2, r3; vadd.f dm0, dm0, dm1, r12
+623d0460c6120100	vshift x0, x0, x2, r4; vadd.f dm0, dm0, dm1, r12
+623d0460c63e0100	vshift x0, x0, x2, r15; vadd.f dm0, dm0, dm1, r12
+623d2001e6128000	vmov bmhl0, bmll0; vadd.f dm1, dm1, dm0, r0
+623d200ce6f25903	vtanh wl6, bmll3; vadd.f dm4, dm1, dm0, r1
+623d4428e6320304	vconv.fp32.bf16 bmll4, wl1; vadd.f dm0, dm2, dm1, r5
+6261331166731d02	vextbcstshfl.64 x4, x3, r21, r29; vmac.f dm1, dm1, x9, x11, r2
+6261331166f39d02	vextbcstshfl.64 x5, x3, r23, r29; vmac.f dm1, dm1, x9, x11, r2
+6261331966731c02	vextbcstshfl.64 x4, x3, r17, r29; vmac.f dm1, dm1, x9, x11, r3
+6261331966f39c02	vextbcstshfl.64 x5, x3, r19, r29; vmac.f dm1, dm1, x9, x11, r3
+6261332166739d02	vextbcstshfl.64 x5, x3, r21, r29; vmac.f dm1, dm1, x9, x11, r4
+6261332166f31c02	vextbcstshfl.64 x4, x3, r19, r29; vmac.f dm1, dm1, x9, x11, r4
+6261531266331d01	vextbcstshfl.64 x2, x3, r20, r29; vmac.f dm2, dm2, x9, x11, r2
+6261531a66331801	vextbcstshfl.64 x2, x3, r0, r29; vmac.f dm2, dm2, x9, x11, r3
+6261532266331801	vextbcstshfl.64 x2, x3, r0, r29; vmac.f dm2, dm2, x9, x11, r4
+6261891466b35501	vextbcstshfl.64 x2, x10, r22, r29; vmac.f dm4, dm4, x4, x11, r2
+6261891c66b35401	vextbcstshfl.64 x2, x10, r18, r29; vmac.f dm4, dm4, x4, x11, r3
+6261892466335501	vextbcstshfl.64 x2, x10, r20, r29; vmac.f dm4, dm4, x4, x11, r4
+62618b144607c403	vextbcst.128 x7, x8, #0x1; vmac.f dm4, dm4, x5, x11, r2
+62618b1c4607c403	vextbcst.128 x7, x8, #0x1; vmac.f dm4, dm4, x5, x11, r3
+62618b244607c403	vextbcst.128 x7, x8, #0x1; vmac.f dm4, dm4, x5, x11, r4
+62618b24460f4404	vextbcst.128 x8, x8, #0x3; vmac.f dm4, dm4, x5, x11, r4
+62810c10460b0c00	vextbcst.128 x0, x1, #0x2; vmac.f dm0, dm0, x6, x4, r2
+62810c18460b0c00	vextbcst.128 x0, x1, #0x2; vmac.f dm0, dm0, x6, x4, r3
+628164136633d104	vextbcstshfl.64 x9, x10, r4, r29; vmac.f dm3, dm3, x2, x4, r2
+6281641b6673d104	vextbcstshfl.64 x9, x10, r5, r29; vmac.f dm3, dm3, x2, x4, r3
+6281642366f3d504	vextbcstshfl.64 x9, x10, r23, r29; vmac.f dm3, dm3, x2, x4, r4
+6289062002c02631	vconv.bfp16ebs8.fp32 ex3, dm2; vmac.f dm0, dm0, ex3, ex4, r4
+6289642302c02661	vconv.bfp16ebs8.fp32 ex6, dm2; vmac.f dm3, dm3, ex2, ex4, r4
+62a1241166b31d03	vextbcstshfl.64 x6, x3, r22, r29; vmac.f dm1, dm1, x2, x5, r2
+62a1241966b31c03	vextbcstshfl.64 x6, x3, r18, r29; vmac.f dm1, dm1, x2, x5, r3
+62a1242166331d03	vextbcstshfl.64 x6, x3, r20, r29; vmac.f dm1, dm1, x2, x5, r4
+62a18c144603c405	vextbcst.128 x11, x8, #0x0; vmac.f dm4, dm4, x6, x5, r2
+62a18c1c4603c405	vextbcst.128 x11, x8, #0x0; vmac.f dm4, dm4, x6, x5, r3
+62a18c244603c405	vextbcst.128 x11, x8, #0x0; vmac.f dm4, dm4, x6, x5, r4
+62a1f622660ca204	vshuffle x9, x4, x4, r3; vmul.f dm2, x11, x5, r4
+62c1481166739c00	vextbcstshfl.64 x1, x3, r17, r29; vmac.f dm1, dm2, x4, x6, r2
+62c1481966b39900	vextbcstshfl.64 x1, x3, r6, r29; vmac.f dm1, dm2, x4, x6, r3
+62c1482166739c00	vextbcstshfl.64 x1, x3, r17, r29; vmac.f dm1, dm2, x4, x6, r4
+62c18214460bac05	vextbcst.128 x11, x5, #0x2; vmac.f dm4, dm4, x1, x6, r2
+62c1821c460bac05	vextbcst.128 x11, x5, #0x2; vmac.f dm4, dm4, x1, x6, r3
+62c18224460bac05	vextbcst.128 x11, x5, #0x2; vmac.f dm4, dm4, x1, x6, r4
+62e10c1046030c00	vextbcst.128 x0, x1, #0x0; vmac.f dm0, dm0, x6, x7, r2
+62e10c1846030c00	vextbcst.128 x0, x1, #0x0; vmac.f dm0, dm0, x6, x7, r3
+62e10c2046030c00	vextbcst.128 x0, x1, #0x0; vmac.f dm0, dm0, x6, x7, r4
+62e1241166331e03	vextbcstshfl.64 x6, x3, r24, r29; vmac.f dm1, dm1, x2, x7, r2
+62e1241966331d03	vextbcstshfl.64 x6, x3, r20, r29; vmac.f dm1, dm1, x2, x7, r3
+62e1242166b31d03	vextbcstshfl.64 x6, x3, r22, r29; vmac.f dm1, dm1, x2, x7, r4
+62e1641366f3d504	vextbcstshfl.64 x9, x10, r23, r29; vmac.f dm3, dm3, x2, x7, r2
+62e1641b66f3d404	vextbcstshfl.64 x9, x10, r19, r29; vmac.f dm3, dm3, x2, x7, r3
+62e164236673d504	vextbcstshfl.64 x9, x10, r21, r29; vmac.f dm3, dm3, x2, x7, r4
+62e18c14460bc405	vextbcst.128 x11, x8, #0x2; vmac.f dm4, dm4, x6, x7, r2
+62e18c1c460bc405	vextbcst.128 x11, x8, #0x2; vmac.f dm4, dm4, x6, x7, r3
+62e18c24460bc405	vextbcst.128 x11, x8, #0x2; vmac.f dm4, dm4, x6, x7, r4
+6401a0410300	sel.nez r0, r0, r1, r27; mov r3, #0x0
+6401a0910110	ltu r0, r2, r0; mov r3, #0x0
+6401a0914550	ltu r1, r10, r2; mov r3, #0x0
+640305c3cc89	mac r7, r7, r17, r6; vextract.32 r6, x0, #0x0, vaddsign1
+6611f41a84522b360971a5c3	vlda.conv.fp32.bf16 cml2, [p6], #0x40; vconv.bfp16ebs8.fp32 ex2, dm2; add r21, r21, r5; vmul.f dm2, y5, y0, r3
+66c984246208cc6d147eada3	vlda.conv.fp32.bf16 cmh2, [p5], #0x40; vldb x8, [p7], m0; vshuffle x11, x9, x8, r2; vmac.f dm4, dm4, ex2, ex6, r4
+6e89062023606a00006c1273a5a3	vlda.conv.fp32.bf16 cml2, [p5], #0x40; vconv.bfp16ebs8.fp32 ex3, dm2; vshuffle x10, x9, x8, r1; vmac.f dm0, dm0, ex3, ex4, r4
+7610004cfeffbf1dc707d0ff	mova r16, #-0x2; st p6, [sp, #-60]; movxm r18, #-0x800
+7610008a0000801dc707c7ff	mova r7, #-0x2; st p6, [sp, #-60]; movxm r4, #0x400
+7610800edd0180111401e9ff	mova r9, #-0x1; st r0, [p1, #4]; movxm r8, #0x77d00
+7610808ec901801db9070200	mova r2, #0x0; st p2, [sp, #-72]; movxm r12, #0x72d00
+761080aec901801db9070200	mova r2, #0x0; st p2, [sp, #-72]; movxm r13, #0x72d00
+761080b6e0018095d1070000	mova r0, #0x0; st r12, [sp, #-48]; movxm p1, #0x78d00
+761080b6e00180d589070000	mova r0, #0x0; st r14, [sp, #-120]; movxm p1, #0x78d00
+761080b6e00180f585070000	mova r0, #0x0; st r15, [sp, #-124]; movxm p1, #0x78d00
+761080cec101801104010300	mova r3, #0x0; st r0, [p1, #0]; movxm r14, #0x70d00
+761080cec101801104010500	mova r5, #0x0; st r0, [p1, #0]; movxm r14, #0x70d00
+761080eec101801104010300	mova r3, #0x0; st r0, [p1, #0]; movxm r15, #0x70d00
+761080eec9018075f0070400	mova r4, #0x0; st r3, [sp, #-16]; movxm r15, #0x72d00
+765800080380809dc3079d03	mova r29, #0x1c; st p7, [sp, #-64]; event #0; mov r24, #0x0
+765800480380809dc3079d03	mova r29, #0x1c; st p7, [sp, #-64]; event #0; mov r26, #0x0
+7658004869b08095cd070d00	mova r13, #0x0; st r12, [sp, #-52]; movx r11, #0x3; mov r10, #0x0
+76580048c9b7beb5c1070c00	mova r12, #0x0; st r13, [sp, #-64]; movx r11, #-0x2; mov r10, #0x0
+76580048c9b7beb5c5070c00	mova r12, #0x0; st r13, [sp, #-60]; movx r11, #-0x2; mov r10, #0x0
+7658006889c080b5c1070d00	mova r13, #0x0; st r13, [sp, #-64]; movx r12, #0x4; mov r11, #0x0
+7658006889c7bed5c1070d00	mova r13, #0x0; st r14, [sp, #-64]; movx r12, #-0x4; mov r11, #0x0
+76580068e887bef5c1072900	mova r9, #0x1; st r15, [sp, #-64]; movx r8, #-0x1; mov r3, #0x0
+76580068eb87be3dd8072900	mova r9, #0x1; st lr, [sp, #-40]; movx r8, #-0x1; mov r27, #0x0
+76580068eb87bed5c1072900	mova r9, #0x1; st r14, [sp, #-64]; movx r8, #-0x1; mov r27, #0x0
+76580068eb87bef5c1072900	mova r9, #0x1; st r15, [sp, #-64]; movx r8, #-0x1; mov r27, #0x0
+765800b84810819dc3f78c25	padda [p1], #0x80; st p7, [sp, #-64]; movx r17, #0x2; mov crunpacksize, #0x0
+76580108c9c0803de0070d00	mova r13, #0x0; st lr, [sp, #-32]; movx r12, #0x6; mov r8, #0x1
+765802080280809dc3870040	mova m0, #0x200; st p7, [sp, #-64]; event #0; mov r16, #0x2
+765802280280809dc3870040	mova m0, #0x200; st p7, [sp, #-64]; event #0; mov r17, #0x2
+7658024809b0803ddc07ccff	mova r12, #-0x2; st lr, [sp, #-36]; movx r11, #0x0; mov r10, #0x2
+765803c88a70811dc707b800	mova r24, #0x5; st p6, [sp, #-60]; movx r23, #0x4; mov r22, #0x3
+76580588ea50811dc7073700	mova r23, #0x1; st p6, [sp, #-60]; movx r21, #0x7; mov r20, #0x5
+765806e8ea80811dc7071910	mova r25, #0x80; st p6, [sp, #-60]; movx r24, #0x7; mov r23, #0x6
+765807280380809dc3079d03	mova r29, #0x1c; st p7, [sp, #-64]; event #0; mov r25, #0x7
+7658088888c780d505070d00	mova r13, #0x0; st r14, [sp, #-252]; movx r12, #0x3c; mov r4, #0x8
+76580ec80870841dc707d0ff	mova r16, #-0x2; st p6, [sp, #-60]; movx r7, #0x80; mov r6, #0xe
+7658206884008016f80761ff	mova r1, #-0x5; vst bmll0, [sp, #-0x80]; add r0, r0, r1; mov r3, #0x20
+76583c0874e30a8b84070201	mova r2, #0x8; movs p7, p1; ashl r14, r5, r6; mov r0, #0x3c
+76583c2bf5e08036fc070f02	mova r15, #0x10; vst bmlh0, [sp, #-0x40]; ashl r14, r0, r1; mov r9, #0x33c
+7658ff0f2990803dd4070a00	mova r10, #0x0; st lr, [sp, #-44]; movx r9, #0x1; mov r8, #-0x1
+7658ff0f299080f5c1074a00	mova r10, #0x2; st r15, [sp, #-64]; movx r9, #0x1; mov r8, #-0x1
+7658ff2f2980803dd8078aff	mova r10, #-0x4; st lr, [sp, #-40]; movx r8, #0x1; mov r9, #-0x1
+7658ff2f2980803ddc074a00	mova r10, #0x2; st lr, [sp, #-36]; movx r8, #0x1; mov r9, #-0x1
+7658ff6fc997bef5c1074a00	mova r10, #0x2; st r15, [sp, #-64]; movx r9, #-0x2; mov r11, #-0x1
+767000000002008b84000640	mova r6, #0x200; movs p0, p1; paddxm [sp], #0x40
+767000000002008b84000740	mova r7, #0x200; movs p0, p1; paddxm [sp], #0x40
+767000000002008b84001380	mova r19, #-0x400; movs p0, p1; paddxm [sp], #0x40
+767000000002008b84009300	mova r19, #0x4; movs p0, p1; paddxm [sp], #0x40
+767810008430018b80b7aa20	vlda bmhl2, [p1, #0x0]; movs p7, p0; add r19, r0, r1; mov m0, r0
+76781006ad6b2f0b9bf10ca5	padda [p5], m1; movs p1, r27; or r22, r23, r23; mov m2, r24
+7678100784b2390b9ff50c81	padda [p4], m0; movs p5, r31; add r27, r28, r5; mov m0, r28
+76781008018080f5c907e401	mova r4, #0xf; st r15, [sp, #-56]; event #0; mov r8, r0
+767810808430010b96f50c85	padda [p4], m1; movs p5, r22; add r19, r0, r1; mov m1, r0
+76784900f4100033f407a2fc	mova r2, #-0x1b; vst x0, [sp, #-0xc0]; ashl r1, r0, r1; vmov bmll0, x0
+767849500080809dc3078307	mova r3, #0x3c; st p7, [sp, #-64]; event #0; vmov x1, x0
+767849900451108b80068c67	mova r12, #0x33c; movs p6, p0; add r5, r8, r2; vmov x2, x0
+7678602909a0038b88f30ca5	padda [p5], m1; movs p3, p2; movx r26, #0x40; mov r9, p1
+7678603108408135c9075500	mova r21, #0x2; st r9, [sp, #-56]; movx r20, #0x0; mov p0, p1
+7678603188508135c907b600	mova r22, #0x5; st r9, [sp, #-56]; movx r21, #0x4; mov p0, p1
+767860690b50038b88f30ca5	padda [p5], m1; movs p3, p2; movx r21, #0x40; mov r27, p1
+7678608d0b70038b88f30c29	padda [p1], m2; movs p3, p2; movx r23, #0x40; mov r28, p5
+767860b08b20008b80064b00	mova r11, #0x2; movs p6, p0; movx r2, #0x4; mov p7, p0
+767860e80b30bd15cd870078	mova m0, #0x3c0; st r8, [sp, #-52]; movx r19, #-0x80; mov r31, p0
+767860e84b308115cd077400	mova r20, #0x3; st r8, [sp, #-52]; movx r19, #0x2; mov r31, p0
+767890816c380d0b94f10ca5	padda [p5], m1; movs p1, r20; lshl r19, r6, r16; mov m1, r6
+7678b9060840bd1dc7870078	mova m0, #0x3c0; st p6, [sp, #-60]; movx r20, #-0x80; vbcst.16 x0, r3
+7678d006ecc8358b88f40c61	padda [p3], m0; movs p4, p2; lshl r28, r26, r17; mov m0, r27
+7808911b	vshuffle x7, x2, x2, r2
+7808a21d	vshuffle x11, x4, x4, r2
+780c501d	vshuffle x10, x10, x0, r3
+780c911a	vshuffle x5, x2, x2, r3
+78110018	vinsert.32 x0, x0, #0, r0
+78183418	vshuffle x0, x6, x8, r6
+78310118	vinsert.32 x0, x0, #0, r9
+7831011b	vinsert.32 x6, x0, #0, r9
+7833d01c	vextbcstshfl.64 x9, x10, r0, r29
+7833d51c	vextbcstshfl.64 x9, x10, r20, r29
+78848819	vshuffle x3, x1, x1, r1
+78888819	vshuffle x3, x1, x1, r2
+788c8819	vshuffle x3, x1, x1, r3
+789c0018	vshuffle x0, x0, x1, r7
+7e6021330faaa0306d2500f02c00	nopa ; nopb ; add r22, r21, r19; mov m2, r21; movs p1, r25
+7e602b0000000000002000000000	mova r0, #0x0; nopb ; nopxm ; nops
+7e602b0000000000002000f02c00	nopa ; nopb ; nopxm ; nops
+7e602b0002001d00002400f02c00	nopa ; nopb ; movxm r7, #-0x80000000; nops
+7e602b000800001c002000f02c00	nopa ; nopb ; jl #0x700; nops
+7e602b000800002e002000f02c00	nopa ; nopb ; jl #0xb80; nops
+7e602b000800004e002000f02c00	nopa ; nopb ; jl #0x1380; nops
+7e602b000800404d002000f02c00	nopa ; nopb ; jl #0x1350; nops
+7e602b000800801d002000f02c00	nopa ; nopb ; jl #0x760; nops
+7e602b000800802d002000f02c00	nopa ; nopb ; jl #0xb60; nops
+7e602b0008008037002000f02c00	nopa ; nopb ; jl #0xde0; nops
+7e602b000800804d002000f02c00	nopa ; nopb ; jl #0x1360; nops
+7e602b000800804f002000f02c00	nopa ; nopb ; jl #0x13e0; nops
+7e602b000800c02d002000f02c00	nopa ; nopb ; jl #0xb70; nops
+7e602b000800c032002000f02c00	nopa ; nopb ; jl #0xcb0; nops
+7e602b000800c073002000f02c00	nopa ; nopb ; jl #0x1cf0; nops
+7e602b000800c0d3002000f02c00	nopa ; nopb ; jl #0x34f0; nops
+7e602b000e000040002000f02c00	nopa ; nopb ; paddxm [sp], #0x40; nops
+7e602b000f0a0800002000f02c00	nopa ; nopb ; nopx ; mov dj0, r1; nops
+7e602b002f411200002000f02c00	nopa ; nopb ; nopx ; vmov x2, bmll1; nops
+7e602b00ab060931082300000510	mova r5, #0x80; nopb ; movx r4, #0x30c; mov r2, #0x35; nops
+7e602b00af340088222600f02c00	nopa ; nopb ; acq #0x31, r8; nopm ; nops
+7e602b00af340098002600f02c00	nopa ; nopb ; rel #0x30, r9; nopm ; nops
+7e602b00af3400a8002600f02c00	nopa ; nopb ; rel #0x30, r10; nopm ; nops
+7e602b00af3400b8002600f02c00	nopa ; nopb ; rel #0x30, r11; nopm ; nops
+7e602b00af348028402000f02c00	nopa ; nopb ; ne r0, r1, r2; nopm ; nops
+7e602b00af348041482000000504	mova r5, #0x20; nopb ; sub r4, r1, r4; nopm ; nops
+7e60614e0fac5501622097f60c25	padda [p1], m1; paddb [p3], m2; movx r17, #0x40; mov r21, p5; movs m2, r19
+7e60e1330fd2a020b72600f02c00	nopa ; nopb ; add r27, r26, r18; mov m2, r26; movs p1, r31
+840000100600	j #0xc20
+840000200600	j #0xc40
+840000480800	j #0x1090
+840000580800	j #0x10b0
+840000680700	j #0xed0
+840000a00400	j #0x940
+840100200610	jz r2, #0xc40
+840100200830	jz r6, #0x1040
+840100300000	jz r0, #0x60
+840100380458	jz r11, #0x870
+840100580358	jz r11, #0x6b0
+840100580828	jz r5, #0x10b0
+840100680528	jz r5, #0xad0
+840100800628	jz r5, #0xd00
+840100880228	jz r5, #0x510
+840100900230	jz r6, #0x520
+8401009006d8	jz r27, #0xd20
+840100a80720	jz r4, #0xf50
+840100d80230	jz r6, #0x5b0
+840100e00280	jz r16, #0x5c0
+840100e80608	jz r1, #0xdd0
+840140000400	jnz r0, #0x800
+8401400004d8	jnz r27, #0x800
+840140080808	jnz r1, #0x1010
+840140080dc8	jnz r25, #0x1a10
+8401400819c8	jnz r25, #0x3210
+840140280000	jnz r0, #0x50
+840140280038	jnz r7, #0x50
+840140280318	jnz r3, #0x650
+840140300000	jnz r0, #0x60
+840140300210	jnz r2, #0x460
+840140380000	jnz r0, #0x70
+840140380008	jnz r1, #0x70
+840140380068	jnz r13, #0x70
+840140400610	jnz r2, #0xc80
+840140500000	jnz r0, #0xa0
+840140500008	jnz r1, #0xa0
+840140580008	jnz r1, #0xb0
+840140580388	jnz r17, #0x6b0
+840140580828	jnz r5, #0x10b0
+840140780108	jnz r1, #0x2f0
+840140780810	jnz r2, #0x10f0
+840140800010	jnz r2, #0x100
+840140880510	jnz r2, #0xb10
+840140900810	jnz r2, #0x1120
+840140a002d8	jnz r27, #0x540
+840140a80270	jnz r14, #0x550
+840140b00298	jnz r19, #0x560
+840140b00498	jnz r19, #0x960
+840140b00888	jnz r17, #0x1160
+840140b80488	jnz r17, #0x970
+840140c00488	jnz r17, #0x980
+840140c004d0	jnz r26, #0x980
+840140c00580	jnz r16, #0xb80
+840140c00888	jnz r17, #0x1180
+840140c008a8	jnz r21, #0x1180
+840140c802d8	jnz r27, #0x590
+840140c80718	jnz r3, #0xf90
+840140d80198	jnz r19, #0x3b0
+840140d803d8	jnz r27, #0x7b0
+840140d80508	jnz r1, #0xbb0
+840140e004e0	jnz r28, #0x9c0
+840140e80cb0	jnz r22, #0x19d0
+840140e818b0	jnz r22, #0x31d0
+840140f00288	jnz r17, #0x5e0
+840140f00378	jnz r15, #0x7e0
+840140f00520	jnz r4, #0xbe0
+840140f00730	jnz r6, #0xfe0
+840140f80288	jnz r17, #0x5f0
+8ba0d73844dd0200003609ea12f22c00	nopa ; vldb x5, [p1], m0; vconv.bfp16ebs8.fp32 ex4, dm2; nopx ; vshuffle x11, x7, x5, r2; vmul.f dm2, y5, y0, r3
+8ba0d73844dd5a602d3609ea12f22c00	nopa ; vldb x5, [p1], m0; vconv.bfp16ebs8.fp32 ex4, dm2; add r22, r22, #0x2; vshuffle x11, x7, x5, r2; vmul.f dm2, y5, y0, r3
+9200c02300f02c00	nopa ; nopb ; add r0, r15, r0
+9228c52600f02c00	nopa ; nopb ; ne r2, r27, r18
+9254822000f02c00	nopa ; nopb ; and r1, r2, r5
+92dcc22300f02c00	nopa ; nopb ; ltu r1, r15, r13
+98001813	add r12, r12, r0
+98004a11	add r5, r5, r0
+98005a13	add r13, r13, r0
+98007613	add r27, r13, r0
+98008010	add r0, r2, r0
+98009c13	add r14, r14, r0
+9800b612	add r27, r10, r0
+9800c610	add r3, r3, r0
+9800cf11	add r7, r7, r16
+9800de13	add r15, r15, r0
+9800f612	add r27, r11, r0
+9800f616	add r27, r27, r0
+98010011	sub r0, r4, r0
+98010212	sub r1, r8, r0
+98018012	sub r0, r10, r0
+98050112	or r0, r8, r16
+98051012	or r8, r8, r0
+98055e13	or r15, r13, r0
+98058011	or r0, r6, r0
+98059e13	or r15, r14, r0
+9805cf11	or r7, r7, r16
+98061c0c	vst bmll0, [p4], #0x40
+98061d0b	vst bmll2, [p3], #0x40
+98061d0c	vst bmll2, [p4], #0x40
+98061e0c	vst bmll4, [p4], #0x40
+98061e0d	vst bmll4, [p5], #0x40
+98070a11	eq r5, r4, r0
+98074c11	eq r6, r5, r0
+98094410	ge r2, r1, r0
+98094810	ge r4, r1, r0
+98098410	ge r2, r2, r0
+980a6010	lt r16, r1, r0
+980bf611	geu r27, r7, r0
+980c8010	ltu r0, r2, r0
+980c8013	ltu r0, r14, r0
+980cc013	ltu r0, r15, r0
+980d4010	lshl r0, r1, r0
+980d4610	lshl r3, r1, r0
+980d8010	lshl r0, r2, r0
+980f4c10	mul r6, r1, r0
+98100010	add r0, r0, r1
+98103613	add r27, r12, r1
+98104a11	add r5, r5, r1
+98107216	add r25, r25, r1
+98107613	add r27, r13, r1
+98108210	add r1, r2, r1
+9810b613	add r27, r14, r1
+9810c210	add r1, r3, r1
+9810ce11	add r7, r7, r1
+9810f613	add r27, r15, r1
+9810f616	add r27, r27, r1
+98110008	st r0, [p0, dj0]
+9811140e	st r0, [p6, #4]
+9811240e	st r0, [p6, #8]
+98118210	sub r1, r2, r1
+98118813	sub r4, r14, r1
+9811c412	sub r2, r11, r1
+98120006	lda.s16 r0, [p6, dj0]
+98121e0b	vst.conv.bf16.fp32 bmll4, [p3], #0x20
+98146111	and r16, r5, r17
+98148210	and r1, r2, r1
+98150010	or r0, r0, r1
+98150910	or r4, r0, r17
+98151c01	vlda bmll0, [p1], #0x40
+98151d01	vlda bmll2, [p1], #0x40
+98151e01	vlda bmll4, [p1], #0x40
+9815a10f	st r8, [sp, #-96]
+9815a50e	st r8, [sp, #-348]
+9815d10f	st r8, [sp, #-48]
+9815d90f	st r8, [sp, #-40]
+9815dd0f	st r8, [sp, #-36]
+9815e10f	st r8, [sp, #-32]
+9815e50f	st r8, [sp, #-28]
+98160406	lda r0, [p6, #0]
+98160603	lda r16, [p3, #0]
+98161406	lda r0, [p6, #4]
+98161e02	lda r16, [p2], #4
+98162406	lda r0, [p6, #8]
+98164211	xor r1, r5, r1
+98164a11	xor r5, r5, r1
+98168a10	xor r5, r2, r1
+9816c210	xor r1, r3, r1
+98190c11	ge r6, r4, r1
+981a9612	lt r11, r10, r1
+981ab610	lt r27, r2, r1
+981ab612	lt r27, r10, r1
+981af612	lt r27, r11, r1
+981b7711	geu r27, r5, r17
+981c0211	ltu r1, r4, r1
+981c0214	ltu r1, r16, r1
+981c8210	ltu r1, r2, r1
+981c8213	ltu r1, r14, r1
+981cc213	ltu r1, r15, r1
+981cf610	ltu r27, r3, r1
+981cf716	ltu r27, r27, r17
+981d830f	st p6, [sp, #-128]
+981d870e	st p6, [sp, #-380]
+981dc30f	st p6, [sp, #-64]
+981dc70f	st p6, [sp, #-60]
+981de711	lshl r19, r7, r17
+9820e914	add r20, r19, r18
+9820f616	add r27, r27, r2
+98210010	sub r0, r0, r2
+98250112	or r0, r8, r18
+98251112	or r8, r8, r18
+9825c410	or r2, r3, r2
+98261c0c	vst bmlh0, [p4], #0x40
+98261d0b	vst bmlh2, [p3], #0x40
+98261d0c	vst bmlh2, [p4], #0x40
+98261e0c	vst bmlh4, [p4], #0x40
+98261e0d	vst bmlh4, [p5], #0x40
+98274c11	eq r6, r5, r2
+9827a011	eq r16, r6, r2
+9827f611	eq r27, r7, r2
+9827f716	eq r27, r27, r18
+98290410	ge r2, r0, r2
+982a000a	vst wl0, [p2, dj0]
+982a7610	lt r27, r1, r2
+982b0401	vlda.conv.fp32.bf16 cml0, [p1, #0x0]
+982b1e01	vlda.conv.fp32.bf16 cml4, [p1], #0x40
+982c4412	ltu r2, r9, r2
+982c7610	ltu r27, r1, r2
+982d0010	lshl r0, r0, r2
+982d0411	lshl r2, r4, r2
+982d0a10	lshl r5, r0, r2
+982d6214	lshl r17, r17, r2
+982dc410	lshl r2, r3, r2
+98300010	add r0, r0, r3
+98311408	st r1, [p0, #4]
+98320201	lda.s16 r17, [p1, dj0]
+98344210	and r1, r1, r3
+98348410	and r2, r2, r3
+98350911	or r4, r4, r19
+98351c01	vlda bmlh0, [p1], #0x40
+98351d01	vlda bmlh2, [p1], #0x40
+98351e01	vlda bmlh4, [p1], #0x40
+98354b14	or r5, r17, r19
+9835a10e	st r9, [sp, #-352]
+9835cd0f	st r9, [sp, #-52]
+9835d10f	st r9, [sp, #-48]
+9835d50f	st r9, [sp, #-44]
+9835d90f	st r9, [sp, #-40]
+9835e10f	st r9, [sp, #-32]
+98361c01	lda r1, [p1], #4
+98361e02	lda r17, [p2], #4
+98362406	lda r1, [p6, #8]
+98364a11	xor r5, r5, r3
+983bf711	geu r27, r7, r19
+983c4b11	ltu r5, r5, r19
+983d1211	lshl r9, r4, r3
+983d4010	lshl r0, r1, r3
+983d8210	lshl r1, r2, r3
+983da40f	st lr, [sp, #-92]
+983ddc0f	st lr, [sp, #-36]
+983de00f	st lr, [sp, #-32]
+983de40f	st lr, [sp, #-28]
+983de80f	st lr, [sp, #-24]
+98408813	add r4, r14, r4
+98408c11	add r6, r6, r4
+9840f115	add r24, r23, r20
+98414810	sub r4, r1, r4
+98418811	sub r4, r6, r4
+98455010	or r8, r1, r4
+98459010	or r8, r2, r4
+9846050c	vst bmhl2, [p4, #0x0]
+98461c0c	vst bmhl0, [p4], #0x40
+98461d0b	vst bmhl2, [p3], #0x40
+98461e0c	vst bmhl4, [p4], #0x40
+9846ce10	xor r7, r3, r4
+9849c612	ge r3, r11, r4
+984d0010	lshl r0, r0, r4
+984d8411	lshl r2, r6, r4
+984dc410	lshl r2, r3, r4
+984dca11	lshl r5, r7, r4
+98500010	add r0, r0, r5
+98508410	add r2, r2, r5
+9850b416	add r26, r26, r5
+9850ca10	add r5, r3, r5
+9850ce11	add r7, r7, r5
+98510a10	sub r5, r0, r5
+98520201	lda.s16 r18, [p1, dj0]
+98550010	or r0, r0, r5
+98550601	vlda bmhl4, [p1, #0x0]
+98551c01	vlda bmhl0, [p1], #0x40
+98551d01	vlda bmhl2, [p1], #0x40
+9855990f	st r10, [sp, #-104]
+98559d0e	st r10, [sp, #-356]
+9855bc0f	st r2, [sp, #-68]
+9855c90f	st r10, [sp, #-56]
+9855cd0f	st r10, [sp, #-52]
+9855d10f	st r10, [sp, #-48]
+9855d50f	st r10, [sp, #-44]
+9855dd0f	st r10, [sp, #-36]
+9855e40f	st r2, [sp, #-28]
+9855e80f	st r2, [sp, #-24]
+98561c01	lda r2, [p1], #4
+98561e02	lda r18, [p2], #4
+9856a011	xor r16, r6, r5
+9859f610	ge r27, r3, r5
+985b0811	geu r4, r4, r5
+985b0a11	geu r5, r4, r5
+985ba014	geu r16, r18, r5
+985c2614	ltu r19, r16, r5
+985ce211	ltu r17, r7, r5
+985d0010	lshl r0, r0, r5
+985d0a11	lshl r5, r4, r5
+985dca10	lshl r5, r3, r5
+98600010	add r0, r0, r6
+98606011	add r16, r5, r6
+98614a11	sub r5, r5, r6
+98655010	or r8, r1, r6
+98659010	or r8, r2, r6
+9865c610	or r3, r3, r6
+9866160d	vst bmhh4, [p5, #0x40]
+98661c0d	vst bmhh0, [p5], #0x40
+98661d0b	vst bmhh2, [p3], #0x40
+98661e0c	vst bmhh4, [p4], #0x40
+98670803	padda [p3], m0
+98670805	padda [p5], m0
+98672807	padda [p7], m1
+9867fc07	padda [p7], #-0x40
+986b1d06	vlda.conv.fp32.bf16 cmh2, [p6], #0x40
+986b1e01	vlda.conv.fp32.bf16 cmh4, [p1], #0x40
+986b4a11	geu r5, r5, r6
+986c3414	ltu r26, r16, r6
+986c3614	ltu r27, r16, r6
+986c6a14	ltu r21, r17, r6
+986d0c10	lshl r6, r0, r6
+986d0c11	lshl r6, r4, r6
+986d4c10	lshl r6, r1, r6
+986dc611	lshl r3, r7, r6
+98702014	add r16, r16, r7
+98704e14	add r7, r17, r7
+98708c11	add r6, r6, r7
+98720006	lda.s16 r3, [p6, dj0]
+98751601	vlda bmhh4, [p1, #0x40]
+98751c01	vlda bmhh0, [p1], #0x40
+98751d01	vlda bmhh2, [p1], #0x40
+9875950f	st r11, [sp, #-108]
+9875c50f	st r11, [sp, #-60]
+9875c90f	st r11, [sp, #-56]
+9875cd0f	st r11, [sp, #-52]
+9875d10f	st r11, [sp, #-48]
+9875d50f	st r11, [sp, #-44]
+9875d90f	st r11, [sp, #-40]
+9875eb0f	st r27, [sp, #-24]
+9875f30f	st r27, [sp, #-16]
+98761c01	lda r3, [p1], #4
+98761e02	lda r19, [p2], #4
+98783610	ne r27, r0, r7
+987b3611	geu r27, r4, r7
+987ca010	ltu r16, r2, r7
+987d0e11	lshl r7, r4, r7
+987d2014	lshl r16, r16, r7
+987d2411	lshl r18, r4, r7
+987d4210	lshl r1, r1, r7
+987da011	lshl r16, r6, r7
+987da210	lshl r17, r2, r7
+987f701d	add.nc lc, r0, #-0x1
+987f711d	add.nc lc, r2, #-0x1
+98851010	or r8, r0, r8
+98858610	or r3, r2, r8
+98861c0b	vst bmll1, [p3], #0x40
+98861c0c	vst bmll1, [p4], #0x40
+98868010	xor r0, r2, r8
+98868012	xor r0, r10, r8
+98891e11	ge r15, r4, r8
+98908810	add r4, r2, r9
+98951c01	vlda bmll1, [p1], #0x40
+98951d01	vlda bmll3, [p1], #0x40
+9895910f	st r12, [sp, #-112]
+9895ac0f	st r4, [sp, #-84]
+9895c10f	st r12, [sp, #-64]
+9895c50f	st r12, [sp, #-60]
+9895c90f	st r12, [sp, #-56]
+9895cd0f	st r12, [sp, #-52]
+9895d50f	st r12, [sp, #-44]
+9895f40f	st r4, [sp, #-12]
+98960011	xor r0, r4, r9
+98961c01	lda r4, [p1], #4
+98961e02	lda r20, [p2], #4
+98964013	xor r0, r13, r9
+98968010	xor r0, r2, r9
+989c0213	ltu r1, r12, r9
+989c4213	ltu r1, r13, r9
+989c8010	ltu r0, r2, r9
+989c8012	ltu r0, r10, r9
+989c8210	ltu r1, r2, r9
+989c8213	ltu r1, r14, r9
+989d830e	st p7, [sp, #-384]
+989dc30f	st p7, [sp, #-64]
+98a4c610	and r3, r3, r10
+98a59e13	or r15, r14, r10
+98a5dc13	or r14, r15, r10
+98a61c0b	vst bmlh1, [p3], #0x40
+98a73610	eq r27, r0, r10
+98a77610	eq r27, r1, r10
+98a80012	ne r0, r8, r10
+98ab0501	vlda.conv.fp32.bf16 cml3, [p1, #0x0]
+98ab1c01	vlda.conv.fp32.bf16 cml1, [p1], #0x40
+98ac4213	ltu r1, r13, r10
+98ac8010	ltu r0, r2, r10
+98acc012	ltu r0, r11, r10
+98acc213	ltu r1, r15, r10
+98ad0414	lshl r2, r16, r10
+98ad8210	lshl r1, r2, r10
+98b51c01	vlda bmlh1, [p1], #0x40
+98b51d01	vlda bmlh3, [p1], #0x40
+98b58d0f	st r13, [sp, #-116]
+98b5c50f	st r13, [sp, #-60]
+98b5c90f	st r13, [sp, #-56]
+98b5cd0f	st r13, [sp, #-52]
+98b5d10f	st r13, [sp, #-48]
+98b5dc13	or r14, r15, r11
+98b60213	xor r1, r12, r11
+98b61c01	lda r5, [p1], #4
+98b73610	eq r27, r0, r11
+98b77610	eq r27, r1, r11
+98bb0d14	geu r6, r16, r27
+98bb8314	geu r1, r18, r27
+98bc0011	ltu r0, r4, r11
+98bc0013	ltu r0, r12, r11
+98bc8013	ltu r0, r14, r11
+98bd0010	lshl r0, r0, r11
+98c5dc13	or r14, r15, r12
+98c61c0b	vst bmhl1, [p3], #0x40
+98c6c012	xor r0, r11, r12
+98cc4013	ltu r0, r13, r12
+98cc8013	ltu r0, r14, r12
+98ccc012	ltu r0, r11, r12
+98ccc013	ltu r0, r15, r12
+98d50401	vlda bmhl1, [p1, #0x0]
+98d51d01	vlda bmhl3, [p1], #0x40
+98d5890f	st r14, [sp, #-120]
+98d58d0e	st r14, [sp, #-372]
+98d5c50f	st r14, [sp, #-60]
+98d5c90f	st r14, [sp, #-56]
+98d5cd0f	st r14, [sp, #-52]
+98d61c01	lda r6, [p1], #4
+98d68213	xor r1, r14, r13
+98dcc013	ltu r0, r15, r13
+98dd4210	lshl r1, r1, r13
+98e04413	add r2, r13, r14
+98e61c0b	vst bmhh1, [p3], #0x40
+98e6c213	xor r1, r15, r14
+98eb1c01	vlda.conv.fp32.bf16 cmh1, [p1], #0x40
+98f08410	add r2, r2, r15
+98f1040b	st r7, [p3, #0]
+98f1140b	st r7, [p3, #4]
+98f51d01	vlda bmhh3, [p1], #0x40
+98f5850f	st r15, [sp, #-124]
+98f5890e	st r15, [sp, #-376]
+98f5c50f	st r15, [sp, #-60]
+98f61c01	lda r7, [p1], #4
+98f61c02	lda r7, [p2], #4
+98fd1010	lshl r8, r0, r15
+98ff701d	add.nc lc, r1, #-0x1
+a9400f0000000000005b01683af02c00	nopa ; vldb x4, [p0], #0x40; nops ; nopxm ; vmul dm1, y2, y0,r0
+a9400f000000000000a41c2100f02c00	nopa ; nopb ; vst.srs.2x cml1, s0, srssign1, [p1], #0x40; nopxm ; vmul dm1, y2, y0,r0
+a9400f000000000000a41c693af02c00	nopa ; vldb x4, [p0], #0x40; vst.srs.2x cml1, s0, srssign1, [p1], #0x40; nopxm ; vmul dm1, y2, y0,r0
+b60000000000002000203ef8	lda r15, [sp, #-64]; nopb ; nopxm
+b60000000000004803fc2c00	nopa ; vldb wl6, [p6, dj0]; nopxm
+b6100032c001002000002000	mova r0, #0x1; nopb ; movxm p0, #0x70400
+b61000be0100002000000120	mova r1, #0x100; nopb ; movxm le, #0xc00
+b61008ba0500002000000120	mova r1, #0x100; nopb ; movxm le, #0x1410
+b61008be0100002000000120	mova r1, #0x100; nopb ; movxm le, #0xc10
+b61020bb0100002000000120	mova r1, #0x100; nopb ; movxm le, #0x640
+b61028bc0100002000000110	mova r1, #0x80; nopb ; movxm le, #0x850
+b61038ba0500002000000110	mova r1, #0x80; nopb ; movxm le, #0x1470
+b61038bc0100002000000120	mova r1, #0x100; nopb ; movxm le, #0x870
+b61040bc0100002000000120	mova r1, #0x100; nopb ; movxm le, #0x880
+b61048ba010000683a0062ff	mova r2, #-0x5; vldb x4, [p0], #0x40; movxm le, #0x490
+b61088bc0100002000000008	mova r0, #0x40; nopb ; movxm le, #0x910
+b610a0bc0100002000000120	mova r1, #0x100; nopb ; movxm le, #0x940
+b610a0be0100002000000110	mova r1, #0x80; nopb ; movxm le, #0xd40
+b610c0ba0d00002000000104	mova r1, #0x20; nopb ; movxm le, #0x3580
+b610c0bd0100002000000008	mova r0, #0x40; nopb ; movxm le, #0xb80
+b610c0be0500002000000104	mova r1, #0x20; nopb ; movxm le, #0x1d80
+b610f0b90500002000000110	mova r1, #0x80; nopb ; movxm le, #0x13e0
+b610f8b90500002000000120	mova r1, #0x100; nopb ; movxm le, #0x13f0
+b610f8bb0100002000000120	mova r1, #0x100; nopb ; movxm le, #0x7f0
+b610f8bd0100002000000120	mova r1, #0x100; nopb ; movxm le, #0xbf0
+b6400000bc01002000f02c00	nopa ; nopb ; jl #0xde0
+b67000000002002000f02c00	nopa ; nopb ; paddxm [sp], #0x40
+b678600dc9b73f2097f80c65	padda [p3], m1; paddb [p4], m2; movx r27, #-0x2; mov r8, p5
+b678604dcb673f2097f80c65	padda [p3], m1; paddb [p4], m2; movx r22, #-0x2; mov r26, p5
+b67860880a3004200000c500	mova r5, #0x6; nopb ; movx r3, #0x80; mov r20, p0
+b67860c9cb873f2057f60c89	padda [p4], m2; paddb [p3], m1; movx r24, #-0x2; mov r30, p1
+b678a5010080002000000100	mova r1, #0x0; nopb ; event #0; nopm
+b678a5010080002000f02c00	nopa ; nopb ; event #0; nopm
+b678a5014004302000f02c00	nopa ; nopb ; rel #0x30, r8; nopm
+b678a50144280a2000f02c00	nopa ; nopb ; ne r2, r5, r16; nopm
+b678a5016c63312000f02c00	nopa ; nopb ; lshl r22, r24, r6; nopm
+b678a501c004302000f02c00	nopa ; nopb ; rel #0x30, r9; nopm
+b678a501c014312000f02c00	nopa ; nopb ; acq #0x31, r9; nopm
+b678a501ec03032000f02c00	nopa ; nopb ; lshl r16, r1, r7; nopm
+b678a501ec30002000f02c00	nopa ; nopb ; lshl r3, r0, r1; nopm
+b678a501ecb83d2000f02c00	nopa ; nopb ; lshl r27, r30, r17; nopm
+b8810218	vextract.32 r0, x0, #0x0, vaddsign1
+b8811918	vextract.16 r0, x6, #0x0, vaddsign1
+b8812d18	vextract.16 r0, x11, #0x0, vaddsign1
+b881421a	vextract.32 r9, x0, #0x0, vaddsign1
+b881421c	vextract.32 r17, x0, #0x0, vaddsign1
+c40100000800	paddxm [sp], #0x40
+c40100001000	paddxm [sp], #0x80
+c4010000d0ff	paddxm [sp], #-0x180
+c4010000f0ff	paddxm [sp], #-0x80
+c4010000f8ff	paddxm [sp], #-0x40
+d40811738582	vlda.conv.fp32.bf16 cml0, [p4, #0x40]; vshuffle x3, x1, x1, r1
+d408887ac580	vlda.conv.fp32.bf16 cml4, [p4, #0x0]; vshuffle x10, x8, x8, r1
+d41011738582	vlda.conv.fp32.bf16 cml0, [p4, #0x40]; vshuffle x3, x1, x1, r2
+d410887ac580	vlda.conv.fp32.bf16 cml4, [p4, #0x0]; vshuffle x10, x8, x8, r2
+d41811738582	vlda.conv.fp32.bf16 cml0, [p4, #0x40]; vshuffle x3, x1, x1, r3
+d418887ac580	vlda.conv.fp32.bf16 cml4, [p4, #0x0]; vshuffle x10, x8, x8, r3
+d425012013e0	lda p1, [sp, #-256]; vmov bmll0, x0
+d42511e002e0	st.s16 r0, [p7, dj0]; vmov bmll0, x4
+d44107511a00	lda.s16 r6, [p0, dj0]; mov dj0, r7
+d44107514200	lda.s16 r16, [p0, dj0]; mov dj0, r7
+d441d5fa0c25	padda [p1], m1; mov p5, r21
+d441d7fa0c25	padda [p1], m1; mov p5, r23
+d46203028007	mova r0, #0x3c; vinsert.32 x2, x0, #0, r13
+d48135f40c21	padda [p1], m0; mov r8, p5
+d481b5fb0c25	padda [p1], m1; mov r23, p5
+d481c1bca623	vlda bmlh2, [p1], #0x40; mov p6, p0
+d481d1728d22	vlda.conv.fp32.bf16 cmh0, [p1, #0x40]; mov p1, p4
+d481d1b29e22	vlda bmhh1, [p1, #0x40]; mov p1, p4
+d4a2022086e0	lda r1, [sp, #-252]; vinsert.32 x0, x0, #0, r10
+d4e502008067	mova r0, #0x33c; vbcst.16 x0, r0
+d4e50a020a00	mova r10, #0x0; vbcst.16 x2, r1
+d80a981a	vshift x5, x3, x0, r2
+d80e101a	vshift x4, x2, x0, r3
+d812d018	vshift x1, x10, x0, r4
+d82eb81c	vshift x9, x7, x0, r11
+d83e301c	vshift x8, x6, x0, r15
+e100000000000000005b012000000000	mova r0, #0x0; nopb ; nops ; nopxm ; nopv
+e100000000000000005b012000000100	mova r1, #0x0; nopb ; nops ; nopxm ; nopv
+e100000000000000005b012000000500	mova r5, #0x0; nopb ; nops ; nopxm ; nopv
+e100000000000000005b012000000600	mova r6, #0x0; nopb ; nops ; nopxm ; nopv
+e100000000000000005b012000f02c00	nopa ; nopb ; nops ; nopxm ; nopv
+e100000000000000005b01583cf22c00	nopa ; vldb.unpack y4, unpacksign1, [p1], #0x40; nops ; nopxm ; nopv
+e100000000000000005b016815f22c00	nopa ; vldb x10, [p1], m0; nops ; nopxm ; nopv
+e100000000000000005b016838fe2c00	nopa ; vldb x0, [p7], #0x40; nops ; nopxm ; nopv
+e100000000000000005b01683a000067	mova r0, #0x338; vldb x4, [p0], #0x40; nops ; nopxm ; nopv
+e100000000000000005b01683af02c00	nopa ; vldb x4, [p0], #0x40; nops ; nopxm ; nopv
+e100000000000000005b01683cfc2c00	nopa ; vldb x8, [p6], #0x40; nops ; nopxm ; nopv
+e100000000000000005b01c83c349703	vlda wl2, [p0], #0x20; vldb wl9, [p2], #0x20; nops ; nopxm ; nopv
+e100000000000000005b01e8107e9ba3	vlda x3, [p5], #0x40; vldb x1, [p7], m0; nops ; nopxm ; nopv
+e10000000000000080121ecb3df22c00	nopa ; vldb wl11, [p1], #0x20; vst.conv.bf16.fp32 bmll4, [p3], #0x20; nopxm ; nopv
+e1000000000000008075ab2700f02c00	nopa ; nopb ; st r27, [sp, #-88]; nopxm ; nopv
+e1000000000000008075eb2700f02c00	nopa ; nopb ; st r27, [sp, #-24]; nopxm ; nopv
+e1000010002a0000005b012000f02c00	nopa ; nopb ; nops ; movxm r1, #0x400; nopv
+e100001000480020005b01200000c00f	mova r0, #0x7e; nopb ; nops ; movxm r2, #0x800000; nopv
+e1000010007a0400005b012000f02c00	nopa ; nopb ; nops ; movxm ls, #0x1400; nopv
+e1000010007e0000005b012000f02c00	nopa ; nopb ; nops ; movxm ls, #0xc00; nopv
+e100001000b0e001005b01200000e1ff	mova r1, #-0x1; nopb ; nops ; movxm p1, #0x78000; nopv
+e1000010187b0000005b012000f02c00	nopa ; nopb ; nops ; movxm ls, #0x630; nopv
+e1000010207c0000005b012000f02c00	nopa ; nopb ; nops ; movxm ls, #0x840; nopv
+e1000010307a0400005b012000f02c00	nopa ; nopb ; nops ; movxm ls, #0x1460; nopv
+e1000010307c0000005b012000f02c00	nopa ; nopb ; nops ; movxm ls, #0x860; nopv
+e1000010387c0000005b012000f02c00	nopa ; nopb ; nops ; movxm ls, #0x870; nopv
+e1000010807c0000005b012000f02c00	nopa ; nopb ; nops ; movxm ls, #0x900; nopv
+e1000010987c0000005b012000f02c00	nopa ; nopb ; nops ; movxm ls, #0x930; nopv
+e1000010987e0000005b012000f02c00	nopa ; nopb ; nops ; movxm ls, #0xd30; nopv
+e1000010b87a0c00005b012000f02c00	nopa ; nopb ; nops ; movxm ls, #0x3570; nopv
+e1000010b87d0000005b012000f02c00	nopa ; nopb ; nops ; movxm ls, #0xb70; nopv
+e1000010b87e0400005b012000f02c00	nopa ; nopb ; nops ; movxm ls, #0x1d70; nopv
+e1000010e8790400005b012000f02c00	nopa ; nopb ; nops ; movxm ls, #0x13d0; nopv
+e1000010f0790400005b012000f02c00	nopa ; nopb ; nops ; movxm ls, #0x13e0; nopv
+e1000010f07b0000005b012000f02c00	nopa ; nopb ; nops ; movxm ls, #0x7e0; nopv
+e1000010f07d0000005b012000f02c00	nopa ; nopb ; nops ; movxm ls, #0xbe0; nopv
+e1000010f87d0000005b012000f02c00	nopa ; nopb ; nops ; movxm ls, #0xbf0; nopv
+e100002000008801005b012000f02c00	nopa ; nopb ; nops ; j #0xc40; nopv
+e100003802a60200003689e93c7ea5a3	vlda.conv.fp32.bf16 cml2, [p5], #0x40; vldb x9, [p7], #0x40; vconv.bfp16ebs8.fp32 ex3, dm2; nopx ; vshuffle x10, x9, x8, r1; nopv
+e100003804e60200005b0168147eada3	vlda.conv.fp32.bf16 cmh2, [p5], #0x40; vldb x8, [p7], m0; nops ; nopx ; vshuffle x11, x9, x8, r2; nopv
+e100003806080100005b012000f02c00	nopa ; nopb ; nops ; nopx ; vshuffle x4, x2, x0, r3; nopv
+e1000038429d0200003609eb3bf22c00	nopa ; vldb x7, [p1], #0x40; vconv.bfp16ebs8.fp32 ex6, dm2; nopx ; vshuffle x10, x7, x5, r1; nopv
+e100004000000400005b012000f02c00	nopa ; nopb ; nops ; jl #0x20; nopv
+e100004000001601005b012000f02c00	nopa ; nopb ; nops ; jl #0x8b0; nopv
+e10000400000a801005b012000f02c00	nopa ; nopb ; nops ; jl #0xd40; nopv
+e1000058000e0811005b012000000261	mova r2, #0x308; nopb ; nops ; movx r1, #0x8; mov r0, #-0x200; nopv
+e100006000001602365b012000f02c00	nopa ; nopb ; nops ; jz r27, #0x10b0; nopv
+e100006807080100005b012000f02c00	nopa ; nopb ; nops ; nopx ; vshift x4, x2, x0, r3; nopv
+e100007000000002005b012000f02c00	nopa ; nopb ; nops ; paddxm [sp], #0x40; nopv
+e10000700000000c005b012000f02c00	nopa ; nopb ; nops ; paddxm [sp], #0x180; nopv
+e1000078099218520a5b012000f02c00	nopa ; nopb ; nops ; add r5, r5, #0x10; vmov x2, bmll1; nopv
+e100007810408420005b012000f02c00	nopa ; nopb ; nops ; add r2, r0, r1; mov dj0, r0; nopv
+e100007810450000005b012000f02c00	nopa ; nopb ; nops ; nopx ; mov dj0, r20; nopv
+e100007810cc1a14235b012000504200	lda.s16 r16, [p0, dj0]; nopb ; nops ; add r17, r17, #0x20; mov r22, r16; nopv
+e100007839010080005b012000000108	mova r1, #0x40; nopb ; nops ; event #0; vbcst.32 x0, r0; nopv
+e100007850400420025b012000f02c00	nopa ; nopb ; nops ; add r2, r1, r0; mov dj0, r1; nopv
+e1000078506bc304305b01200000cd07	mova r13, #0x3e; nopb ; nops ; rel #0x30, r9; mov r27, r13; nopv
+e1000078506bc304305b01200000cd0f	mova r13, #0x7e; nopb ; nops ; rel #0x30, r9; mov r27, r13; nopv
+e1000078506bc304305b01200000cd1f	mova r13, #0xfe; nopb ; nops ; rel #0x30, r9; mov r27, r13; nopv
+e1000078508cee31255b012000504620	lda.s16 r17, [p1, dj0]; nopb ; nops ; lshl r19, r18, r3; mov r20, r17; nopv
+e100007860310000005b012000b001ff	vlda bmll0, [sp, #-0x80]; nopb ; nops ; nopx ; mov p0, p1; nopv
+e100007860326e59215b012000f02c00	nopa ; nopb ; nops ; lshl r21, r16, r18; mov p4, p2; nopv
+e10000786032eea80f5b012000f02c00	nopa ; nopb ; nops ; lshl r26, r7, r17; mov p4, p2; nopv
+e100007860b0000000a3042100f02c00	nopa ; nopb ; vst.conv.bf16.fp32 cml1, [p1, #0x0]; nopx ; mov p1, p0; nopv
+e100007860b30000005b012000f02c00	nopa ; nopb ; nops ; nopx ; mov p1, p3; nopv
+e1000078900800000013002000f02c00	nopa ; nopb ; vst x0, [p0, dj0]; nopx ; mov r0, r2; nopv
+e1000078902800000013002000f02c00	nopa ; nopb ; vst x0, [p0, dj0]; nopx ; mov r1, r2; nopv
+e100007890403820005b012000f02c00	nopa ; nopb ; nops ; add r2, r0, #0x1; mov dj0, r2; nopv
+e100007890410000005b012000f02c00	nopa ; nopb ; nops ; nopx ; mov dj0, r6; nopv
+e100007890a91a04215b012000501a00	lda.s16 r6, [p0, dj0]; nopb ; nops ; add r16, r16, #0x20; mov r21, r6; nopv
+e100007890acee41275b012000504a20	lda.s16 r18, [p1, dj0]; nopb ; nops ; lshl r20, r19, r3; mov r21, r18; nopv
+e1000078a5010040005b012000f02c00	nopa ; nopb ; nops ; done ; nopm ; nopv
+e1000078a5010080005b012000f02c00	nopa ; nopb ; nops ; event #0; nopm ; nopv
+e1000078a50104380b5b012000f02c00	nopa ; nopb ; nops ; add r19, r5, r16; nopm ; nopv
+e1000078a5010800005b012000004100	mova r1, #0x2; nopb ; nops ; movx r0, #0x0; nopm ; nopv
+e1000078a5010801005b012000008106	mova r1, #0x34; nopb ; nops ; movx r0, #0x8; nopm ; nopv
+e1000078a50108e0005b012000001b00	mova r27, #0x0; nopb ; nops ; movx r14, #0x0; nopm ; nopv
+e1000078a50108f0005b012000001b00	mova r27, #0x0; nopb ; nops ; movx r15, #0x0; nopm ; nopv
+e1000078a50108f08075e72700001b00	mova r27, #0x0; nopb ; st r27, [sp, #-28]; movx r15, #0x0; nopm ; nopv
+e1000078a50118a29492012700f02c00	nopa ; nopb ; vst.conv.bf16.fp32 bmll3, [p7, dj0]; add r10, r10, #0x10; nopm ; nopv
+e1000078a5012425005b012000f02c00	nopa ; nopb ; nops ; and r2, r0, r10; nopm ; nopv
+e1000078a50124b6035b0120000022fd	mova r2, #-0x17; nopb ; nops ; and r27, r1, r12; nopm ; nopv
+e1000078a501307b2a5b012000f02c00	nopa ; nopb ; nops ; mac r7, r7, r21, r22; nopm ; nopv
+e1000078a5013820255b012000f02c00	nopa ; nopb ; nops ; add r18, r18, #0x1; nopm ; nopv
+e1000078a5013830275b012000f02c00	nopa ; nopb ; nops ; add r19, r19, #0x1; nopm ; nopv
+e1000078a5014004305b012000f02c00	nopa ; nopb ; nops ; rel #0x30, r8; nopm ; nopv
+e1000078a5014005345b012000f02c00	nopa ; nopb ; nops ; rel #0x34, r10; nopm ; nopv
+e1000078a5014014315b012000f02c00	nopa ; nopb ; nops ; acq #0x31, r8; nopm ; nopv
+e1000078a5014014325b012000f02c00	nopa ; nopb ; nops ; acq #0x32, r8; nopm ; nopv
+e1000078a5016c10145b012000f02c00	nopa ; nopb ; nops ; lshl r1, r10, r0; nopm ; nopv
+e1000078a5016c620a5b012000f02c00	nopa ; nopb ; nops ; lshl r6, r5, r4; nopm ; nopv
+e1000078a5016c932f5b012000f02c00	nopa ; nopb ; nops ; lshl r25, r23, r6; nopm ; nopv
+e1000078a5018005045b012000f02c00	nopa ; nopb ; nops ; extend.u16 r0, r2; nopm ; nopv
+e1000078a50184480d5b012000f02c00	nopa ; nopb ; nops ; add r20, r6, r17; nopm ; nopv
+e1000078a5018c01005b012000f02c00	nopa ; nopb ; nops ; sub r0, r0, r3; nopm ; nopv
+e1000078a501b07a285b012000f02c00	nopa ; nopb ; nops ; mac r7, r7, r20, r21; nopm ; nopv
+e1000078a501c004305b01200000c107	mova r1, #0x3e; nopb ; nops ; rel #0x30, r9; nopm ; nopv
+e1000078a501c004305b01200000c10f	mova r1, #0x7e; nopb ; nops ; rel #0x30, r9; nopm ; nopv
+e1000078a501c004305b01200000c11f	mova r1, #0xfe; nopb ; nops ; rel #0x30, r9; nopm ; nopv
+e1000078a501c004305b01200000c13f	mova r1, #0x1fe; nopb ; nops ; rel #0x30, r9; nopm ; nopv
+e1000078a501c004305b01200000c17f	mova r1, #0x3fe; nopb ; nops ; rel #0x30, r9; nopm ; nopv
+e1000078a501c004305b012000f02c00	nopa ; nopb ; nops ; rel #0x30, r9; nopm ; nopv
+e1000078a501c014315b012000f02c00	nopa ; nopb ; nops ; acq #0x31, r9; nopm ; nopv
+e1000078a501c014335b012000f02c00	nopa ; nopb ; nops ; acq #0x33, r9; nopm ; nopv
+e1000078a501c015325b012000f02c00	nopa ; nopb ; nops ; acq #0x32, r11; nopm ; nopv
+e1000078a501ec05145b012000f02c00	nopa ; nopb ; nops ; lshl r0, r10, r11; nopm ; nopv
+e1000078a501ec20005b012000f02c00	nopa ; nopb ; nops ; lshl r2, r0, r1; nopm ; nopv
+e1000078a501ec21025b01200000e3ff	mova r3, #-0x1; nopb ; nops ; lshl r2, r1, r3; nopm ; nopv
+e1000078a501ec30045b012000f02c00	nopa ; nopb ; nops ; lshl r3, r2, r1; nopm ; nopv
+e1000078a501ec31275b012000f02c00	nopa ; nopb ; nops ; lshl r19, r19, r3; nopm ; nopv
+e1000078a501ec41295b012000f02c00	nopa ; nopb ; nops ; lshl r20, r20, r3; nopm ; nopv
+e1000078a501ec61085b012000f02c00	nopa ; nopb ; nops ; lshl r6, r4, r3; nopm ; nopv
+e1000078a501ec710a5b012000f02c00	nopa ; nopb ; nops ; lshl r7, r5, r3; nopm ; nopv
+e1000078a501ecb8335b012000f02c00	nopa ; nopb ; nops ; lshl r27, r25, r17; nopm ; nopv
+e1000078a501ecc8355b012000f02c00	nopa ; nopb ; nops ; lshl r28, r26, r17; nopm ; nopv
+e1000078b9000000005b012000f02c00	nopa ; nopb ; nops ; nopx ; vbcst.16 x0, r0; nopv
+e1000078b9000080005b012000000108	mova r1, #0x40; nopb ; nops ; event #0; vbcst.16 x0, r0; nopv
+e1000078b9020000005b01683af02c00	nopa ; vldb x4, [p0], #0x40; nops ; nopx ; vbcst.16 x0, r1; nopv
+e1000078b9020080005b012000f02c00	nopa ; nopb ; nops ; event #0; vbcst.16 x0, r1; nopv
+e1000078b9952840005b012000000500	mova r5, #0x0; nopb ; nops ; movx r4, #0x1; vbcst.64 x2, r11:r10; nopv
+e1000078d04038208411002000f02c00	nopa ; nopb ; st r0, [p0, dj0]; add r2, r2, #0x1; mov dj0, r3; nopv
+e1000078d0440000005b012000f02c00	nopa ; nopb ; nops ; nopx ; mov dj0, r19; nopv
+e1000078d0ce0100005b012000002000	mova r0, #0x1; nopb ; nops ; nopx ; mov r14, r27; nopv
+e1000078d0ee09e0005b012000001b00	mova r27, #0x0; nopb ; nops ; movx r14, #0x0; mov r15, r27; nopv
+e1000090ffaffcff1f5b012000f02c00	nopa ; nopb ; nops ; movxm r5, #0x7fffffff; nopv
+e1000090ffeffcff1f5b012000f02c00	nopa ; nopb ; nops ; movxm r7, #0x7fffffff; nopv
+e10000a881000000008b842000f02c00	nopa ; nopb ; movs p0, p1; nopx ; vextbcst.16 x0, x0, #0x0; nopv
+e10000a881880000005b012000002000	mova r0, #0x1; nopb ; nops ; nopx ; vextbcst.16 x2, x2, #0x0; nopv
+e10000b808000000005b012000f02c00	nopa ; nopb ; nops ; nopx ; vinsert.32 x0, x0, #0, r0; nopv
+e10000b808000100005b012000f02c00	nopa ; nopb ; nops ; nopx ; vinsert.32 x4, x0, #0, r0; nopv
+e401a2b69900	lshl r2, r0, r12; mov r13, dj0
+e4250110c140	ne r3, r8, r0; vmov bmll0, x0
+e42501b20f70	lshl r0, r14, r7; vmov bmll1, x0
+e42585000000	nopx ; vmov bmlh0, x1
+e44106b1c739	lshl r7, r7, r3; mov dj0, r6
+e44107b1c789	lshl r7, r17, r3; mov dj0, r7
+e4410d010000	nopx ; mov dj0, r13
+e44120b15248	or r1, r9, r9; mov r2, r0
+e44128b15450	or r1, r10, r10; mov r2, r8
+e441a1724380	geu r1, r16, r1; mov r5, r1
+e441a50d4621	clz r5, r4; mov r27, r5
+e441a5bd2040	or r0, r8, r16; mov r27, r5
+e441aa9d4370	ltu r1, r14, r1; mov r27, r10
+e441aa9d5770	ltu r1, r14, r11; mov r27, r10
+e441aa9d5b78	ltu r1, r15, r13; mov r27, r10
+e441aa9d5d78	ltu r1, r15, r14; mov r27, r10
+e441ac0d13c8	rel #0x32, r9; mov r27, r12
+e441ac9d5b78	ltu r1, r15, r13; mov r27, r12
+e441ad0d13c8	rel #0x32, r9; mov r27, r13
+e441ad7d1558	geu r0, r11, r10; mov r27, r13
+e441ae0d11c8	rel #0x32, r8; mov r27, r14
+e441ae9d1760	ltu r0, r12, r11; mov r27, r14
+e441af9d0168	ltu r0, r13, r0; mov r27, r15
+e441bb334210	sub r1, r2, r1; mov r7, r27
+e441bb71c50e	geu r27, r1, r2; mov r3, r27
+e481c9b80dc6	lshl r24, r24, r6; mov p4, p2
+e481cd020000	nopx ; mov p1, p3
+e4a201f08429	eq r6, r5, r2; vinsert.32 x0, x0, #0, r6
+eb41007bc506010000931d2000f02c00	nopa ; nopb ; vst x6, [p0], #0x40; nopx ; vconv.fp32.bf16 cml2, x6; vadd.f dm0, dm0, dm2, r12
+f408758abe23	vldb x7, [p1], #0x40; vshuffle x10, x7, x5, r1
+f441d686d6c3	vldb x10, [p6], #0x40; mov p3, r22
+f441d68c5621	vldb x10, [p1], m0; mov p6, r22
+f441d88c5621	vldb x10, [p1], m0; mov p6, r24
+f6701087000b896e3cfa0ce5	padda [p7], m1; vldb x8, [p5], #0x40; movs p6, r9; mov m1, r28
+f6705086000b9e6e3cfa0ce5	padda [p7], m1; vldb x8, [p5], #0x40; movs p6, r30; mov m1, r25
+f67050b5000b732017bcae22	vlda bmhh2, [p1, #0x40]; paddb [p6], m0; movs m0, r19; mov p1, r21
+f6709007000b896e3cfa0ce1	padda [p7], m0; vldb x8, [p5], #0x40; movs p6, r9; mov m0, r30
+f8120119	vmov bmll1, bmlh0
+f8122018	vmov x0, bmll0
+f8122019	vmov x2, bmll0
+f8122c18	vmov x0, bmll3
+f8124018	vmov bmlh0, bmll0
+f812a118	vmov x1, bmlh0
+f812c018	vmov bmhh0, bmll0
+f8201418	mov r0, r8
+f820501b	mov r13, r0
+f8205418	mov r1, r8
+f8206618	mov p0, r12
+f8206d1d	mov p5, r26
+f8208018	mov dj0, r0
+f8208818	mov dj0, r16
+f820d51a	mov r11, r10
+f8320118	vconv.fp32.bf16 bmll0, wl0
+f8320d19	vconv.fp32.bf16 bmll1, wl6
+f8321419	vconv.fp32.bf16 bmll1, wh10
+f86c121b	vmax_lt.bf16 x6, r16, x2, x4
+f86c341d	vmax_lt.bf16 x10, r16, x6, x8
+f8720d1a	vbcst.16 x4, r3
+f8721e18	vbcst.32 x0, r7
+f8722a18	vbcst.32 x0, r10
+f88a0119	vconv.fp32.bf16 cml1, x0
+f8920018	vmov bmll0, x0
+f8920019	vmov bmll1, x0
+f8920419	vmov bmll1, x2
+f8920819	vmov bmll1, x4
+f8920c19	vmov bmll1, x6
+f8924218	vmov bmlh0, x1
+f8924619	vmov bmlh1, x3
+f8924e19	vmov bmlh1, x7
+f8a01d1b	mov r12, r27
+f8a05418	mov r1, r9
+f8a05d1b	mov r13, r27
+f8a06618	mov p0, r13
+f8a06d1e	mov p6, r27
+f8a08118	mov dj0, r3
+f8a09d1a	mov r10, r27
+f8a09d1b	mov r14, r27
+f8a0dd1a	mov r11, r27
+f8c06a19	mov p1, p5
+f8ec9a1b	vmax_lt.bf16 x7, r16, x3, x5
+f8ecbc1d	vmax_lt.bf16 x11, r16, x7, x9
+f8ecd019	vmax_lt.bf16 x3, r16, x10, x1
+f8f21a1b	vexp2 wh6, bmlh3
+f8f2581b	vexp2 wl6, bmll3

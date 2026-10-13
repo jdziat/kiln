@@ -22,6 +22,15 @@ struct amdoss_npu_cdo { const void *data; size_t size; };
 int amdoss_npu_pdi_build(const struct amdoss_npu_cdo *cdos, size_t count,
                         uint32_t id_code, uint32_t extended_id, uint32_t flags,
                         void **out, size_t *out_size);
+
+/* Build the "elfs" CDO for AIE2P compute tiles from in-memory ELF images.
+ * For each tile this disables the core, resets its four DMA channels, writes
+ * PT_LOAD segments to program or data memory (via XAie's ELF-loader address
+ * rules), and releases the DMA resets, matching MLIR-AIE's aie_cdo_elfs.bin.
+ * Columns are absolute; rows must be compute rows (2 or more). */
+struct amdoss_aie2p_elf { uint8_t column, row; const void *data; size_t size; };
+int amdoss_aie2p_elfs_cdo(const struct amdoss_aie2p_elf *elfs, size_t count,
+                         void **out, size_t *out_size);
 #ifdef __cplusplus
 }
 #endif

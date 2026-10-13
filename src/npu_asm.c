@@ -1,0 +1,486 @@
+/* SPDX-License-Identifier: MIT */
+#define _POSIX_C_SOURCE 200809L
+#include "amdoss/npu_asm.h"
+#include "aie2p_tables.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+enum { MAX_TOKENS = 32, TOKEN_SIZE = 64, MAX_SLOTS = 8 };
+static _Thread_local char last_error[160];
+
+const char *amdoss_aie2p_last_error(void) { return last_error; }
+
+static int fail(int rc, const char *fmt, const char *arg) {
+    snprintf(last_error, sizeof last_error, fmt, arg ? arg : "");
+    return rc;
+}
+
+struct token { char text[TOKEN_SIZE]; };
+
+/* Split text into mnemonic, punctuation, register names and immediates. A
+ * leading '#' stays with its immediate so it matches TableGen's "#$imm". */
+static int tokenize(const char *s, struct token *tok, int *count) {
+    int n = 0;
+    while (*s) {
+        if (isspace((unsigned char)*s)) { ++s; continue; }
+        if (n == MAX_TOKENS) return fail(-E2BIG, "too many operands", NULL);
+        size_t len = 0;
+        if (strchr(",[]+", *s) || (*s == ':' && (!n || !isalnum((unsigned char)s[1])))) {
+            len = 1;
+        } else {
+            const char *p = s;
+            if (*p == '#') ++p;
+            if (*p == '-' || *p == '+') ++p;
+            /* Register pairs such as r11:r10 are one LLVM register name. */
+            while (*p && !isspace((unsigned char)*p) && !strchr(",[]+", *p) &&
+                   !(*p == ':' && !isalnum((unsigned char)p[1]))) ++p;
+            len = (size_t)(p - s);
+        }
+        if (len >= TOKEN_SIZE) return fail(-EINVAL, "token too long", NULL);
+        memcpy(tok[n].text, s, len);
+        tok[n].text[len] = 0;
+        for (char *p = tok[n].text; *p; ++p) *p = (char)tolower((unsigned char)*p);
+        s += len;
+        ++n;
+    }
+    *count = n;
+    return 0;
+}
+
+static int in_class(unsigned cls, int reg) {
+    const struct aie2p_class *c = &aie2p_classes[cls];
+    for (unsigned i = 0; i < c->count; ++i)
+        if (aie2p_class_regs[c->first + i] == reg) return 1;
+    return 0;
+}
+
+/* Several LLVM registers share one assembly name; d3 is both the 2D and
+ * the 3D dimension tuple. Pick the one that belongs to the operand class. */
+static int find_reg(const char *name, unsigned cls) {
+    int lo = 0, hi = AIE2P_REG_COUNT - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2, c = strcmp(name, aie2p_regs[mid].name);
+        if (!c) {
+            while (mid > 0 && !strcmp(name, aie2p_regs[mid - 1].name)) --mid;
+            for (; mid < AIE2P_REG_COUNT && !strcmp(name, aie2p_regs[mid].name); ++mid)
+                if (in_class(cls, mid)) return mid;
+            return -1;
+        }
+        if (c < 0) hi = mid - 1; else lo = mid + 1;
+    }
+    return -1;
+}
+
+static int parse_int(const char *s, int64_t *value) {
+    if (*s == '#') ++s;
+    if (!*s) return -EINVAL;
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(s, &end, 0);
+    if (errno || *end) return -EINVAL;
+    *value = v;
+    return 0;
+}
+
+static int encode_reg(const struct aie2p_operand *op, int reg, uint64_t *value) {
+    if (!in_class(op->cls, reg)) return -EINVAL;
+    if (!op->rules) { *value = aie2p_regs[reg].encoding; return 0; }
+    for (unsigned i = 0; i < op->rules; ++i) {
+        const struct aie2p_encode_rule *r = &aie2p_encode_rules[op->rule + i];
+        if ((r->cls != 0xffff && in_class(r->cls, reg)) || r->reg == reg) {
+            *value = r->shift < 0 ? r->tag : ((uint64_t)aie2p_regs[reg].encoding << r->shift) | r->tag;
+            return 0;
+        }
+    }
+    return -EINVAL;
+}
+
+static int encode_imm(const struct aie2p_operand *op, int64_t imm, uint64_t *value) {
+    unsigned field = 0;
+    for (unsigned i = 0; i < op->fields; ++i) {
+        const struct aie2p_field *f = &aie2p_fields[op->first_field + i];
+        if (f->from + f->width > field) field = f->from + f->width;
+    }
+    if (op->imm_step > 1) {
+        unsigned zeros = 0;
+        while ((1u << zeros) < op->imm_step) ++zeros;
+        int64_t min, max;
+        unsigned bits = op->imm_bits + zeros;
+        if (op->imm_negative) { min = -(INT64_C(1) << bits); max = -(int64_t)op->imm_step; }
+        else if (op->imm_unsigned) { min = 0; max = (INT64_C(1) << bits) - 1; }
+        else { min = -(INT64_C(1) << (bits - 1)); max = (INT64_C(1) << (bits - 1)) - 1; }
+        if (imm % op->imm_step) return -EDOM;
+        if (imm < min || imm > max) return -ERANGE;
+        imm >>= zeros;
+    } else if (field < 64) {
+        /* Plain immediates are accepted when they fit the field either as a
+         * signed or an unsigned number, matching llvm-mc's generic Imm
+         * operand. */
+        int64_t min = -(INT64_C(1) << (field - 1));
+        int64_t max = (INT64_C(1) << field) - 1;
+        if (imm < min || imm > max) return -ERANGE;
+    }
+    *value = (uint64_t)imm;
+    return 0;
+}
+
+static void put_bits(uint64_t *word, unsigned offset, unsigned width, uint64_t value) {
+    for (unsigned i = 0; i < width; ++i)
+        if (value >> i & 1) word[(offset + i) / 64] |= UINT64_C(1) << ((offset + i) % 64);
+}
+
+/* Try one TableGen form against the tokenized slot instruction. */
+static int match_inst(const struct aie2p_inst *in, const struct token *tok, int count, uint64_t *bits) {
+    struct token pattern[MAX_TOKENS];
+    int pcount = 0;
+    char asm_text[256];
+    /* Operand placeholders become '$name' tokens, '#$x' stays together. */
+    size_t j = 0;
+    for (const char *p = in->asm_string; *p && j + 1 < sizeof asm_text; ++p) {
+        if (*p == '$' && p[1] == '{') {
+            const char *e = strchr(p, '}');
+            if (!e) return -EINVAL;
+            asm_text[j++] = '$';
+            for (const char *q = p + 2; q < e && j + 1 < sizeof asm_text; ++q) asm_text[j++] = *q;
+            asm_text[j++] = ' ';
+            p = e;
+        } else {
+            asm_text[j++] = *p;
+        }
+    }
+    asm_text[j] = 0;
+    if (tokenize(asm_text, pattern, &pcount) || pcount != count) return -ENOENT;
+    uint64_t value[2] = {in->fixed, 0};
+    int64_t imm_seen[32];
+    int reg_seen[32];
+    for (int i = 0; i < 32; ++i) { reg_seen[i] = -1; imm_seen[i] = 0; }
+    for (int i = 0; i < count; ++i) {
+        const char *pt = pattern[i].text;
+        const char *name = pt[0] == '#' ? pt + 1 : pt;
+        if (name[0] != '$') {
+            if (strcmp(pt, tok[i].text)) return -ENOENT;
+            continue;
+        }
+        ++name;
+        int op = -1;
+        for (unsigned k = 0; k < in->operands; ++k)
+            if (!strcasecmp(aie2p_operands[in->first_operand + k].name, name)) op = (int)k;
+        if (op < 0) return -ENOENT;
+        const struct aie2p_operand *o = &aie2p_operands[in->first_operand + op];
+        uint64_t encoded;
+        if (o->kind == AIE2P_OP_REG) {
+            if (pt[0] == '#') return -ENOENT;
+            int reg = find_reg(tok[i].text, o->cls);
+            if (reg < 0 || encode_reg(o, reg, &encoded)) return -ENOENT;
+            reg_seen[op] = reg;
+        } else {
+            if ((pt[0] == '#') != (tok[i].text[0] == '#')) return -ENOENT;
+            int64_t imm;
+            if (parse_int(tok[i].text, &imm)) return -ENOENT;
+            int rc = encode_imm(o, imm, &encoded);
+            if (rc) return rc;
+            imm_seen[op] = imm;
+        }
+        for (unsigned f = 0; f < o->fields; ++f) {
+            const struct aie2p_field *fd = &aie2p_fields[o->first_field + f];
+            put_bits(value, fd->to, fd->width, encoded >> fd->from);
+        }
+    }
+    /* Tied operands do not appear in the text; encode them from the source
+     * operand they are tied to. */
+    for (unsigned k = 0; k < in->operands; ++k) {
+        const struct aie2p_operand *o = &aie2p_operands[in->first_operand + k];
+        if (o->tied < 0 || !o->fields) continue;
+        const struct aie2p_operand *src = &aie2p_operands[in->first_operand + o->tied];
+        uint64_t encoded;
+        if (src->kind == AIE2P_OP_REG) {
+            if (reg_seen[o->tied] < 0 || encode_reg(o, reg_seen[o->tied], &encoded)) return -ENOENT;
+        } else if (encode_imm(o, imm_seen[o->tied], &encoded)) {
+            return -ENOENT;
+        }
+        for (unsigned f = 0; f < o->fields; ++f) {
+            const struct aie2p_field *fd = &aie2p_fields[o->first_field + f];
+            put_bits(value, fd->to, fd->width, encoded >> fd->from);
+        }
+    }
+    bits[0] = value[0];
+    bits[1] = value[1];
+    return 0;
+}
+
+static int encode_slot(const char *text, int *slot, uint64_t *bits) {
+    struct token tok[MAX_TOKENS];
+    int count, rc = tokenize(text, tok, &count);
+    if (rc) return rc;
+    if (!count) return fail(-EINVAL, "empty slot", NULL);
+    int range_error = 0;
+    for (size_t i = 0; i < sizeof aie2p_insts / sizeof *aie2p_insts; ++i) {
+        const struct aie2p_inst *in = &aie2p_insts[i];
+        size_t len = strcspn(in->asm_string, " \t");
+        if (strlen(tok[0].text) != len || strncmp(in->asm_string, tok[0].text, len)) continue;
+        rc = match_inst(in, tok, count, bits);
+        if (!rc) { *slot = in->slot; return 0; }
+        if (rc == -ERANGE || rc == -EDOM) range_error = rc;
+    }
+    if (range_error)
+        return fail(range_error, range_error == -EDOM ? "immediate is not a multiple of its step: %s" : "immediate out of range: %s", text);
+    return fail(-EINVAL, "no AIE2P instruction matches: %s", text);
+}
+
+int amdoss_aie2p_encode(const char *bundle, uint8_t out[AMDOSS_AIE2P_MAX_BUNDLE]) {
+    last_error[0] = 0;
+    if (!bundle || !out) return fail(-EINVAL, "missing argument", NULL);
+    char copy[512];
+    if (strlen(bundle) >= sizeof copy) return fail(-E2BIG, "bundle too long", NULL);
+    strcpy(copy, bundle);
+    uint64_t slot_bits[AIE2P_SLOT_COUNT][2];
+    int used = 0, present[AIE2P_SLOT_COUNT] = {0};
+    char *save = NULL;
+    for (char *part = strtok_r(copy, ";", &save); part; part = strtok_r(NULL, ";", &save)) {
+        while (isspace((unsigned char)*part)) ++part;
+        if (!*part) continue;
+        int slot;
+        uint64_t bits[2];
+        int rc = encode_slot(part, &slot, bits);
+        if (rc) return rc;
+        if (present[slot]) return fail(-EINVAL, "slot %s used twice", aie2p_slot_names[slot]);
+        present[slot] = 1;
+        used |= 1 << slot;
+        slot_bits[slot][0] = bits[0];
+        slot_bits[slot][1] = bits[1];
+    }
+    if (!used) return fail(-EINVAL, "empty bundle", NULL);
+    const struct aie2p_format *fmt = NULL;
+    for (size_t i = 0; i < sizeof aie2p_formats / sizeof *aie2p_formats; ++i)
+        if (!(used & ~aie2p_formats[i].mask)) { fmt = &aie2p_formats[i]; break; }
+    if (!fmt) return fail(-EINVAL, "no packet format holds this slot combination", NULL);
+    uint64_t packet[2] = {fmt->fixed_lo, fmt->fixed_hi};
+    for (unsigned i = 0; i < fmt->slots; ++i) {
+        const struct aie2p_slot_field *f = &fmt->field[i];
+        uint64_t bits[2] = {0, 0};
+        if (present[f->slot]) {
+            bits[0] = slot_bits[f->slot][0];
+            bits[1] = slot_bits[f->slot][1];
+        } else {
+            /* Fill an unused slot with that slot's NOP. */
+            char nop[16];
+            int slot;
+            snprintf(nop, sizeof nop, "nop%c", aie2p_slot_names[f->slot][0] == 'n' ? '\0' :
+                     !strcmp(aie2p_slot_names[f->slot], "alu") ? 'x' :
+                     !strcmp(aie2p_slot_names[f->slot], "lng") ? 'x' :
+                     !strcmp(aie2p_slot_names[f->slot], "mv") ? 'm' : aie2p_slot_names[f->slot][2] == 'a' ? 'a' :
+                     aie2p_slot_names[f->slot][2] == 'b' ? 'b' : aie2p_slot_names[f->slot][0]);
+            if (!strcmp(aie2p_slot_names[f->slot], "lng")) strcpy(nop, "nopxm");
+            int rc = encode_slot(nop, &slot, bits);
+            if (rc) return rc;
+        }
+        for (unsigned b = 0; b < f->width; ++b)
+            if (bits[b / 64] >> (b % 64) & 1) packet[(f->offset + b) / 64] |= UINT64_C(1) << ((f->offset + b) % 64);
+    }
+    for (unsigned i = 0; i < fmt->size; ++i) out[i] = (uint8_t)(packet[i / 8] >> (8 * (i % 8)));
+    return fmt->size;
+}
+
+struct label { char name[TOKEN_SIZE]; size_t offset; };
+struct program { uint8_t *code; size_t size, cap; struct label *labels; size_t nlabels, label_cap; };
+
+static int append_bytes(struct program *p, const uint8_t *bytes, size_t n) {
+    if (n > SIZE_MAX - p->size) return -EOVERFLOW;
+    if (p->size + n > p->cap) {
+        size_t cap = p->cap ? p->cap : 256;
+        while (cap < p->size + n) {
+            if (cap > SIZE_MAX / 2) return -EOVERFLOW;
+            cap *= 2;
+        }
+        uint8_t *grown = realloc(p->code, cap);
+        if (!grown) return -ENOMEM;
+        p->code = grown;
+        p->cap = cap;
+    }
+    if (n) memcpy(p->code + p->size, bytes, n);
+    p->size += n;
+    return 0;
+}
+
+static int valid_label(const char *s) {
+    if (!(*s == '_' || *s == '.' || isalpha((unsigned char)*s))) return 0;
+    for (; *s; ++s)
+        if (!(*s == '_' || *s == '.' || *s == '$' || isalnum((unsigned char)*s))) return 0;
+    return 1;
+}
+
+static const struct label *find_label(const struct program *p, const char *name) {
+    for (size_t i = 0; i < p->nlabels; ++i)
+        if (!strcmp(p->labels[i].name, name)) return &p->labels[i];
+    return NULL;
+}
+
+static int add_label(struct program *p, const char *name, size_t offset) {
+    if (strlen(name) >= TOKEN_SIZE || !valid_label(name)) return fail(-EINVAL, "invalid label: %s", name);
+    if (find_label(p, name)) return fail(-EEXIST, "duplicate label: %s", name);
+    if (p->nlabels == p->label_cap) {
+        size_t cap = p->label_cap ? p->label_cap * 2 : 32;
+        struct label *grown = realloc(p->labels, cap * sizeof *grown);
+        if (!grown) return -ENOMEM;
+        p->labels = grown;
+        p->label_cap = cap;
+    }
+    snprintf(p->labels[p->nlabels].name, TOKEN_SIZE, "%s", name);
+    p->labels[p->nlabels++].offset = offset;
+    return 0;
+}
+
+/* Replace "#label" with "#0x..." once label addresses are known. In the first
+ * pass unknown labels become #0; every AIE2P bundle has a fixed size for a
+ * given slot set, so this does not move later labels. */
+static int substitute_labels(const struct program *p, const char *in, char *out, size_t cap, int final) {
+    size_t n = 0;
+    while (*in) {
+        if (*in == '#' && (isalpha((unsigned char)in[1]) || in[1] == '_' || in[1] == '.')) {
+            char name[TOKEN_SIZE];
+            size_t len = 0;
+            ++in;
+            while (*in && (isalnum((unsigned char)*in) || *in == '_' || *in == '.' || *in == '$')) {
+                if (len + 1 >= sizeof name) return fail(-E2BIG, "label too long", NULL);
+                name[len++] = *in++;
+            }
+            name[len] = 0;
+            const struct label *l = find_label(p, name);
+            if (!l && final) return fail(-ENOENT, "undefined label: %s", name);
+            int w = snprintf(out + n, cap - n, "#0x%zx", l ? l->offset : 0);
+            if (w < 0 || (size_t)w >= cap - n) return fail(-E2BIG, "line too long", NULL);
+            n += (size_t)w;
+            continue;
+        }
+        if (n + 1 >= cap) return fail(-E2BIG, "line too long", NULL);
+        out[n++] = *in++;
+    }
+    out[n] = 0;
+    return 0;
+}
+
+static int pad_to(struct program *p, size_t align) {
+    /* A 16-bit "nop" is the only 2-byte bundle; fill the rest with the
+     * four-slot NOP bundle LLVM-AIE emits for alignment where possible. */
+    while (p->size % align) {
+        uint8_t b[AMDOSS_AIE2P_MAX_BUNDLE];
+        int n = amdoss_aie2p_encode("nop", b);
+        if (n < 0) return n;
+        int rc = append_bytes(p, b, (size_t)n);
+        if (rc) return rc;
+    }
+    return 0;
+}
+
+static int assemble_pass(struct program *p, const char *source, int final, unsigned *error_line) {
+    unsigned line_no = 0;
+    const char *cursor = source;
+    p->size = 0;
+    while (*cursor) {
+        const char *e = strchr(cursor, '\n');
+        size_t len = e ? (size_t)(e - cursor) : strlen(cursor);
+        char line[512], resolved[640];
+        int rc = 0;
+        ++line_no;
+        if (error_line) *error_line = line_no;
+        if (len >= sizeof line) return fail(-E2BIG, "line too long", NULL);
+        memcpy(line, cursor, len);
+        line[len] = 0;
+        cursor += len + (e != NULL);
+        char *comment = strstr(line, "//");
+        if (comment) *comment = 0;
+        char *s = line;
+        while (isspace((unsigned char)*s)) ++s;
+        /* Any number of "label:" prefixes may precede a bundle. */
+        for (;;) {
+            char *colon = strchr(s, ':');
+            if (!colon) break;
+            char *q = s;
+            while (q < colon && !isspace((unsigned char)*q)) ++q;
+            if (q != colon) break;
+            *colon = 0;
+            if (!final && (rc = add_label(p, s, p->size))) return rc;
+            s = colon + 1;
+            while (isspace((unsigned char)*s)) ++s;
+        }
+        char *end = s + strlen(s);
+        while (end > s && isspace((unsigned char)end[-1])) *--end = 0;
+        if (!*s) continue;
+        if (*s == '.') {
+            unsigned long shift;
+            char *num;
+            if (!strncmp(s, ".p2align", 8) && isspace((unsigned char)s[8])) {
+                shift = strtoul(s + 8, &num, 0);
+                if (*num || shift > 12) return fail(-EINVAL, "bad .p2align: %s", s);
+                if ((rc = pad_to(p, (size_t)1 << shift))) return rc;
+            }
+            continue;
+        }
+        if ((rc = substitute_labels(p, s, resolved, sizeof resolved, final))) return rc;
+        uint8_t bytes[AMDOSS_AIE2P_MAX_BUNDLE];
+        int n = amdoss_aie2p_encode(resolved, bytes);
+        if (n < 0) return n;
+        if ((rc = append_bytes(p, bytes, (size_t)n))) return rc;
+    }
+    if (error_line) *error_line = 0;
+    return 0;
+}
+
+int amdoss_aie2p_assemble(const char *source, uint8_t **out, size_t *out_size, unsigned *error_line) {
+    if (out) *out = NULL;
+    if (out_size) *out_size = 0;
+    if (error_line) *error_line = 0;
+    last_error[0] = 0;
+    if (!source || !out || !out_size) return fail(-EINVAL, "missing argument", NULL);
+    struct program p = {0};
+    int rc = assemble_pass(&p, source, 0, error_line);
+    if (!rc) rc = assemble_pass(&p, source, 1, error_line);
+    free(p.labels);
+    if (rc) { free(p.code); return rc; }
+    if (!p.code && (rc = append_bytes(&p, NULL, 0))) return rc;
+    *out = p.code;
+    *out_size = p.size;
+    return 0;
+}
+
+static void le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void le32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = (uint8_t)(v >> (8 * i)); }
+
+int amdoss_aie2p_write_elf(const uint8_t *code, size_t code_size, uint8_t **out, size_t *out_size) {
+    enum { EHDR = 52, PHDR = 32, TEXT = 0x80, PROGRAM_MEMORY = 16384, EM_AIE = 264 };
+    if (out) *out = NULL;
+    if (out_size) *out_size = 0;
+    if (!out || !out_size || (!code && code_size)) return -EINVAL;
+    if (code_size > PROGRAM_MEMORY) return -EFBIG;
+    size_t size = TEXT + code_size;
+    uint8_t *elf = calloc(1, size);
+    if (!elf) return -ENOMEM;
+    memcpy(elf, "\177ELF\1\1\1", 7);
+    le16(elf + 16, 2);              /* ET_EXEC */
+    le16(elf + 18, EM_AIE);
+    le32(elf + 20, 1);
+    le32(elf + 28, EHDR);           /* e_phoff */
+    le32(elf + 36, 3);              /* AIE2P */
+    le16(elf + 40, EHDR);
+    le16(elf + 42, PHDR);
+    le16(elf + 44, 1);
+    le16(elf + 46, 40);
+    uint8_t *ph = elf + EHDR;
+    le32(ph, 1);                    /* PT_LOAD */
+    le32(ph + 4, TEXT);
+    le32(ph + 16, (uint32_t)code_size);
+    le32(ph + 20, (uint32_t)code_size);
+    le32(ph + 24, 5);               /* R+X */
+    le32(ph + 28, 16);
+    if (code_size) memcpy(elf + TEXT, code, code_size);
+    *out = elf;
+    *out_size = size;
+    return 0;
+}
+
