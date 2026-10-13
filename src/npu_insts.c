@@ -414,12 +414,28 @@ static int sequence_matches(const char *line, const char *end, const char *want)
     return want ? !strcmp(name, want) : 1;
 }
 
-int amdoss_npu_insts_generate(const char *mlir, size_t size, const char *sequence,
+static int generate_terminated(const char *mlir, size_t size, const char *sequence,
+                               void **out, size_t *out_size);
+
+/* The scanners use strstr, so the text must end in a NUL whatever the caller
+ * passes. */
+int amdoss_npu_insts_generate(const char *input, size_t size, const char *sequence,
                               void **out, size_t *out_size) {
     if (out) *out = NULL;
     if (out_size) *out_size = 0;
     last_error[0] = 0;
-    if (!out || !out_size || !mlir) return -EINVAL;
+    if (!out || !out_size || !input) return -EINVAL;
+    char *text = malloc(size + 1);
+    if (!text) return -ENOMEM;
+    memcpy(text, input, size);
+    text[size] = 0;
+    int rc = generate_terminated(text, size, sequence, out, out_size);
+    free(text);
+    return rc;
+}
+
+static int generate_terminated(const char *mlir, size_t size, const char *sequence,
+                              void **out, size_t *out_size) {
     const struct target *tm = find_target(mlir, size);
     if (!tm) return fail("no supported aie.device in the input");
     struct ctx c = {0};
