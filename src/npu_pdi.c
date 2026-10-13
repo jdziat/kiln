@@ -67,6 +67,7 @@ static int append_cdo(struct words *b, const struct amdoss_npu_cdo *c, int verba
             break;
         default: return -ENOTSUP;
         }
+        /* Header, extended length, and up to three NOP padding words. */
         int rc=reserve(b,(size_t)n+5);
         if (rc) return rc;
         if (op==0x105 && !verbatim) {
@@ -86,8 +87,8 @@ static int append_cdo(struct words *b, const struct amdoss_npu_cdo *c, int verba
 }
 static void checksum(uint32_t *p, size_t n) {
     uint32_t s=0;
-    for (size_t i=0;i<n-1;++i) s+=p[i];
-    p[n-1]=~s;
+    for (size_t i=0;i+1<n;++i) s+=p[i];
+    if (n) p[n-1]=~s;
 }
 int amdoss_npu_pdi_build(const struct amdoss_npu_cdo *cdos, size_t count,
                         uint32_t id, uint32_t ext, uint32_t flags, void **out, size_t *out_size) {

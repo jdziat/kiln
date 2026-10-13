@@ -9,7 +9,8 @@ static int load(const char *path, void **data, size_t *size) {
     FILE *f=fopen(path,"rb");
     if (!f) return -errno;
     if (fseek(f,0,SEEK_END) || (*size=(size_t)ftell(f), fseek(f,0,SEEK_SET))) { fclose(f); return -EIO; }
-    *data=malloc(*size?*size:1);
+    if (!*size) { fclose(f); return -EINVAL; }
+    *data=malloc(*size);
     if (!*data) { fclose(f); return -ENOMEM; }
     int ok=fread(*data,1,*size,f)==*size;
     fclose(f);
@@ -35,7 +36,9 @@ int main(int argc, char **argv) {
     rc=amdoss_npu_pdi_build(c,n,0x14ca8093,1,0,&pdi,&size);
     if (rc) { fprintf(stderr,"cannot build PDI: %s\n",strerror(-rc)); goto done; }
     FILE *f=fopen(out,"wb");
-    if (!f || fwrite(pdi,1,size,f)!=size || fclose(f)) { perror(out); rc=-EIO; }
+    int written=f && fwrite(pdi,1,size,f)==size;
+    if (f && fclose(f)) written=0;
+    if (!written) { perror(out); remove(out); rc=-EIO; }
     free(pdi);
 done:
     for (size_t i=0;i<n;++i) free((void *)c[i].data);

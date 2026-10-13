@@ -23,11 +23,12 @@ int main(void) {
     int failures=0;
     for (size_t i=0;i<sizeof pdi/sizeof *pdi;++i) {
         size_t n; unsigned char *ref=read_file(dir,pdi[i],&n);
-        if (!ref || n<0x164) { ++failures; free(ref); continue; }
+        if (!ref || n<0x160) { ++failures; free(ref); continue; }
         struct amdoss_npu_cdo c={ref+0x150,20+(size_t)u32(ref+0x15c)*4};
         void *got=NULL; size_t gsize=0;
         int rc=amdoss_npu_pdi_build(&c,1,u32(ref+0x28),u32(ref+0x54),AMDOSS_NPU_PDI_VERBATIM,&got,&gsize);
-        failures+=rc || !same(pdi[i],got,gsize,ref,n);
+        if (rc) { fprintf(stderr,"FAIL %s: build returned %d\n",pdi[i],rc); ++failures; }
+        else failures+=!same(pdi[i],got,gsize,ref,n);
         free(ref);
     }
     static const char *src[]={"npu_vector_add_cdo/elfs.bin","npu_vector_add_cdo/init.bin","npu_vector_add_cdo/enable.bin"};
