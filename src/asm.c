@@ -19,7 +19,8 @@ struct operand {
     enum op_kind kind;
     uint32_t value;
     uint32_t count;     /* registers named by a v[a:b] or s[a:b] range */
-    char text[64];
+    uint32_t neg, abs;  /* VOP3 source modifiers: -x, |x|, neg(x), abs(x) */
+    char text[192];
 };
 
 /* Trailing instruction modifiers, parsed out of the operand text first. */
@@ -27,6 +28,10 @@ struct mods {
     uint32_t glc, slc, dlc, gds, offen, idxen;
     long long offset;              /* offset:N */
     uint32_t offset0, offset1;     /* offset0:N offset1:N (DS two-address forms) */
+    /* VALU modifiers. The *_set flags record that the text named the field,
+     * so an encoder that has no such field can refuse it. */
+    uint32_t clamp, omod, op_sel, op_sel_hi, neg_lo, neg_hi;
+    int omod_set, op_sel_set, op_sel_hi_set, neg_lo_set, neg_hi_set;
 };
 
 /* Why the last encode on this thread failed, for amdoss_asm_diag.message.
@@ -42,7 +47,20 @@ static int next_token(const char **p, char *out, size_t out_size) {
     skip_space(p);
     if (!**p) return -EINVAL;
     size_t n = 0;
-    while (**p && **p != ',' && **p != '|') { if (n + 1 < out_size) out[n++] = **p; ++(*p); }
+    /* '|' separates s_delay_alu fields, but a token that opens with '|'
+     * (or '-|') is an absolute-value source, |x|, and runs to its closing
+     * bar. */
+    int bars = (**p == '|' || ((*p)[0] == '-' && (*p)[1] == '|')) ? 2 : 0;
+    /* Commas inside parentheses (sendmsg(a, b, c), hwreg(r, o, s)) and
+     * brackets (v[0:1], op_sel:[0,1]) belong to the token. */
+    int depth = 0;
+    while (**p && ((**p != ',' && (**p != '|' || bars)) || depth)) {
+        if (**p == '(' || **p == '[') ++depth;
+        else if ((**p == ')' || **p == ']') && depth) --depth;
+        if (**p == '|') --bars;
+        if (n + 1 < out_size) out[n++] = **p;
+        ++(*p);
+    }
     while (n && (out[n - 1] == ' ' || out[n - 1] == '\t')) --n;
     out[n] = 0;
     if (**p == ',' || **p == '|') ++(*p);
@@ -88,6 +106,45 @@ static int looks_numeric(const char *t) {
 static int parse_operand(const char *tok, struct operand *out) {
     memset(out, 0, sizeof(*out));
     if (strlen(tok) >= sizeof(out->text)) return reject("operand too long");
+    /* Source modifiers wrap the operand: -x, |x|, -|x|, neg(x), abs(x).
+     * A leading '-' on a number is a negative literal, not a modifier. */
+    char inner[192];
+    uint32_t neg = 0, abs = 0;
+    const char *t = tok;
+    for (;;) {
+        size_t len = strlen(t);
+        if (t[0] == '-' && !looks_numeric(t)) { neg = 1; ++t; continue; }
+        if (!strncmp(t, "neg(", 4) && len > 5 && t[len - 1] == ')') {
+            neg = 1;
+            snprintf(inner, sizeof(inner), "%.*s", (int)(len - 5), t + 4);
+            t = inner;
+            continue;
+        }
+        if (!strncmp(t, "abs(", 4) && len > 5 && t[len - 1] == ')') {
+            abs = 1;
+            snprintf(inner, sizeof(inner), "%.*s", (int)(len - 5), t + 4);
+            t = inner;
+            continue;
+        }
+        if (t[0] == '|' && len > 2 && t[len - 1] == '|') {
+            abs = 1;
+            snprintf(inner, sizeof(inner), "%.*s", (int)(len - 2), t + 1);
+            t = inner;
+            continue;
+        }
+        break;
+    }
+    if (neg || abs) {
+        char copy[192];
+        snprintf(copy, sizeof(copy), "%s", t);
+        int r = parse_operand(copy, out);
+        if (r) return r;
+        if (out->kind == OP_LABEL) return reject("source modifiers need a register or constant");
+        out->neg = neg;
+        out->abs = abs;
+        snprintf(out->text, sizeof(out->text), "%s", tok);
+        return 0;
+    }
     snprintf(out->text, sizeof(out->text), "%s", tok);
     out->count = 1;
     if (tok[0] == 'v' && tok[1] == '[') {
@@ -232,6 +289,7 @@ static uint32_t vop3_w1(uint32_t src0, uint32_t src1, uint32_t src2) {
 struct name_op { const char *name; uint32_t op; };
 
 #include "asm_tables.h"
+#include "asm_mod_tables.h"
 
 static uint32_t table_op(const struct name_op *t, size_t n, const char *name, int *found) {
     for (size_t i = 0; i < n; ++i)
@@ -239,6 +297,9 @@ static uint32_t table_op(const struct name_op *t, size_t n, const char *name, in
     *found = 0;
     return 0;
 }
+
+static int imm16(const struct operand *o, uint32_t *out);
+static int sendmsg_id(const char *text, uint32_t *out);
 
 static int enc_sop1(const char *m, const struct operand *o, int n, uint32_t w[3]) {
     int found; uint32_t op = table_op(sop1_defs, sizeof(sop1_defs) / sizeof(*sop1_defs), m, &found);
@@ -258,6 +319,15 @@ static int enc_sop1(const char *m, const struct operand *o, int n, uint32_t w[3]
     }
     if (sgpr_code(&o[0], &sdst)) return reject("destination must be an SGPR");
     if (dst_only) { w[0] = sop1(op, sdst, 0); return 1; }
+    /* s_sendmsg_rtn_* name the message in the source field. */
+    if (!strncmp(m, "s_sendmsg_rtn_", 14)) {
+        uint32_t msg;
+        int r = o[1].kind == OP_LITERAL ? imm16(&o[1], &msg) : sendmsg_id(o[1].text, &msg);
+        if (r) return r;
+        if (msg > 0xFFu) return reject_range("message id out of range");
+        w[0] = sop1(op, sdst, msg);
+        return 1;
+    }
     uint32_t lit = 0;
     int need_lit = sop_src(&o[1], &ss0, &lit);
     if (need_lit < 0) return need_lit;
@@ -333,7 +403,7 @@ static int enc_vop1(const char *m, const struct operand *o, int n, uint32_t w[3]
         w[0] = vop1(op, sdst, src0);
         return 1;
     }
-    if (o[0].kind != OP_VGPR) return reject("destination must be a VGPR");
+    if (o[0].kind != OP_VGPR && o[0].kind != OP_VPAIR) return reject("destination must be a VGPR");
     uint32_t src0 = 0, lit = 0;
     int need_lit = 0;
     if (n == 2) { int r = vop_src(&o[1], &src0, &lit); if (r < 0) return r; need_lit = r; }
@@ -422,7 +492,7 @@ static int enc_vopc(const char *m, const struct operand *o, int n, uint32_t w[3]
     }
     uint32_t src0, vsrc1;
     if (vop_srcn(&o[idx], &src0)) return reject("src0 must be a register or inline constant");
-    if (o[idx + 1].kind != OP_VGPR) return reject("vsrc1 must be a VGPR");
+    if (o[idx + 1].kind != OP_VGPR && o[idx + 1].kind != OP_VPAIR) return reject("vsrc1 must be a VGPR");
     vsrc1 = o[idx + 1].value;
     w[0] = vopc(op, src0, vsrc1);
     return 1;
@@ -454,14 +524,25 @@ static int vop3_src(const struct operand *o, uint32_t *code, uint32_t *lit, int 
     return 0;
 }
 
-static int enc_vop3(const char *m, const struct operand *o, int n, uint32_t w[3]) {
+/* Source modifiers of up to three operands as neg [63:61] and abs [10:8]
+ * masks, bit i for source i. */
+static void src_mods(const struct operand *o, int n, uint32_t *neg, uint32_t *abs) {
+    *neg = *abs = 0;
+    for (int i = 0; i < n && i < 3; ++i) {
+        *neg |= o[i].neg << i;
+        *abs |= o[i].abs << i;
+    }
+}
+
+static int enc_vop3(const char *m, const struct operand *o, int n, const struct mods *md, uint32_t w[3]) {
     int found; uint32_t op = table_op(vop3_defs, sizeof(vop3_defs) / sizeof(*vop3_defs), m, &found);
     /* The v_cmpx_* mnemonics share the v_cmp_* opcode with bit 7 set. */
     char cmpname[64];
+    const char *found_name = m;
     if (!found && !strncmp(m, "v_cmpx_", 7)) {
         snprintf(cmpname, sizeof(cmpname), "v_cmp_%s", m + 7);
         op = table_op(vop3_defs, sizeof(vop3_defs) / sizeof(*vop3_defs), cmpname, &found);
-        if (found) op |= 0x80u;
+        if (found) { op |= 0x80u; found_name = cmpname; }
     }
     if (!found) return 0;
     if (n < 2 || n > 5) return reject("wrong number of operands");
@@ -493,6 +574,33 @@ static int enc_vop3(const char *m, const struct operand *o, int n, uint32_t w[3]
         }
     }
     if (idx >= n) return reject("missing source operand");
+    uint32_t neg, abs;
+    src_mods(&o[idx], n - idx, &neg, &abs);
+    /* Which modifiers this opcode has, as llvm-mc accepts them. v_cmpx_*
+     * share their v_cmp_* entry. */
+    {
+        int known;
+        uint32_t allowed = table_op(vop3_mod_defs, sizeof(vop3_mod_defs) / sizeof(*vop3_mod_defs),
+                                    found_name, &known);
+        if (!known) allowed = 0;
+        if (md->clamp && !(allowed & MOD_CLAMP)) return reject("this instruction takes no clamp");
+        if (md->omod_set && !(allowed & MOD_OMOD)) return reject("this instruction takes no output modifier");
+        if (md->op_sel_set && !(allowed & MOD_OPSEL)) return reject("this instruction takes no op_sel");
+        if (neg && !(allowed & MOD_NEG)) return reject("this instruction takes no negated source");
+        if (abs && !(allowed & MOD_ABS)) return reject("this instruction takes no absolute-value source");
+    }
+    for (int i = 0; i < idx; ++i)
+        if (o[i].neg || o[i].abs) return reject("a destination takes no source modifier");
+    if (md->op_sel_hi_set || md->neg_lo_set || md->neg_hi_set)
+        return reject("op_sel_hi, neg_lo and neg_hi apply only to VOP3P");
+    if (md->op_sel_set && md->op_sel_set != n - idx + 1)
+        return reject("op_sel needs one flag per source plus the destination");
+    /* op_sel puts source i's flag at bit 11+i and the destination's at 14. */
+    uint32_t op_sel = 0;
+    if (md->op_sel_set) {
+        int ns = n - idx;
+        op_sel = (md->op_sel & ((1u << ns) - 1)) | (((md->op_sel >> ns) & 1u) << 3);
+    }
     uint32_t *srcs[3] = { &src0, &src1, &src2 };
     for (int s = 0; idx < n; ++s, ++idx) {
         if (s == 3) return reject("too many operands");
@@ -500,7 +608,10 @@ static int enc_vop3(const char *m, const struct operand *o, int n, uint32_t w[3]
         if (r) return r;
     }
     w[0] = vop3_w0(op, vdst, sdst);
-    w[1] = vop3_w1(src0, src1, src2);
+    /* Compares keep their mask SGPR in [7:0] and have no output modifier. */
+    if (is_cmp && md->omod_set) return reject("a compare takes no output modifier");
+    w[0] |= (abs << 8) | (op_sel << 11) | (md->clamp << 15);
+    w[1] = vop3_w1(src0, src1, src2) | (md->omod << 27) | (neg << 29);
     if (have_lit) { w[2] = lit; return 3; }
     return 2;
 }
@@ -512,17 +623,41 @@ static int enc_vop3(const char *m, const struct operand *o, int n, uint32_t w[3]
  * bit 14 and word 1 bits [28:27]. WMMA operands name register ranges by
  * their first register. Modifier operands (op_sel, neg_lo) are not
  * supported and are rejected rather than ignored. */
-static int enc_vop3p(const char *m, const struct operand *o, int n, uint32_t w[3]) {
+static int enc_vop3p(const char *m, const struct operand *o, int n, const struct mods *md, uint32_t w[3]) {
     int found; uint32_t op = table_op(vop3p_defs, sizeof(vop3p_defs) / sizeof(*vop3p_defs), m, &found);
     if (!found) return 0;
     if (op > 0x7Fu) return reject("VOP3P opcode does not fit its 7-bit field");
     /* WMMA reads and writes register tuples; the packed and dot forms write
-     * one VGPR. op_sel/neg modifiers are not modelled: their text never
-     * parses as a source, so an instruction that uses them is rejected. */
+     * one VGPR. Packed ops select halves with op_sel (low result) and
+     * op_sel_hi (high result) and negate them with neg_lo/neg_hi; the
+     * v_fma_mix* forms reuse those fields per source, with neg_hi as abs. */
     int is_wmma = !strncmp(m, "v_wmma_", 7);
+    int is_mix = !strncmp(m, "v_fma_mix", 9);
     if (n < 3 || n > 4) return reject("wrong number of operands");
     if (is_wmma ? o[0].kind != OP_VPAIR : o[0].kind != OP_VGPR)
         return reject(is_wmma ? "WMMA destination must be a VGPR range" : "destination must be one VGPR");
+    int ns = n - 1;
+    uint32_t all = (1u << ns) - 1;
+    if (md->omod_set) return reject("VOP3P has no output modifier");
+    if ((md->op_sel_set && md->op_sel_set != ns) || (md->op_sel_hi_set && md->op_sel_hi_set != ns) ||
+        (md->neg_lo_set && md->neg_lo_set != ns) || (md->neg_hi_set && md->neg_hi_set != ns))
+        return reject("VOP3P modifier lists need one flag per source");
+    uint32_t neg, abs;
+    src_mods(&o[1], ns, &neg, &abs);
+    if (o[0].neg || o[0].abs) return reject("a destination takes no source modifier");
+    if (!is_mix && abs) return reject("packed sources take no absolute value");
+    if (is_mix && (md->neg_lo_set || md->neg_hi_set))
+        return reject("v_fma_mix* takes -x and |x| rather than neg_lo/neg_hi");
+    /* With no op_sel_hi list, packed ops read the high halves (all ones)
+     * and v_fma_mix* reads 32-bit sources (all zeros). Flags for sources an
+     * instruction lacks stay at their default of one. */
+    uint32_t op_sel_hi = md->op_sel_hi_set ? md->op_sel_hi | (7u & ~all) : (is_mix ? 0 : 7u);
+    uint32_t neg_lo = is_mix ? neg : md->neg_lo | neg;
+    uint32_t neg_hi = is_mix ? abs : md->neg_hi;
+    /* WMMA tuples take neg_lo/neg_hi lists and op_sel on the accumulator
+     * only; whole-tuple -x or |x| does not exist. */
+    if (is_wmma && (md->op_sel_hi_set || neg || (md->op_sel & 3u)))
+        return reject("WMMA takes neg_lo, neg_hi and op_sel:[0,0,x] only");
     uint32_t src[3] = { 0, 0, 0 }, lit = 0;
     int have_lit = 0;
     for (int i = 1; i < n; ++i) {
@@ -530,8 +665,9 @@ static int enc_vop3p(const char *m, const struct operand *o, int n, uint32_t w[3
         int r = vop3_src(&o[i], &src[i - 1], &lit, &have_lit);
         if (r) return r;
     }
-    w[0] = (0xCCu << 24) | (op << 16) | (1u << 14) | o[0].value;
-    w[1] = vop3_w1(src[0], src[1], src[2]) | (3u << 27);
+    w[0] = (0xCCu << 24) | (op << 16) | (md->clamp << 15) | (((op_sel_hi >> 2) & 1u) << 14) |
+           (md->op_sel << 11) | (neg_hi << 8) | o[0].value;
+    w[1] = vop3_w1(src[0], src[1], src[2]) | ((op_sel_hi & 3u) << 27) | (neg_lo << 29);
     if (have_lit) { w[2] = lit; return 3; }
     return 2;
 }
@@ -556,17 +692,38 @@ static int sendmsg_id(const char *text, uint32_t *out) {
         { "MSG_RTN_GET_TMA", 130 }, { "MSG_RTN_GET_REALTIME", 131 },
         { "MSG_RTN_SAVE_WAVE", 132 }, { "MSG_RTN_GET_TBA", 133 },
     };
-    const char *open = strchr(text, '(');
     size_t len = strlen(text);
-    if (strncmp(text, "sendmsg(", 8) || !open || text[len - 1] != ')')
-        return reject("expected sendmsg(NAME)");
-    char name[32];
-    size_t nlen = len - 9;
-    if (nlen >= sizeof(name)) return reject("unknown message");
-    memcpy(name, text + 8, nlen); name[nlen] = 0;
-    int found;
-    *out = table_op(msgs, sizeof(msgs) / sizeof(*msgs), name, &found);
-    return found ? 0 : reject("unknown message");
+    if (strncmp(text, "sendmsg(", 8) || len < 10 || text[len - 1] != ')')
+        return reject("expected sendmsg(NAME[, OP[, STREAM]])");
+    /* sendmsg(id[, op[, stream]]): id [3:0] (or [7:0] for the MSG_RTN_*
+     * ids), op [6:4], stream [9:8]; id is a name or a number, op and stream
+     * are numbers. */
+    char args[64];
+    size_t alen = len - 9;
+    if (alen >= sizeof(args)) return reject("unknown message");
+    memcpy(args, text + 8, alen); args[alen] = 0;
+    static const unsigned limits[3] = { 0xFF, 7, 3 }, shifts[3] = { 0, 4, 8 };
+    uint32_t value = 0;
+    unsigned i = 0;
+    for (char *save = NULL, *t = strtok_r(args, ",", &save); t; t = strtok_r(NULL, ",", &save), ++i) {
+        while (*t == ' ') ++t;
+        size_t tl = strlen(t);
+        while (tl && t[tl - 1] == ' ') t[--tl] = 0;
+        if (i == 3) return reject("sendmsg takes at most three fields");
+        char *end;
+        unsigned long v = strtoul(t, &end, 0);
+        if (end == t || *end) {
+            int found;
+            if (i) return reject("sendmsg op and stream must be numbers");
+            v = table_op(msgs, sizeof(msgs) / sizeof(*msgs), t, &found);
+            if (!found) return reject("unknown message");
+        }
+        if (v > limits[i]) return reject_range("sendmsg field out of range");
+        value |= (uint32_t)v << shifts[i];
+    }
+    if (!i) return reject("expected sendmsg(NAME[, OP[, STREAM]])");
+    *out = value;
+    return 0;
 }
 
 /* Parse "name(N)" counter text from s_waitcnt; v must be <= max. */
@@ -589,16 +746,21 @@ static int is_branch(const char *m) {
 static int enc_sopp(const char *m, const struct operand *o, int n, uint32_t w[3]) {
     static const struct name_op defs[] = {
         { "s_nop", 0x00 }, { "s_setkill", 0x01 }, { "s_sethalt", 0x02 },
-        { "s_sleep", 0x03 }, { "s_clause", 0x05 }, { "s_trap", 0x10 },
-        { "s_setprio", 0x35 }, { "s_branch", 0x20 },
+        { "s_sleep", 0x03 }, { "s_set_inst_prefetch_distance", 0x04 },
+        { "s_clause", 0x05 }, { "s_wait_event", 0x0B },
+        { "s_trap", 0x10 }, { "s_round_mode", 0x11 }, { "s_denorm_mode", 0x12 },
+        { "s_singleuse_vdst", 0x13 }, { "s_setprio", 0x35 }, { "s_branch", 0x20 },
         { "s_cbranch_scc0", 0x21 }, { "s_cbranch_scc1", 0x22 },
         { "s_cbranch_vccz", 0x23 }, { "s_cbranch_vccnz", 0x24 },
         { "s_cbranch_execz", 0x25 }, { "s_cbranch_execnz", 0x26 },
-        { "s_cbranch_cdbgsys", 0x27 },
+        { "s_cbranch_cdbgsys", 0x27 }, { "s_cbranch_cdbguser", 0x28 },
+        { "s_cbranch_cdbgsys_or_user", 0x29 }, { "s_cbranch_cdbgsys_and_user", 0x2A },
+        { "s_incperflevel", 0x38 }, { "s_decperflevel", 0x39 }, { "s_ttracedata_imm", 0x3B },
     };
     static const struct name_op bare[] = {
         { "s_endpgm", 0x30 }, { "s_barrier", 0x3D }, { "s_code_end", 0x1F },
-        { "s_icache_inv", 0x3C }, { "s_wait_idle", 0x0A },
+        { "s_icache_inv", 0x3C }, { "s_wait_idle", 0x0A }, { "s_endpgm_saved", 0x31 },
+        { "s_wakeup", 0x34 }, { "s_ttracedata", 0x3A },
     };
     int found;
     uint32_t op = table_op(bare, sizeof(bare) / sizeof(*bare), m, &found);
@@ -620,12 +782,12 @@ static int enc_sopp(const char *m, const struct operand *o, int n, uint32_t w[3]
         w[0] = sopp(op, imm);
         return 1;
     }
-    if (!strcmp(m, "s_sendmsg")) {
+    if (!strcmp(m, "s_sendmsg") || !strcmp(m, "s_sendmsghalt")) {
         if (n != 1) return reject("takes one operand");
         uint32_t imm;
         int r = o[0].kind == OP_LITERAL ? imm16(&o[0], &imm) : sendmsg_id(o[0].text, &imm);
         if (r) return r;
-        w[0] = sopp(0x36, imm);
+        w[0] = sopp(m[9] ? 0x37 : 0x36, imm);
         return 1;
     }
     /* s_delay_alu instid0(X) [| instskip(Y)] [| instid1(Z)]:
@@ -648,6 +810,13 @@ static int enc_sopp(const char *m, const struct operand *o, int n, uint32_t w[3]
             { "instid1", ids, sizeof(ids) / sizeof(*ids), 7 },
         };
         if (n < 1 || n > 3) return reject("expected instid0(..) [| instskip(..)] [| instid1(..)]");
+        if (n == 1 && o[0].kind == OP_LITERAL) {
+            uint32_t raw;
+            int r = imm16(&o[0], &raw);
+            if (r) return r;
+            w[0] = sopp(0x07, raw);
+            return 1;
+        }
         uint32_t imm = 0, seen = 0;
         for (int i = 0; i < n; ++i) {
             const char *t = o[i].text;
@@ -673,6 +842,45 @@ static int enc_sopp(const char *m, const struct operand *o, int n, uint32_t w[3]
         w[0] = sopp(0x07, imm);
         return 1;
     }
+    if (!strcmp(m, "s_waitcnt_depctr")) {
+        /* A 16-bit constant, or depctr_NAME(N) fields separated by spaces or
+         * '&'. Unnamed fields keep their all-ones "no wait" value. */
+        static const struct { const char *name; unsigned shift, width; } fields[] = {
+            { "depctr_sa_sdst", 0, 1 }, { "depctr_va_vcc", 1, 1 }, { "depctr_vm_vsrc", 2, 3 },
+            { "depctr_hold_cnt", 7, 1 }, { "depctr_va_ssrc", 8, 1 }, { "depctr_va_sdst", 9, 3 },
+            { "depctr_va_vdst", 12, 4 },
+        };
+        if (n == 1 && o[0].kind == OP_LITERAL) {
+            uint32_t raw;
+            int r = imm16(&o[0], &raw);
+            if (r) return r;
+            w[0] = sopp(0x08, raw);
+            return 1;
+        }
+        uint32_t imm = 0xFF9Fu, seen = 0;
+        for (int i = 0; i < n; ++i) {
+            char list[192];
+            snprintf(list, sizeof(list), "%s", o[i].text);
+            for (char *save = NULL, *t = strtok_r(list, " &", &save); t; t = strtok_r(NULL, " &", &save)) {
+                size_t len = strlen(t), f;
+                for (f = 0; f < sizeof(fields) / sizeof(*fields); ++f) {
+                    size_t fl = strlen(fields[f].name);
+                    if (!strncmp(t, fields[f].name, fl) && t[fl] == '(' && t[len - 1] == ')') break;
+                }
+                if (f == sizeof(fields) / sizeof(*fields)) return reject("unknown depctr field");
+                if (seen & (1u << f)) return reject("depctr field repeated");
+                seen |= 1u << f;
+                char *end;
+                unsigned long v = strtoul(t + strlen(fields[f].name) + 1, &end, 0);
+                if (*end != ')' || end[1] || v >= (1ul << fields[f].width))
+                    return reject_range("depctr value out of range");
+                uint32_t mask = ((1u << fields[f].width) - 1) << fields[f].shift;
+                imm = (imm & ~mask) | ((uint32_t)v << fields[f].shift);
+            }
+        }
+        w[0] = sopp(0x08, imm);
+        return 1;
+    }
     if (!strcmp(m, "s_waitcnt")) {
         if (n == 1 && o[0].kind == OP_LITERAL) {
             uint32_t imm;
@@ -687,7 +895,7 @@ static int enc_sopp(const char *m, const struct operand *o, int n, uint32_t w[3]
         uint32_t vm = 0x3F, lgkm = 0x3F, exp = 7;
         if (n < 1) return reject("expected counters");
         for (int i = 0; i < n; ++i) {
-            char buf[64];
+            char buf[192];
             snprintf(buf, sizeof(buf), "%s", o[i].text);
             for (char *t = strtok(buf, " &"); t; t = strtok(NULL, " &")) {
                 int r = waitcnt_field(t, "vmcnt", 63, &vm);
@@ -703,27 +911,118 @@ static int enc_sopp(const char *m, const struct operand *o, int n, uint32_t w[3]
     return 0;
 }
 
+/* hwreg(ID[, OFFSET, SIZE]): id [5:0], offset [10:6], size-1 [15:11]. ID is a
+ * HW_REG_* name or a number; omitting OFFSET and SIZE selects all 32 bits. */
+static int hwreg_operand(const struct operand *o, uint32_t *out) {
+    static const struct name_op regs[] = {
+        { "HW_REG_MODE", 1 }, { "HW_REG_STATUS", 2 }, { "HW_REG_TRAPSTS", 3 },
+        { "HW_REG_GPR_ALLOC", 5 }, { "HW_REG_LDS_ALLOC", 6 }, { "HW_REG_IB_STS", 7 },
+        { "HW_REG_SH_MEM_BASES", 15 }, { "HW_REG_PERF_SNAPSHOT_PC_LO", 18 },
+        { "HW_REG_PERF_SNAPSHOT_PC_HI", 19 }, { "HW_REG_FLAT_SCR_LO", 20 },
+        { "HW_REG_FLAT_SCR_HI", 21 }, { "HW_REG_HW_ID1", 23 }, { "HW_REG_HW_ID2", 24 },
+        { "HW_REG_PERF_SNAPSHOT_DATA", 27 }, { "HW_REG_SHADER_CYCLES", 29 },
+    };
+    if (o->kind == OP_LITERAL) return imm16(o, out);
+    const char *t = o->text;
+    size_t len = strlen(t);
+    if (strncmp(t, "hwreg(", 6) || len < 8 || t[len - 1] != ')')
+        return reject("expected hwreg(ID[, OFFSET, SIZE])");
+    char args[64];
+    if (len - 7 >= sizeof(args)) return reject("hwreg operand too long");
+    memcpy(args, t + 6, len - 7);
+    args[len - 7] = 0;
+    unsigned long f[3] = { 0, 0, 32 };
+    unsigned i = 0;
+    for (char *save = NULL, *a = strtok_r(args, ",", &save); a; a = strtok_r(NULL, ",", &save), ++i) {
+        while (*a == ' ') ++a;
+        size_t al = strlen(a);
+        while (al && a[al - 1] == ' ') a[--al] = 0;
+        if (i == 3) return reject("hwreg takes at most three fields");
+        char *end;
+        f[i] = strtoul(a, &end, 0);
+        if (end == a || *end) {
+            int found;
+            if (i) return reject("hwreg offset and size must be numbers");
+            f[i] = table_op(regs, sizeof(regs) / sizeof(*regs), a, &found);
+            if (!found) return reject("unknown hardware register");
+        }
+    }
+    if (i != 1 && i != 3) return reject("hwreg needs an id, or an id, offset and size");
+    if (f[0] > 63 || f[1] > 31 || f[2] < 1 || f[2] > 32 || f[1] + f[2] > 32)
+        return reject_range("hwreg field out of range");
+    *out = (uint32_t)(f[0] | f[1] << 6 | (f[2] - 1) << 11);
+    return 0;
+}
+
 static int enc_sopk(const char *m, const struct operand *o, int n, uint32_t w[3]) {
     /* s_waitcnt_vmcnt/vscnt/expcnt/lgkmcnt take a null SGPR and a count. */
     static const struct name_op waitcnt_defs[] = {
         { "s_waitcnt_vscnt", 0x18 }, { "s_waitcnt_vmcnt", 0x19 },
         { "s_waitcnt_expcnt", 0x1A }, { "s_waitcnt_lgkmcnt", 0x1B },
     };
+    /* SGPR plus a 16-bit constant. */
     static const struct name_op defs[] = {
+        { "s_movk_i32", 0x00 }, { "s_cmovk_i32", 0x02 },
         { "s_addk_i32", 0x0F }, { "s_mulk_i32", 0x10 },
         { "s_cmpk_eq_i32", 0x03 }, { "s_cmpk_lg_i32", 0x04 },
         { "s_cmpk_gt_i32", 0x05 }, { "s_cmpk_ge_i32", 0x06 },
-        { "s_cmpk_le_i32", 0x08 }, { "s_cmpk_eq_u32", 0x09 },
-        { "s_cmpk_lg_u32", 0x0A }, { "s_cmpk_gt_u32", 0x0B },
-        { "s_cmpk_ge_u32", 0x0C }, { "s_cmpk_lt_u32", 0x0D },
-        { "s_cmpk_le_u32", 0x0E },
+        { "s_cmpk_lt_i32", 0x07 }, { "s_cmpk_le_i32", 0x08 },
+        { "s_cmpk_eq_u32", 0x09 }, { "s_cmpk_lg_u32", 0x0A },
+        { "s_cmpk_gt_u32", 0x0B }, { "s_cmpk_ge_u32", 0x0C },
+        { "s_cmpk_lt_u32", 0x0D }, { "s_cmpk_le_u32", 0x0E },
     };
-    int is_wait, found;
-    uint32_t op = table_op(waitcnt_defs, sizeof(waitcnt_defs) / sizeof(*waitcnt_defs), m, &is_wait);
+    /* SGPR (a pair for s_call_b64) plus a branch target: a label the second
+     * pass resolves, or a word displacement. */
+    static const struct name_op branch_defs[] = {
+        { "s_call_b64", 0x14 }, { "s_subvector_loop_begin", 0x16 },
+        { "s_subvector_loop_end", 0x17 },
+    };
+    int found;
+    uint32_t op, sdst, imm;
+    if (!strcmp(m, "s_version")) {
+        if (n != 1) return reject("takes one 16-bit constant");
+        int r = imm16(&o[0], &imm);
+        if (r) return r;
+        w[0] = sopk(0x01, 0, imm);
+        return 1;
+    }
+    if (!strcmp(m, "s_getreg_b32") || !strcmp(m, "s_setreg_b32")) {
+        int get = m[2] == 'g';
+        if (n != 2) return reject(get ? "expected sdst, hwreg(...)" : "expected hwreg(...), ssrc");
+        if (sgpr_code(&o[get ? 0 : 1], &sdst)) return reject("the register operand must be an SGPR");
+        int r = hwreg_operand(&o[get ? 1 : 0], &imm);
+        if (r) return r;
+        w[0] = sopk(get ? 0x11 : 0x12, sdst, imm);
+        return 1;
+    }
+    if (!strcmp(m, "s_setreg_imm32_b32")) {
+        if (n != 2 || o[1].kind != OP_LITERAL) return reject("expected hwreg(...), a 32-bit constant");
+        int r = hwreg_operand(&o[0], &imm);
+        if (r) return r;
+        w[0] = sopk(0x13, 0, imm);
+        w[1] = o[1].value;
+        return 2;
+    }
+    op = table_op(branch_defs, sizeof(branch_defs) / sizeof(*branch_defs), m, &found);
+    if (found) {
+        if (n != 2) return reject("expected an SGPR and a branch target");
+        int pair = op == 0x14;
+        if (pair ? o[0].kind != OP_SPAIR || o[0].count != 2 : o[0].kind != OP_SGPR)
+            return reject(pair ? "s_call_b64 writes an SGPR pair" : "first operand must be an SGPR");
+        if (sgpr_code(&o[0], &sdst)) return reject("first operand must be an SGPR");
+        imm = 0;
+        if (o[1].kind != OP_LABEL) {
+            int r = imm16(&o[1], &imm);
+            if (r) return r;
+        }
+        w[0] = sopk(op, sdst, imm);
+        return 1;
+    }
+    int is_wait;
+    op = table_op(waitcnt_defs, sizeof(waitcnt_defs) / sizeof(*waitcnt_defs), m, &is_wait);
     if (!is_wait) op = table_op(defs, sizeof(defs) / sizeof(*defs), m, &found);
     if (!is_wait && !found) return 0;
     if (n != 2) return reject("expected an SGPR and a 16-bit constant");
-    uint32_t sdst, imm;
     if (sgpr_code(&o[0], &sdst)) return reject("first operand must be an SGPR");
     if (is_wait && sdst != 124) return reject("the counter register must be null");
     int r = imm16(&o[1], &imm);
@@ -914,6 +1213,30 @@ static int extract_mods(char *s, struct mods *md) {
             else if (!strcmp(buf, "gds")) md->gds = 1;
             else if (!strcmp(buf, "offen")) md->offen = 1;
             else if (!strcmp(buf, "idxen")) md->idxen = 1;
+            else if (!strcmp(buf, "clamp")) md->clamp = 1;
+            else if (!strcmp(buf, "mul:2")) { md->omod = 1; md->omod_set = 1; }
+            else if (!strcmp(buf, "mul:4")) { md->omod = 2; md->omod_set = 1; }
+            else if (!strcmp(buf, "div:2")) { md->omod = 3; md->omod_set = 1; }
+            else if (!strncmp(buf, "op_sel:[", 8) || !strncmp(buf, "op_sel_hi:[", 11) ||
+                     !strncmp(buf, "neg_lo:[", 8) || !strncmp(buf, "neg_hi:[", 8)) {
+                /* A list of 0/1 flags, one per source (op_sel also has one
+                 * for the destination); bit i is element i. */
+                char *v = strchr(buf, '[') + 1;
+                uint32_t bits = 0;
+                unsigned count = 0;
+                for (;;) {
+                    if ((*v != '0' && *v != '1') || count == 4) return reject("malformed modifier list");
+                    bits |= (uint32_t)(*v - '0') << count++;
+                    ++v;
+                    if (*v == ',') { ++v; continue; }
+                    if (*v == ']' && !v[1]) break;
+                    return reject("malformed modifier list");
+                }
+                if (buf[1] == 'p' && buf[6] == ':') { md->op_sel = bits; md->op_sel_set = (int)count; }
+                else if (buf[1] == 'p') { md->op_sel_hi = bits; md->op_sel_hi_set = (int)count; }
+                else if (buf[4] == 'l') { md->neg_lo = bits; md->neg_lo_set = (int)count; }
+                else { md->neg_hi = bits; md->neg_hi_set = (int)count; }
+            }
             else if (!strncmp(buf, "offset:", 7) || !strncmp(buf, "offset0:", 8) ||
                      !strncmp(buf, "offset1:", 8)) {
                 char *val = strchr(buf, ':') + 1;
@@ -975,24 +1298,51 @@ int amdoss_asm_encode(const char *text, uint32_t words[3]) {
     int nops = 0;
     const char *q = p;
     while (nops < MAX_OPERANDS) {
-        char tok[96];
+        char tok[192];
         const char *save = q;
         if (next_token(&q, tok, sizeof(tok))) { q = save; break; }
+        /* GFX11 true16 halves: vN.l and vN.h. Only v_mov_b16 is a true16
+         * instruction on gfx1151; the high half sets bit 7 of the VGPR field,
+         * so only v0..v127 have addressable halves. */
+        size_t tl = strlen(tok);
+        int half = -1;
+        if (tl > 3 && tok[0] == 'v' && tok[tl - 2] == '.' && (tok[tl - 1] == 'l' || tok[tl - 1] == 'h')) {
+            if (strcmp(mnem, "v_mov_b16_e32")) return reject("16-bit register halves need v_mov_b16_e32");
+            half = tok[tl - 1] == 'h';
+            tok[tl - 2] = 0;
+        }
         int pr = parse_operand(tok, &ops[nops]);
         if (pr) return pr;
+        if (half >= 0) {
+            if (ops[nops].kind != OP_VGPR) return reject("only VGPRs have 16-bit halves");
+            if (ops[nops].value > 127) return reject_range("16-bit halves name v0..v127");
+            ops[nops].value |= (uint32_t)half << 7;
+        } else if (!strcmp(mnem, "v_mov_b16_e32") && ops[nops].kind == OP_VGPR) {
+            return reject("v_mov_b16_e32 names VGPR halves as vN.l or vN.h");
+        }
         ++nops;
     }
 
     words[0] = words[1] = 0;
     int r;
+    /* Only VOP3 and VOP3P carry source and output modifiers. */
+    int valu_mods = md.clamp || md.omod_set || md.op_sel_set || md.op_sel_hi_set ||
+                    md.neg_lo_set || md.neg_hi_set;
+    for (int i = 0; i < nops; ++i) valu_mods |= ops[i].neg || ops[i].abs;
+    if (valu_mods) {
+        if ((r = enc_vop3(mnem, ops, nops, &md, words))) return r;
+        if ((r = enc_vop3p(mnem, ops, nops, &md, words))) return r;
+        last_reason = "modifiers need a VOP3 (_e64) or VOP3P instruction";
+        return -EINVAL;
+    }
     if ((r = enc_sop1(mnem, ops, nops, words))) return r;
     if ((r = enc_sop2(mnem, ops, nops, words))) return r;
     if ((r = enc_sopc(mnem, ops, nops, words))) return r;
     if ((r = enc_vop1(mnem, ops, nops, words))) return r;
     if ((r = enc_vop2(mnem, ops, nops, words))) return r;
     if ((r = enc_vopc(mnem, ops, nops, words))) return r;
-    if ((r = enc_vop3(mnem, ops, nops, words))) return r;
-    if ((r = enc_vop3p(mnem, ops, nops, words))) return r;
+    if ((r = enc_vop3(mnem, ops, nops, &md, words))) return r;
+    if ((r = enc_vop3p(mnem, ops, nops, &md, words))) return r;
     if ((r = enc_smem(mnem, ops, nops, &md, words))) return r;
     if ((r = enc_flat(mnem, ops, nops, &md, words))) return r;
     if ((r = enc_ds(mnem, ops, nops, &md, words))) return r;
@@ -1035,7 +1385,7 @@ static int label_lookup(const struct asm_label *labels, int count,
 static int branch_label_operand(const char *line, char *name, size_t name_size) {
     const char *p = line;
     while (*p && *p != ' ' && *p != '\t') ++p;
-    char tok[96];
+    char tok[192];
     const char *q = p;
     if (next_token(&q, tok, sizeof(tok))) return 0;
     struct operand o;

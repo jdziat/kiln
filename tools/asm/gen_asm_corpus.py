@@ -5,6 +5,60 @@ import sys
 import gfx11_mc as derive2
 import asm_forms as gen_final
 
+# VOP3/VOP3P source and output modifiers, true16 halves, and the named
+# operand syntaxes of the scalar control instructions.
+MODIFIERS = [
+    "v_add_f32_e64 v0, -v1, |v2|", "v_add_f32_e64 v0, v1, v2 clamp",
+    "v_add_f32_e64 v0, v1, v2 mul:2", "v_add_f32_e64 v0, v1, v2 mul:4",
+    "v_add_f32_e64 v0, v1, v2 div:2", "v_fma_f32 v0, -|v1|, v2, -v3",
+    "v_add_f32_e64 v0, abs(v1), neg(v2)", "v_add_f32_e64 v0, -s1, v2",
+    "v_add_f32_e64 v0, -1.0, v2", "v_mul_f32_e64 v0, |v1|, 0.5 clamp div:2",
+    "v_fma_f16 v0, v1, v2, v3 op_sel:[0,1,1,1]", "v_fma_f16 v0, v1, v2, v3 op_sel:[1,0,0,0]",
+    "v_cmp_lt_f32_e64 s0, -v1, |v2|", "v_cmp_class_f32_e64 s0, -v1, v2",
+    "v_max_f32_e64 v0, |v1|, |v2| clamp", "v_cvt_f32_f16_e64 v0, -|v1|",
+    "v_exp_f32_e64 v0, -v1 mul:2", "v_fma_f64 v[0:1], -v[2:3], |v[4:5]|, v[6:7]",
+    "v_pk_fma_f16 v0, v1, v2, v3 op_sel:[1,0,1] op_sel_hi:[0,1,0]",
+    "v_pk_fma_f16 v0, v1, v2, v3 neg_lo:[1,0,1] neg_hi:[0,1,1]",
+    "v_pk_add_f16 v0, v1, v2 clamp", "v_pk_mul_f16 v0, v1, v2 op_sel_hi:[0,1]",
+    "v_pk_mul_f16 v0, v1, v2 op_sel:[1,1] op_sel_hi:[0,0]",
+    "v_pk_add_u16 v0, v1, v2 neg_lo:[0,0] clamp",
+    "v_dot2_f32_f16 v0, v1, v2, v3 neg_lo:[1,1,0]",
+    "v_dot2_f32_f16 v0, v1, v2, v3 neg_hi:[1,0,0] clamp",
+    "v_fma_mix_f32 v0, v1, v2, v3 op_sel_hi:[1,1,1]", "v_fma_mix_f32 v0, v1, v2, v3",
+    "v_fma_mix_f32 v0, -|v1|, v2, |v3| op_sel:[1,0,0] op_sel_hi:[1,1,0]",
+    "v_fma_mixlo_f16 v0, v1, v2, v3 op_sel_hi:[1,1,1] clamp",
+    "v_wmma_f32_16x16x16_f16 v[0:7], v[8:15], v[16:23], v[0:7]",
+    "v_wmma_f16_16x16x16_f16 v[0:7], v[8:15], v[16:23], v[0:7]",
+    "v_wmma_i32_16x16x16_iu8 v[0:7], v[8:11], v[12:15], v[0:7]",
+    "v_wmma_i32_16x16x16_iu4 v[0:7], v[8:9], v[10:11], v[0:7]",
+    "v_wmma_f32_16x16x16_f16 v[0:7], v[8:15], v[16:23], v[0:7] neg_lo:[1,0,0]",
+    "v_wmma_f32_16x16x16_f16 v[0:7], v[8:15], v[16:23], v[0:7] neg_lo:[0,1,0] neg_hi:[0,0,1]",
+    "v_wmma_f16_16x16x16_f16 v[0:7], v[8:15], v[16:23], v[0:7] op_sel:[0,0,1]",
+    "v_wmma_i32_16x16x16_iu8 v[0:7], v[8:11], v[12:15], v[0:7] neg_lo:[1,1,0] clamp",
+    "v_mad_u16 v0, v1, v2, v3 op_sel:[1,0,0,0]", "v_add_nc_u16 v0, v1, v2 op_sel:[1,0,0]",
+    "v_pack_b32_f16 v0, v1, v2 op_sel:[1,0,0]", "v_max3_f16 v0, v1, v2, v3 op_sel:[1,0,0,0]",
+    "v_add_nc_u32_e64 v0, v1, v2 clamp", "v_mad_u32_u24 v0, v1, v2, v3 clamp",
+    "v_cmp_lt_f32_e64 s0, v1, v2 clamp",
+    "v_mov_b16_e32 v0.l, v1.l", "v_mov_b16_e32 v0.h, v1.h", "v_mov_b16_e32 v127.h, v3.l",
+    "v_mov_b16_e32 v0.l, 0x3c00", "v_mov_b16_e32 v0.h, s1",
+    "s_getreg_b32 s0, hwreg(HW_REG_MODE, 3, 5)", "s_getreg_b32 s0, hwreg(HW_REG_HW_ID1)",
+    "s_setreg_b32 hwreg(HW_REG_MODE, 0, 4), s3", "s_getreg_b32 s0, hwreg(52, 8, 3)",
+    "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 4), 0x5",
+    "s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)", "s_sendmsg sendmsg(2, 3, 1)",
+    "s_sendmsg_rtn_b32 s0, sendmsg(MSG_RTN_GET_DOORBELL)",
+    "s_sendmsg_rtn_b64 s[0:1], sendmsg(MSG_RTN_GET_REALTIME)",
+    "s_waitcnt_depctr depctr_va_vdst(0)", "s_waitcnt_depctr depctr_va_sdst(0) depctr_vm_vsrc(0)",
+    "s_waitcnt_depctr 0xfffe", "s_delay_alu 0", "s_movk_i32 s0, -1",
+    "s_cmpk_lt_u32 s0, 0xffff", "s_version 0x1234",
+    "s_waitcnt_vmcnt null, 0x4", "s_waitcnt_lgkmcnt null, 0x0",
+    "s_waitcnt_vscnt null, 0x3f", "s_waitcnt_expcnt null, 0x7",
+    "v_cndmask_b32_e64 v0, v1, v2, s4", "v_cndmask_b16 v0, v1, v2, s4",
+    "v_add_co_ci_u32_e64 v0, s0, v1, v2, s3", "v_sub_co_ci_u32_e64 v0, s0, v1, v2, s3",
+    "v_subrev_co_ci_u32_e64 v0, s0, v1, v2, s3", "v_permlane16_b32 v0, v1, s2, s3",
+    "v_permlanex16_b32 v0, v1, s2, s3", "v_readlane_b32 s0, v1, s2",
+    "v_writelane_b32 v0, s1, s2",
+]
+
 EXTRA = [
     "s_nop 0", "s_nop 1", "s_endpgm", "s_barrier", "s_waitcnt 0",
     "s_waitcnt vmcnt(0)", "s_waitcnt lgkmcnt(0)",
@@ -95,11 +149,22 @@ def main():
     for form, lst in gen_final.FORMS.items():
         base += lst
     base += EXTRA
+    base += MODIFIERS
     import gen_mem_tables
     base += gen_mem_tables.corpus_lines()
+    # Every ALU opcode llvm-mc decodes, in the operand shape it prints. Some
+    # probes print operands llvm-mc then refuses to assemble (VCC-class SGPR
+    # operands given a VGPR, or a non-null s_waitcnt_* register); those are
+    # dropped here and covered by hand-written lines in MODIFIERS and EXTRA.
+    import sweep_gfx11
+    swept = [text for _f, _m, _op, text, _w in sweep_gfx11.sweep()]
+    assembled = derive2.enc_batch(swept)
+    base += [text for text in swept if text in assembled]
     cases = list(base)
     for c in base:
-        if re.search(r"\b[vs]\d|\b[vs]\[", c):
+        # True16 halves only exist for v0..v127, so a shift could leave them
+        # out of range; those lines are kept as written.
+        if re.search(r"\b[vs]\d|\b[vs]\[", c) and not re.search(r"\bv\d+\.[lh]\b", c):
             cases.append(shifted(c, 3, 4))
             cases.append(shifted(c, 11, 8))
     encoded = derive2.enc_batch(cases)

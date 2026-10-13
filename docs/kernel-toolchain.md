@@ -83,10 +83,14 @@ labels are errors.
 
 ## The assembler
 
-`src/asm.c` is table driven. `src/asm_tables.h` maps each supported scalar
-and vector mnemonic to its opcode; `src/asm_mem_tables.h` does the same for
-the memory forms. Both are generated from llvm-mc by `tools/asm` but are
-committed, so the build needs no LLVM.
+`src/asm.c` is table driven. `src/asm_tables.h` maps every scalar and
+vector ALU mnemonic gfx1151 decodes to its opcode, `src/asm_mod_tables.h`
+records which VOP3 opcodes take `clamp`, an output modifier, `op_sel`, `-x`
+and `|x|`, and `src/asm_mem_tables.h` covers the memory forms. All three are
+generated from llvm-mc by `tools/asm` but are committed, so the build needs
+no LLVM. `tools/asm/sweep_gfx11.py` finds the opcodes by running every value
+of each ALU opcode field through llvm-mc's disassembler, so the tables list
+the whole ISA rather than a hand-picked subset.
 
 Supported encodings today:
 
@@ -98,7 +102,18 @@ Supported encodings today:
 - DS (`ds_load_*`, `ds_store_*`, `ds_add_u32`, ...)
 
 Operand modifiers `glc slc dlc gds offen idxen offset:N offset0:N offset1:N`
-are parsed out before encoding. Older `s_andn2_*`/`s_orn2_*` spellings map
+are parsed out before encoding, as are the VALU modifiers `clamp`, `mul:2`,
+`mul:4`, `div:2`, `op_sel:[..]`, `op_sel_hi:[..]`, `neg_lo:[..]` and
+`neg_hi:[..]`. Sources take `-x`, `|x|`, `-|x|`, `neg(x)` and `abs(x)`. A
+modifier on an instruction that has no field for it is an error; it never
+silently drops. `v_fma_mix*` reads `-x` and `|x|` into its `neg_lo`/`neg_hi`
+fields, and WMMA takes `neg_lo`, `neg_hi`, `clamp` and `op_sel` on the
+accumulator. `v_mov_b16_e32`, the one true16 instruction gfx1151 exposes,
+names VGPR halves as `vN.l` and `vN.h`. The scalar control operands are
+spelled as llvm-mc prints them: `hwreg(NAME[, OFFSET, SIZE])`,
+`sendmsg(NAME[, OP[, STREAM]])`, `depctr_*(N)` fields for
+`s_waitcnt_depctr`, and `instid0(..) | instskip(..) | instid1(..)` for
+`s_delay_alu`. Older `s_andn2_*`/`s_orn2_*` spellings map
 to their `s_and_not1_*`/`s_or_not1_*` names. Unknown mnemonics return
 `-ENOSYS`; bad operands return `-EINVAL`; branch displacements that do not
 fit the SOPP 16-bit immediate return `-ERANGE`. Nothing is silently
@@ -171,6 +186,7 @@ done
 
 # 2. Regenerate the instruction tables and the two corpora.
 python3 tools/asm/gen_asm_tables.py > src/asm_tables.h
+python3 tools/asm/gen_mod_tables.py > src/asm_mod_tables.h
 python3 tools/asm/gen_mem_tables.py > src/asm_mem_tables.h
 python3 tools/asm/gen_asm_corpus.py > tests/asm_corpus.h
 python3 tools/asm/gen_kernel_corpus.py /tmp/amdoss-kernel-asm > tests/asm_kernel_corpus.h
@@ -207,12 +223,14 @@ come from clang's `.sgpr_count`/`.vgpr_count` metadata, so they move with it.
   `.sgprs`, the writer's descriptors match clang's for the current corpus
   byte for byte except the entry address. Any new descriptor field is a diff
   to watch when regenerating.
-- **Instruction coverage.** The encoder covers the instructions the current
-  kernels use, not the whole GFX11 ISA. WMMA, most VOP3P modifiers
-  (`op_sel`, `neg_lo`), the 16-bit VOP2 forms (`v_lshlrev_b16_e32` and
-  friends), `v_lshl_add_u64`, `s_mul_u64`, and `v_ldexp_f32_e32` are
-  unsupported and rejected rather than mis-encoded. Adding one means adding
-  its table entry and, if the operand shape is new, a small encoder branch.
+- **Instruction coverage.** Every ALU opcode llvm-mc decodes for gfx1151 is
+  in the tables, and `tests/asm_corpus.h` checks each one in the operand
+  shape llvm-mc prints it, plus the modifier forms above: 4,469 encodings
+  byte for byte. Forms that gfx1151 lacks (`v_lshl_add_u64`, `s_mul_u64`,
+  the GFX12 VOP3P ops) do not decode on gfx1151 and so are not in the
+  tables; the assembler refuses them. The DPP and SDWA operand forms and
+  the export, image (MIMG) and LDS-direct encodings are not implemented and
+  are refused too; none of them is needed by compute kernels on this target.
 - **clang and lld.** Only the optional `vadd_v4` and `vadd_v5` loader tests
   need them, behind `AMDOSS_HAVE_CLANG_KERNELS`. Everything else, including
   the kernel build and the toolchain tests, is self-contained.

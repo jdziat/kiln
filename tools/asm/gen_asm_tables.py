@@ -4,6 +4,7 @@
 import sys
 import asm_forms as gen_final
 import gfx11_mc as derive2
+import sweep_gfx11
 
 def opof(form, w):
     return gen_final.opof(form, w)
@@ -13,8 +14,18 @@ def main():
     print("/* Generated from llvm-mc for gfx1151 by tools/asm/gen_asm_tables.py. */")
     print("#ifndef AMDOSS_ASM_TABLES_H")
     print("#define AMDOSS_ASM_TABLES_H")
+    # Every opcode llvm-mc decodes, from a sweep of each opcode field, plus
+    # the hand-listed probes (which also cover the VOP3 compare aliases).
+    swept = {}
+    for family, mnem, op, _text, _words in sweep_gfx11.sweep():
+        if family in ("sopk", "sopp"):
+            continue
+        # The encoder derives v_cmpx_* from the v_cmp_* entry.
+        if mnem.startswith("v_cmpx_"):
+            continue
+        swept.setdefault(family, {})[mnem] = op
     for form, cases in gen_final.FORMS.items():
-        seen = {}
+        seen = dict(swept.get(form, {}))
         for c in cases:
             mn = c.split()[0]
             try:
