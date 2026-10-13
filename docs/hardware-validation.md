@@ -673,8 +673,8 @@ counters rather than assuming the requested columns. `command_submissions` and
 `command_completions` are the kernel's per-context tallies and reach 1/1 after
 one submitted-and-waited command. `migrations`, `preemptions` and `errors` are
 zero, as the 2.23.0 ABI leaves them reserved. The query is exercised without
-hardware by the `npu-config-abi` test, which wraps the ioctl to pin the record
-layout and the `-ENOSPC`/discovery/error paths.
+hardware by the `npu-config-abi` test, which substitutes its own ioctl to pin
+the record layout and the `-ENOSPC`/discovery/error paths.
 
 ### NPU context debug buffer
 

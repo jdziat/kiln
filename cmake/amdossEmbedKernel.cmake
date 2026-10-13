@@ -1,6 +1,8 @@
 # Write a C header that embeds an NPU PDI and instruction stream.
 # Run with: cmake -DPDI=... -DINSTS=... -DHEADER=... -DSYMBOL=... -P this-file
 
+cmake_minimum_required(VERSION 3.21)   # file(COPY_FILE)
+
 foreach(var PDI INSTS HEADER SYMBOL)
   if(NOT DEFINED ${var})
     message(FATAL_ERROR "amdossEmbedKernel.cmake needs -D${var}=...")

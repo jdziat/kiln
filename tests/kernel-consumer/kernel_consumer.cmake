@@ -7,6 +7,16 @@ foreach(var BUILD_DIR SOURCE_DIR WORK_DIR)
   endif()
 endforeach()
 
+# WORK_DIR is removed recursively below; never let a bad -D point it at a tree
+# this test has to read.
+foreach(var BUILD_DIR SOURCE_DIR)
+  get_filename_component(_scratch "${WORK_DIR}" ABSOLUTE)
+  get_filename_component(_keep "${${var}}" ABSOLUTE)
+  if(_scratch STREQUAL _keep OR _scratch STREQUAL "/")
+    message(FATAL_ERROR "WORK_DIR (${WORK_DIR}) must be a scratch directory, not ${${var}}")
+  endif()
+endforeach()
+
 file(REMOVE_RECURSE "${WORK_DIR}")
 set(prefix "${WORK_DIR}/prefix")
 

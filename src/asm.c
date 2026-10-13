@@ -1419,7 +1419,9 @@ static int label_lookup(const struct asm_label *labels, int count,
 }
 
 /* A branch operand that names a label (rather than an immediate) is parsed
- * back out of the source line; returns 1 and fills name when found. */
+ * back out of the source line; returns 1 and fills name when found. A label
+ * longer than name_size cannot be one this assembler defined, so it is
+ * reported like a missing label instead of encoding offset 0. */
 static int branch_label_operand(const char *line, char *name, size_t name_size) {
     const char *p = line;
     while (*p && *p != ' ' && *p != '\t') ++p;
@@ -1428,7 +1430,8 @@ static int branch_label_operand(const char *line, char *name, size_t name_size) 
     if (next_token(&q, tok, sizeof(tok))) return 0;
     struct operand o;
     if (parse_operand(tok, &o)) return 0;
-    if (o.kind != OP_LABEL || strlen(o.text) >= name_size) return 0;
+    if (o.kind != OP_LABEL) return 0;
+    if (strlen(o.text) >= name_size) return -ENAMETOOLONG;
     memcpy(name, o.text, strlen(o.text) + 1);
     return 1;
 }
@@ -1504,7 +1507,9 @@ static int assemble_pass(char *buf, struct asm_label *labels, int *nlabels,
 
             if (resolve && is_branch_mnemonic(p)) {
                 char name[LABEL_NAME];
-                if (branch_label_operand(p, name, sizeof(name))) {
+                int lr = branch_label_operand(p, name, sizeof(name));
+                if (lr < 0) return diag_fail(diag, lineno, p, lr, "label name too long");
+                if (lr > 0) {
                     size_t target;
                     int r = label_lookup(labels, *nlabels, name, &target);
                     if (r) return diag_fail(diag, lineno, p, r, "undefined label");

@@ -281,7 +281,7 @@ static int validate(const struct amdoss_co_kernel *k, struct amdoss_co_diag *dia
                        "kernel %s uses v%d but declares %u VGPRs", k->name, max_vgpr, k->vgpr_count);
     }
     if (k->sgpr_count && max_sgpr >= (int)k->sgpr_count)
-        return co_fail(diag, -ERANGE, 0, k->name,
+        return co_fail(diag, -ERANGE, k->first_line ? k->first_line - 1 : 0, k->name,
                        "kernel %s uses s%d but declares %u SGPRs", k->name, max_sgpr, k->sgpr_count);
     if (k->arg_count > MAX_ARGS || (k->arg_count && !k->args))
         return co_fail(diag, -EINVAL, 0, k->name, "too many or missing kernel arguments");
