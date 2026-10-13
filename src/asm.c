@@ -229,14 +229,6 @@ static int vop_src(const struct operand *o, uint32_t *out, uint32_t *lit) {
     *out = 255u; *lit = o->value; return 1;
 }
 
-/* VOP2/VOPC src0 where no literal word is available. */
-static int vop_srcn(const struct operand *o, uint32_t *out) {
-    uint32_t lit;
-    int r = vop_src(o, out, &lit);
-    if (r < 0) return r;
-    return r ? reject("a literal is not allowed here") : 0;
-}
-
 static uint32_t sop1(uint32_t op, uint32_t sdst, uint32_t ss0) {
     return (2u << 30) | (0x7Du << 23) | (sdst << 16) | (op << 8) | ss0;
 }
@@ -441,11 +433,13 @@ static int enc_vop2(const char *m, const struct operand *o, int n, uint32_t w[3]
     if (is_ci) {
         if (n != 5) return reject("expected vdst, vcc_lo, src0, vsrc1, vcc_lo");
         if (o[0].kind != OP_VGPR || o[3].kind != OP_VGPR) return reject("vdst and vsrc1 must be VGPRs");
-        uint32_t sdst, src0, ssrc2;
+        uint32_t sdst, src0, ssrc2, lit = 0;
         if (sgpr_code(&o[1], &sdst) || sdst != 106) return reject("the e32 carry-out is implicitly vcc_lo");
-        if (vop_srcn(&o[2], &src0)) return reject("src0 must be a register or inline constant");
+        int need_lit = vop_src(&o[2], &src0, &lit);
+        if (need_lit < 0) return need_lit;
         if (sgpr_code(&o[4], &ssrc2) || ssrc2 != 106) return reject("the e32 carry-in is implicitly vcc_lo");
         w[0] = vop2(op, o[0].value, src0, o[3].value);
+        if (need_lit) { w[1] = lit; return 2; }
         return 1;
     }
     int want = 3;
@@ -490,11 +484,14 @@ static int enc_vopc(const char *m, const struct operand *o, int n, uint32_t w[3]
         if (sgpr_code(&o[0], &sdst) || sdst != 106) return reject("the e32 compare writes vcc_lo implicitly");
         idx = 1;
     }
-    uint32_t src0, vsrc1;
-    if (vop_srcn(&o[idx], &src0)) return reject("src0 must be a register or inline constant");
+    /* src0 may be a 32-bit literal, carried in the next word as for VOP1/VOP2. */
+    uint32_t src0, vsrc1, lit = 0;
+    int need_lit = vop_src(&o[idx], &src0, &lit);
+    if (need_lit < 0) return need_lit;
     if (o[idx + 1].kind != OP_VGPR && o[idx + 1].kind != OP_VPAIR) return reject("vsrc1 must be a VGPR");
     vsrc1 = o[idx + 1].value;
     w[0] = vopc(op, src0, vsrc1);
+    if (need_lit) { w[1] = lit; return 2; }
     return 1;
 }
 
@@ -1274,7 +1271,7 @@ static const char *canonical_mnemonic(const char *m) {
 
 const char *amdoss_asm_last_error(void) { return last_reason ? last_reason : "invalid instruction"; }
 
-int amdoss_asm_encode(const char *text, uint32_t words[3]) {
+static int encode_line(const char *text, uint32_t words[3]) {
     char line[MAX_LINE];
     last_reason = NULL;
     if (strlen(text) >= sizeof(line)) { last_reason = "line too long"; return -E2BIG; }
@@ -1353,6 +1350,47 @@ int amdoss_asm_encode(const char *text, uint32_t words[3]) {
     return -ENOSYS;
 }
 
+/* A VALU mnemonic written without an encoding suffix, as compilers and llvm-mc
+ * accept it: "v_mov_b32" rather than "v_mov_b32_e32". */
+static int bare_valu_mnemonic(const char *m, size_t n) {
+    static const char *const suffixes[] = { "_e32", "_e64", "_dpp", "_sdwa" };
+    if (n < 3 || strncmp(m, "v_", 2)) return 0;
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(*suffixes); ++i) {
+        size_t sl = strlen(suffixes[i]);
+        if (n > sl && !strncmp(m + n - sl, suffixes[i], sl)) return 0;
+    }
+    return 1;
+}
+
+/* Encode one instruction. A bare VALU mnemonic that is not itself a table
+ * entry picks its encoding the way llvm-mc does: the 32-bit form when the
+ * operands fit it, otherwise VOP3. */
+int amdoss_asm_encode(const char *text, uint32_t words[3]) {
+    int r = encode_line(text, words);
+    if (r > 0) return r;
+    const char *m = text;
+    while (*m == ' ' || *m == '\t') ++m;
+    size_t mn = strcspn(m, " \t");
+    if (!bare_valu_mnemonic(m, mn) || strlen(text) + 4 >= MAX_LINE) return r;
+
+    const char *first_reason = last_reason;
+    const char *reason = NULL;
+    int err = r;
+    static const char *const forms[] = { "_e32", "_e64" };
+    for (size_t i = 0; i < sizeof(forms) / sizeof(*forms); ++i) {
+        char line[MAX_LINE];
+        snprintf(line, sizeof(line), "%.*s%s%s", (int)(m - text + mn), text, forms[i], m + mn);
+        int s = encode_line(line, words);
+        if (s > 0) return s;
+        /* Keep the most specific complaint: an operand error from a real
+         * encoding beats "unknown mnemonic". VOP3 is the more general form, so
+         * its reason wins over the 32-bit one. */
+        if (s != -ENOSYS) { err = s; reason = last_reason; }
+    }
+    last_reason = reason ? reason : first_reason;
+    return reason ? err : r;
+}
+
 /* ---- two-pass assembly ---- */
 
 /* A label name must fit in struct operand's text so a branch can name it. */
@@ -1390,8 +1428,8 @@ static int branch_label_operand(const char *line, char *name, size_t name_size) 
     if (next_token(&q, tok, sizeof(tok))) return 0;
     struct operand o;
     if (parse_operand(tok, &o)) return 0;
-    if (o.kind != OP_LABEL) return 0;
-    snprintf(name, name_size, "%s", o.text);
+    if (o.kind != OP_LABEL || strlen(o.text) >= name_size) return 0;
+    memcpy(name, o.text, strlen(o.text) + 1);
     return 1;
 }
 

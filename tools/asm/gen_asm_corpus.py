@@ -118,9 +118,27 @@ EXTRA = [
     "v_cmp_lt_u32_e32 vcc_lo, s3, v0", "v_cmp_eq_u32_e32 vcc_lo, 0, v0",
     "v_cmp_gt_u32_e32 vcc_lo, v1, v0", "v_cmp_ge_u32_e32 vcc_lo, s3, v0",
     "v_cmp_le_u32_e32 vcc_lo, s3, v0", "v_cmp_ne_u32_e32 vcc_lo, s3, v0",
+    # 32-bit literals in the e32 compare and carry-in forms
+    "v_cmpx_eq_u32_e32 0x1234, v1", "v_cmp_eq_u32_e32 vcc_lo, 0x1234, v1",
+    "v_cmp_lt_f32_e32 vcc_lo, 0x40490fdb, v3", "v_cmp_eq_u64_e32 vcc_lo, 0x1234, v[2:3]",
+    "v_add_co_ci_u32_e32 v1, vcc_lo, 0x1234, v2, vcc_lo",
+    "v_sub_co_ci_u32_e32 v1, vcc_lo, 0x1234, v2, vcc_lo",
 ]
 
 import re
+
+
+def unsuffixed(lines):
+    """VALU lines with the _e32/_e64 suffix dropped, as compilers write them.
+
+    llvm-mc then picks the encoding itself, so these check that the assembler
+    makes the same choice (the 32-bit form whenever the operands fit it)."""
+    out = []
+    for text in lines:
+        m = re.match(r"(v_\w+?)_(?:e32|e64)(\s.*|$)", text)
+        if m:
+            out.append(m.group(1) + m.group(2))
+    return out
 
 
 def shifted(text, vshift, sshift):
@@ -160,6 +178,7 @@ def main():
     swept = [text for _f, _m, _op, text, _w in sweep_gfx11.sweep()]
     assembled = derive2.enc_batch(swept)
     base += [text for text in swept if text in assembled]
+    base += unsuffixed(base)
     cases = list(base)
     for c in base:
         # True16 halves only exist for v0..v127, so a shift could leave them

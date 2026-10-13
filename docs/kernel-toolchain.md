@@ -114,7 +114,10 @@ spelled as llvm-mc prints them: `hwreg(NAME[, OFFSET, SIZE])`,
 `sendmsg(NAME[, OP[, STREAM]])`, `depctr_*(N)` fields for
 `s_waitcnt_depctr`, and `instid0(..) | instskip(..) | instid1(..)` for
 `s_delay_alu`. Older `s_andn2_*`/`s_orn2_*` spellings map
-to their `s_and_not1_*`/`s_or_not1_*` names. Unknown mnemonics return
+to their `s_and_not1_*`/`s_or_not1_*` names. A VALU mnemonic written
+without `_e32` or `_e64`, as compilers emit it, gets the encoding llvm-mc
+picks: the 32-bit form when the operands fit, otherwise VOP3. The corpus
+checks every swept VALU form that way too. Unknown mnemonics return
 `-ENOSYS`; bad operands return `-EINVAL`; branch displacements that do not
 fit the SOPP 16-bit immediate return `-ERANGE`. Nothing is silently
 skipped, because a dropped instruction would change the program.
@@ -259,19 +262,46 @@ The PDI and `insts.bin` go to `amdoss_npu_context_configure` and
 `amdoss_npu_command_build_npu`; `tests/npu_custom_kernel.c` shows the
 whole host side in about 150 lines.
 
-`tests/aie2p/custom_kernel_build.cmake` runs the four stages and embeds the
-PDI and instruction stream in a C header. CMake reruns it whenever the
-assembly, the IR or one of the tools changes, so the `npu-custom-kernel`
-test always runs the image this build produced. Its kernel,
-`vector_scalar_add3.s`, is the vector-scalar-add core with each scalar
-`+1` changed to `+3`. Because no vendor image computes `+3`, a pass shows
-that the in-repo tools built what ran. The same harness fed the unmodified
-source rebuilds the vendor PDI byte for byte and fails the `+3` check.
-To build your own kernel, copy that rule with a different `SRC`, `IR` and
-`SYMBOL`.
+The `npu-custom-kernel` test runs a kernel this build produced. Its core,
+`tests/aie2p/vector_scalar_add3.s`, is the vector-scalar-add program with
+each scalar `+1` changed to `+3`. No vendor image computes `+3`, so a pass
+shows the in-repo tools built what ran; the unmodified source rebuilds the
+vendor PDI byte for byte and fails the `+3` check.
 
 The array layout, routing and buffer placement still come from MLIR-AIE
 physical IR. The NPU toolchain lowers that IR but does not place or route
 a design itself, so a new data-flow topology starts as an MLIR-AIE design.
 A new core program for an existing topology needs only the assembler.
+
+## Building kernels from CMake
+
+`cmake --install` puts the five tools in `bin/` and exports them as
+`amdoss::amdoss-as`, `amdoss::amdoss-aie2p-as` and `amdoss::amdoss-npu-*`.
+`find_package(amdoss)` also loads `amdossKernel.cmake`, which wraps both
+pipelines in a build rule each:
+
+```cmake
+find_package(amdoss REQUIRED)
+
+amdoss_add_gpu_kernel(my_gpu_kernel SOURCE kernel.s)
+# my_gpu_kernel_CODE_OBJECT is the .co path for amdoss_gpu_code_object_load.
+
+amdoss_add_npu_kernel(my_npu_kernel
+  CORE core.s                 # AIE2P assembly for the compute tile
+  IR input_physical.mlir      # placed and routed MLIR-AIE design
+  RUNTIME npu_insts.mlir      # optional; defaults to IR
+  TILE 0,2                    # optional; column,row of the core
+  HEADER my_kernel.h          # optional; embeds the PDI and insts.bin
+  SYMBOL my_kernel)           # my_kernel_pdi[], my_kernel_insts[], *_SIZE
+# my_npu_kernel_PDI, my_npu_kernel_INSTS and my_npu_kernel_ELF name the files.
+```
+
+Each rule creates a target of the given name and reruns when the source or a
+tool changes. Set `AMDOSS_AS`, `AMDOSS_AIE2P_AS`, `AMDOSS_NPU_CDO`,
+`AMDOSS_NPU_PDI` or `AMDOSS_NPU_INSTS` to use a different tool binary.
+This tree uses the same module for the `npu-custom-kernel` image. The
+`kernel-toolchain-package` test installs the build into a scratch prefix,
+builds `tests/kernel-consumer` against it (one GPU kernel and one NPU
+kernel), checks both outputs, and requires the NPU image to match the one
+built in the tree.
 

@@ -16,8 +16,11 @@ static _Thread_local char last_error[160];
 
 const char *amdoss_aie2p_last_error(void) { return last_error; }
 
+/* fmt holds at most one %s. Long arguments are cut so the message fits. */
 static int fail(int rc, const char *fmt, const char *arg) {
-    snprintf(last_error, sizeof last_error, fmt, arg ? arg : "");
+    char shown[TOKEN_SIZE];
+    snprintf(shown, sizeof shown, "%.*s", (int)sizeof shown - 1, arg ? arg : "");
+    snprintf(last_error, sizeof last_error, fmt, shown);
     return rc;
 }
 

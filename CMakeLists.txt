@@ -112,28 +112,17 @@ target_link_libraries(amdoss-npu-smoke PRIVATE amdoss_npu)
 # build time and embed it, so the npu-custom-kernel test runs what this build
 # produced. The core computes input + 3; vendor images compute input + 1.
 set(AMDOSS_CUSTOM_KERNEL_DIR ${CMAKE_CURRENT_BINARY_DIR}/custom-kernel-add3)
-set(AMDOSS_CUSTOM_KERNEL_SRC ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/vector_scalar_add3.s)
-set(AMDOSS_CUSTOM_KERNEL_IR
-    ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/npu_vector_add_insts/npu_insts.mlir)
-add_custom_command(
-  OUTPUT ${AMDOSS_CUSTOM_KERNEL_DIR}/custom_kernel_add3.h
-  COMMAND ${CMAKE_COMMAND}
-          -DAS=$<TARGET_FILE:amdoss-aie2p-as>
-          -DCDO=$<TARGET_FILE:amdoss-npu-cdo>
-          -DPDI=$<TARGET_FILE:amdoss-npu-pdi>
-          -DINSTS=$<TARGET_FILE:amdoss-npu-insts>
-          -DSRC=${AMDOSS_CUSTOM_KERNEL_SRC}
-          -DIR=${AMDOSS_CUSTOM_KERNEL_IR}
-          -DOUT=${AMDOSS_CUSTOM_KERNEL_DIR}
-          -DHEADER=${AMDOSS_CUSTOM_KERNEL_DIR}/custom_kernel_add3.h
-          -DSYMBOL=amdoss_test_add3
-          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/custom_kernel_build.cmake
-  DEPENDS amdoss-aie2p-as amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts
-          ${AMDOSS_CUSTOM_KERNEL_SRC} ${AMDOSS_CUSTOM_KERNEL_IR}
-          ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/custom_kernel_build.cmake
-  COMMENT "Building the add-3 NPU kernel with the in-repo toolchain")
+include(cmake/amdossKernel.cmake)
+amdoss_add_npu_kernel(amdoss-custom-add3
+  CORE ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/vector_scalar_add3.s
+  IR ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/npu_vector_add_insts/npu_insts.mlir
+  OUTPUT_DIR ${AMDOSS_CUSTOM_KERNEL_DIR}
+  HEADER ${AMDOSS_CUSTOM_KERNEL_DIR}/custom_kernel_add3.h
+  SYMBOL amdoss_test_add3
+  DEPENDS amdoss-aie2p-as amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts)
 add_executable(amdoss-npu-custom-kernel-test tests/npu_custom_kernel.c
                ${AMDOSS_CUSTOM_KERNEL_DIR}/custom_kernel_add3.h)
+add_dependencies(amdoss-npu-custom-kernel-test amdoss-custom-add3)
 target_include_directories(amdoss-npu-custom-kernel-test PRIVATE ${AMDOSS_CUSTOM_KERNEL_DIR})
 target_link_libraries(amdoss-npu-custom-kernel-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-custom-kernel-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -289,6 +278,12 @@ add_test(NAME npu-chained COMMAND amdoss-npu-chained-test)
 set_tests_properties(npu-chained PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME npu-custom-kernel COMMAND amdoss-npu-custom-kernel-test)
 set_tests_properties(npu-custom-kernel PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME kernel-toolchain-package
+         COMMAND ${CMAKE_COMMAND}
+                 -DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                 -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/kernel-consumer
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernel-consumer/kernel_consumer.cmake)
 add_test(NAME npu-whole-array COMMAND amdoss-npu-whole-array-test)
 set_tests_properties(npu-whole-array PROPERTIES
   ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
@@ -380,7 +375,6 @@ endif()
 add_executable(amdoss-npu-config-test tests/npu_config.c)
 target_include_directories(amdoss-npu-config-test PRIVATE include)
 target_compile_options(amdoss-npu-config-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
-target_link_options(amdoss-npu-config-test PRIVATE -Wl,--wrap=ioctl)
 add_test(NAME npu-config-abi COMMAND amdoss-npu-config-test)
 add_executable(amdoss-gpu-code-object-test tests/gpu_code_object.c)
 target_include_directories(amdoss-gpu-code-object-test PRIVATE include)
@@ -403,6 +397,14 @@ target_link_libraries(amdoss-npu-load-pdi PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-load-pdi PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
 install(TARGETS amdoss_npu amdoss_gpu amdoss_kfd EXPORT amdossTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+# The kernel toolchain: install the assemblers and packers plus the CMake
+# module that drives them, so an out-of-tree project can build its own GPU and
+# NPU kernels with nothing but find_package(amdoss).
+install(TARGETS amdoss-as amdoss-aie2p-as amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts
+        EXPORT amdossTargets RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES cmake/amdossKernel.cmake cmake/amdossEmbedKernel.cmake
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/amdoss)
+install(TARGETS amdoss_asm EXPORT amdossTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(EXPORT amdossTargets NAMESPACE amdoss:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/amdoss)
 configure_package_config_file(cmake/amdossConfig.cmake.in

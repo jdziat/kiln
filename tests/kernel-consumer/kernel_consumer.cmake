@@ -1,0 +1,41 @@
+# Install this build into a scratch prefix and build tests/kernel-consumer
+# against it, proving an out-of-tree project can build GPU and NPU kernels with
+# only the installed amdoss package. Run by the kernel-toolchain-package CTest.
+foreach(var BUILD_DIR SOURCE_DIR WORK_DIR)
+  if(NOT DEFINED ${var})
+    message(FATAL_ERROR "kernel_consumer.cmake needs -D${var}=...")
+  endif()
+endforeach()
+
+file(REMOVE_RECURSE "${WORK_DIR}")
+set(prefix "${WORK_DIR}/prefix")
+
+function(run what)
+  execute_process(COMMAND ${ARGN} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+  if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "${what} failed (${rc}):\n${out}\n${err}")
+  endif()
+  message(STATUS "${what}: ok")
+endfunction()
+
+run("install" "${CMAKE_COMMAND}" --install "${BUILD_DIR}" --prefix "${prefix}")
+foreach(tool amdoss-as amdoss-aie2p-as amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts)
+  if(NOT EXISTS "${prefix}/bin/${tool}")
+    message(FATAL_ERROR "install did not provide bin/${tool}")
+  endif()
+endforeach()
+run("configure consumer" "${CMAKE_COMMAND}"
+    -S "${SOURCE_DIR}/tests/kernel-consumer" -B "${WORK_DIR}/build"
+    "-DCMAKE_PREFIX_PATH=${prefix}"
+    "-DAMDOSS_TEST_CORE=${SOURCE_DIR}/tests/aie2p/vector_scalar_add3.s"
+    "-DAMDOSS_TEST_IR=${SOURCE_DIR}/tests/fixtures/npu_vector_add_insts/npu_insts.mlir")
+run("build consumer" "${CMAKE_COMMAND}" --build "${WORK_DIR}/build")
+
+# The consumer's NPU image must be the one the in-tree build produced from the
+# same sources: the installed tools are the same tools.
+file(SHA256 "${WORK_DIR}/build/npu/image.pdi" consumer_pdi)
+file(SHA256 "${BUILD_DIR}/custom-kernel-add3/image.pdi" tree_pdi)
+if(NOT consumer_pdi STREQUAL tree_pdi)
+  message(FATAL_ERROR "the installed toolchain built a different PDI than the build tree")
+endif()
+message(STATUS "PASS: installed amdoss package built GPU and NPU kernels")

@@ -248,7 +248,7 @@ static int need(const char *line, const char *end, const char *name, uint32_t *o
 }
 
 static int op_write32(struct words *w, const char *line, const char *end, int masked) {
-    uint32_t addr, mask = 0, value, col, row;
+    uint32_t addr, mask = 0, value = 0, col, row;
     int tile;
     int rc = absolute_address(line, end, &addr, &tile, &col, &row);
     if (rc) return rc;
@@ -289,7 +289,7 @@ static int op_blockwrite(struct words *w, struct ctx *c, const char *line, const
 }
 
 static int op_address_patch(struct words *w, const char *line, const char *end) {
-    uint32_t addr, arg_idx, arg_plus;
+    uint32_t addr = 0, arg_idx = 0, arg_plus = 0;
     if (need(line, end, "addr", &addr) || need(line, end, "arg_idx", &arg_idx) ||
         need(line, end, "arg_plus", &arg_plus))
         return -EINVAL;
@@ -304,7 +304,7 @@ static int op_address_patch(struct words *w, const char *line, const char *end) 
 }
 
 static int op_sync(struct words *w, const char *line, const char *end) {
-    uint32_t dir, row, col, row_num, col_num, channel;
+    uint32_t dir = 0, row = 0, col = 0, row_num = 0, col_num = 0, channel = 0;
     if (need(line, end, "direction", &dir) || need(line, end, "row", &row) ||
         need(line, end, "column", &col) || need(line, end, "row_num", &row_num) ||
         need(line, end, "column_num", &col_num) || need(line, end, "channel", &channel))
@@ -319,7 +319,7 @@ static int op_sync(struct words *w, const char *line, const char *end) {
 }
 
 static int op_load_pdi(struct words *w, const char *line, const char *end) {
-    uint32_t id;
+    uint32_t id = 0;
     long long size, addr;
     if (need(line, end, "id", &id)) return -EINVAL;
     uint32_t *t = words_tail(w, 4);
@@ -334,7 +334,7 @@ static int op_load_pdi(struct words *w, const char *line, const char *end) {
 }
 
 static int op_preempt(struct words *w, const char *line, const char *end) {
-    uint32_t level;
+    uint32_t level = 0;
     if (need(line, end, "level", &level)) return -EINVAL;
     uint32_t *t = words_tail(w, 1);
     if (!t) return -ENOMEM;

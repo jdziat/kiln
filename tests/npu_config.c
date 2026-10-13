@@ -1,7 +1,18 @@
 /* SPDX-License-Identifier: MIT */
 /* Exercise the wire format without loading an unverified PDI on hardware. */
-#include "../src/npu.c"
 #include <stdarg.h>
+#include <sys/ioctl.h>
+
+/* Route the library's ioctl calls to the stub below. glibc declares ioctl as a
+ * leaf function, which promises the call never re-enters this file; a stub
+ * linked in with --wrap=ioctl breaks that promise, and an optimizing compiler
+ * then keeps stale copies of the counters the stub updates. An ordinary
+ * function in this file carries no such promise. sys/ioctl.h is included
+ * first so its guarded declaration is not renamed. */
+int test_ioctl(int fd, unsigned long request, ...);
+#define ioctl test_ioctl
+#include "../src/npu.c"
+#undef ioctl
 
 static int sync_calls, config_calls, create_calls, fail_sync, fail_config;
 static int debug_calls, fail_debug;
@@ -66,7 +77,7 @@ _Static_assert(sizeof(struct amdoss_npu_aie_version) ==
 _Static_assert(sizeof(struct amdoss_npu_bo_usage) == 3 * sizeof(uint64_t),
                "bo usage layout");
 
-int __wrap_ioctl(int fd, unsigned long request, ...)
+int test_ioctl(int fd, unsigned long request, ...)
 {
   va_list ap;
   va_start(ap, request);

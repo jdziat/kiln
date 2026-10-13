@@ -1,0 +1,40 @@
+# Exercise the installed amdoss package: find it, then build a GPU and an NPU
+# kernel through amdoss_add_gpu_kernel()/amdoss_add_npu_kernel() with only the
+# installed headers, libraries, tools and CMake module. Built by the
+# amdoss-kernel-toolchain-consumer CTest in the amdoss tree.
+cmake_minimum_required(VERSION 3.20)
+project(amdoss_kernel_consumer LANGUAGES C)
+
+find_package(amdoss REQUIRED)
+
+foreach(var AMDOSS_TEST_CORE AMDOSS_TEST_IR)
+  if(NOT EXISTS "${${var}}")
+    message(FATAL_ERROR "set -D${var}=<path>")
+  endif()
+endforeach()
+
+if(NOT COMMAND amdoss_add_gpu_kernel OR NOT COMMAND amdoss_add_npu_kernel)
+  message(FATAL_ERROR "find_package(amdoss) did not provide the kernel module")
+endif()
+
+amdoss_add_gpu_kernel(consumer_gpu_kernel SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/gpu_kernel.s")
+if(NOT consumer_gpu_kernel_CODE_OBJECT)
+  message(FATAL_ERROR "amdoss_add_gpu_kernel did not report its code object")
+endif()
+
+amdoss_add_npu_kernel(consumer_npu_kernel
+  CORE "${AMDOSS_TEST_CORE}"
+  IR "${AMDOSS_TEST_IR}"
+  OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/npu"
+  HEADER "${CMAKE_CURRENT_BINARY_DIR}/consumer_kernel.h"
+  SYMBOL consumer_test)
+if(NOT consumer_npu_kernel_PDI OR NOT consumer_npu_kernel_INSTS)
+  message(FATAL_ERROR "amdoss_add_npu_kernel did not report its outputs")
+endif()
+
+add_executable(consumer_kernel_check "${CMAKE_CURRENT_SOURCE_DIR}/check.c")
+target_include_directories(consumer_kernel_check PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+add_dependencies(consumer_kernel_check consumer_npu_kernel consumer_gpu_kernel)
+add_custom_command(TARGET consumer_kernel_check POST_BUILD
+  COMMAND consumer_kernel_check "${consumer_gpu_kernel_CODE_OBJECT}"
+  VERBATIM)
