@@ -64,6 +64,12 @@ add_executable(amdoss-npu-cdo tools/amdoss_npu_cdo.c)
 add_executable(amdoss-npu-insts tools/amdoss_npu_insts.c)
 target_link_libraries(amdoss-npu-insts PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-insts PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-npu-dump tools/amdoss_npu_dump.c)
+target_link_libraries(amdoss-npu-dump PRIVATE amdoss_npu)
+target_compile_options(amdoss-npu-dump PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-npu-dump-test tests/npu_dump.c)
+target_link_libraries(amdoss-npu-dump-test PRIVATE amdoss_npu)
+target_compile_options(amdoss-npu-dump-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 target_link_libraries(amdoss-npu-cdo PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-cdo PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-npu-pdi-test tests/npu_pdi.c)
@@ -76,6 +82,8 @@ add_executable(amdoss-npu-insts-test tests/npu_insts.c)
 target_link_libraries(amdoss-npu-insts-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-insts-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME npu-insts COMMAND amdoss-npu-insts-test)
+add_test(NAME npu-dump COMMAND amdoss-npu-dump-test)
+set_tests_properties(npu-dump PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
 set_tests_properties(npu-insts PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
 target_link_libraries(amdoss-npu-cdo-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-cdo-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -401,6 +409,7 @@ install(TARGETS amdoss_npu amdoss_gpu amdoss_kfd EXPORT amdossTargets ARCHIVE DE
 # module that drives them, so an out-of-tree project can build its own GPU and
 # NPU kernels with nothing but find_package(amdoss).
 install(TARGETS amdoss-as amdoss-aie2p-as amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts
+                amdoss-npu-dump
         EXPORT amdossTargets RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES cmake/amdossKernel.cmake cmake/amdossEmbedKernel.cmake
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/amdoss)

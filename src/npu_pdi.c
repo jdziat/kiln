@@ -127,6 +127,70 @@ done:
     free(b.v); return rc;
 }
 
+/* ---- decoding ---- */
+
+/* A header block of n words is valid when its last word is the complement
+ * of the sum of the others. */
+static int checksummed(const unsigned char *p, size_t n) {
+    uint32_t s = 0;
+    for (size_t i = 0; i + 1 < n; ++i) s += get32(p + 4 * i);
+    return n && (uint32_t)~s == get32(p + 4 * (n - 1));
+}
+
+/* Validate a CDO v2 file header (version 4, "CDO", v2.0, length, checksum). */
+static int cdo_header_ok(const unsigned char *p, size_t size) {
+    return size >= 20 && size % 4 == 0 && get32(p) == 4 && get32(p + 4) == 0x004f4443 &&
+           get32(p + 8) == 0x200 && get32(p + 12) == (size - 20) / 4 && checksummed(p, 5);
+}
+
+int amdoss_npu_cdo_decode(const void *data, size_t size, size_t start,
+                          struct amdoss_npu_cdo_op *op) {
+    const unsigned char *p = data;
+    if (!p || !op || !cdo_header_ok(p, size)) return -EINVAL;
+    if (start < 20) start = 20;
+    if (start > size || start % 4) return -EINVAL;
+    if (start == size) return 1;
+    uint32_t h = get32(p + start);
+    size_t n = h >> 16, pos = start + 4;
+    if (n == 255) {
+        if (size - pos < 4) return -EINVAL;
+        n = get32(p + pos);
+        pos += 4;
+    }
+    if (n > (size - pos) / 4) return -EINVAL;
+    op->offset = start;
+    op->op = h & 0xffff;
+    op->n = n;
+    op->args = n ? p + pos : NULL;
+    op->next_offset = pos + n * 4;
+    return 0;
+}
+
+/* Layout written by amdoss_npu_pdi_build: identification words, the image
+ * header table at 0x10 (32 words), the image header at 0x90 (16 words), the
+ * partition header at 0xd0 (32 words), and the partition's CDO at 0x150. */
+int amdoss_npu_pdi_decode(const void *data, size_t size,
+                          struct amdoss_npu_pdi_partition *out) {
+    const unsigned char *p = data;
+    if (!p || !out || size < 0x150 + 20 || size % 4 || get32(p) != 0xdd) return -EINVAL;
+    if (!checksummed(p + 0x10, 32) || !checksummed(p + 0x90, 16) || !checksummed(p + 0xd0, 32))
+        return -EINVAL;
+    uint32_t partitions = get32(p + 0x14);
+    if (!partitions) return -EINVAL;
+    if (partitions > 1) return -ENOTSUP;
+    size_t raw = get32(p + 0xd4), padded = get32(p + 0xd0);
+    if (padded != get32(p + 0xd8) || raw < 5 || padded < raw ||
+        padded > (size - 0x150) / 4)
+        return -EINVAL;
+    if (!cdo_header_ok(p + 0x150, raw * 4)) return -EINVAL;
+    out->id = get32(p + 0x28);
+    out->extended_id = get32(p + 0x54);
+    out->body = p + 0x150;
+    out->size = raw * 4;
+    return 0;
+}
+
+
 /* ---- ELF images to CDO ----
  * AIE2P tile address: column << 25 | row << 20. In a compute tile, program
  * memory is mapped at 0x20000 and the 64 KiB data memories of the tile and

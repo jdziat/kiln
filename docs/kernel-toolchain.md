@@ -265,6 +265,12 @@ amdoss-npu-pdi -o kernel.pdi elfs.cdo init.cdo enable.cdo
 amdoss-npu-insts -o insts.bin npu_insts.mlir
 ```
 
+`amdoss-npu-dump image.pdi` prints every configuration command in a PDI
+or CDO as a tile, register and value (`-v` adds DMA payloads), so two
+images can be compared with `diff`. It checks the header checksums and
+refuses a truncated file. The same decoder is available as
+`amdoss_npu_pdi_decode` and `amdoss_npu_cdo_decode`.
+
 The PDI and `insts.bin` go to `amdoss_npu_context_configure` and
 `amdoss_npu_command_build_npu`; `tests/npu_custom_kernel.c` shows the
 whole host side in about 150 lines.
