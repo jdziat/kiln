@@ -81,6 +81,13 @@ labels are errors.
 | `.max_workgroup_size N` | `.max_flat_workgroup_size` in metadata |
 | `.arg KIND OFFSET SIZE [const]` | One kernarg; `KIND` is `global_buffer`, `local_buffer`, or `by_value` |
 
+The writer checks the code against these numbers before emitting anything.
+A kernel that names a VGPR or SGPR past `.vgprs` or `.sgprs` is refused
+with the first offending source line, because the descriptor's counts are
+the whole register allocation and a wave that reaches past them corrupts
+its neighbors. `.lds` above 65536 bytes and `.max_workgroup_size` above
+1024 are refused for the same reason: the hardware cannot provide them.
+
 ## The assembler
 
 `src/asm.c` is table driven. `src/asm_tables.h` maps every scalar and

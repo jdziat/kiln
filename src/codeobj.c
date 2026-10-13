@@ -211,6 +211,48 @@ static void put_metadata(struct bytes *b, const char *target,
 
 /* ---- validation ---- */
 
+/* Highest VGPR and SGPR index the kernel's code names, or -1 for none. The
+ * scan reads operand text: vN, sN, v[a:b], s[a:b] and true16 vN.l/vN.h. A
+ * register name must start a word, so vcc_lo, labels such as .Ls1 and names
+ * inside sendmsg()/hwreg() do not count. Returns the source line (1-based
+ * within code) of the first VGPR use above vgpr_limit, or 0. */
+static unsigned register_usage(const char *code, uint32_t vgpr_limit, int *max_vgpr, int *max_sgpr) {
+    unsigned line = 1, over_line = 0;
+    *max_vgpr = *max_sgpr = -1;
+    for (const char *p = code; *p; ++p) {
+        if (*p == '\n') { ++line; continue; }
+        /* Skip the mnemonic: register names only appear after whitespace. */
+        if (p == code || p[-1] == '\n') {
+            while (*p && *p != '\n' && *p != ' ' && *p != '\t') ++p;
+            if (!*p) break;
+            if (*p == '\n') { ++line; continue; }
+        }
+        if ((*p != 'v' && *p != 's') ||
+            (p > code && (isalnum((unsigned char)p[-1]) || p[-1] == '_' || p[-1] == '.')))
+            continue;
+        char kind = *p;
+        const char *q = p + 1;
+        long hi;
+        char *end;
+        if (*q == '[') {
+            long lo = strtol(q + 1, &end, 10);
+            if (end == q + 1 || *end != ':') continue;
+            hi = strtol(end + 1, &end, 10);
+            if (*end != ']' || hi < lo) continue;
+        } else if (isdigit((unsigned char)*q)) {
+            hi = strtol(q, &end, 10);
+            if (isalpha((unsigned char)*end) || *end == '_') continue;
+        } else {
+            continue;
+        }
+        int *max = kind == 'v' ? max_vgpr : max_sgpr;
+        if (hi > *max) *max = (int)hi;
+        if (kind == 'v' && (uint32_t)hi >= vgpr_limit && !over_line) over_line = line;
+        p = end;
+    }
+    return over_line;
+}
+
 static int validate(const struct amdoss_co_kernel *k, struct amdoss_co_diag *diag) {
     if (!k->name || !k->code) return co_fail(diag, -EINVAL, 0, "", "kernel needs a name and code");
     size_t n = strlen(k->name);
@@ -223,6 +265,24 @@ static int validate(const struct amdoss_co_kernel *k, struct amdoss_co_diag *dia
         return co_fail(diag, -ERANGE, 0, k->name, "vgpr_count must be 1..256");
     if (k->sgpr_count > 106)
         return co_fail(diag, -ERANGE, 0, k->name, "sgpr_count must be at most 106");
+    /* A workgroup gets at most 64 KiB of LDS on GFX11, and the dispatch
+     * packet's workgroup size is capped at 1024 work-items. */
+    if (k->group_segment_size > 65536)
+        return co_fail(diag, -ERANGE, 0, k->name, "LDS size must be at most 65536 bytes");
+    if (k->max_flat_workgroup_size > 1024)
+        return co_fail(diag, -ERANGE, 0, k->name, "max workgroup size must be at most 1024");
+    /* The descriptor's VGPR count is the whole allocation: a wave that names
+     * a VGPR past it reads or clobbers another wave's registers. */
+    int max_vgpr, max_sgpr;
+    unsigned over = register_usage(k->code, k->vgpr_count, &max_vgpr, &max_sgpr);
+    if (over) {
+        unsigned line = over + (k->first_line ? k->first_line - 1 : 0);
+        return co_fail(diag, -ERANGE, line, k->name,
+                       "kernel %s uses v%d but declares %u VGPRs", k->name, max_vgpr, k->vgpr_count);
+    }
+    if (k->sgpr_count && max_sgpr >= (int)k->sgpr_count)
+        return co_fail(diag, -ERANGE, 0, k->name,
+                       "kernel %s uses s%d but declares %u SGPRs", k->name, max_sgpr, k->sgpr_count);
     if (k->arg_count > MAX_ARGS || (k->arg_count && !k->args))
         return co_fail(diag, -EINVAL, 0, k->name, "too many or missing kernel arguments");
     for (uint32_t i = 0; i < k->arg_count; ++i) {

@@ -4,6 +4,8 @@ enable_testing()
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
+# amdoss_add_gpu_kernel()/amdoss_add_npu_kernel(), also installed for consumers.
+include(cmake/amdossKernel.cmake)
 option(AMDOSS_ENABLE_HANG_RECOVERY_TEST
        "Register the NPU recovery test, which deliberately hangs a hardware queue" OFF)
 add_library(amdoss_npu src/npu.c src/npu_pdi.c src/npu_asm.c src/npu_cdo.c src/npu_insts.c)
@@ -112,7 +114,6 @@ target_link_libraries(amdoss-npu-smoke PRIVATE amdoss_npu)
 # build time and embed it, so the npu-custom-kernel test runs what this build
 # produced. The core computes input + 3; vendor images compute input + 1.
 set(AMDOSS_CUSTOM_KERNEL_DIR ${CMAKE_CURRENT_BINARY_DIR}/custom-kernel-add3)
-include(cmake/amdossKernel.cmake)
 amdoss_add_npu_kernel(amdoss-custom-add3
   CORE ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/vector_scalar_add3.s
   IR ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/npu_vector_add_insts/npu_insts.mlir
@@ -212,12 +213,11 @@ target_compile_options(amdoss-gpu-npu-pipeline-test PRIVATE -Wall -Wextra -Wpeda
 # available.
 set(AMDOSS_KERNEL_OUTPUTS)
 foreach(name vadd pair scratch local grid2d matvec)
-    set(out ${CMAKE_CURRENT_BINARY_DIR}/${name}.co)
-    add_custom_command(OUTPUT ${out}
-        COMMAND $<TARGET_FILE:amdoss-as> -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/${name}.amdoss.s
-        DEPENDS amdoss-as ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/${name}.amdoss.s
-        COMMENT "Assembling kernel ${name} with amdoss-as")
-    list(APPEND AMDOSS_KERNEL_OUTPUTS ${out})
+    amdoss_add_gpu_kernel(amdoss-kernel-${name}
+        SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/${name}.amdoss.s
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${name}.co
+        DEPENDS amdoss-as)
+    list(APPEND AMDOSS_KERNEL_OUTPUTS ${amdoss-kernel-${name}_CODE_OBJECT})
 endforeach()
 
 find_program(CLANG_EXECUTABLE NAMES clang-18 clang-17 clang)
