@@ -51,6 +51,34 @@ static int rejects(const char *mlir, const char *needle) {
     return ok;
 }
 
+/* The dimension list must parse the same with and without whitespace after '['. */
+static int dims_whitespace_agnostic(const char *dir) {
+    size_t size, a_size = 0, b_size = 0;
+    unsigned char *mlir = read_file(dir, "npu_vector_add_cdo/input_physical.mlir", &size);
+    if (!mlir) return 0;
+    char *spaced = malloc(size * 2 + 1);
+    void *a = NULL, *b = NULL;
+    int ok = 0;
+    if (spaced) {
+        size_t n = 0;
+        int changed = 0;
+        for (size_t i = 0; i < size; ++i) {
+            spaced[n++] = (char)mlir[i];
+            if (mlir[i] == '[' && i + 1 < size && mlir[i + 1] == '<') { spaced[n++] = ' '; changed = 1; }
+        }
+        ok = changed &&
+             amdoss_npu_cdo_generate(AMDOSS_NPU_CDO_INIT, (const char *)mlir, size, &a, &a_size) == 0 &&
+             amdoss_npu_cdo_generate(AMDOSS_NPU_CDO_INIT, spaced, n, &b, &b_size) == 0 &&
+             a_size == b_size && !memcmp(a, b, a_size);
+    }
+    if (!ok) fprintf(stderr, "FAIL dimension list whitespace variants differ\n");
+    free(mlir);
+    free(spaced);
+    free(a);
+    free(b);
+    return ok;
+}
+
 int main(void) {
     const char *dir = getenv("AMDOSS_TEST_FIXTURES_DIR");
     if (!dir) dir = "tests/fixtures";
@@ -60,6 +88,7 @@ int main(void) {
         failures += !check(dir, designs[i], AMDOSS_NPU_CDO_INIT, "init.bin");
         failures += !check(dir, designs[i], AMDOSS_NPU_CDO_ENABLE, "enable.bin");
     }
+    failures += !dims_whitespace_agnostic(dir);
     failures += !rejects(
         "%t = aie.tile(0, 1)\n%b = aie.buffer(%t) {address = 0 : i32} : memref<4xi32>\n"
         "%m = aie.memtile_dma(%t) {\n  %0 = aie.dma_start(S2MM, 0, ^bb1, ^bb2)\n"
