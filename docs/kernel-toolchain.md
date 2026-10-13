@@ -235,3 +235,43 @@ come from clang's `.sgpr_count`/`.vgpr_count` metadata, so they move with it.
   need them, behind `AMDOSS_HAVE_CLANG_KERNELS`. Everything else, including
   the kernel build and the toolchain tests, is self-contained.
 
+## NPU kernels
+
+The NPU side has its own four-stage pipeline, also built only from this
+repository. Each stage is a library call with a matching CLI:
+
+| Stage | CLI | Input | Output |
+| --- | --- | --- | --- |
+| Core assembler | `amdoss-aie2p-as` | AIE2P assembly for one core | Core ELF |
+| Array configuration | `amdoss-npu-cdo` | MLIR-AIE physical IR plus one ELF per core | `elfs`, `init` and `enable` CDOs |
+| Image packer | `amdoss-npu-pdi` | The three CDOs | PDI loaded by the firmware |
+| Runtime sequence | `amdoss-npu-insts` | `npu_insts.mlir` (the `aiex.npu.*` ops) | `insts.bin` |
+
+```sh
+amdoss-aie2p-as -o core.elf kernel.s
+amdoss-npu-cdo --elfs elfs.cdo --core 0,2=core.elf \
+    --init init.cdo --enable enable.cdo input_physical.mlir
+amdoss-npu-pdi -o kernel.pdi elfs.cdo init.cdo enable.cdo
+amdoss-npu-insts -o insts.bin npu_insts.mlir
+```
+
+The PDI and `insts.bin` go to `amdoss_npu_context_configure` and
+`amdoss_npu_command_build_npu`; `tests/npu_custom_kernel.c` shows the
+whole host side in about 150 lines.
+
+`tests/aie2p/custom_kernel_build.cmake` runs the four stages and embeds the
+PDI and instruction stream in a C header. CMake reruns it whenever the
+assembly, the IR or one of the tools changes, so the `npu-custom-kernel`
+test always runs the image this build produced. Its kernel,
+`vector_scalar_add3.s`, is the vector-scalar-add core with each scalar
+`+1` changed to `+3`. Because no vendor image computes `+3`, a pass shows
+that the in-repo tools built what ran. The same harness fed the unmodified
+source rebuilds the vendor PDI byte for byte and fails the `+3` check.
+To build your own kernel, copy that rule with a different `SRC`, `IR` and
+`SYMBOL`.
+
+The array layout, routing and buffer placement still come from MLIR-AIE
+physical IR. The NPU toolchain lowers that IR but does not place or route
+a design itself, so a new data-flow topology starts as an MLIR-AIE design.
+A new core program for an existing topology needs only the assembler.
+

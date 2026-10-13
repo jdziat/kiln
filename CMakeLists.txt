@@ -108,6 +108,35 @@ add_test(NAME npu-aie2p-as-cli
 
 add_executable(amdoss-npu-smoke tests/npu_smoke.c)
 target_link_libraries(amdoss-npu-smoke PRIVATE amdoss_npu)
+# Build an NPU image from custom core assembly with the in-repo toolchain at
+# build time and embed it, so the npu-custom-kernel test runs what this build
+# produced. The core computes input + 3; vendor images compute input + 1.
+set(AMDOSS_CUSTOM_KERNEL_DIR ${CMAKE_CURRENT_BINARY_DIR}/custom-kernel-add3)
+set(AMDOSS_CUSTOM_KERNEL_SRC ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/vector_scalar_add3.s)
+set(AMDOSS_CUSTOM_KERNEL_IR
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/npu_vector_add_insts/npu_insts.mlir)
+add_custom_command(
+  OUTPUT ${AMDOSS_CUSTOM_KERNEL_DIR}/custom_kernel_add3.h
+  COMMAND ${CMAKE_COMMAND}
+          -DAS=$<TARGET_FILE:amdoss-aie2p-as>
+          -DCDO=$<TARGET_FILE:amdoss-npu-cdo>
+          -DPDI=$<TARGET_FILE:amdoss-npu-pdi>
+          -DINSTS=$<TARGET_FILE:amdoss-npu-insts>
+          -DSRC=${AMDOSS_CUSTOM_KERNEL_SRC}
+          -DIR=${AMDOSS_CUSTOM_KERNEL_IR}
+          -DOUT=${AMDOSS_CUSTOM_KERNEL_DIR}
+          -DHEADER=${AMDOSS_CUSTOM_KERNEL_DIR}/custom_kernel_add3.h
+          -DSYMBOL=amdoss_test_add3
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/custom_kernel_build.cmake
+  DEPENDS amdoss-aie2p-as amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts
+          ${AMDOSS_CUSTOM_KERNEL_SRC} ${AMDOSS_CUSTOM_KERNEL_IR}
+          ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/custom_kernel_build.cmake
+  COMMENT "Building the add-3 NPU kernel with the in-repo toolchain")
+add_executable(amdoss-npu-custom-kernel-test tests/npu_custom_kernel.c
+               ${AMDOSS_CUSTOM_KERNEL_DIR}/custom_kernel_add3.h)
+target_include_directories(amdoss-npu-custom-kernel-test PRIVATE ${AMDOSS_CUSTOM_KERNEL_DIR})
+target_link_libraries(amdoss-npu-custom-kernel-test PRIVATE amdoss_npu)
+target_compile_options(amdoss-npu-custom-kernel-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-npu-passthrough-test tests/npu_passthrough.c)
 target_link_libraries(amdoss-npu-passthrough-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-passthrough-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -258,6 +287,8 @@ set_tests_properties(npu-smoke npu-passthrough npu-gemm npu-rmsnorm npu-softmax
                      PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME npu-chained COMMAND amdoss-npu-chained-test)
 set_tests_properties(npu-chained PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME npu-custom-kernel COMMAND amdoss-npu-custom-kernel-test)
+set_tests_properties(npu-custom-kernel PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME npu-whole-array COMMAND amdoss-npu-whole-array-test)
 set_tests_properties(npu-whole-array PROPERTIES
   ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"

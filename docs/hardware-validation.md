@@ -1105,6 +1105,7 @@ west interface is always the adjacent column). The tile address is
 | `npu-cdo` | Regenerates the vector-add and passthrough `init` and `enable` CDOs from physical IR and checks invalid IR is refused |
 | `npu-kernel-build-cli` | Assembles vector-add, writes all three CDOs with `amdoss-npu-cdo`, packs them, and requires the vendor PDI byte for byte |
 | `npu-insts` | Regenerates the vector-add and passthrough `insts.bin` from `npu_insts.mlir` and checks malformed input is refused |
+| `npu-custom-kernel` | Runs on the NPU an image the build produced from `tests/aie2p/vector_scalar_add3.s`, a core that adds 3 where the vendor kernel adds 1, and checks all 1,024 outputs |
 
 `tests/fixtures/aie2p/enc_corpus.tsv` holds 1,601 unique bundles taken from 946
 real AIE2P ELFs, and `forms_corpus.tsv` holds 797 synthetic samples covering
