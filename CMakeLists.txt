@@ -13,6 +13,30 @@ target_compile_features(amdoss_npu PUBLIC c_std_11)
 target_compile_options(amdoss_npu PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
 add_library(amdoss_gpu src/gpu.c)
+add_library(amdoss_asm src/asm.c src/codeobj.c)
+add_library(amdoss::asm ALIAS amdoss_asm)
+set_target_properties(amdoss_asm PROPERTIES EXPORT_NAME asm)
+target_include_directories(amdoss_asm PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_compile_features(amdoss_asm PUBLIC c_std_11)
+target_compile_options(amdoss_asm PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+add_executable(amdoss-asm-encode-test tests/asm_encode.c)
+
+add_executable(amdoss-as tools/amdoss_as.c)
+target_link_libraries(amdoss-as PRIVATE amdoss_asm)
+target_compile_options(amdoss-as PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+add_executable(amdoss-codeobj-test tests/codeobj.c)
+target_include_directories(amdoss-codeobj-test PRIVATE include)
+target_link_libraries(amdoss-codeobj-test PRIVATE amdoss_asm)
+target_compile_options(amdoss-codeobj-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME codeobj-toolchain COMMAND amdoss-codeobj-test
+         ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures)
+target_include_directories(amdoss-asm-encode-test PRIVATE include tests)
+target_compile_options(amdoss-asm-encode-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_link_libraries(amdoss-asm-encode-test PRIVATE amdoss_asm)
+add_test(NAME asm-encode COMMAND amdoss-asm-encode-test)
+
 add_library(amdoss::gpu ALIAS amdoss_gpu)
 set_target_properties(amdoss_gpu PROPERTIES EXPORT_NAME gpu)
 target_include_directories(amdoss_gpu PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
@@ -109,100 +133,72 @@ add_executable(amdoss-gpu-npu-pipeline-test tests/gpu_npu_pipeline.c)
 target_link_libraries(amdoss-gpu-npu-pipeline-test PRIVATE amdoss_gpu amdoss_npu)
 target_compile_options(amdoss-gpu-npu-pipeline-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
-# Build a real AMDHSA code object from OpenCL C for the GPU kernel test.
+# GPU kernels are built by the in-repo toolchain (amdoss-as), so the GPU tests
+# need neither clang nor ld.lld. The v4/v5 variants exist to exercise the
+# loader against the layouts clang emits; they are built only when clang is
+# available.
+function(amdoss_add_kernel name)
+    set(out ${CMAKE_CURRENT_BINARY_DIR}/${name}.co)
+    add_custom_command(OUTPUT ${out}
+        COMMAND amdoss-as -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/${name}.amdoss.s
+        DEPENDS amdoss-as ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/${name}.amdoss.s
+        COMMENT "Assembling kernel ${name} with amdoss-as")
+    set(AMDOSS_KERNEL_OUTPUTS ${AMDOSS_KERNEL_OUTPUTS} ${out} PARENT_SCOPE)
+endfunction()
+
+amdoss_add_kernel(vadd)
+amdoss_add_kernel(pair)
+amdoss_add_kernel(scratch)
+amdoss_add_kernel(local)
+amdoss_add_kernel(grid2d)
+amdoss_add_kernel(matvec)
+
 find_program(CLANG_EXECUTABLE NAMES clang-18 clang-17 clang)
 find_program(LLD_EXECUTABLE NAMES ld.lld-18 ld.lld-17 ld.lld)
 if(CLANG_EXECUTABLE AND LLD_EXECUTABLE)
-    set(KERNEL_OBJ ${CMAKE_CURRENT_BINARY_DIR}/vadd.o)
-    set(KERNEL_CO ${CMAKE_CURRENT_BINARY_DIR}/vadd.co)
-    set(PAIR_OBJ ${CMAKE_CURRENT_BINARY_DIR}/pair.o)
-    set(PAIR_CO ${CMAKE_CURRENT_BINARY_DIR}/pair.co)
-    add_custom_command(OUTPUT ${KERNEL_CO}
-        COMMAND ${CLANG_EXECUTABLE} -x cl -cl-std=CL2.0 -target amdgcn-amd-amdhsa
-                -mcpu=gfx1151 -nogpulib -O2 -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/vadd.cl
-                -o ${KERNEL_OBJ}
-        COMMAND ${LLD_EXECUTABLE} -shared -o ${KERNEL_CO} ${KERNEL_OBJ}
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/vadd.cl
-        COMMENT "Compiling OpenCL kernel to an AMDHSA code object")
-    set(SCRATCH_OBJ ${CMAKE_CURRENT_BINARY_DIR}/scratch.o)
-    set(SCRATCH_CO ${CMAKE_CURRENT_BINARY_DIR}/scratch.co)
-    add_custom_command(OUTPUT ${PAIR_CO}
-        COMMAND ${CLANG_EXECUTABLE} -x cl -cl-std=CL2.0 -target amdgcn-amd-amdhsa
-                -mcpu=gfx1151 -nogpulib -O2 -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/pair.cl
-                -o ${PAIR_OBJ}
-        COMMAND ${LLD_EXECUTABLE} -shared -o ${PAIR_CO} ${PAIR_OBJ}
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/pair.cl
-        COMMENT "Compiling multi-kernel OpenCL code object")
-    add_custom_command(OUTPUT ${SCRATCH_CO}
-        COMMAND ${CLANG_EXECUTABLE} -x cl -cl-std=CL2.0 -target amdgcn-amd-amdhsa
-                -mcpu=gfx1151 -nogpulib -O0 -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/scratch.cl
-                -o ${SCRATCH_OBJ}
-        COMMAND ${LLD_EXECUTABLE} -shared -o ${SCRATCH_CO} ${SCRATCH_OBJ}
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/scratch.cl
-        COMMENT "Compiling scratch-using OpenCL kernel")
-    set(LOCAL_OBJ ${CMAKE_CURRENT_BINARY_DIR}/local.o)
-    set(LOCAL_CO ${CMAKE_CURRENT_BINARY_DIR}/local.co)
-    add_custom_command(OUTPUT ${LOCAL_CO}
-        COMMAND ${CLANG_EXECUTABLE} -x cl -cl-std=CL2.0 -target amdgcn-amd-amdhsa
-                -mcpu=gfx1151 -nogpulib -O2 -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/local.cl
-                -o ${LOCAL_OBJ}
-        COMMAND ${LLD_EXECUTABLE} -shared -o ${LOCAL_CO} ${LOCAL_OBJ}
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/local.cl
-        COMMENT "Compiling LDS-using OpenCL kernel")
-    # The same kernel emitted as code object version 4 and 5, so the loader is
-    # exercised against the descriptor and metadata layouts those versions use.
-    set(V4_OBJ ${CMAKE_CURRENT_BINARY_DIR}/vadd_v4.o)
-    set(V4_CO ${CMAKE_CURRENT_BINARY_DIR}/vadd_v4.co)
-    add_custom_command(OUTPUT ${V4_CO}
-        COMMAND ${CLANG_EXECUTABLE} -x cl -cl-std=CL2.0 -target amdgcn-amd-amdhsa
-                -mcpu=gfx1151 -nogpulib -O2 -mcode-object-version=4
-                -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/vadd.cl -o ${V4_OBJ}
-        COMMAND ${LLD_EXECUTABLE} -shared -o ${V4_CO} ${V4_OBJ}
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/vadd.cl
-        COMMENT "Compiling code object version 4")
-    set(V5_OBJ ${CMAKE_CURRENT_BINARY_DIR}/vadd_v5.o)
-    set(V5_CO ${CMAKE_CURRENT_BINARY_DIR}/vadd_v5.co)
-    add_custom_command(OUTPUT ${V5_CO}
-        COMMAND ${CLANG_EXECUTABLE} -x cl -cl-std=CL2.0 -target amdgcn-amd-amdhsa
-                -mcpu=gfx1151 -nogpulib -O2 -mcode-object-version=5
-                -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/vadd.cl -o ${V5_OBJ}
-        COMMAND ${LLD_EXECUTABLE} -shared -o ${V5_CO} ${V5_OBJ}
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/vadd.cl
-        COMMENT "Compiling code object version 5")
-    set(GRID2D_OBJ ${CMAKE_CURRENT_BINARY_DIR}/grid2d.o)
-    set(GRID2D_CO ${CMAKE_CURRENT_BINARY_DIR}/grid2d.co)
-    add_custom_command(OUTPUT ${GRID2D_CO}
-        COMMAND ${CLANG_EXECUTABLE} -x cl -cl-std=CL2.0 -target amdgcn-amd-amdhsa
-                -mcpu=gfx1151 -nogpulib -O2 -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/grid2d.cl
-                -o ${GRID2D_OBJ}
-        COMMAND ${LLD_EXECUTABLE} -shared -o ${GRID2D_CO} ${GRID2D_OBJ}
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/grid2d.cl
-        COMMENT "Compiling 2D-grid OpenCL kernel")
-    add_custom_target(amdoss-kernel-code DEPENDS ${KERNEL_CO} ${PAIR_CO} ${SCRATCH_CO} ${LOCAL_CO} ${V4_CO} ${V5_CO} ${GRID2D_CO})
-    add_executable(amdoss-gpu-kernel-test tests/gpu_kernel.c)
-    add_dependencies(amdoss-gpu-kernel-test amdoss-kernel-code)
-    target_link_libraries(amdoss-gpu-kernel-test PRIVATE amdoss_gpu)
-    add_executable(amdoss-gpu-multi-kernel-test tests/gpu_multi_kernel.c)
-    add_dependencies(amdoss-gpu-multi-kernel-test amdoss-kernel-code)
-    target_link_libraries(amdoss-gpu-multi-kernel-test PRIVATE amdoss_gpu)
-    add_executable(amdoss-gpu-scratch-test tests/gpu_scratch_guard.c)
-    add_dependencies(amdoss-gpu-scratch-test amdoss-kernel-code)
-    target_link_libraries(amdoss-gpu-scratch-test PRIVATE amdoss_gpu)
-    add_executable(amdoss-gpu-kfd-dispatch-test tests/gpu_kfd_dispatch.c)
-    add_dependencies(amdoss-gpu-kfd-dispatch-test amdoss-kernel-code)
-    target_link_libraries(amdoss-gpu-kfd-dispatch-test PRIVATE amdoss_kfd)
-    target_compile_options(amdoss-gpu-kfd-dispatch-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
-    add_executable(amdoss-gpu-kfd-scratch-test tests/gpu_kfd_scratch.c)
-    add_dependencies(amdoss-gpu-kfd-scratch-test amdoss-kernel-code)
-    target_link_libraries(amdoss-gpu-kfd-scratch-test PRIVATE amdoss_kfd)
-    target_compile_options(amdoss-gpu-kfd-scratch-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
-    add_executable(amdoss-gpu-local-test tests/gpu_local.c)
-    add_dependencies(amdoss-gpu-local-test amdoss-kernel-code)
-    target_link_libraries(amdoss-gpu-local-test PRIVATE amdoss_gpu)
-    add_executable(amdoss-gpu-grid2d-test tests/gpu_grid2d.c)
-    add_dependencies(amdoss-gpu-grid2d-test amdoss-kernel-code)
-    target_link_libraries(amdoss-gpu-grid2d-test PRIVATE amdoss_gpu)
+    foreach(version 4 5)
+        set(obj ${CMAKE_CURRENT_BINARY_DIR}/vadd_v${version}.o)
+        set(co ${CMAKE_CURRENT_BINARY_DIR}/vadd_v${version}.co)
+        add_custom_command(OUTPUT ${co}
+            COMMAND ${CLANG_EXECUTABLE} -x cl -cl-std=CL2.0 -target amdgcn-amd-amdhsa
+                    -mcpu=gfx1151 -nogpulib -O2 -mcode-object-version=${version}
+                    -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/vadd.cl -o ${obj}
+            COMMAND ${LLD_EXECUTABLE} -shared -o ${co} ${obj}
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/vadd.cl
+            COMMENT "Compiling code object version ${version}")
+        list(APPEND AMDOSS_KERNEL_OUTPUTS ${co})
+    endforeach()
+    set(AMDOSS_HAVE_CLANG_KERNELS TRUE)
 endif()
+
+add_custom_target(amdoss-kernel-code DEPENDS ${AMDOSS_KERNEL_OUTPUTS})
+add_executable(amdoss-gpu-kernel-test tests/gpu_kernel.c)
+add_dependencies(amdoss-gpu-kernel-test amdoss-kernel-code)
+target_link_libraries(amdoss-gpu-kernel-test PRIVATE amdoss_gpu)
+add_executable(amdoss-gpu-multi-kernel-test tests/gpu_multi_kernel.c)
+add_dependencies(amdoss-gpu-multi-kernel-test amdoss-kernel-code)
+target_link_libraries(amdoss-gpu-multi-kernel-test PRIVATE amdoss_gpu)
+add_executable(amdoss-gpu-scratch-test tests/gpu_scratch_guard.c)
+add_dependencies(amdoss-gpu-scratch-test amdoss-kernel-code)
+target_link_libraries(amdoss-gpu-scratch-test PRIVATE amdoss_gpu)
+add_executable(amdoss-gpu-kfd-dispatch-test tests/gpu_kfd_dispatch.c)
+add_dependencies(amdoss-gpu-kfd-dispatch-test amdoss-kernel-code)
+target_link_libraries(amdoss-gpu-kfd-dispatch-test PRIVATE amdoss_kfd)
+target_compile_options(amdoss-gpu-kfd-dispatch-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-gpu-kfd-scratch-test tests/gpu_kfd_scratch.c)
+add_dependencies(amdoss-gpu-kfd-scratch-test amdoss-kernel-code)
+target_link_libraries(amdoss-gpu-kfd-scratch-test PRIVATE amdoss_kfd)
+target_compile_options(amdoss-gpu-kfd-scratch-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-gpu-local-test tests/gpu_local.c)
+add_dependencies(amdoss-gpu-local-test amdoss-kernel-code)
+target_link_libraries(amdoss-gpu-local-test PRIVATE amdoss_gpu)
+add_executable(amdoss-gpu-grid2d-test tests/gpu_grid2d.c)
+add_dependencies(amdoss-gpu-grid2d-test amdoss-kernel-code)
+target_link_libraries(amdoss-gpu-grid2d-test PRIVATE amdoss_gpu)
+add_executable(amdoss-gpu-matvec-test tests/gpu_matvec.c)
+add_dependencies(amdoss-gpu-matvec-test amdoss-kernel-code)
+target_link_libraries(amdoss-gpu-matvec-test PRIVATE amdoss_gpu)
+target_compile_options(amdoss-gpu-matvec-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
 enable_testing()
 add_test(NAME npu-smoke COMMAND amdoss-npu-smoke)
@@ -287,18 +283,20 @@ add_test(NAME gpu-npu-pipeline COMMAND amdoss-gpu-npu-pipeline-test)
 set_tests_properties(gpu-npu-pipeline PROPERTIES
   ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
   SKIP_RETURN_CODE 77)
-if(TARGET amdoss-gpu-kernel-test)
-    add_test(NAME gpu-kernel COMMAND amdoss-gpu-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/vadd.co)
-    add_test(NAME gpu-multi-kernel COMMAND amdoss-gpu-multi-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/pair.co)
-    add_test(NAME gpu-scratch-guard COMMAND amdoss-gpu-scratch-test ${CMAKE_CURRENT_BINARY_DIR}/scratch.co)
-    add_test(NAME gpu-kfd-dispatch COMMAND amdoss-gpu-kfd-dispatch-test ${CMAKE_CURRENT_BINARY_DIR}/vadd.co)
-    add_test(NAME gpu-kfd-scratch COMMAND amdoss-gpu-kfd-scratch-test ${CMAKE_CURRENT_BINARY_DIR}/scratch.co)
-    add_test(NAME gpu-local-kernel COMMAND amdoss-gpu-local-test ${CMAKE_CURRENT_BINARY_DIR}/local.co)
+add_test(NAME gpu-kernel COMMAND amdoss-gpu-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/vadd.co)
+add_test(NAME gpu-multi-kernel COMMAND amdoss-gpu-multi-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/pair.co)
+add_test(NAME gpu-scratch-guard COMMAND amdoss-gpu-scratch-test ${CMAKE_CURRENT_BINARY_DIR}/scratch.co)
+add_test(NAME gpu-kfd-dispatch COMMAND amdoss-gpu-kfd-dispatch-test ${CMAKE_CURRENT_BINARY_DIR}/vadd.co)
+add_test(NAME gpu-kfd-scratch COMMAND amdoss-gpu-kfd-scratch-test ${CMAKE_CURRENT_BINARY_DIR}/scratch.co)
+add_test(NAME gpu-local-kernel COMMAND amdoss-gpu-local-test ${CMAKE_CURRENT_BINARY_DIR}/local.co)
+add_test(NAME gpu-grid2d COMMAND amdoss-gpu-grid2d-test ${CMAKE_CURRENT_BINARY_DIR}/grid2d.co)
+add_test(NAME gpu-matvec COMMAND amdoss-gpu-matvec-test ${CMAKE_CURRENT_BINARY_DIR}/matvec.co)
+set_tests_properties(gpu-kernel gpu-multi-kernel gpu-scratch-guard gpu-kfd-dispatch gpu-kfd-scratch
+                     gpu-local-kernel gpu-grid2d gpu-matvec PROPERTIES SKIP_RETURN_CODE 77)
+if(AMDOSS_HAVE_CLANG_KERNELS)
     add_test(NAME gpu-code-object-v4 COMMAND amdoss-gpu-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/vadd_v4.co)
     add_test(NAME gpu-code-object-v5 COMMAND amdoss-gpu-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/vadd_v5.co)
-    add_test(NAME gpu-grid2d COMMAND amdoss-gpu-grid2d-test ${CMAKE_CURRENT_BINARY_DIR}/grid2d.co)
-    set_tests_properties(gpu-kernel gpu-multi-kernel gpu-scratch-guard gpu-kfd-dispatch gpu-kfd-scratch gpu-local-kernel
-                         gpu-code-object-v4 gpu-code-object-v5 gpu-grid2d PROPERTIES SKIP_RETURN_CODE 77)
+    set_tests_properties(gpu-code-object-v4 gpu-code-object-v5 PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 add_executable(amdoss-npu-config-test tests/npu_config.c)
 target_include_directories(amdoss-npu-config-test PRIVATE include)

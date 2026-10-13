@@ -1,0 +1,219 @@
+# In-repo kernel toolchain
+
+amdoss builds and loads GPU compute kernels without clang, ld.lld, or any
+ROCm component. Two libraries and one command-line tool replace the usual
+`clang -x cl ... | ld.lld -shared` pipeline:
+
+| Piece | Files | Job |
+| --- | --- | --- |
+| Assembler | `include/amdoss/asm.h`, `src/asm.c` | Encode GFX11 instructions and resolve labels |
+| Code-object writer | `include/amdoss/codeobj.h`, `src/codeobj.c` | Wrap assembled code in a loadable AMDHSA ELF64 image |
+| CLI | `tools/amdoss_as.c` (`amdoss-as`) | Assemble a `.s` file to a `.co` file |
+
+The loader in `src/gpu.c` (`amdoss_gpu_code_object_load`) reads exactly what
+the writer emits: kernel descriptors in `.rodata`, `NAME` and `NAME.kd`
+symbols in the symbol table, and an `NT_AMDGPU_METADATA` note holding
+MessagePack kernel metadata.
+
+## Using it
+
+```sh
+amdoss-as [-o out.co] kernel.s      # default output is a.out
+```
+
+The C API is three entry points:
+
+```c
+int amdoss_asm_encode(const char *text, uint32_t words[3]);
+int amdoss_asm_assemble(const char *text, unsigned char *out, size_t out_size);
+int amdoss_co_assemble_source(const char *source, unsigned char **out_image,
+                              size_t *out_size, struct amdoss_co_diag *diag);
+```
+
+`amdoss_co_build` takes an already-assembled `struct amdoss_co_kernel` array
+and is what the test corpus and the CMake kernel rules use. `amdoss-as`
+parses a source file and calls `amdoss_co_assemble_source`.
+
+## Source format
+
+A file starts with `.target`, then one or more `.kernel` blocks:
+
+```asm
+.target gfx1151
+
+.kernel vadd
+  .workgroup_id x
+  .vgprs 6
+  .sgprs 10
+  .kernarg_size 28
+  .max_workgroup_size 256
+  .arg global_buffer 0 8 const
+  .arg global_buffer 8 8 const
+  .arg global_buffer 16 8
+  .arg by_value 24 4
+
+  s_load_b32 s3, s[0:1], 0x18
+  ...
+  s_endpgm
+.end_kernel
+```
+
+`.text` is accepted as a no-op directive, matching the flat assembly the
+converter emits. Comments run from `;` or `//` to end of line. Labels end
+with `:` and are resolved in a second pass; duplicate labels and undefined
+labels are errors.
+
+### Kernel directives
+
+| Directive | Meaning |
+| --- | --- |
+| `.target NAME` | ELF machine id; one of `gfx1100`..`gfx1151` |
+| `.kernel NAME` ... `.end_kernel` | One kernel; name must be a C identifier |
+| `.workgroup_id x y z` | Which workgroup-id user SGPRs the kernel consumes |
+| `.workitem_id_dims N` | Workitem-id VGPR dimensions (0..3) |
+| `.wave32` / `.wave64` | Wavefront size; wave32 is the default |
+| `.dispatch_ptr`, `.queue_ptr`, `.dispatch_id` | Extra user SGPR pairs |
+| `.vgprs N` | Total VGPRs; required, 1..256 |
+| `.sgprs N` | Total SGPRs, including user SGPRs |
+| `.lds N` | Group (LDS) segment size in bytes |
+| `.scratch N` | Private segment size in bytes |
+| `.kernarg_size N` | Kernarg segment size |
+| `.max_workgroup_size N` | `.max_flat_workgroup_size` in metadata |
+| `.arg KIND OFFSET SIZE [const]` | One kernarg; `KIND` is `global_buffer`, `local_buffer`, or `by_value` |
+
+## The assembler
+
+`src/asm.c` is table driven. `src/asm_tables.h` maps each supported scalar
+and vector mnemonic to its opcode; `src/asm_mem_tables.h` does the same for
+the memory forms. Both are generated from llvm-mc by `tools/asm` but are
+committed, so the build needs no LLVM.
+
+Supported encodings today:
+
+- SOP1, SOP2, SOPC, SOPK, SOPP (scalar ALU, compares, constants, branches)
+- VOP1, VOP2, VOPC, VOP3, VOP3P (vector ALU, compares, packed math)
+- SMEM (`s_load_*`, `s_buffer_load_*`)
+- FLAT/GLOBAL/SCRATCH (`global_load_*`, `flat_*`, `scratch_*`)
+- MUBUF (`buffer_load_*`)
+- DS (`ds_load_*`, `ds_store_*`, `ds_add_u32`, ...)
+
+Operand modifiers `glc slc dlc gds offen idxen offset:N offset0:N offset1:N`
+are parsed out before encoding. Older `s_andn2_*`/`s_orn2_*` spellings map
+to their `s_and_not1_*`/`s_or_not1_*` names. Unknown mnemonics return
+`-ENOSYS`; bad operands return `-EINVAL`; branch displacements that do not
+fit the SOPP 16-bit immediate return `-ERANGE`. Nothing is silently
+skipped, because a dropped instruction would change the program.
+
+## The code-object writer
+
+`src/codeobj.c` emits one ELF64 `ET_DYN` image with virtual address equal to
+file offset for the allocatable sections:
+
+```text
+ELF header | .note | .rodata (64-byte descriptors) | .text | .symtab | .strtab | .shstrtab | shdrs
+```
+
+Each kernel gets a 64-byte descriptor in `.rodata`, following the GFX11
+`.amdhsa_kernel` layout llvm-mc produces:
+
+- `group_segment_fixed_size`, `private_segment_fixed_size`, `kernarg_size`
+- entry address, and the kernarg pointer in the code-properties word
+- `compute_pgm_rsrc1`: `0x60af0000` base with the VGPR block field in bits
+  `[5:0]` and the SGPR block field in bits `[9:6]`. Both are
+  `ceil(count / granule) - 1`, with granule 8 for VGPRs in wave32 and 4 in
+  wave64, and granule 8 for SGPRs in both modes. `.sgprs` is the total SGPR
+  count, the number metadata calls `.sgpr_count`.
+- `compute_pgm_rsrc2`: user-SGPR count, workgroup-id and workitem-id bits,
+  and private-segment bit 0 for scratch
+- code properties: kernarg segment pointer plus any requested user SGPRs, and
+  `ENABLE_WAVEFRONT_SIZE32` for wave32
+
+Two invariants are deliberate and load-bearing:
+
+- **Padding uses `s_code_end` (0xBF9F0000), never zeros.** The loader scans
+  every PROGBITS section in 64-byte strides and treats an all-zero block as a
+  kernel descriptor, so zero fill between kernels creates phantom kernels.
+- **Descriptor bit 0 (private segment buffer) is never set.** The launcher
+  does not build that user SGPR, and scratch use is signalled through
+  `rsrc2` bit 0 only.
+
+The metadata note is a minimal MessagePack encoder producing the subset
+llvm-readobj and `amdoss_gpu_code_object_load` parse.
+
+## Tests
+
+| Test | What it checks |
+| --- | --- |
+| `asm-encode` | Every corpus instruction encodes to llvm-mc's words |
+| `codeobj-toolchain` | Assembled kernels match clang's machine code, descriptors, and error paths |
+
+`tests/codeobj.c` assembles each `tests/kernels/*.amdoss.s`, compares the
+kernel's machine code byte for byte against the clang-built fixture in
+`tests/fixtures`, and compares the 64-byte descriptor apart from the entry
+address (our text layout is not clang's). The error cases require the
+reported source line, not a broken object.
+
+## Regenerating the derived data
+
+The tools in `tools/asm` are developer-only; the build never runs them. They
+need an LLVM install with llvm-mc for gfx1151. Set `AMDOSS_LLVM_MC` to pick
+the binary (default `llvm-mc-18`, then `llvm-mc-17`, then `llvm-mc`).
+
+```sh
+cd /home/jdziat/code/amd-npu-oss
+
+# 1. Compile the reference OpenCL kernels with clang and link them.
+mkdir -p /tmp/amdoss-kernel-asm
+for k in vadd pair scratch local grid2d; do
+  clang-17 -x cl -cl-std=CL2.0 -target amdgcn-amd-amdhsa -mcpu=gfx1151 \
+    -nogpulib -O2 -S tests/kernels/$k.cl -o /tmp/amdoss-kernel-asm/$k.s
+done
+
+# 2. Regenerate the instruction tables and the two corpora.
+python3 tools/asm/gen_asm_tables.py > src/asm_tables.h
+python3 tools/asm/gen_mem_tables.py > src/asm_mem_tables.h
+python3 tools/asm/gen_asm_corpus.py > tests/asm_corpus.h
+python3 tools/asm/gen_kernel_corpus.py /tmp/amdoss-kernel-asm > tests/asm_kernel_corpus.h
+
+# 3. Rebuild the fixtures and re-seed the kernel sources if the instruction
+#    stream changed.
+python3 tools/asm/convert_clang_s.py /tmp/amdoss-kernel-asm/vadd.s > tests/kernels/vadd.amdoss.s
+```
+
+### Corpus reproducibility
+
+The committed `tests/asm_kernel_corpus.h` and the `tests/kernels/*.amdoss.s`
+sources were produced from clang-17 and llvm-mc-18 on gfx1151. They are a
+snapshot of one compiler version's instruction selection, not a
+reproducible-by-construction artifact: a different clang or LLVM version can
+select different instructions, different SGPR/VGPR counts, or a different
+scheduling. The fixtures in `tests/fixtures` are likewise one build.
+
+Two things keep this honest:
+
+- The committed corpora make `asm-encode` and `codeobj-toolchain` run with no
+  LLVM present, so a normal build is hermetic.
+- The descriptor comparison is limited to the fields the writer controls, and
+  the entry address is excluded, so a rebuild at the pinned versions still
+  passes.
+
+When you bump the LLVM version, regenerate all four files above plus the
+fixtures in one change and review the diff; the `.sgprs`/`.vgprs` directives
+come from clang's `.sgpr_count`/`.vgpr_count` metadata, so they move with it.
+
+## Known gaps
+
+- **Descriptor differences.** With the SGPR block field computed from
+  `.sgprs`, the writer's descriptors match clang's for the current corpus
+  byte for byte except the entry address. Any new descriptor field is a diff
+  to watch when regenerating.
+- **Instruction coverage.** The encoder covers the instructions the current
+  kernels use, not the whole GFX11 ISA. WMMA, most VOP3P modifiers
+  (`op_sel`, `neg_lo`), the 16-bit VOP2 forms (`v_lshlrev_b16_e32` and
+  friends), `v_lshl_add_u64`, `s_mul_u64`, and `v_ldexp_f32_e32` are
+  unsupported and rejected rather than mis-encoded. Adding one means adding
+  its table entry and, if the operand shape is new, a small encoder branch.
+- **clang and lld.** Only the optional `vadd_v4` and `vadd_v5` loader tests
+  need them, behind `AMDOSS_HAVE_CLANG_KERNELS`. Everything else, including
+  the kernel build and the toolchain tests, is self-contained.
+
