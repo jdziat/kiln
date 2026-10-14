@@ -116,8 +116,8 @@ Findings fixed in this stretch:
   is already implemented and exercised on the KFD AQL path (`src/kfd.c`), which
   is the path the userspace queue API exposes. `ctest -R gpu-` passes 17 of 17
   on the GPU render node (`/dev/dri/renderD128`), including `gpu-kfd-scratch`,
-  which runs a kernel with a private segment end to end. A reviewable next step is to route
-  `amdoss_gpu_dispatch` scratch through the KFD queue instead of extending the
+  which runs a kernel with a private segment end to end. A reviewable next step
+  is to route `amdoss_gpu_dispatch` scratch through the KFD queue instead of extending the
   CS packet format, which is the conclusion `src/gpu.c`'s own comment records.
 - NPU: the named instruction-stream coverage gap is closed. The 11264-wide
   SwiGLU stream now has a reference - the restored vendor stream, which the
