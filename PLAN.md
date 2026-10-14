@@ -5,7 +5,7 @@ LLM-capable GPU/NPU driver) is not finished.
 
 ## Where things stand
 
-- HEAD is `6471441`; the repairs below are tracked on the working branch.
+- HEAD is `2775968`; the repairs below are tracked on the working branch.
   Stray-file disposition, as `git status --porcelain` shows it: `PLAN.md` and
   `PLAN-review.md` are the plan document and its review record, and both are
   tracked. `PLAN.md.yours` is also TRACKED now - it is a superseded draft of the
