@@ -64,6 +64,11 @@ target_link_libraries(amdoss_kfd PUBLIC amdoss_gpu)
 target_compile_features(amdoss_kfd PUBLIC c_std_11)
 target_compile_options(amdoss_kfd PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
+# amdoss_gpu routes kernels that need a private (scratch) segment through the
+# KFD AQL queue, so it calls into amdoss_kfd. The two static libraries reference
+# each other: amdoss_kfd's public API is normally used alongside the GPU object.
+target_link_libraries(amdoss_gpu PRIVATE amdoss_kfd)
+
 add_executable(amdoss-aie2p-as tools/amdoss_aie2p_as.c)
 target_link_libraries(amdoss-aie2p-as PRIVATE amdoss_npu)
 target_compile_options(amdoss-aie2p-as PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -619,6 +624,9 @@ target_compile_options(amdoss-npu-config-test PRIVATE -Wall -Wextra -Wpedantic -
 add_test(NAME npu-config-abi COMMAND amdoss-npu-config-test)
 add_executable(amdoss-gpu-code-object-test tests/gpu_code_object.c)
 target_include_directories(amdoss-gpu-code-object-test PRIVATE include)
+# This host-only test compiles src/gpu.c in directly, so it must satisfy the
+# KFD symbols gpu.c now references on the scratch-routing path.
+target_link_libraries(amdoss-gpu-code-object-test PRIVATE amdoss_kfd)
 target_compile_options(amdoss-gpu-code-object-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME gpu-code-object-abi COMMAND amdoss-gpu-code-object-test)
 add_executable(amdoss-npu-command-test tests/npu_command.c)
