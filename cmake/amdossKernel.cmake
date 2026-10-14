@@ -91,7 +91,7 @@ function(amdoss_add_npu_kernel name)
   cmake_parse_arguments(PARSE_ARGV 1 ARG "NO_HAZARD_CHECK"
     "CORE;IR;PLACED;RUNTIME;TILE;OUTPUT_DIR;HEADER;SYMBOL" "CORES;DEPENDS")
   if((ARG_CORE AND ARG_CORES) OR
-     (ARG_TILE AND ARG_CORES) OR ARG_UNPARSED_ARGUMENTS OR
+     (ARG_TILE AND NOT ARG_CORE) OR ARG_UNPARSED_ARGUMENTS OR
      (ARG_IR AND ARG_PLACED) OR (NOT ARG_IR AND NOT ARG_PLACED))
     message(FATAL_ERROR "amdoss_add_npu_kernel(${name} [CORE <file.s> [TILE <col,row>] | "
                         "CORES <col,row>=<file.s>...] "
@@ -185,6 +185,9 @@ function(amdoss_add_npu_kernel name)
   if(n_cores GREATER 0)
     math(EXPR last "${n_cores} - 1")
     set(core_indices RANGE ${last})
+  endif()
+  if(n_cores EQUAL 0)
+    set(core_args --no-cores)
   endif()
   foreach(i ${core_indices})
     list(GET core_tiles ${i} tile)

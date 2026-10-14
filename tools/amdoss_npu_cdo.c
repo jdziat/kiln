@@ -118,17 +118,19 @@ done:
 
 int main(int argc, char **argv) {
     const char *init = NULL, *enable = NULL, *elfs = NULL, *in = NULL;
+    int no_cores = 0;
     struct core_arg cores[MAX_CORES];
     size_t n_cores = 0;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             printf("usage: %s [--init init.cdo] [--enable enable.cdo] [input_physical.mlir]\n"
-                   "       [--elfs elfs.cdo --core COL,ROW=core.elf ...]\n", argv[0]);
+                   "       [--elfs elfs.cdo (--core COL,ROW=core.elf ... | --no-cores)]\n", argv[0]);
             return 0;
         }
         if (!strcmp(argv[i], "--init") && i + 1 < argc) init = argv[++i];
         else if (!strcmp(argv[i], "--enable") && i + 1 < argc) enable = argv[++i];
         else if (!strcmp(argv[i], "--elfs") && i + 1 < argc) elfs = argv[++i];
+        else if (!strcmp(argv[i], "--no-cores")) no_cores = 1;
         else if (!strcmp(argv[i], "--core") && i + 1 < argc) {
             if (n_cores == MAX_CORES || parse_core(argv[++i], &cores[n_cores])) {
                 fprintf(stderr, "%s: bad or too many --core arguments\n", argv[0]);
@@ -149,10 +151,10 @@ int main(int argc, char **argv) {
             in = argv[i];
         }
     }
-    if ((!elfs && n_cores) || (!in && (init || enable)) ||
+    if ((!!elfs != (n_cores || no_cores)) || (no_cores && n_cores) || (!in && (init || enable)) ||
         (in && !init && !enable) || (!in && !elfs)) {
         fprintf(stderr, "usage: %s [--init init.cdo] [--enable enable.cdo] [input_physical.mlir]\n"
-                        "       [--elfs elfs.cdo --core COL,ROW=core.elf ...]\n", argv[0]);
+                        "       [--elfs elfs.cdo (--core COL,ROW=core.elf ... | --no-cores)]\n", argv[0]);
         return 2;
     }
     if (elfs && write_elfs(cores, n_cores, elfs)) return 1;

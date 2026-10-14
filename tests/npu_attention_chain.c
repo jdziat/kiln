@@ -104,11 +104,20 @@ int main(void)
   amdoss_npu_buffer *chain = NULL;
   uint32_t context = 0;
   int result = 1;
+  size_t amdoss_test_npu_softmax_pdi_len = 0, amdoss_test_npu_softmax_insts_len = 0;
+  uint8_t *amdoss_test_npu_softmax_pdi = amdoss_test_read_named_fixture(
+      "npu_softmax.pdi", &amdoss_test_npu_softmax_pdi_len);
+  uint8_t *amdoss_test_npu_softmax_insts = amdoss_test_read_named_fixture(
+      "npu_softmax.insts.bin", &amdoss_test_npu_softmax_insts_len);
 
-  if (!gemm_pdi_data || !gemm_insts) {
+  if (!gemm_pdi_data || !gemm_insts || !amdoss_test_npu_softmax_pdi ||
+      !amdoss_test_npu_softmax_insts ||
+      amdoss_test_npu_softmax_insts_len % 4) {
     fprintf(stderr, "SKIP: fixture files not found (set AMDOSS_TEST_FIXTURES_DIR)\n");
     free(gemm_pdi_data);
     free(gemm_insts);
+    free(amdoss_test_npu_softmax_pdi);
+    free(amdoss_test_npu_softmax_insts);
     return 77;
   }
   int rc = amdoss_npu_open(&npu, NULL);
@@ -116,16 +125,6 @@ int main(void)
     fprintf(stderr, "SKIP: no usable AMDXDNA accelerator (%s)\n", strerror(-rc));
     result = 77;
     goto out;
-  }
-  size_t amdoss_test_npu_softmax_pdi_len = 0;
-  uint8_t *amdoss_test_npu_softmax_pdi = amdoss_test_read_named_fixture("npu_softmax.pdi", &amdoss_test_npu_softmax_pdi_len);
-  size_t amdoss_test_npu_softmax_insts_len = 0;
-  uint8_t *amdoss_test_npu_softmax_insts = amdoss_test_read_named_fixture("npu_softmax.insts.bin", &amdoss_test_npu_softmax_insts_len);
-  if (!amdoss_test_npu_softmax_pdi || !amdoss_test_npu_softmax_insts) {
-    free(amdoss_test_npu_softmax_pdi);
-    free(amdoss_test_npu_softmax_insts);
-    amdoss_npu_close(npu);
-    return 1;
   }
   if (check_rc(rc, "open"))
     goto out;

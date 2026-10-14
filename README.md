@@ -32,11 +32,11 @@ packs contexts onto a single partition.
 The NPU smoke test opens `/dev/accel/accel0`, verifies the kernel-driver
 identity, queries AIE/firmware resources, allocates, maps, synchronizes and
 releases an AMDXDNA shared-memory buffer, then creates and destroys a hardware
-context. The `npu-passthrough` test then loads an embedded 880-byte PDI,
+context. The `npu-passthrough` test then loads an in-tree-built 880-byte PDI,
 configures one CU, patches two DDR addresses, and verifies a 16 MiB NPU DMA
-copy. The `npu-gemm` test runs an embedded int16 64x64x64 matrix multiplication
-and checks all 4096 results. The `npu-rmsnorm` test runs an embedded bf16
-128x1024 RMSNorm transformer layer. The `npu-softmax` test runs an embedded bf16
+copy. The `npu-gemm` test runs an in-tree-built int16 64x64x64 matrix multiplication
+and checks all 4096 results. The `npu-rmsnorm` test runs an in-tree-built bf16
+128x1024 RMSNorm transformer layer. The `npu-softmax` test runs an in-tree-built bf16
 softmax over 64 rows of 1024 values. Both check every output against a scalar
 reference. The `npu-whole-array` test runs an 8-column int8 256x256x256 GEMM
 whole-array design and checks every output, exercising a multi-column context.

@@ -481,6 +481,25 @@ the build compiles the LLM matmul, RoPE and SwiGLU hardware-test streams from
 their placed designs into `build/fixtures`, which tests read before the
 checked-in fixtures.
 
+
+### Running an image from the command line
+
+`amdoss-npu-run` runs an image without a host program. Each `--buffer` is one
+external DDR argument in instruction-stream order. A buffer can be loaded
+from `in=FILE`, filled with `fill=BYTE`, saved with `out=FILE`, and compared
+with `expect=FILE`:
+
+```sh
+amdoss-npu-run kernel.pdi insts.bin \
+    --buffer 4096:in=input.bin \
+    --buffer 4096:out=output.bin:expect=reference.bin
+```
+
+The tool resolves DDR patches, configures one hardware context, submits one
+`ERT_START_NPU` command, waits for completion and checks each requested
+output. The `npu-run-cli` test runs the generated passthrough image on the NPU
+over 16 MiB buffers.
+
 ## Building kernels from CMake
 
 `cmake --install` puts the six tools in `bin/` and exports them as

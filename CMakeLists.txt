@@ -599,13 +599,25 @@ add_test(NAME npu-transaction-abi COMMAND amdoss-npu-transaction-test)
 add_executable(amdoss-npu-load-pdi examples/npu_load_pdi.c)
 target_link_libraries(amdoss-npu-load-pdi PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-load-pdi PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-npu-run tools/amdoss_npu_run.c)
+target_link_libraries(amdoss-npu-run PRIVATE amdoss_npu)
+target_compile_options(amdoss-npu-run PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME npu-run-cli
+         COMMAND ${CMAKE_COMMAND}
+                 -DRUN=$<TARGET_FILE:amdoss-npu-run>
+                 -DPDI=${AMDOSS_GENERATED_FIXTURES}/npu_passthrough.pdi
+                 -DINSTS=${AMDOSS_GENERATED_FIXTURES}/npu_passthrough.insts.bin
+                 -DOUT=${CMAKE_CURRENT_BINARY_DIR}/npu-run-cli
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/npu_run_cli.cmake)
+set_tests_properties(npu-run-cli PROPERTIES SKIP_RETURN_CODE 77
+  RESOURCE_LOCK amdoss-npu-device)
 
 install(TARGETS amdoss_npu amdoss_gpu amdoss_kfd EXPORT amdossTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 # The kernel toolchain: install the assemblers and packers plus the CMake
 # module that drives them, so an out-of-tree project can build its own GPU and
 # NPU kernels with nothing but find_package(amdoss).
 install(TARGETS amdoss-npu-runtime amdoss-as amdoss-aie2p-as amdoss-aie2p-objdump amdoss-npu-irgen amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts
-                amdoss-npu-dump
+                amdoss-npu-dump amdoss-npu-run
         EXPORT amdossTargets RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES cmake/amdossKernel.cmake cmake/amdossEmbedKernel.cmake
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/amdoss)

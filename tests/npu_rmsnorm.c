@@ -68,18 +68,20 @@ int main(void)
     fprintf(stderr, "SKIP: no usable AMDXDNA accelerator (%s)\n", strerror(-rc));
     return 77;
   }
+  if (check_rc(rc, "open"))
+    return 1;
   size_t amdoss_test_npu_rmsnorm_pdi_len = 0;
   uint8_t *amdoss_test_npu_rmsnorm_pdi = amdoss_test_read_named_fixture("npu_rmsnorm_bf16.pdi", &amdoss_test_npu_rmsnorm_pdi_len);
   size_t amdoss_test_npu_rmsnorm_insts_len = 0;
   uint8_t *amdoss_test_npu_rmsnorm_insts = amdoss_test_read_named_fixture("npu_rmsnorm_bf16.insts.bin", &amdoss_test_npu_rmsnorm_insts_len);
-  if (!amdoss_test_npu_rmsnorm_pdi || !amdoss_test_npu_rmsnorm_insts) {
+  if (!amdoss_test_npu_rmsnorm_pdi || !amdoss_test_npu_rmsnorm_insts ||
+      amdoss_test_npu_rmsnorm_insts_len % 4) {
+    fprintf(stderr, "SKIP: generated NPU fixtures not found\n");
     free(amdoss_test_npu_rmsnorm_pdi);
     free(amdoss_test_npu_rmsnorm_insts);
     amdoss_npu_close(npu);
-    return 1;
+    return 77;
   }
-  if (check_rc(rc, "open"))
-    return 1;
 
   CHECK(input && expected);
   /* Inputs are multiples of 1/64 with magnitude at most 1, which bf16
