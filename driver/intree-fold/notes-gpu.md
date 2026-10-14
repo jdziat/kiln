@@ -90,7 +90,7 @@ deliverable). Then:
 | line | meaning here |
 |---|---|
 | `CONFIG_DRM_AMDGPU=y` | real; selects the amdgpu driver as built-in. Proven: resulting `.config` has it. |
-| `CONFIG_DRM_AMDKFD=y` | **inert in this tree.** 7.0.14 has no `config DRM_AMDKFD` symbol anywhere (measured: `git grep -n 'config DRM_AMDKFD' HEAD -- drivers/` finds none). KFD is built from `drivers/gpu/drm/amd/amdgpu/Kconfig` + `Makefile` (which includes `amdkfd/Makefile` at line 275). `olddefconfig` silently drops this line, as it does for any unknown symbol. It is kept only because the deliverable names it; `/dev/kfd` comes from `CONFIG_DRM_AMDGPU=y` plus `HSA_AMD`, not from this line. |
+| `CONFIG_DRM_AMDKFD=y` | **inert in this tree.** 7.0.14 has no `config DRM_AMDKFD` symbol anywhere (measured: `git grep -n 'config DRM_AMDKFD' HEAD -- drivers/` finds none). KFD is built from `drivers/gpu/drm/amd/amdgpu/Kconfig` + `Makefile` (which includes `amdkfd/Makefile` at line 275). `olddefconfig` silently drops this line, as it does for any unknown symbol. The integrator (2026-10-14) REMOVED the inert line from `config/amdgpu.fragment`, which now carries only `CONFIG_DRM_AMDGPU=y`, `CONFIG_DRM_AMDOSS_GPU=y` and `CONFIG_HSA_AMD=y` - it is recorded here instead, because the deliverable named it; `/dev/kfd` comes from `CONFIG_DRM_AMDGPU=y` plus `HSA_AMD`, not from this line. |
 | `CONFIG_DRM_AMDOSS_GPU=y` | real, declared by 0002; proven selected in the resulting `.config`. |
 | `CONFIG_HSA_AMD=y` | real; the KFD/HSA user interface (`/dev/kfd`) depends on it. |
 
