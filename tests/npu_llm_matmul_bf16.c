@@ -2,8 +2,7 @@
 /* The MLIR-AIE LLM bf16 matmul (programming_examples/ml/llm_inference/matmul,
  * 512x512x512, 64x64x32 microkernel, all 8 columns) with the AIE2P mm.cc
  * kernel and row-major A/B/C tile transforms. The PDI and instruction stream
- * are built in this tree: the 32 cores from tests/aie2p/llm_matmul_bf16, the
- * array configuration and runtime from the physical IR. A and B are random integers in
+ * are built in this tree from tests/npu_designs/llm_matmul_bf16. A and B are random integers in
  * [-4, 4]. Each core sums one 64-wide K tile exactly in fp32 and stores the
  * running C tile as bf16 rounded toward negative infinity, so C must equal,
  * bit for bit, the same accumulation done on the host. */
@@ -73,9 +72,8 @@ static int small_int(uint32_t *state)
 int main(void)
 {
   size_t pdi_size = 0, insts_size = 0;
-  /* The image this build assembled and packed from the core listing. */
-  uint8_t *pdi_data = amdoss_test_read_fixture(LLM_MATMUL_PDI, &pdi_size);
-  uint8_t *insts = amdoss_test_read_fixture(LLM_MATMUL_INSTS, &insts_size);
+  uint8_t *pdi_data = amdoss_test_read_named_fixture("npu_llm_matmul_bf16.pdi", &pdi_size);
+  uint8_t *insts = amdoss_test_read_named_fixture("npu_llm_matmul_bf16.insts.bin", &insts_size);
   amdoss_npu *npu = NULL;
   amdoss_npu_buffer *pdi = NULL, *instruction = NULL, *command = NULL;
   amdoss_npu_buffer *a_bo = NULL, *b_bo = NULL, *c_bo = NULL;

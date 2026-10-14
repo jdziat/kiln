@@ -1,11 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-// Core program of the MLIR-AIE LLM bf16 matmul (llm_inference/matmul,
-// 64x64x32 microkernel over the mm.cc AIE2P kernel). This listing is
-// amdoss-aie2p-objdump's output for the vendor core ELF; the in-repo
-// assembler turns it back into the same bytes, so the 32-core PDI is built
-// from source by this repository's toolchain. The inner loops are software
-// pipelined (they read a vector one iteration late on purpose), so the build
-// rule uses NO_HAZARD_CHECK for it.
+// Core program from aie_512x512x512_64x64x32.mlir.prj, listed by amdoss-aie2p-objdump.
+// amdoss-aie2p-as reassembles it to the vendor bytes.
 .return_align 0
 	jl #0xba0	// 0000: 04 01 00 d0 05 00
 	movxm sp, #0x70000	// 0006: 44 00 e0 09 07 00

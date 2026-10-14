@@ -1,5 +1,40 @@
 # Hardware validation
 
+## Every NPU image is built in this tree
+
+The hardware tests no longer load vendor-built images. Each design they run
+has its sources under `tests/npu_designs/<design>`: the placed physical IR
+from aiecc and one assembly listing per distinct core program, written by
+`amdoss-aie2p-objdump` from the vendor core ELF. `VENDOR` records where each
+came from. `tools/npu/import_design.py` produced them and refused any design
+whose in-repo rebuild was not byte-identical to the vendor `main.pdi`.
+
+At build time `amdoss_add_npu_kernel` assembles every core with
+`amdoss-aie2p-as`, writes the CDOs with `amdoss-npu-cdo`, packs the PDI with
+`amdoss-npu-pdi`, and lowers the runtime sequence with `amdoss-npu-runtime`
+and `amdoss-npu-insts`. The `npu-design-*` tests require each of the 11 PDIs
+and 11 instruction streams to equal the checked-in vendor fixture byte for
+byte, and the hardware tests run with `AMDOSS_TEST_REQUIRE_GENERATED=1`, so a
+test fails instead of falling back to a fixture when the build did not
+produce its image. The fixtures remain only as the comparison oracle.
+
+| Design | Cores | Fixtures |
+| --- | --- | --- |
+| `llm_matmul_bf16` | 32 | `npu_llm_matmul_bf16` |
+| `gemm_4096_i8` | 32 | `npu_gemm_4096_i8` |
+| `attn_qk_bf16`, `attn_pv_bf16` | 32 each | `npu_attn_qk_bf16`, `npu_attn_pv_bf16` |
+| `whole_array_bf16_rect` | 32 | `npu_whole_array_bf16_rect` |
+| `whole_array_bf16`, `whole_array_i8` | 16 each | `npu_whole_array_bf16`, `npu_whole_array_i8` |
+| `swiglu` | 8 | `npu_swiglu`, `npu_swiglu_hang` |
+| `rmsnorm` | 8 | (no hardware test yet) |
+| `rope_bf16` | 4 | `npu_rope_bf16` |
+| `vector_add` | 1 | `npu_vector_add` |
+
+The core programs are vendor code in assembly form: this repository can
+rebuild and run them, but they were compiled by LLVM-AIE from MLIR-AIE's
+`mm.cc` and norm kernels. The from-scratch kernels in `tests/aie2p` are the
+ones written for this toolchain.
+
 ## Strix Halo PDI loading
 
 Observed on 2026-10-11, Linux `7.0.0-30-generic`, Ryzen AI Max+ 395,
@@ -953,14 +988,6 @@ fail at each shape: 14 at 512, 2867 at 1024. Each is a sum that nearly cancels
 while its partial sums are rounded to bf16, so the error is the accumulator
 precision the design chose, not a wrong product: every one matches the model,
 and all are within 2^-7 of sum_k |A B| at K <= 1024.
-
-The image is now built in this tree. `tests/aie2p/llm_matmul_bf16/mm_core.s`
-is `amdoss-aie2p-objdump`'s listing of the vendor core program (all 32 cores
-run the same bytes); `amdoss_add_npu_kernel` assembles it for every compute
-tile and lowers `tests/fixtures/npu_runtime/llm_matmul_bf16/input_physical.mlir`
-to CDOs, a PDI and an instruction stream. `npu-llm-matmul-bf16-pdi` requires
-that PDI to equal the vendor-built fixture byte for byte, and the hardware
-test loads the in-repo build instead of the fixture.
 
 The `npu-llm-matmul-bf16` CTest runs the 512x512x512 build from these fixtures
 with random integer A and B in [-4, 4] and checks all 262144 outputs bit for bit
