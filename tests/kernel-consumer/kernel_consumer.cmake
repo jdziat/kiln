@@ -57,6 +57,13 @@ endif()
 message(STATUS "hazard check rejects a hazardous core: ok")
 run("disable hazard check" "${CMAKE_COMMAND}" -DAMDOSS_TEST_HAZARD_UNCHECKED=ON "${WORK_DIR}/build")
 run("build unchecked core" "${CMAKE_COMMAND}" --build "${WORK_DIR}/build" --target consumer_hazard_kernel)
+run("enable hazard check again" "${CMAKE_COMMAND}" -DAMDOSS_TEST_HAZARD_UNCHECKED=OFF "${WORK_DIR}/build")
+execute_process(COMMAND "${CMAKE_COMMAND}" --build "${WORK_DIR}/build" --target consumer_hazard_kernel
+                RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+if(rc EQUAL 0)
+  message(FATAL_ERROR "dropping NO_HAZARD_CHECK did not rebuild the core with the check")
+endif()
+message(STATUS "dropping NO_HAZARD_CHECK rechecks the core: ok")
 
 # The consumer's NPU image must be the one the in-tree build produced from the
 # same sources: the installed tools are the same tools.

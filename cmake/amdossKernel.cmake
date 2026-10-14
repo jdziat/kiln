@@ -168,9 +168,16 @@ function(amdoss_add_npu_kernel name)
   # intentional schedule (or a software-pipelined loop the checker cannot see
   # through) can turn the check off with NO_HAZARD_CHECK.
   set(check --check)
+  set(check_mode "checked")
   if(ARG_NO_HAZARD_CHECK)
     set(check "")
+    set(check_mode "unchecked")
   endif()
+  # Rebuild the cores when the check is turned on or off: the stamp's
+  # contents change, so its timestamp does.
+  set(check_stamp "${CMAKE_CURRENT_BINARY_DIR}/${name}.hazard-check")
+  file(CONFIGURE OUTPUT "${check_stamp}" CONTENT "${check_mode}
+")
   list(LENGTH core_tiles n_cores)
   math(EXPR last "${n_cores} - 1")
   foreach(i RANGE ${last})
@@ -198,7 +205,7 @@ function(amdoss_add_npu_kernel name)
     endif()
     add_custom_command(OUTPUT "${elf}"
       COMMAND "${AMDOSS_AIE2P_AS}" ${check} -o "${elf}" ${core_prefix} "${file}"
-      DEPENDS ${core_prefix} "${file}" ${ARG_DEPENDS}
+      DEPENDS ${core_prefix} "${file}" "${check_stamp}" ${ARG_DEPENDS}
       COMMENT "Assembling NPU core ${name} (${tile})"
       VERBATIM)
     list(APPEND elfs "${elf}")
