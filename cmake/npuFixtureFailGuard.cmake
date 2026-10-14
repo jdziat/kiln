@@ -44,7 +44,7 @@ if(rc_real EQUAL 77)
     message(FATAL_ERROR
       "no accelerator, so a missing fixture must still skip with 77, got ${rc_empty}\n${out_empty}${err_empty}")
   endif()
-  message(STATUS "fixture-fail guard holds (no usable accelerator; rc=77)")
+  message(STATUS "fixture-fail guard SKIPPED: no usable accelerator (rc=77)")
 elseif(rc_real EQUAL 0)
   if(NOT rc_empty EQUAL 1)
     message(FATAL_ERROR
