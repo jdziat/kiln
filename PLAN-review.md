@@ -345,3 +345,34 @@ by a command below, and the repair landed in this review passes 95 of 95 tests a
     sha256sum tests/fixtures/npu_swiglu_hang.insts.bin
     git show ae0aeb0:tests/fixtures/npu_swiglu_hang.insts.bin | sha256sum
     cmake -P <(echo 'cmake_language(EXIT 77)'); echo $?
+
+---
+
+# Review round 3: the clean result
+
+holds: after round 2's fixes, `nitpick review -base 505d86d -head HEAD` reads 37
+files and reports **0 warnings and 1 info**, and that info is closed by a command.
+
+- **One info: bare `--elfs` with no cores is now a usage error.** Closed by
+  checking every caller in the tree. `cmake/amdossKernel.cmake:174,197` sets
+  `core_args` to `--no-cores` for a DMA-only design and appends `--core` per core
+  otherwise, so it covers both branches; `tests/aie2p/kernel_build.cmake` and
+  `tools/npu/import_design.py` both pass `--core`. No caller relied on the empty
+  form. The contract is documented in `docs/kernel-toolchain.md`.
+- No warnings remain. The round-2 `npu-run-cli` warning was refuted, not silenced:
+  `tests/npu_run_cli.cmake` already calls `cmake_language(EXIT 77)`, which exits 77
+  under `cmake -P` on this CMake (4.2.1), so `SKIP_RETURN_CODE 77` matches.
+
+The review tool still prints "did not complete" because its triage stage and the
+model backend disagree on request shape (`claude-haiku-5-5` rejects
+`temperature`; `claude-sonnet-5-5` requires `thinking: {"type": "between_tools"}`
+rather than `{"type": "disabled"}`). That is a nitpick/backend configuration
+matter, not a finding about this tree: the file analysis, the findings and the
+verdict above all completed. Fixing it means changing `/tmp/amdoss-nitpick-local.yaml`
+(the triage model) and the backend's thinking-mode handling.
+
+## Reproduction
+
+    ctest --test-dir build -j4                       # 95 of 95, no skips
+    grep -rn -- '--elfs' cmake/ tools/ tests/ docs/  # every caller passes --core or --no-cores
+    cmake -P /tmp/exit77.cmake                       # cmake_language(EXIT 77) -> 77
