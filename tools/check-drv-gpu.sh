@@ -31,6 +31,14 @@ done
 
 log() { printf '%s\n' "$*"; }
 
+# Several workers may run this at once; serialise the shared build directory so
+# two cmake/gmake runs never interleave in it.  One lock per build dir.
+if command -v flock >/dev/null 2>&1; then
+	mkdir -p "$build"
+	exec 9>"$build/.check-drv-gpu.lock"
+	flock 9
+fi
+
 log "configure: $build"
 cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Debug > "$build.configure.log" 2>&1 || {
 	cat "$build.configure.log"; exit 1;
