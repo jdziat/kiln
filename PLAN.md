@@ -5,10 +5,12 @@ LLM-capable GPU/NPU driver) is not finished.
 
 ## Where things stand
 
-- HEAD is `57e687e` on branch `kfd-aql`. The clean rebuild below was re-measured
-  at that commit in this working copy; the only commits between it and the
-  earlier `2775968` are `381faba` and `57e687e`, and both touch only `PLAN.md`
-  and `PLAN-review.md`.
+- HEAD is `57e687e` on branch `kfd-aql`, and the clean rebuild below was
+  re-measured at that commit in this working copy. The rebuild reported earlier
+  as pinned to `2775968` never had its own test run here: `2775968` sits on a
+  separate task lineage (merge-base `d735a56`), so it is not an ancestor of
+  `57e687e`. The two commits after that measurement point each touch only a plan
+  document: `381faba` changes `PLAN.md`, `57e687e` changes `PLAN-review.md`.
   Stray-file disposition, as `git status --porcelain` shows it: `PLAN.md` and
   `PLAN-review.md` are the plan document and its review record, and both are
   tracked. `PLAN.md.yours` is NOT tracked - `git ls-files` omits it and
