@@ -151,15 +151,6 @@ int main(void)
   uint8_t *amdoss_test_npu_softmax_insts = amdoss_test_read_named_fixture(
       "npu_softmax.insts.bin", &amdoss_test_npu_softmax_insts_len);
 
-  if (!qk_pdi || !qk_insts || !pv_pdi || !pv_insts || !amdoss_test_npu_softmax_pdi ||
-      !amdoss_test_npu_softmax_insts ||
-      amdoss_test_npu_softmax_insts_len % 4) {
-    fprintf(stderr, "SKIP: attention fixtures not found (set AMDOSS_TEST_FIXTURES_DIR)\n");
-    free(qk_pdi); free(qk_insts); free(pv_pdi); free(pv_insts);
-    free(amdoss_test_npu_softmax_pdi); free(amdoss_test_npu_softmax_insts);
-    return 77;
-  }
-
   int rc = amdoss_npu_open(&npu, NULL);
   if (rc == -ENODEV || rc == -ENOENT || rc == -EACCES) {
     fprintf(stderr, "SKIP: no usable AMDXDNA accelerator (%s)\n", strerror(-rc));
@@ -168,6 +159,16 @@ int main(void)
   }
   if (check_rc(rc, "open"))
     goto out;
+
+  if (!qk_pdi || !qk_insts || !pv_pdi || !pv_insts || !amdoss_test_npu_softmax_pdi ||
+      !amdoss_test_npu_softmax_insts ||
+      amdoss_test_npu_softmax_insts_len % 4) {
+    fprintf(stderr, "FAIL: attention fixtures not found (set AMDOSS_TEST_FIXTURES_DIR)\n");
+    free(qk_pdi); free(qk_insts); free(pv_pdi); free(pv_insts);
+    free(amdoss_test_npu_softmax_pdi); free(amdoss_test_npu_softmax_insts);
+    amdoss_npu_close(npu);
+    return 1;
+  }
 
   if (check_rc(amdoss_npu_buffer_create(npu, q_bytes, AMDOSS_NPU_BUFFER_SHMEM, &q), "Q") ||
       check_rc(amdoss_npu_buffer_create(npu, k_bytes, AMDOSS_NPU_BUFFER_SHMEM, &k), "K") ||

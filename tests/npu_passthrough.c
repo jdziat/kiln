@@ -50,11 +50,11 @@ int main(void)
   pdi_data = amdoss_test_read_named_fixture("npu_passthrough.pdi", &pdi_size);
   insts = amdoss_test_read_named_fixture("npu_passthrough.insts.bin", &insts_size);
   if (!pdi_data || !insts || insts_size % 4) {
-    fprintf(stderr, "SKIP: generated NPU fixtures not found or malformed\n");
+    fprintf(stderr, "FAIL: generated NPU fixtures not found or malformed\n");
     free(pdi_data);
     free(insts);
     amdoss_npu_close(npu);
-    return 77;
+    return 1;
   }
 
   if (check_rc(amdoss_npu_buffer_create(npu, pdi_size,

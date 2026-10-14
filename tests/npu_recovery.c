@@ -134,15 +134,6 @@ int main(void)
 
   memset(&hang, 0, sizeof(hang));
   memset(&add, 0, sizeof(add));
-  if (!hang_pdi || !hang_insts || !add_pdi || !add_insts) {
-    fprintf(stderr, "SKIP: fixture files not found (set AMDOSS_TEST_FIXTURES_DIR)\n");
-    free(hang_pdi);
-    free(hang_insts);
-    free(add_pdi);
-    free(add_insts);
-    return 77;
-  }
-
   int rc = amdoss_npu_open(&npu, NULL);
   if (rc == -ENODEV || rc == -ENOENT || rc == -EACCES) {
     fprintf(stderr, "SKIP: no usable AMDXDNA accelerator (%s)\n", strerror(-rc));
@@ -151,6 +142,16 @@ int main(void)
   }
   if (check_rc(rc, "open"))
     goto out;
+
+  if (!hang_pdi || !hang_insts || !add_pdi || !add_insts) {
+    fprintf(stderr, "FAIL: fixture files not found (set AMDOSS_TEST_FIXTURES_DIR)\n");
+    free(hang_pdi);
+    free(hang_insts);
+    free(add_pdi);
+    free(add_insts);
+    amdoss_npu_close(npu);
+    return 1;
+  }
 
   /* Pass 1: the SwiGLU design that the firmware aborts. */
   const size_t hang_sizes[3] = {22528, 45056, 22528};

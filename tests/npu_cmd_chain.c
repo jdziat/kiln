@@ -36,12 +36,6 @@ int main(void)
   uint32_t values[COUNT];
   int result = 1;
 
-  if (!pdi_data || !insts) {
-    fprintf(stderr, "SKIP: fixture files not found (set AMDOSS_TEST_FIXTURES_DIR)\n");
-    free(pdi_data);
-    free(insts);
-    return 77;
-  }
   int rc = amdoss_npu_open(&npu, NULL);
   if (rc == -ENODEV || rc == -ENOENT || rc == -EACCES) {
     fprintf(stderr, "SKIP: no usable AMDXDNA accelerator (%s)\n", strerror(-rc));
@@ -50,6 +44,14 @@ int main(void)
   }
   if (check_rc(rc, "open"))
     goto out;
+
+  if (!pdi_data || !insts || !pdi_size || !insts_size || insts_size % 4) {
+    fprintf(stderr, "FAIL: fixture files not found (set AMDOSS_TEST_FIXTURES_DIR)\n");
+    free(pdi_data);
+    free(insts);
+    amdoss_npu_close(npu);
+    return 1;
+  }
 
   if (check_rc(amdoss_npu_buffer_create(npu, pdi_size, AMDOSS_NPU_BUFFER_DEVICE, &pdi),
                "pdi buffer") ||

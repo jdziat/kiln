@@ -74,11 +74,11 @@ int main(void)
   uint8_t *amdoss_test_npu_rmsnorm_insts = amdoss_test_read_named_fixture("npu_rmsnorm_bf16.insts.bin", &amdoss_test_npu_rmsnorm_insts_len);
   if (!amdoss_test_npu_rmsnorm_pdi || !amdoss_test_npu_rmsnorm_insts ||
       amdoss_test_npu_rmsnorm_insts_len % 4) {
-    fprintf(stderr, "SKIP: generated NPU fixtures not found\n");
+    fprintf(stderr, "FAIL: generated NPU fixtures not found\n");
     free(amdoss_test_npu_rmsnorm_pdi);
     free(amdoss_test_npu_rmsnorm_insts);
     amdoss_npu_close(npu);
-    return 77;
+    return 1;
   }
 
   CHECK(input && expected);

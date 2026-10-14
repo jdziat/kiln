@@ -80,16 +80,6 @@ int main(void)
   uint64_t sequence = 0;
   int result = 1;
 
-  if (!pdi_data || !insts) {
-    fprintf(stderr, "SKIP: fixture files not found (set AMDOSS_TEST_FIXTURES_DIR)\n");
-    free(pdi_data);
-    free(insts);
-    free(packed_in);
-    free(packed_lut);
-    free(expected);
-    return 77;
-  }
-
   int rc = amdoss_npu_open(&npu, NULL);
   if (rc == -ENODEV || rc == -ENOENT || rc == -EACCES) {
     fprintf(stderr, "SKIP: no usable AMDXDNA accelerator (%s)\n", strerror(-rc));
@@ -98,6 +88,17 @@ int main(void)
   }
   if (check_rc(rc, "open"))
     goto out;
+
+  if (!pdi_data || !insts || !pdi_size || !insts_size || insts_size % 4) {
+    fprintf(stderr, "FAIL: fixture files not found (set AMDOSS_TEST_FIXTURES_DIR)\n");
+    free(pdi_data);
+    free(insts);
+    free(packed_in);
+    free(packed_lut);
+    free(expected);
+    amdoss_npu_close(npu);
+    return 1;
+  }
 
   CHECK(expected && packed_in && packed_lut);
   /* Values are multiples of 1/64, which bf16 represents exactly. */

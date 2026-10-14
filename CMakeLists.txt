@@ -477,6 +477,16 @@ add_dependencies(amdoss-gpu-matvec-test amdoss-kernel-code)
 target_link_libraries(amdoss-gpu-matvec-test PRIVATE amdoss_gpu)
 target_compile_options(amdoss-gpu-matvec-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
+# The SKIP-vs-fail contract: exit 77 means "no usable accelerator" and nothing
+# else. Once an accelerator opens, a missing fixture must fail the build.
+add_test(NAME npu-fixture-missing-fails
+         COMMAND ${CMAKE_COMMAND} -DBIN=$<TARGET_FILE:amdoss-npu-gemm-test>
+                 -DFIXDIR=${CMAKE_CURRENT_BINARY_DIR}/npu-fixture-fail-guard
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/npuFixtureFailGuard.cmake)
+add_test(NAME npu-fixture-missing-fails-swiglu
+         COMMAND ${CMAKE_COMMAND} -DBIN=$<TARGET_FILE:amdoss-npu-swiglu-test>
+                 -DFIXDIR=${CMAKE_CURRENT_BINARY_DIR}/npu-fixture-fail-guard
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/npuFixtureFailGuard.cmake)
 add_test(NAME npu-smoke COMMAND amdoss-npu-smoke)
 add_test(NAME npu-passthrough COMMAND amdoss-npu-passthrough-test)
 add_test(NAME npu-gemm COMMAND amdoss-npu-gemm-test)
