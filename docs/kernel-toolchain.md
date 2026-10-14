@@ -324,7 +324,9 @@ checker asks for; the NPU runs a version with that spacing correctly and
 gets 1023 of 1024 outputs wrong when one bundle of separation is removed,
 which is how the timing model was confirmed against the hardware.
 `npu-aie2p-hazard-cli` builds the checked-in `hazard_ok.s` and requires
-`hazard_short.s`, two bundles tighter, to be refused.
+`hazard_short.s`, two bundles tighter, to be refused, along with
+`hazard_branch.s`, whose load in a loop branch's delay slots reaches the loop
+head too soon on the taken path.
 
 
 ### Naming FIFO buffers and locks from core code

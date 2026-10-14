@@ -1092,6 +1092,19 @@ int amdoss_aie2p_check(const uint8_t *code, size_t size, struct amdoss_aie2p_haz
     }
     struct hazard_ctx c = {b, nb, out, max, 0};
     for (size_t i = 0; i < nb; ++i) {
+        /* A write in the delay slots of an earlier branch continues where
+         * that branch goes, so the walk starts with its countdown running. */
+        unsigned countdown = 0;
+        size_t br = 0;
+        for (size_t back = 1; back <= DELAY_SLOTS && back <= i; ++back) {
+            uint64_t target;
+            int has_target;
+            if (branch_of(&b[i - back].d, &target, &has_target) != BR_NONE) {
+                countdown = DELAY_SLOTS + 1 - (unsigned)back;
+                br = i - back;
+                break;
+            }
+        }
         for (unsigned s = 0; s < b[i].d.slots; ++s) {
             struct access a[24];
             unsigned n = slot_accesses(b[i].d.inst[s], b[i].d.bits[s], a, 24);
@@ -1099,7 +1112,7 @@ int amdoss_aie2p_check(const uint8_t *code, size_t size, struct amdoss_aie2p_haz
                 if (!a[k].def || a[k].cycle <= 1) continue;
                 unsigned skip = (b[i].d.inst[s]->flags & AIE2P_DELAY_SLOT) ? DELAY_SLOTS : 0;
                 struct pending_write w = {i, a[k].reg, a[k].cycle, a[k].bypass, skip};
-                walk(&c, &w, i, 0, 0, 0);
+                walk(&c, &w, i, 0, countdown, br);
             }
         }
     }
