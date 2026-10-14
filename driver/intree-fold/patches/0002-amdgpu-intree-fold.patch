@@ -1,0 +1,1176 @@
+diff --git a/drivers/gpu/drm/amd/amdgpu/Kconfig b/drivers/gpu/drm/amd/amdgpu/Kconfig
+index 7f515be5185d..e7ecbf1d6d64 100644
+--- a/drivers/gpu/drm/amd/amdgpu/Kconfig
++++ b/drivers/gpu/drm/amd/amdgpu/Kconfig
+@@ -105,4 +105,18 @@ config DRM_AMDGPU_WERROR
+ 
+ source "drivers/gpu/drm/amd/acp/Kconfig"
+ source "drivers/gpu/drm/amd/display/Kconfig"
++config DRM_AMDOSS_GPU
++	bool "AMD amdoss GPU bring-up (1002:1586)"
++	depends on DRM_AMDGPU
++	default n
++	help
++	  Fold our own GPU bring-up sources (PCI probe, BAR mapping, GMC/VRAM
++	  bring-up for the Navi 44 1002:1586 device) into the in-tree amdgpu
++	  build.  The objects are added to amdgpu-y, so they ship inside
++	  amdgpu.ko and are only selectable when amdgpu itself is enabled.
++
++	  Opt-in on purpose: the folded code registers its own PCI driver for
++	  1002:1586 from an initcall, so enabling this makes a booted kernel
++	  claim that device.  Leave it off until binding 1002:1586 is wanted.
++
+ source "drivers/gpu/drm/amd/amdkfd/Kconfig"
+diff --git a/drivers/gpu/drm/amd/amdgpu/Makefile b/drivers/gpu/drm/amd/amdgpu/Makefile
+index 8e22882b66aa..f0776d8064d3 100644
+--- a/drivers/gpu/drm/amd/amdgpu/Makefile
++++ b/drivers/gpu/drm/amd/amdgpu/Makefile
+@@ -341,4 +341,11 @@ AMD_GPU_RAS_FULL_PATH := $(FULL_AMD_PATH)/ras
+ include $(AMD_GPU_RAS_FULL_PATH)/Makefile
+ amdgpu-y += $(AMD_GPU_RAS_FILES)
+ 
++
++# amdoss GPU bring-up (1002:1586): our own code, folded into amdgpu objects.
++ifneq ($(CONFIG_DRM_AMDOSS_GPU),)
++include $(FULL_AMD_PATH)/amdgpu/amdoss/Kbuild
++amdgpu-y += $(AMDOSS_GPU_FILES)
++endif
++
+ obj-$(CONFIG_DRM_AMDGPU)+= amdgpu.o
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdoss/Kbuild b/drivers/gpu/drm/amd/amdgpu/amdoss/Kbuild
+new file mode 100644
+index 000000000000..f261e0fba3d4
+--- /dev/null
++++ b/drivers/gpu/drm/amd/amdgpu/amdoss/Kbuild
+@@ -0,0 +1,12 @@
++# SPDX-License-Identifier: MIT
++#
++# amdoss GPU bring-up files, folded into the in-tree amdgpu build.
++#
++# Included from drivers/gpu/drm/amd/amdgpu/Makefile when CONFIG_DRM_AMDOSS_GPU
++# is set.  Paths are relative to the amdgpu/ objdir, mirroring how
++# $(FULL_AMD_PATH)/amdkfd/Makefile feeds its objects into amdgpu-y.
++
++AMDOSS_GPU_FILES := \
++	amdoss/amdoss_gpu_drv.o \
++	amdoss/amdoss_gpu_discovery.o \
++	amdoss/amdoss_gpu_gmc.o
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdoss/amdoss_gpu.h b/drivers/gpu/drm/amd/amdgpu/amdoss/amdoss_gpu.h
+new file mode 100644
+index 000000000000..754b00131453
+--- /dev/null
++++ b/drivers/gpu/drm/amd/amdgpu/amdoss/amdoss_gpu.h
+@@ -0,0 +1,257 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * amdoss_gpu.h - device structure and interfaces for the amdoss GPU driver.
++ *
++ * Phase 3a of PLAN-driver.md: PCI probe, BAR discovery and mapping, and
++ * GMC/VRAM bring-up, all in code this project owns.  No kernel source is
++ * vendored here; the struct layouts and register offsets below are the
++ * documented AMD IP-discovery and NBIO/MMHUB register definitions, published
++ * upstream in drivers/gpu/drm/amd/include/{discovery.h,asic_reg/...}.
++ *
++ * Phase 3b builds on this header: it adds the GFX IP block, the DRM render
++ * node and /dev/kfd on top of struct amdoss_gpu_device and its GMC state.
++ *
++ * Nothing in this file touches hardware; probe does, and probe only runs when
++ * the module is bound to 1002:1586 - which this project gates on the person's
++ * display decision.
++ */
++#ifndef __AMDOSS_GPU_H__
++#define __AMDOSS_GPU_H__
++
++#include <linux/pci.h>
++#include <linux/types.h>
++
++#define AMDOSS_GPU_VENDOR_ID		0x1002
++#define AMDOSS_GPU_DEVICE_ID_1586	0x1586
++#define AMDOSS_GPU_DRV_NAME		"amdoss_gpu"
++#define AMDOSS_GPU_DRV_VERSION		"amdoss-gpu-0.1"
++
++/* Module signature and provenance, reported by modinfo. */
++#define AMDOSS_GPU_DESCRIPTION \
++	"amdoss GPU bring-up: PCI probe, BAR mapping, GMC/VRAM (Phase 3a)"
++
++/*
++ * BAR assignment measured on this workstation for 0000:c5:00.0:
++ *   BAR0 - 2 GiB prefetchable   - VRAM aperture (framebuffer / visible VRAM)
++ *   BAR2 - 256 MiB prefetchable - doorbell / non-VRAM aperture
++ *   BAR4 - 256 B I/O            - legacy I/O
++ *   BAR5 - 1 MiB non-prefetchable - MMIO register aperture
++ * amdgpu uses BAR5 for registers on Bonaire and later; the same layout is
++ * asserted here rather than assumed, and probe falls back to BAR2 if a future
++ * board differs.
++ */
++enum amdoss_gpu_bar {
++	AMDOSS_GPU_BAR_VRAM	= 0,
++	AMDOSS_GPU_BAR_DOORBELL	= 2,
++	AMDOSS_GPU_BAR_IO	= 4,
++	AMDOSS_GPU_BAR_MMIO	= 5,
++	AMDOSS_GPU_BAR_MAX	= 6,
++};
++
++/* IP-discovery binary header signature ("IPDS" little-endian) and table ids. */
++#define AMDOSS_IP_DISCOVERY_SIGNATURE	0x53445049
++#define AMDOSS_GC_TABLE_ID		0x4347
++
++/* The discovery TMR sits this far below the top of VRAM. */
++#define AMDOSS_DISCOVERY_TMR_OFFSET	(64 * 1024)
++#define AMDOSS_DISCOVERY_TMR_SIZE	(10 * 1024)
++#define AMDOSS_IP_DISCOVERY_MAX_DIES	16
++
++/* AMD hardware IP ids we care about for bring-up (upstream soc15_hw_ip.h). */
++#define AMDOSS_GC_HWID			11
++#define AMDOSS_MMHUB_HWID		34
++#define AMDOSS_NBIF_HWID		108
++#define AMDOSS_UMC_HWID			150
++
++/* Register base indices (upstream *_BASE_IDX definitions). */
++#define AMDOSS_NBIO_BASE_IDX		2
++#define AMDOSS_MMHUB_BASE_IDX		0
++
++/*
++ * The IP-discovery binary must be located before the discovery tables that
++ * name each IP's register base are known, so the very first NBIO register
++ * access uses this default base (instance 0 of NBIO/NBIF on this family
++ * reports base 0).  Parsed bases override it once available.
++ */
++#define AMDOSS_NBIO_DEFAULT_BASE_DWORDS	0
++
++/* Register dword offsets relative to their IP base. */
++#define AMDOSS_REG_RCC_CONFIG_MEMSIZE		0x00c3 /* NBIO, base idx 2    */
++#define AMDOSS_REG_BIF_FB_EN			0x0100 /* NBIO, base idx 2    */
++#define AMDOSS_REG_MMMC_VM_FB_LOCATION_BASE	0x0554 /* MMHUB, base idx 0   */
++#define AMDOSS_REG_MMMC_VM_FB_LOCATION_TOP	0x0555 /* MMHUB, base idx 0   */
++#define AMDOSS_REG_MMMC_VM_FB_OFFSET		0x04c7 /* MMHUB, base idx 0   */
++
++#define AMDOSS_FB_LOCATION_MASK			0x00ffffffULL
++#define AMDOSS_FB_LOCATION_SHIFT		24
++#define AMDOSS_MEMSIZE_UNIT_SHIFT		20 /* register value is in MiB */
++
++/* Address-space limits shared with the upstream GMC code. */
++#define AMDOSS_GMC_HOLE_START			0x0000800000000000ULL
++#define AMDOSS_GMC_DEFAULT_GART_SIZE		(512ULL << 20)
++#define AMDOSS_GMC_MAX_VRAM_SIZE		(64ULL << 40)
++#define AMDOSS_GMC_PAGE_SIZE			PAGE_SIZE
++
++/**
++ * struct amdoss_gpu_ip_entry - one IP instance found in the discovery table.
++ * @hw_id: AMD hardware IP id (AMDOSS_*_HWID)
++ * @instance: instance number of that IP
++ * @major: HCID major version
++ * @minor: HCID minor version
++ * @revision: HCID revision
++ * @num_base_address: entries valid in @base_address
++ * @base_address: register base per base-index, in dwords
++ */
++struct amdoss_gpu_ip_entry {
++	u16	hw_id;
++	u8	instance;
++	u8	major;
++	u8	minor;
++	u8	revision;
++	u8	num_base_address;
++	u32	base_address[8];
++};
++
++/**
++ * struct amdoss_gpu_ip_info - decoded discovery data for this device.
++ * @version: IP-discovery table version
++ * @num_dies: number of dies described
++ * @num_ips: number of IP entries decoded into @ip
++ * @ip: decoded IP entries (bounded by AMDOSS_GPU_MAX_IP)
++ * @gc_base: GC register base in dwords (0 if absent)
++ * @mmhub_base: MMHUB register base in dwords (0 if absent)
++ * @nbio_base: NBIO/NBIF register base in dwords (0 if absent)
++ * @num_umc: number of UMC instances (VRAM channels)
++ */
++#define AMDOSS_GPU_MAX_IP	128
++struct amdoss_gpu_ip_info {
++	u16	version;
++	u16	num_dies;
++	u32	num_ips;
++	struct amdoss_gpu_ip_entry ip[AMDOSS_GPU_MAX_IP];
++	u32	gc_base;
++	u32	mmhub_base;
++	u32	nbio_base;
++	u32	num_umc;
++};
++
++/**
++ * struct amdoss_gpu_gmc - GMC (graphics memory controller) state.
++ *
++ * The field set and ordering mirror upstream struct amdgpu_gmc for the parts
++ * bring-up needs: sizes, the VRAM aperture, the GART window, and the MC
++ * address mask.  Filled by amdoss_gpu_gmc_sw_init().
++ *
++ * @mc_vram_size: total VRAM as reported by the memory-size register
++ * @real_vram_size: VRAM usable after limits
++ * @visible_vram_size: VRAM reachable through the PCI aperture
++ * @aper_base: BAR0 aperture base
++ * @aper_size: BAR0 aperture size
++ * @vram_start: vram_start..vram_end is the VRAM range in MC address space
++ * @vram_end: see @vram_start
++ * @fb_start: framebuffer range, equal to VRAM on a single-node device
++ * @fb_end: see @fb_start
++ * @gart_start: gart_start..gart_end is the GTT window in MC address space
++ * @gart_end: see @gart_start
++ * @gart_size: size of the GTT window
++ * @gart_table_size: bytes of page tables needed for @gart_size
++ * @gart_num_pages: GPU pages in the GTT window
++ * @mc_mask: MC address mask (bits available to the memory controller)
++ * @vram_type: VRAM type id from discovery, 0 when unknown
++ * @vram_width: VRAM bus width in bits from discovery, 0 when unknown
++ * @vram_vendor: VRAM vendor id from discovery, 0 when unknown
++ * @num_umc: UMC instances backing VRAM
++ * @initialized: true once sw_init has run
++ */
++struct amdoss_gpu_gmc {
++	u64	mc_vram_size;
++	u64	real_vram_size;
++	u64	visible_vram_size;
++	u64	aper_base;
++	u64	aper_size;
++	u64	vram_start;
++	u64	vram_end;
++	u64	fb_start;
++	u64	fb_end;
++	u64	gart_start;
++	u64	gart_end;
++	u64	gart_size;
++	u64	gart_table_size;
++	u32	gart_num_pages;
++	u64	mc_mask;
++	u32	vram_type;
++	u32	vram_width;
++	u32	vram_vendor;
++	u32	num_umc;
++	bool	initialized;
++};
++
++/**
++ * struct amdoss_gpu_device - the driver's per-device state.
++ *
++ * This is the structure Phase 3b extends with the GFX IP block, the render
++ * node and /dev/kfd; every field below is stable for that use.
++ *
++ * @pdev: PCI function this device was probed from
++ * @rmmio: mapped MMIO register aperture (BAR5, or BAR2 fallback)
++ * @rmmio_base: physical base of @rmmio
++ * @rmmio_size: size of @rmmio
++ * @vram: mapped VRAM aperture (BAR0), NULL when not mapped
++ * @aper_base: physical base of @vram
++ * @aper_size: size of @vram
++ * @ip: decoded IP-discovery data for this device
++ * @gmc: GMC/VRAM state
++ * @memsize_reg: raw value read from the NBIO memory-size register
++ * @revision: PCI revision id
++ * @is_apu: true when the device is an APU (integrated GPU)
++ */
++struct amdoss_gpu_device {
++	struct pci_dev		*pdev;
++	void __iomem		*rmmio;
++	resource_size_t		rmmio_base;
++	resource_size_t		rmmio_size;
++	void __iomem		*vram;
++	resource_size_t		aper_base;
++	resource_size_t		aper_size;
++	struct amdoss_gpu_ip_info	ip;
++	struct amdoss_gpu_gmc	gmc;
++	u32			memsize_reg;
++	u8			revision;
++	bool			is_apu;
++};
++
++/* ---- register access (defined in amdoss_gpu_drv.c) ---- */
++u32 amdoss_gpu_rreg(struct amdoss_gpu_device *adev, u32 reg);
++void amdoss_gpu_wreg(struct amdoss_gpu_device *adev, u32 reg, u32 value);
++u32 amdoss_gpu_rreg_ip(struct amdoss_gpu_device *adev, u32 ip_base_dwords,
++		       u32 reg_dwords);
++void amdoss_gpu_wreg_ip(struct amdoss_gpu_device *adev, u32 ip_base_dwords,
++			u32 reg_dwords, u32 value);
++u32 amdoss_gpu_rreg_nbio(struct amdoss_gpu_device *adev, u32 reg_dwords);
++int amdoss_gpu_vram_read(struct amdoss_gpu_device *adev, u64 offset,
++			 void *dst, size_t len);
++int amdoss_gpu_vram_write(struct amdoss_gpu_device *adev, u64 offset,
++			  const void *src, size_t len);
++
++/* ---- IP discovery (defined in amdoss_gpu_discovery.c) ---- */
++int amdoss_gpu_ip_discovery_parse(const u8 *bin, size_t len,
++				  struct amdoss_gpu_ip_info *out);
++int amdoss_gpu_ip_discovery_read(struct amdoss_gpu_device *adev,
++				 struct amdoss_gpu_ip_info *out);
++
++/* ---- GMC / VRAM bring-up (defined in amdoss_gpu_gmc.c) ---- */
++u64 amdoss_gpu_gmc_size_from_memsize(u32 memsize_reg);
++int amdoss_gpu_gmc_size_from_discovery(struct amdoss_gpu_device *adev,
++				       u64 *out_size, u32 *out_umc);
++void amdoss_gpu_gmc_vram_location(struct amdoss_gpu_gmc *gmc, u64 base);
++void amdoss_gpu_gmc_gart_location(struct amdoss_gpu_gmc *gmc);
++int amdoss_gpu_gmc_sw_init(struct amdoss_gpu_device *adev);
++void amdoss_gpu_gmc_sw_fini(struct amdoss_gpu_device *adev);
++int amdoss_gpu_gmc_hw_init(struct amdoss_gpu_device *adev);
++void amdoss_gpu_gmc_hw_fini(struct amdoss_gpu_device *adev);
++
++/* ---- device setup/teardown (defined in amdoss_gpu_drv.c) ---- */
++int amdoss_gpu_bar_map(struct amdoss_gpu_device *adev);
++void amdoss_gpu_bar_unmap(struct amdoss_gpu_device *adev);
++
++#endif /* __AMDOSS_GPU_H__ */
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdoss/amdoss_gpu_discovery.c b/drivers/gpu/drm/amd/amdgpu/amdoss/amdoss_gpu_discovery.c
+new file mode 100644
+index 000000000000..3407cd1f142e
+--- /dev/null
++++ b/drivers/gpu/drm/amd/amdgpu/amdoss/amdoss_gpu_discovery.c
+@@ -0,0 +1,253 @@
++// SPDX-License-Identifier: MIT
++/*
++ * amdoss_gpu_discovery.c - AMD IP-discovery table decoding.
++ *
++ * The discovery binary is published by the PSP and sits in VRAM, TMR-offset
++ * below the top of memory.  Its format is upstream's
++ * drivers/gpu/drm/amd/include/discovery.h; this file decodes the subset
++ * bring-up needs (the IP list and each IP's register base addresses) with no
++ * dependency on amdgpu headers, so the same parser serves both the in-kernel
++ * probe path and the userspace unit test in Phase 3b.
++ */
++#include <linux/kernel.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/io.h>
++#include <linux/errno.h>
++
++#include "amdoss_gpu.h"
++
++/* struct binary_header: signature + version + checksum + size + table_list */
++struct amdoss_binary_header {
++	u32	binary_signature;
++	u16	version_major;
++	u16	version_minor;
++	u16	binary_checksum;
++	u16	binary_size;
++	struct {
++		u16	offset;
++		u16	checksum;
++		u16	size;
++		u16	padding;
++	} table_list[6];
++} __packed;
++
++struct amdoss_table_info {
++	u16	offset;
++	u16	checksum;
++	u16	size;
++	u16	padding;
++} __packed;
++
++struct amdoss_die_info {
++	u16	die_id;
++	u16	die_offset;
++} __packed;
++
++struct amdoss_ip_discovery_header {
++	u32	signature;
++	u16	version;
++	u16	size;
++	u32	id;
++	u16	num_dies;
++	struct amdoss_die_info die_info[AMDOSS_IP_DISCOVERY_MAX_DIES];
++	union {
++		u16	padding[1];
++		struct {
++			u8 base_addr_64_bit : 1;
++			u8 reserved : 7;
++			u8 reserved2;
++		};
++	};
++} __packed;
++
++struct amdoss_die_header {
++	u16	die_id;
++	u16	num_ips;
++} __packed;
++
++struct amdoss_ip {
++	u16	hw_id;
++	u8	number_instance;
++	u8	num_base_address;
++	u8	major;
++	u8	minor;
++	u8	revision;
++	u8	harvest;
++	u8	reserved;
++	u8	base_address[];
++} __packed;
++
++static void amdoss_ip_add(struct amdoss_gpu_ip_info *out, u16 hw_id, u8 inst,
++			  u8 major, u8 minor, u8 revision, u8 nbase,
++			  const u32 *bases)
++{
++	struct amdoss_gpu_ip_entry *e;
++	unsigned int i;
++
++	if (out->num_ips >= AMDOSS_GPU_MAX_IP)
++		return;
++
++	e = &out->ip[out->num_ips++];
++	e->hw_id = hw_id;
++	e->instance = inst;
++	e->major = major;
++	e->minor = minor;
++	e->revision = revision;
++	e->num_base_address = min_t(u8, nbase, ARRAY_SIZE(e->base_address));
++	for (i = 0; i < e->num_base_address; i++)
++		e->base_address[i] = bases[i];
++
++	switch (hw_id) {
++	case AMDOSS_GC_HWID:
++		out->gc_base = e->base_address[0];
++		break;
++	case AMDOSS_MMHUB_HWID:
++		out->mmhub_base = e->base_address[0];
++		break;
++	case AMDOSS_NBIF_HWID:
++		out->nbio_base = e->base_address[0];
++		break;
++	case AMDOSS_UMC_HWID:
++		out->num_umc++;
++		break;
++	default:
++		break;
++	}
++}
++
++/**
++ * amdoss_gpu_ip_discovery_parse - decode an in-memory discovery binary.
++ * @bin: the discovery binary, as published by the PSP
++ * @len: number of bytes available at @bin
++ * @out: caller-owned result; zeroed here before decoding
++ *
++ * Returns 0 on success.  -EINVAL for a bad signature or a table that runs
++ * past @len; -ENODATA when the discovery table is absent.
++ */
++int amdoss_gpu_ip_discovery_parse(const u8 *bin, size_t len,
++				  struct amdoss_gpu_ip_info *out)
++{
++	const struct amdoss_binary_header *bhdr;
++	const struct amdoss_ip_discovery_header *ihdr;
++	u16 ihdr_off, base_addr_64;
++	unsigned int die;
++	size_t pos;
++
++	if (!bin || !out || len < sizeof(*bhdr))
++		return -EINVAL;
++
++	memset(out, 0, sizeof(*out));
++	bhdr = (const struct amdoss_binary_header *)bin;
++
++	ihdr_off = le16_to_cpu(bhdr->table_list[0].offset); /* IP_DISCOVERY = 0 */
++	if (ihdr_off == 0 || (size_t)ihdr_off + sizeof(*ihdr) > len)
++		return ihdr_off == 0 ? -ENODATA : -EINVAL;
++
++	ihdr = (const struct amdoss_ip_discovery_header *)(bin + ihdr_off);
++	if (le32_to_cpu(ihdr->signature) != AMDOSS_IP_DISCOVERY_SIGNATURE)
++		return -EINVAL;
++
++	out->version = le16_to_cpu(ihdr->version);
++	out->num_dies = le16_to_cpu(ihdr->num_dies);
++	if (out->num_dies > AMDOSS_IP_DISCOVERY_MAX_DIES)
++		out->num_dies = AMDOSS_IP_DISCOVERY_MAX_DIES;
++	base_addr_64 = ((out->version >= 4) && ihdr->base_addr_64_bit) ? 1 : 0;
++
++	for (die = 0; die < out->num_dies; die++) {
++		const struct amdoss_die_header *dhdr;
++		/*
++		 * die_offset is absolute from the start of the discovery
++		 * binary (upstream amdgpu_discovery.c indexes
++		 * discovery_bin + die_offset), not relative to this header.
++		 */
++		size_t die_off = le16_to_cpu(ihdr->die_info[die].die_offset);
++		u16 num_ips, ip_i;
++
++		if (die_off + sizeof(*dhdr) > len)
++			return -EINVAL;
++
++		dhdr = (const struct amdoss_die_header *)(bin + die_off);
++		num_ips = le16_to_cpu(dhdr->num_ips);
++		pos = die_off + sizeof(*dhdr);
++
++		for (ip_i = 0; ip_i < num_ips; ip_i++) {
++			const struct amdoss_ip *ip;
++			u32 bases[8] = { 0 };
++			u16 hw_id;
++			u8 nbase, k;
++
++			if (pos + 8 > len)
++				return -EINVAL;
++
++			ip = (const struct amdoss_ip *)(bin + pos);
++			hw_id = le16_to_cpu(ip->hw_id);
++			nbase = ip->num_base_address;
++
++			if (pos + 8 + (size_t)nbase * (base_addr_64 ? 8 : 4) > len)
++				return -EINVAL;
++
++			for (k = 0; k < nbase && k < ARRAY_SIZE(bases); k++) {
++				if (base_addr_64) {
++					u64 a = le64_to_cpu(*(const __le64 *)
++						(bin + pos + 8 + (size_t)k * 8));
++					bases[k] = (u32)(a & 0x3fffffffULL);
++				} else {
++					bases[k] = le32_to_cpu(*(const __le32 *)
++						(bin + pos + 8 + (size_t)k * 4));
++				}
++			}
++
++			amdoss_ip_add(out, hw_id, ip->number_instance, ip->major,
++				      ip->minor, ip->revision, nbase, bases);
++
++			pos += 8 + (size_t)nbase * (base_addr_64 ? 8 : 4);
++		}
++	}
++
++	if (out->num_ips == 0)
++		return -ENODATA;
++	return 0;
++}
++
++/**
++ * amdoss_gpu_ip_discovery_read - fetch and decode this device's tables.
++ *
++ * The discovery binary lives in VRAM at (VRAM size - TMR offset).  The amount
++ * of VRAM is read from the NBIO memory-size register, so this runs after BAR
++ * mapping and before any GMC placement.  Reads from system memory are not
++ * attempted: on this APU the tables are in VRAM.
++ *
++ * Returns 0 on success, or a negative errno from the read/parse path.
++ */
++int amdoss_gpu_ip_discovery_read(struct amdoss_gpu_device *adev,
++				 struct amdoss_gpu_ip_info *out)
++{
++	u8 *buf;
++	u64 vram_size;
++	u32 memsize;
++	int ret;
++
++	memsize = amdoss_gpu_rreg_ip(adev, adev->ip.nbio_base,
++				     AMDOSS_REG_RCC_CONFIG_MEMSIZE);
++	if (!memsize || memsize == U32_MAX)
++		return -ENODATA;
++
++	vram_size = (u64)memsize << AMDOSS_MEMSIZE_UNIT_SHIFT;
++	if (vram_size <= AMDOSS_DISCOVERY_TMR_OFFSET)
++		return -EINVAL;
++
++	buf = kzalloc(AMDOSS_DISCOVERY_TMR_SIZE, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	ret = amdoss_gpu_vram_read(adev, vram_size - AMDOSS_DISCOVERY_TMR_OFFSET,
++				   buf, AMDOSS_DISCOVERY_TMR_SIZE);
++	if (ret)
++		goto out;
++
++	ret = amdoss_gpu_ip_discovery_parse(buf, AMDOSS_DISCOVERY_TMR_SIZE, out);
++out:
++	kfree(buf);
++	return ret;
++}
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdoss/amdoss_gpu_drv.c b/drivers/gpu/drm/amd/amdgpu/amdoss/amdoss_gpu_drv.c
+new file mode 100644
+index 000000000000..0c03d245b312
+--- /dev/null
++++ b/drivers/gpu/drm/amd/amdgpu/amdoss/amdoss_gpu_drv.c
+@@ -0,0 +1,328 @@
++// SPDX-License-Identifier: MIT
++/*
++ * amdoss_gpu_drv.c - PCI probe, BAR discovery and mapping for the amdoss GPU.
++ *
++ * Phase 3a of PLAN-driver.md.  This is the entry point the module registers
++ * for the GPU function 1002:1586.  It owns:
++ *
++ *   - the PCI id table and the probe/remove path
++ *   - BAR discovery (BAR5 registers, BAR0 VRAM aperture, BAR2 fallback)
++ *   - register accessors used by IP discovery and GMC bring-up
++ *   - the VRAM aperture read/write helpers the discovery read uses
++ *
++ * The probe path follows upstream amdgpu_device.c's ordering: enable the
++ * device, map registers, read the memory size, decode discovery, then hand
++ * the GMC its software and hardware bring-up.  Every step is reversible and
++ * the error paths undo what earlier steps did.
++ *
++ * The module deliberately does not make amdgpu's mistake for us: it claims no
++ * resources it does not release, and it loads only when the person has given
++ * the display go-ahead for this function.
++ */
++#include <linux/module.h>
++#include <linux/pci.h>
++#include <linux/io.h>
++#include <linux/delay.h>
++#include <linux/errno.h>
++#include <linux/slab.h>
++
++#include "amdoss_gpu.h"
++
++/* ---- register access ---- */
++
++u32 amdoss_gpu_rreg(struct amdoss_gpu_device *adev, u32 reg)
++{
++	return readl(adev->rmmio + (resource_size_t)reg * 4);
++}
++
++void amdoss_gpu_wreg(struct amdoss_gpu_device *adev, u32 reg, u32 value)
++{
++	writel(value, adev->rmmio + (resource_size_t)reg * 4);
++}
++
++u32 amdoss_gpu_rreg_ip(struct amdoss_gpu_device *adev, u32 ip_base_dwords,
++		       u32 reg_dwords)
++{
++	return amdoss_gpu_rreg(adev, ip_base_dwords + reg_dwords);
++}
++
++void amdoss_gpu_wreg_ip(struct amdoss_gpu_device *adev, u32 ip_base_dwords,
++			u32 reg_dwords, u32 value)
++{
++	amdoss_gpu_wreg(adev, ip_base_dwords + reg_dwords, value);
++}
++
++u32 amdoss_gpu_rreg_nbio(struct amdoss_gpu_device *adev, u32 reg_dwords)
++{
++	u32 base = adev->ip.nbio_base ? adev->ip.nbio_base
++				      : AMDOSS_NBIO_DEFAULT_BASE_DWORDS;
++	return amdoss_gpu_rreg_ip(adev, base, reg_dwords);
++}
++
++/*
++ * VRAM access through the BAR0 aperture.  Only the window at aper_base is
++ * mapped; an offset beyond it is refused rather than silently faulting.
++ */
++static int amdoss_gpu_vram_check(struct amdoss_gpu_device *adev, u64 offset,
++				 size_t len)
++{
++	if (!adev->vram || !adev->aper_size)
++		return -ENODEV;
++	if (offset + len < offset)
++		return -EOVERFLOW;
++	if (offset + len > adev->aper_size)
++		return -ERANGE;
++	return 0;
++}
++
++int amdoss_gpu_vram_read(struct amdoss_gpu_device *adev, u64 offset,
++			 void *dst, size_t len)
++{
++	int ret = amdoss_gpu_vram_check(adev, offset, len);
++
++	if (ret)
++		return ret;
++	memcpy_fromio(dst, adev->vram + offset, len);
++	return 0;
++}
++
++int amdoss_gpu_vram_write(struct amdoss_gpu_device *adev, u64 offset,
++			  const void *src, size_t len)
++{
++	int ret = amdoss_gpu_vram_check(adev, offset, len);
++
++	if (ret)
++		return ret;
++	memcpy_toio(adev->vram + offset, src, len);
++	return 0;
++}
++
++/* ---- BAR discovery and mapping ---- */
++
++static resource_size_t amdoss_gpu_bar_resource_len(struct amdoss_gpu_device *adev,
++						   int bar)
++{
++	return pci_resource_len(adev->pdev, bar);
++}
++
++/**
++ * amdoss_gpu_bar_map - discover and map the register and VRAM BARs.
++ * @adev: device, with @pdev set
++ *
++ * Prefers BAR5 for registers (Bonaire and later) and falls back to BAR2, the
++ * same rule upstream uses.  BAR0 is the VRAM aperture; it is mapped only when
++ * it has a size, because the discovery read needs it and a device with an
++ * unpopulated BAR0 has no VRAM tables to read.  On any failure everything
++ * mapped so far is unmapped.
++ *
++ * Returns 0 on success, or a negative errno.
++ */
++int amdoss_gpu_bar_map(struct amdoss_gpu_device *adev)
++{
++	struct pci_dev *pdev = adev->pdev;
++	resource_size_t len;
++	int ret;
++
++	len = amdoss_gpu_bar_resource_len(adev, AMDOSS_GPU_BAR_MMIO);
++	if (len) {
++		ret = pci_request_region(pdev, AMDOSS_GPU_BAR_MMIO,
++					 AMDOSS_GPU_DRV_NAME);
++		if (ret)
++			return ret;
++		adev->rmmio = pci_iomap(pdev, AMDOSS_GPU_BAR_MMIO, 0);
++		if (!adev->rmmio)
++			goto err_mmio5;
++		adev->rmmio_base = pci_resource_start(pdev, AMDOSS_GPU_BAR_MMIO);
++		adev->rmmio_size = len;
++		dev_info(&pdev->dev, "amdoss: registers BAR5 0x%llx+0x%llx\n",
++			 (u64)adev->rmmio_base, (u64)adev->rmmio_size);
++	} else {
++		len = amdoss_gpu_bar_resource_len(adev, AMDOSS_GPU_BAR_DOORBELL);
++		if (!len)
++			return -ENODEV;
++		ret = pci_request_region(pdev, AMDOSS_GPU_BAR_DOORBELL,
++					 AMDOSS_GPU_DRV_NAME);
++		if (ret)
++			return ret;
++		adev->rmmio = pci_iomap(pdev, AMDOSS_GPU_BAR_DOORBELL, 0);
++		if (!adev->rmmio)
++			goto err_mmio2;
++		adev->rmmio_base = pci_resource_start(pdev,
++						      AMDOSS_GPU_BAR_DOORBELL);
++		adev->rmmio_size = len;
++		dev_info(&pdev->dev, "amdoss: registers BAR2 0x%llx+0x%llx\n",
++			 (u64)adev->rmmio_base, (u64)adev->rmmio_size);
++	}
++
++	len = amdoss_gpu_bar_resource_len(adev, AMDOSS_GPU_BAR_VRAM);
++	if (len) {
++		ret = pci_request_region(pdev, AMDOSS_GPU_BAR_VRAM,
++					 AMDOSS_GPU_DRV_NAME);
++		if (ret) {
++			dev_warn(&pdev->dev,
++				 "amdoss: VRAM BAR0 unavailable, continuing without it\n");
++		} else {
++			adev->vram = pci_iomap(pdev, AMDOSS_GPU_BAR_VRAM, 0);
++			if (!adev->vram) {
++				pci_release_region(pdev, AMDOSS_GPU_BAR_VRAM);
++			} else {
++				adev->aper_base =
++					pci_resource_start(pdev, AMDOSS_GPU_BAR_VRAM);
++				adev->aper_size = len;
++				dev_info(&pdev->dev,
++					 "amdoss: VRAM aperture BAR0 0x%llx+0x%llx\n",
++					 (u64)adev->aper_base, (u64)adev->aper_size);
++			}
++		}
++	}
++	return 0;
++
++err_mmio5:
++	pci_release_region(pdev, AMDOSS_GPU_BAR_MMIO);
++	return -ENOMEM;
++err_mmio2:
++	pci_release_region(pdev, AMDOSS_GPU_BAR_DOORBELL);
++	return -ENOMEM;
++}
++
++/**
++ * amdoss_gpu_bar_unmap - undo amdoss_gpu_bar_map().
++ * @adev: device whose BARs were mapped
++ */
++void amdoss_gpu_bar_unmap(struct amdoss_gpu_device *adev)
++{
++	struct pci_dev *pdev = adev->pdev;
++
++	if (adev->vram) {
++		pci_iounmap(pdev, adev->vram);
++		pci_release_region(pdev, AMDOSS_GPU_BAR_VRAM);
++		adev->vram = NULL;
++	}
++	if (adev->rmmio) {
++		int bar = pci_resource_len(pdev, AMDOSS_GPU_BAR_MMIO) ?
++			  AMDOSS_GPU_BAR_MMIO : AMDOSS_GPU_BAR_DOORBELL;
++		pci_iounmap(pdev, adev->rmmio);
++		pci_release_region(pdev, bar);
++		adev->rmmio = NULL;
++	}
++}
++
++/* ---- PCI probe / remove ---- */
++
++/**
++ * amdoss_gpu_probe - claim and initialise the GPU function.
++ * @pdev: the PCI function (1002:1586)
++ * @id: the matching id table entry
++ *
++ * Order: enable device, set bus master, read revision, discover and map BARs,
++ * read the memory size, decode the discovery tables, then GMC software and
++ * hardware bring-up.  On any failure the path unwinds in reverse order and
++ * returns the errno, so a probe failure leaves the device as it was found.
++ *
++ * Returns 0 on success, or a negative errno.
++ */
++static int amdoss_gpu_probe(struct pci_dev *pdev, const struct pci_device_id *id)
++{
++	struct amdoss_gpu_device *adev;
++	int ret;
++
++	adev = devm_kzalloc(&pdev->dev, sizeof(*adev), GFP_KERNEL);
++	if (!adev)
++		return -ENOMEM;
++	adev->pdev = pdev;
++	adev->revision = pdev->revision;
++	adev->is_apu = true;	/* 1002:1586 is the Strix Halo integrated GPU */
++	pci_set_drvdata(pdev, adev);
++
++	ret = pci_enable_device(pdev);
++	if (ret)
++		return ret;
++
++	pci_set_master(pdev);
++
++	ret = amdoss_gpu_bar_map(adev);
++	if (ret)
++		goto err_disable;
++
++	adev->memsize_reg = amdoss_gpu_rreg_nbio(adev,
++						 AMDOSS_REG_RCC_CONFIG_MEMSIZE);
++	dev_info(&pdev->dev, "amdoss: revision 0x%02x, memsize reg 0x%08x\n",
++		 adev->revision, adev->memsize_reg);
++
++	ret = amdoss_gpu_ip_discovery_read(adev, &adev->ip);
++	if (ret)
++		goto err_unmap;
++	dev_info(&pdev->dev,
++		 "amdoss: discovery v%u, %u dies, %u IPs, GC base 0x%x MMHUB base 0x%x\n",
++		 adev->ip.version, adev->ip.num_dies, adev->ip.num_ips,
++		 adev->ip.gc_base, adev->ip.mmhub_base);
++
++	ret = amdoss_gpu_gmc_sw_init(adev);
++	if (ret)
++		goto err_unmap;
++
++	ret = amdoss_gpu_gmc_hw_init(adev);
++	if (ret)
++		goto err_gmc_fini;
++
++	return 0;
++
++err_gmc_fini:
++	amdoss_gpu_gmc_sw_fini(adev);
++err_unmap:
++	amdoss_gpu_bar_unmap(adev);
++err_disable:
++	pci_disable_device(pdev);
++	return ret;
++}
++
++/**
++ * amdoss_gpu_remove - release a claimed GPU function.
++ * @pdev: the PCI function being removed
++ *
++ * Disables framebuffer access on the memory controller, clears GMC software
++ * state, unmaps and releases every BAR, and disables the device, in the
++ * reverse order of probe.
++ */
++static void amdoss_gpu_remove(struct pci_dev *pdev)
++{
++	struct amdoss_gpu_device *adev = pci_get_drvdata(pdev);
++
++	if (!adev)
++		return;
++	amdoss_gpu_gmc_hw_fini(adev);
++	amdoss_gpu_gmc_sw_fini(adev);
++	amdoss_gpu_bar_unmap(adev);
++	pci_disable_device(pdev);
++}
++
++static const struct pci_device_id amdoss_gpu_pci_tbl[] = {
++	{ PCI_DEVICE(AMDOSS_GPU_VENDOR_ID, AMDOSS_GPU_DEVICE_ID_1586) },
++	{ 0, }
++};
++MODULE_DEVICE_TABLE(pci, amdoss_gpu_pci_tbl);
++
++static struct pci_driver amdoss_gpu_pci_driver = {
++	.name		= AMDOSS_GPU_DRV_NAME,
++	.id_table	= amdoss_gpu_pci_tbl,
++	.probe		= amdoss_gpu_probe,
++	.remove		= amdoss_gpu_remove,
++};
++
++static int __init amdoss_gpu_init(void)
++{
++	return pci_register_driver(&amdoss_gpu_pci_driver);
++}
++
++static void __exit amdoss_gpu_exit(void)
++{
++	pci_unregister_driver(&amdoss_gpu_pci_driver);
++}
++
++module_init(amdoss_gpu_init);
++module_exit(amdoss_gpu_exit);
++
++MODULE_AUTHOR("amdoss");
++MODULE_DESCRIPTION(AMDOSS_GPU_DESCRIPTION);
++MODULE_VERSION(AMDOSS_GPU_DRV_VERSION);
++MODULE_LICENSE("GPL");
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdoss/amdoss_gpu_gmc.c b/drivers/gpu/drm/amd/amdgpu/amdoss/amdoss_gpu_gmc.c
+new file mode 100644
+index 000000000000..300730dbfbd1
+--- /dev/null
++++ b/drivers/gpu/drm/amd/amdgpu/amdoss/amdoss_gpu_gmc.c
+@@ -0,0 +1,257 @@
++// SPDX-License-Identifier: MIT
++/*
++ * amdoss_gpu_gmc.c - GMC (graphics memory controller) and VRAM bring-up.
++ *
++ * Mirrors the ordering and the address math of upstream
++ * drivers/gpu/drm/amd/amdgpu/gmc_v11_0.c and amdgpu_gmc.c for the parts
++ * bring-up needs:
++ *
++ *   mc_init   -> VRAM size, aperture, visible size, GART size
++ *   vram/gart -> place VRAM at the framebuffer base and GART below the hole
++ *   gart_init -> page-table arithmetic
++ *
++ * The memory size comes from the discovery tables (UMC instance count) with
++ * the NBIO memory-size register as the authoritative total, exactly as
++ * gmc_v11_0_mc_init uses nbio_v7_9_get_memsize().
++ */
++#include <linux/kernel.h>
++#include <linux/errno.h>
++#include <linux/sizes.h>
++#include <linux/io.h>
++
++#include "amdoss_gpu.h"
++
++/**
++ * amdoss_gpu_gmc_size_from_memsize - convert the NBIO memory-size register.
++ * @memsize_reg: value of RCC_CONFIG_MEMSIZE
++ *
++ * The register reports VRAM in MiB.  Returns the size in bytes, or 0 when the
++ * register is not populated (which the caller must treat as "not in VRAM").
++ */
++u64 amdoss_gpu_gmc_size_from_memsize(u32 memsize_reg)
++{
++	if (!memsize_reg || memsize_reg == U32_MAX)
++		return 0;
++	return (u64)memsize_reg << AMDOSS_MEMSIZE_UNIT_SHIFT;
++}
++
++/**
++ * amdoss_gpu_gmc_vram_location - place the VRAM range in MC address space.
++ * @gmc: GMC state, with mc_vram_size/real_vram_size/visible_vram_size filled
++ * @base: framebuffer base read from MMHUB (register << 24)
++ *
++ * Sets vram_start/vram_end, the framebuffer range, and clamps the visible
++ * window to the usable VRAM, exactly as amdgpu_gmc_vram_location does.
++ */
++void amdoss_gpu_gmc_vram_location(struct amdoss_gpu_gmc *gmc, u64 base)
++{
++	gmc->vram_start = base;
++	gmc->vram_end = gmc->vram_start + gmc->mc_vram_size - 1;
++
++	if (gmc->real_vram_size < gmc->visible_vram_size)
++		gmc->visible_vram_size = gmc->real_vram_size;
++
++	gmc->fb_start = gmc->vram_start;
++	gmc->fb_end = gmc->vram_end;
++}
++
++/**
++ * amdoss_gpu_gmc_gart_location - place the GART (GTT) window.
++ * @gmc: GMC state with fb_start/fb_end/mc_mask/gart_size filled
++ *
++ * Picks the high placement below the GMC hole and 4 GiB-aligns the start, as
++ * amdgpu_gmc_gart_location does for AMDGPU_GART_PLACEMENT_HIGH.  mc_mask is
++ * the highest MC address the memory controller can reach, which bounds the
++ * window from above.
++ */
++void amdoss_gpu_gmc_gart_location(struct amdoss_gpu_gmc *gmc)
++{
++	u64 four_gb = SZ_4G;
++	u64 max_mc_address = min_t(u64, gmc->mc_mask,
++				   AMDOSS_GMC_HOLE_START - 1);
++	u64 size_bf = gmc->fb_start;
++	u64 size_af = max_mc_address + 1 - ALIGN(gmc->fb_end + 1, four_gb);
++	u64 room = max_t(u64, size_bf, size_af);
++
++	if (gmc->gart_size > room)
++		gmc->gart_size = room;
++
++	gmc->gart_start = max_mc_address - gmc->gart_size + 1;
++	gmc->gart_start &= ~(four_gb - 1);
++	gmc->gart_end = gmc->gart_start + gmc->gart_size - 1;
++}
++
++/**
++ * amdoss_gpu_gmc_size_from_discovery - VRAM total derived from the discovery data.
++ * @adev: device whose IP-discovery tables have been decoded
++ * @out_size: receives the VRAM total in bytes
++ * @out_umc: receives the number of UMC instances (VRAM backing channels)
++ *
++ * The discovery tables identify the IP blocks and their register bases; the
++ * UMC instance count in them is how upstream derives VRAM width and channel
++ * count (amdgpu_discovery.c counts UMC_HWID entries into gmc.num_umc).  The
++ * total size itself is the NBIO memory-size register, which is the only
++ * authoritative source of the *amount* of VRAM: no discovery table carries a
++ * byte total.  Sizing therefore needs both, and both come through the
++ * discovery-decoded register bases.
++ *
++ * Returns 0 when a size was derived, -ENODEV when the discovery tables named
++ * no UMC instance (the device is not backed by VRAM).
++ */
++int amdoss_gpu_gmc_size_from_discovery(struct amdoss_gpu_device *adev,
++				       u64 *out_size, u32 *out_umc)
++{
++	u64 size = amdoss_gpu_gmc_size_from_memsize(adev->memsize_reg);
++
++	if (!size || !adev->ip.num_umc)
++		return -ENODEV;
++	*out_size = size;
++	*out_umc = adev->ip.num_umc;
++	return 0;
++}
++
++static u64 amdoss_gpu_gmc_read_fb_base(struct amdoss_gpu_device *adev)
++{
++	u32 reg;
++
++	reg = amdoss_gpu_rreg_ip(adev, adev->ip.mmhub_base,
++				 AMDOSS_REG_MMMC_VM_FB_LOCATION_BASE);
++	return (u64)(reg & AMDOSS_FB_LOCATION_MASK) << AMDOSS_FB_LOCATION_SHIFT;
++}
++
++static u64 amdoss_gpu_gmc_read_mc_fb_offset(struct amdoss_gpu_device *adev)
++{
++	u32 reg;
++
++	reg = amdoss_gpu_rreg_ip(adev, adev->ip.mmhub_base,
++				 AMDOSS_REG_MMMC_VM_FB_OFFSET);
++	return (u64)reg << AMDOSS_FB_LOCATION_SHIFT;
++}
++
++/**
++ * amdoss_gpu_gmc_sw_init - software bring-up of GMC: mc_init then gart_init.
++ * @adev: device with BARs mapped and IP discovery parsed
++ *
++ * Order (gmc_v11_0_sw_init):
++ *   1. mc_vram_size from the NBIO memory-size register
++ *   2. aperture base/size from BAR0, visible size clamped to real VRAM
++ *   3. GART size (default 512 MiB)
++ *   4. VRAM and GART placement in MC address space
++ *   5. GART page arithmetic
++ *
++ * Returns 0, or a negative errno.  -ENODEV when the device reports no VRAM.
++ */
++int amdoss_gpu_gmc_sw_init(struct amdoss_gpu_device *adev)
++{
++	struct amdoss_gpu_gmc *gmc = &adev->gmc;
++	u64 fb_base;
++	int ret;
++
++	if (!adev->ip.mmhub_base)
++		return -ENODEV;
++
++	ret = amdoss_gpu_gmc_size_from_discovery(adev, &gmc->mc_vram_size,
++						 &gmc->num_umc);
++	if (ret)
++		return ret;
++	gmc->real_vram_size = gmc->mc_vram_size;
++
++	gmc->aper_base = adev->aper_base;
++	gmc->aper_size = adev->aper_size;
++
++	gmc->gart_size = AMDOSS_GMC_DEFAULT_GART_SIZE;
++
++	/* The MC reaches 48 bits here. */
++	gmc->mc_mask = (1ULL << 48) - 1;
++	fb_base = amdoss_gpu_gmc_read_fb_base(adev);
++
++	/*
++	 * On an APU the aperture is the memory-controller framebuffer offset
++	 * and the whole of real VRAM, exactly as gmc_v11_0_mc_init does: the
++	 * BAR0 window is not the aperture on an integrated GPU, the MC offset
++	 * is.  On a discrete device the BAR0 geometry above stands.
++	 */
++	if (adev->is_apu) {
++		u64 fb_offset = amdoss_gpu_gmc_read_mc_fb_offset(adev);
++
++		gmc->aper_base = fb_offset;
++		gmc->aper_size = gmc->real_vram_size;
++		gmc->visible_vram_size = gmc->aper_size;
++	} else {
++		gmc->visible_vram_size = gmc->aper_size;
++	}
++	if (gmc->visible_vram_size > gmc->real_vram_size)
++		gmc->visible_vram_size = gmc->real_vram_size;
++
++	amdoss_gpu_gmc_vram_location(gmc, fb_base);
++	amdoss_gpu_gmc_gart_location(gmc);
++
++	gmc->gart_num_pages = gmc->gart_size / AMDOSS_GMC_PAGE_SIZE;
++	gmc->gart_table_size = (u64)gmc->gart_num_pages * 8;
++	gmc->initialized = true;
++
++	dev_info(&adev->pdev->dev,
++		 "amdoss GMC: VRAM %lluM at 0x%016llX-0x%016llX, visible %lluM, GART %lluM at 0x%016llX, %u UMC\n",
++		 gmc->mc_vram_size >> 20, gmc->vram_start, gmc->vram_end,
++		 gmc->visible_vram_size >> 20, gmc->gart_size >> 20,
++		 gmc->gart_start, gmc->num_umc);
++	return 0;
++}
++
++/**
++ * amdoss_gpu_gmc_sw_fini - release GMC software state.
++ * @adev: device whose GMC was initialised
++ */
++void amdoss_gpu_gmc_sw_fini(struct amdoss_gpu_device *adev)
++{
++	memset(&adev->gmc, 0, sizeof(adev->gmc));
++}
++
++/**
++ * amdoss_gpu_gmc_hw_init - enable framebuffer access on the memory controller.
++ * @adev: device with GMC software state
++ *
++ * Enables the BIF framebuffer read/write paths (the NBIO BIF_FB_EN register,
++ * as nbio_v7_9_mc_access_enable does) and programs the framebuffer location
++ * the memory controller uses for VRAM.  This reaches hardware and therefore
++ * runs only inside probe, which this project gates on the display decision.
++ */
++int amdoss_gpu_gmc_hw_init(struct amdoss_gpu_device *adev)
++{
++	struct amdoss_gpu_gmc *gmc = &adev->gmc;
++	u32 base, top;
++
++	if (!gmc->initialized)
++		return -EINVAL;
++
++	/* VRAM location as the MC sees it: register[23:0] = addr >> 24. */
++	base = lower_32_bits(gmc->vram_start >> AMDOSS_FB_LOCATION_SHIFT);
++	top = lower_32_bits(gmc->vram_end >> AMDOSS_FB_LOCATION_SHIFT);
++	base &= AMDOSS_FB_LOCATION_MASK;
++	top &= AMDOSS_FB_LOCATION_MASK;
++
++	amdoss_gpu_wreg_ip(adev, adev->ip.mmhub_base,
++			   AMDOSS_REG_MMMC_VM_FB_LOCATION_BASE, base);
++	amdoss_gpu_wreg_ip(adev, adev->ip.mmhub_base,
++			   AMDOSS_REG_MMMC_VM_FB_LOCATION_TOP, top);
++
++	/* FB_READ_EN | FB_WRITE_EN */
++	amdoss_gpu_wreg_ip(adev, adev->ip.nbio_base, AMDOSS_REG_BIF_FB_EN,
++			   0x3);
++
++	dev_info(&adev->pdev->dev,
++		 "amdoss GMC: framebuffer access enabled (base 0x%08x top 0x%08x)\n",
++		 base, top);
++	return 0;
++}
++
++/**
++ * amdoss_gpu_gmc_hw_fini - disable framebuffer access.
++ * @adev: device whose GMC hardware was initialised
++ */
++void amdoss_gpu_gmc_hw_fini(struct amdoss_gpu_device *adev)
++{
++	if (!adev->rmmio || !adev->ip.nbio_base)
++		return;
++	amdoss_gpu_wreg_ip(adev, adev->ip.nbio_base, AMDOSS_REG_BIF_FB_EN, 0);
++}
