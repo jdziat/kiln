@@ -42,21 +42,36 @@ findings it produced were fixed:
 
 The review is not yet clean because the reviewer backend is unavailable:
 
-- The configured OpenRouter reviewer returns HTTP 402 (out of credits).
+- The configured OpenRouter reviewer returns HTTP 402 (out of credits). The
+  pipeline itself works: earlier runs on this tree ended in completed
+  `Reviewed N file(s)` reports, so the blocker is the account, not the tool.
 - A local Anthropic-compatible endpoint exists in `~/.zshrc`
-  (`ANTHROPIC_BASE_URL=http://192.168.56.4:44444`) and answers without a key,
-  but nitpick ignores `base_url` unless `NITPICK_TRUST_CONFIG_ENDPOINTS=1`
-  and `allow_private_endpoint: true` are both set; the last attempt failed
-  config validation before reviewing anything.
+  (`ANTHROPIC_BASE_URL=http://192.168.56.4:44444`) and answers without a key.
+  nitpick ignores `base_url` unless `NITPICK_TRUST_CONFIG_ENDPOINTS=1` and
+  `allow_private_endpoint: true` are both set; the last attempt failed config
+  validation before reviewing anything. The config already sets
+  `provider: anthropic` on all three models, so the private `base_url`, not a
+  missing provider, is what is rejected.
 
-Next attempt should add `allow_private_endpoint: true` to
-`/tmp/amdoss-nitpick-local.yaml` and rerun with
-`NITPICK_TRUST_CONFIG_ENDPOINTS=1`. If that still fails, the blocker is
-external and only the reviewer account/endpoint can clear it.
+Verified fix: add `allow_private_endpoint: true` to the three model blocks in
+`/tmp/amdoss-nitpick-local.yaml` and rerun with `NITPICK_TRUST_CONFIG_ENDPOINTS=1`.
+With both, config validation passes, `models ready` is reached, and the local
+endpoint completes a review. Do not run a full review of this repository: the
+`review.ignore` list does not cover generated `.mlir`/`.s`.
 
 ## Remaining work toward the goal
 
 - Finish the clean `nitpick review` for the two commits above.
+- Artifact loss to repair: the SwiGLU hang image was discarded by the in-tree
+  conversion. `CMakeLists.txt` maps both `swiglu=npu_swiglu` and
+  `swiglu=npu_swiglu_hang` to the one 8192 design, so `build/fixtures/npu_swiglu_hang.pdi`
+  and `.insts.bin` are byte-identical to the healthy image (`ac951e7f…` /
+  `59e27c65…`), while the original hang stream was `eca55607…` (see `ae0aeb0`).
+  `tests/npu_recovery.c:127` reads a `npu_swiglu_hang.insts.bin` that no longer
+  exists in `tests/fixtures/`. The 11264/1408 vendor input survives only as the
+  orphaned `tests/fixtures/npu_runtime/swiglu_hang/input_physical.mlir`. This is
+  harmless only while `AMDOSS_ENABLE_HANG_RECOVERY_TEST` defaults OFF; the
+  recovery test needs a genuinely hanging image restored.
 - GPU gaps: kernarg construction is limited to global-buffer and by-value
   arguments; scratch memory, private segment buffers and preloaded kernarg are
   refused with `-ENOTSUP`; only GFX11 is validated; private/persistent queues
