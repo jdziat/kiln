@@ -60,13 +60,13 @@ add_library(amdoss_kfd src/kfd.c)
 add_library(amdoss::kfd ALIAS amdoss_kfd)
 set_target_properties(amdoss_kfd PROPERTIES EXPORT_NAME kfd)
 target_include_directories(amdoss_kfd PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-target_link_libraries(amdoss_kfd PUBLIC amdoss_gpu)
 target_compile_features(amdoss_kfd PUBLIC c_std_11)
 target_compile_options(amdoss_kfd PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
 # amdoss_gpu routes kernels that need a private (scratch) segment through the
-# KFD AQL queue, so it calls into amdoss_kfd. The two static libraries reference
-# each other: amdoss_kfd's public API is normally used alongside the GPU object.
+# KFD AQL queue, so it calls into amdoss_kfd. Only that direction exists:
+# src/kfd.c does not call amdoss_gpu, so amdoss_kfd's `PUBLIC amdoss_gpu` edge
+# is dropped to keep the two shared libraries out of a generate-time cycle.
 target_link_libraries(amdoss_gpu PRIVATE amdoss_kfd)
 
 add_executable(amdoss-aie2p-as tools/amdoss_aie2p_as.c)
@@ -412,7 +412,7 @@ add_executable(amdoss-gpu-kfd-queue-test tests/gpu_kfd_queue.c)
 add_executable(amdoss-kfd-abi-test tests/kfd_abi.c)
 target_link_libraries(amdoss-kfd-abi-test PRIVATE amdoss_kfd)
 target_compile_options(amdoss-kfd-abi-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
-target_link_libraries(amdoss-gpu-kfd-queue-test PRIVATE amdoss_kfd)
+target_link_libraries(amdoss-gpu-kfd-queue-test PRIVATE amdoss_kfd amdoss_gpu)
 target_compile_options(amdoss-gpu-kfd-queue-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-gpu-dispatch-test tests/gpu_dispatch.c)
 target_link_libraries(amdoss-gpu-dispatch-test PRIVATE amdoss_gpu)
@@ -469,11 +469,11 @@ add_dependencies(amdoss-gpu-scratch-test amdoss-kernel-code)
 target_link_libraries(amdoss-gpu-scratch-test PRIVATE amdoss_gpu)
 add_executable(amdoss-gpu-kfd-dispatch-test tests/gpu_kfd_dispatch.c)
 add_dependencies(amdoss-gpu-kfd-dispatch-test amdoss-kernel-code)
-target_link_libraries(amdoss-gpu-kfd-dispatch-test PRIVATE amdoss_kfd)
+target_link_libraries(amdoss-gpu-kfd-dispatch-test PRIVATE amdoss_kfd amdoss_gpu)
 target_compile_options(amdoss-gpu-kfd-dispatch-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-gpu-kfd-scratch-test tests/gpu_kfd_scratch.c)
 add_dependencies(amdoss-gpu-kfd-scratch-test amdoss-kernel-code)
-target_link_libraries(amdoss-gpu-kfd-scratch-test PRIVATE amdoss_kfd)
+target_link_libraries(amdoss-gpu-kfd-scratch-test PRIVATE amdoss_kfd amdoss_gpu)
 target_compile_options(amdoss-gpu-kfd-scratch-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-gpu-local-test tests/gpu_local.c)
 add_dependencies(amdoss-gpu-local-test amdoss-kernel-code)
@@ -626,7 +626,7 @@ add_executable(amdoss-gpu-code-object-test tests/gpu_code_object.c)
 target_include_directories(amdoss-gpu-code-object-test PRIVATE include)
 # This host-only test compiles src/gpu.c in directly, so it must satisfy the
 # KFD symbols gpu.c now references on the scratch-routing path.
-target_link_libraries(amdoss-gpu-code-object-test PRIVATE amdoss_kfd)
+target_link_libraries(amdoss-gpu-code-object-test PRIVATE amdoss_kfd amdoss_gpu)
 target_compile_options(amdoss-gpu-code-object-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME gpu-code-object-abi COMMAND amdoss-gpu-code-object-test)
 add_executable(amdoss-npu-command-test tests/npu_command.c)
