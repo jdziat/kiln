@@ -525,6 +525,10 @@ static int assemble_pass(struct program *p, const char *source, int final, unsig
             if (!strncmp(s, ".p2align", 8) && isspace((unsigned char)s[8])) {
                 shift = strtoul(s + 8, &num, 0);
                 if (*num || shift > 12) return fail(-EINVAL, "bad .p2align: %s", s);
+                /* Alignment bundles would consume uncounted delay slots and
+                 * move the padded return address past the point it must land
+                 * on, so refuse it inside a call's five-bundle window. */
+                if (p->call_slots) return fail(-EINVAL, ".p2align in a delay slot: %s", s);
                 if ((rc = pad_to(p, (size_t)1 << shift))) return rc;
             }
             continue;
@@ -608,3 +612,247 @@ int amdoss_aie2p_write_elf(const uint8_t *code, size_t code_size, uint8_t **out,
     return 0;
 }
 
+
+/* ---- Disassembler ----
+ * Bundle size comes from the low nibble (LLVM-AIE AIE2PDisassembler
+ * formatSize). The format is the one whose fixed bits match; each slot field
+ * is decoded by trying that slot's instructions: operands are pulled out of
+ * their fields, rendered with the instruction's asm string, and kept only if
+ * re-encoding gives back the slot bits. */
+static int bundle_size(uint8_t first) {
+    static const uint8_t size[16] = {2, 16, 8, 16, 6, 16, 12, 16, 4, 16, 10, 16, 6, 16, 14, 16};
+    return size[first & 15];
+}
+
+static uint64_t get_bits(const uint64_t *word, unsigned offset, unsigned width) {
+    uint64_t v = 0;
+    for (unsigned i = 0; i < width; ++i)
+        if (word[(offset + i) / 64] >> ((offset + i) % 64) & 1) v |= UINT64_C(1) << i;
+    return v;
+}
+
+/* Operand value from its fields: bit fd->from of the operand lands at slot
+ * bit fd->to, so read it back the same way. */
+static uint64_t operand_value(const struct aie2p_operand *o, const uint64_t *slot) {
+    uint64_t v = 0;
+    for (unsigned f = 0; f < o->fields; ++f) {
+        const struct aie2p_field *fd = &aie2p_fields[o->first_field + f];
+        v |= get_bits(slot, fd->to, fd->width) << fd->from;
+    }
+    return v;
+}
+
+static unsigned operand_width(const struct aie2p_operand *o) {
+    unsigned w = 0;
+    for (unsigned f = 0; f < o->fields; ++f) {
+        const struct aie2p_field *fd = &aie2p_fields[o->first_field + f];
+        if (fd->from + fd->width > w) w = fd->from + fd->width;
+    }
+    return w;
+}
+
+static int render_operand(const struct aie2p_operand *o, const uint64_t *slot, char *buf, size_t size) {
+    uint64_t raw = operand_value(o, slot);
+    if (o->kind == AIE2P_OP_REG) {
+        for (int r = 0; r < AIE2P_REG_COUNT; ++r) {
+            uint64_t enc;
+            if (encode_reg(o, r, &enc)) continue;
+            uint64_t mask = operand_width(o) >= 64 ? ~UINT64_C(0) : (UINT64_C(1) << operand_width(o)) - 1;
+            if ((enc & mask) == raw) { snprintf(buf, size, "%s", aie2p_regs[r].name); return 0; }
+        }
+        return -ENOENT;
+    }
+    unsigned w = operand_width(o);
+    if (!w || w > 62) return -ENOENT;
+    int64_t v;
+    if (o->imm_step > 1) {
+        if (o->imm_step & (o->imm_step - 1)) return -ENOENT;
+        unsigned zeros = 0;
+        while ((1u << zeros) < o->imm_step) ++zeros;
+        if (o->imm_negative) v = (int64_t)(raw | ~((UINT64_C(1) << w) - 1));
+        else if (o->imm_unsigned) v = (int64_t)raw;
+        else v = (int64_t)(raw << (64 - w)) >> (64 - w);
+        v = (int64_t)((uint64_t)v << zeros);
+    } else {
+        /* Plain immediates encode either sign. llvm-objdump reads them back
+         * the way the operand's decoder does: unsigned for lock ids such as
+         * #0x32, signed for add/mov constants such as #-0x40. */
+        if (o->imm_unsigned) v = (int64_t)raw;
+        else v = (int64_t)(raw << (64 - w)) >> (64 - w);
+    }
+    if (o->imm_decimal) snprintf(buf, size, "%lld", (long long)v);
+    else if (v < 0) snprintf(buf, size, "-0x%llx", (unsigned long long)-v);
+    else snprintf(buf, size, "0x%llx", (unsigned long long)v);
+    return 0;
+}
+
+/* Text for one instruction form, or -ENOENT if the bits do not fit it. */
+static int decode_inst(const struct aie2p_inst *in, const uint64_t *slot, char *text, size_t size) {
+    if (in->width > 128) return -ENOENT;
+    uint64_t fixed[2] = {in->fixed, 0};
+    /* Fixed bits must match where no operand field covers them. */
+    uint64_t cover[2] = {0, 0};
+    for (unsigned k = 0; k < in->operands; ++k) {
+        const struct aie2p_operand *o = &aie2p_operands[in->first_operand + k];
+        for (unsigned f = 0; f < o->fields; ++f) {
+            const struct aie2p_field *fd = &aie2p_fields[o->first_field + f];
+            for (unsigned b = 0; b < fd->width; ++b)
+                cover[(fd->to + b) / 64] |= UINT64_C(1) << ((fd->to + b) % 64);
+        }
+    }
+    for (unsigned b = 0; b < in->width; ++b) {
+        unsigned bit = (unsigned)((fixed[b / 64] >> (b % 64)) & 1), have = (unsigned)((slot[b / 64] >> (b % 64)) & 1);
+        if (!(cover[b / 64] >> (b % 64) & 1) && bit != have) return -ENOENT;
+    }
+    size_t n = 0;
+    for (const char *p = in->asm_string; *p;) {
+        if (*p == '\t') { if (n + 1 < size) text[n++] = ' '; ++p; continue; }
+        if (*p != '$') { if (n + 1 < size) text[n++] = *p; ++p; continue; }
+        char name[TOKEN_SIZE];
+        size_t len = 0;
+        if (p[1] == '{') {
+            const char *e = strchr(p, '}');
+            if (!e) return -ENOENT;
+            len = (size_t)(e - p - 2);
+            if (len >= sizeof name) return -ENOENT;
+            memcpy(name, p + 2, len);
+            p = e + 1;
+        } else {
+            ++p;
+            while (isalnum((unsigned char)p[len]) || p[len] == '_') ++len;
+            if (len >= sizeof name) return -ENOENT;
+            memcpy(name, p, len);
+            p += len;
+        }
+        name[len] = 0;
+        const struct aie2p_operand *o = NULL;
+        for (unsigned k = 0; k < in->operands && !o; ++k)
+            if (!strcasecmp(aie2p_operands[in->first_operand + k].name, name)) o = &aie2p_operands[in->first_operand + k];
+        /* An operand with no encoding bits of its own (the accumulator of
+         * mac/msc, tied to the destination) prints its partner's value. */
+        if (o && !o->fields && o->tied >= 0) o = &aie2p_operands[in->first_operand + o->tied];
+        char value[TOKEN_SIZE];
+        if (!o || render_operand(o, slot, value, sizeof value)) return -ENOENT;
+        for (const char *v = value; *v; ++v) if (n + 1 < size) text[n++] = *v;
+    }
+    while (n && text[n - 1] == ' ') --n;
+    text[n] = 0;
+    /* Accept only text that encodes back to exactly these bits. */
+    struct token tok[MAX_TOKENS];
+    int count;
+    uint64_t bits[2];
+    if (tokenize(text, tok, &count) || match_inst(in, tok, count, bits)) return -ENOENT;
+    uint64_t mask[2] = {in->width >= 64 ? ~UINT64_C(0) : (UINT64_C(1) << in->width) - 1,
+                        in->width > 64 ? (UINT64_C(1) << (in->width - 64)) - 1 : 0};
+    if (((bits[0] ^ slot[0]) & mask[0]) || ((bits[1] ^ slot[1]) & mask[1])) return -ENOENT;
+    return 0;
+}
+
+static int decode_slot(unsigned slot_id, const uint64_t *slot, char *text, size_t size) {
+    for (size_t i = 0; i < sizeof aie2p_insts / sizeof *aie2p_insts; ++i) {
+        const struct aie2p_inst *in = &aie2p_insts[i];
+        if (in->slot != slot_id) continue;
+        if (!decode_inst(in, slot, text, size)) return 0;
+    }
+    return -EINVAL;
+}
+
+static int is_slot_nop(const char *text) {
+    static const char *const nops[] = {"nopx", "nopa", "nopb", "nopxm", "nopm", "nops", "nopv"};
+    for (size_t i = 0; i < sizeof nops / sizeof *nops; ++i) if (!strcmp(text, nops[i])) return 1;
+    return 0;
+}
+
+int amdoss_aie2p_decode(const uint8_t *code, size_t size, char *text, size_t text_size) {
+    if (!code || !text || !text_size) return -EINVAL;
+    if (!size) return -ENODATA;
+    int bytes = bundle_size(code[0]);
+    if ((size_t)bytes > size) return -ENODATA;
+    uint64_t packet[2] = {0, 0};
+    for (int i = 0; i < bytes; ++i) packet[i / 8] |= (uint64_t)code[i] << (8 * (i % 8));
+    char slots[AIE2P_SLOT_COUNT][160];
+    int found = 0;
+    for (size_t i = 0; i < sizeof aie2p_formats / sizeof *aie2p_formats && !found; ++i) {
+        const struct aie2p_format *fmt = &aie2p_formats[i];
+        if (fmt->size != bytes) continue;
+        /* The format's fixed bits are everything its slot fields leave out. */
+        uint64_t cover[2] = {0, 0};
+        for (unsigned s = 0; s < fmt->slots; ++s)
+            for (unsigned b = 0; b < fmt->field[s].width; ++b) {
+                unsigned bit = fmt->field[s].offset + b;
+                cover[bit / 64] |= UINT64_C(1) << (bit % 64);
+            }
+        uint64_t fixed[2] = {fmt->fixed_lo, fmt->fixed_hi}, whole[2] = {
+            bytes >= 8 ? ~UINT64_C(0) : (UINT64_C(1) << (8 * bytes)) - 1,
+            bytes > 8 ? (bytes >= 16 ? ~UINT64_C(0) : (UINT64_C(1) << (8 * (bytes - 8))) - 1) : 0};
+        if (((packet[0] ^ fixed[0]) & ~cover[0] & whole[0]) || ((packet[1] ^ fixed[1]) & ~cover[1] & whole[1]))
+            continue;
+        int ok = 1;
+        for (unsigned s = 0; s < fmt->slots && ok; ++s) {
+            const struct aie2p_slot_field *f = &fmt->field[s];
+            uint64_t bits[2] = {get_bits(packet, f->offset, f->width > 64 ? 64 : f->width),
+                                f->width > 64 ? get_bits(packet, f->offset + 64, f->width - 64) : 0};
+            ok = !decode_slot(f->slot, bits, slots[s], sizeof slots[s]);
+        }
+        if (!ok) continue;
+        /* Join the slots, dropping slot NOPs when the bundle still encodes
+         * to the same bytes without them. */
+        size_t n = 0;
+        int kept = 0;
+        text[0] = 0;
+        for (unsigned s = 0; s < fmt->slots; ++s) {
+            if (is_slot_nop(slots[s])) continue;
+            int w = snprintf(text + n, text_size - n, "%s%s", kept ? "; " : "", slots[s]);
+            if (w < 0 || (size_t)w >= text_size - n) return -EOVERFLOW;
+            n += (size_t)w;
+            ++kept;
+        }
+        uint8_t again[AMDOSS_AIE2P_MAX_BUNDLE];
+        if (!kept || amdoss_aie2p_encode(text, again) != bytes || memcmp(again, code, (size_t)bytes)) {
+            /* Keep every slot spelled out. */
+            n = 0;
+            for (unsigned s = 0; s < fmt->slots; ++s) {
+                int w = snprintf(text + n, text_size - n, "%s%s", s ? "; " : "", slots[s]);
+                if (w < 0 || (size_t)w >= text_size - n) return -EOVERFLOW;
+                n += (size_t)w;
+            }
+            if (amdoss_aie2p_encode(text, again) != bytes || memcmp(again, code, (size_t)bytes)) continue;
+        }
+        found = 1;
+    }
+    return found ? bytes : -EINVAL;
+}
+
+int amdoss_aie2p_disassemble(const uint8_t *code, size_t size, char **out, size_t *error_offset) {
+    if (out) *out = NULL;
+    if (error_offset) *error_offset = 0;
+    if (!out || (!code && size)) return -EINVAL;
+    size_t cap = 256 + size * 24, n = 0;
+    char *buf = malloc(cap);
+    if (!buf) return -ENOMEM;
+    n = (size_t)snprintf(buf, cap, ".return_align 0\n");
+    for (size_t at = 0; at < size;) {
+        char text[1024];
+        int bytes = amdoss_aie2p_decode(code + at, size - at, text, sizeof text);
+        if (bytes < 0) {
+            free(buf);
+            if (error_offset) *error_offset = at;
+            return bytes == -EOVERFLOW ? bytes : -EINVAL;
+        }
+        size_t need = strlen(text) + 32 + 3 * (size_t)bytes;
+        if (n + need + 1 > cap) {
+            size_t grown = (n + need + 1) * 2;
+            char *p = realloc(buf, grown);
+            if (!p) { free(buf); return -ENOMEM; }
+            buf = p;
+            cap = grown;
+        }
+        n += (size_t)snprintf(buf + n, cap - n, "\t%s\t// %04zx:", text, at);
+        for (int i = 0; i < bytes; ++i) n += (size_t)snprintf(buf + n, cap - n, " %02x", code[at + (size_t)i]);
+        buf[n++] = '\n';
+        buf[n] = 0;
+        at += (size_t)bytes;
+    }
+    *out = buf;
+    return 0;
+}

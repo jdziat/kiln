@@ -81,6 +81,16 @@ static int check_corpus(const char *dir, const char *name) {
                         fprintf(stderr, "FAIL %s: '%s' want %s got %d %s\n", name, tab, line,
                                 n, n < 0 ? amdoss_aie2p_last_error() : "");
                     ++bad;
+                } else {
+                    /* The disassembler must name a bundle that encodes back
+                     * to the same bytes (it need not be the corpus spelling). */
+                    char back[512];
+                    uint8_t again[AMDOSS_AIE2P_MAX_BUNDLE];
+                    int d = amdoss_aie2p_decode(want, (size_t)w, back, sizeof back);
+                    if (d != w || amdoss_aie2p_encode(back, again) != w || memcmp(again, want, (size_t)w)) {
+                        if (bad < 5) fprintf(stderr, "FAIL %s: decode %s gave %d '%s'\n", name, line, d, d > 0 ? back : "");
+                        ++bad;
+                    }
                 }
             }
         }
@@ -326,6 +336,29 @@ static int check_multi_tile(const char *dir) {
     if (fail) fprintf(stderr, "FAIL multi-tile elfs CDO: %zu bytes, expected %zu\n", cdo_size, ref_size);
     free(cdo);
     free(ref);
+    /* Disassembling each vendor core program and assembling the listing
+     * must give back the program bytes (ELF segment at program address 0). */
+    for (int i = 0; i < 8 && !fail; ++i) {
+        const uint8_t *p = bufs[i];
+        uint32_t phoff = (uint32_t)p[28] | (uint32_t)p[29] << 8 | (uint32_t)p[30] << 16 | (uint32_t)p[31] << 24;
+        const uint8_t *ph = p + phoff; /* the first program header loads the code */
+        uint32_t off = (uint32_t)ph[4] | (uint32_t)ph[5] << 8 | (uint32_t)ph[6] << 16 | (uint32_t)ph[7] << 24;
+        uint32_t len = (uint32_t)ph[16] | (uint32_t)ph[17] << 8 | (uint32_t)ph[18] << 16 | (uint32_t)ph[19] << 24;
+        char *listing = NULL;
+        uint8_t *code = NULL;
+        size_t code_size = 0, bad_at = 0;
+        unsigned line = 0;
+        if (off + (size_t)len > tiles[i].size ||
+            amdoss_aie2p_disassemble(p + off, len, &listing, &bad_at) ||
+            amdoss_aie2p_assemble(listing, &code, &code_size, &line) ||
+            code_size != len || memcmp(code, p + off, len)) {
+            fprintf(stderr, "FAIL disassembly round trip of core %d: at 0x%zx line %u: %s\n",
+                    i, bad_at, line, amdoss_aie2p_last_error());
+            fail = 1;
+        }
+        free(listing);
+        free(code);
+    }
     for (int i = 0; i < 8; ++i) free(bufs[i]);
     return fail;
 }

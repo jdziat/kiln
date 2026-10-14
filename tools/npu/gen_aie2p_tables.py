@@ -124,16 +124,23 @@ def main():
         elif "Operand" in sc:
             method = rec.get("EncoderMethod") or ""
             m = re.match(r"getSImmOpValueXStep<(\d+), (\d+), /\*offset=\*/(-?\d+), (\d+), (\d+)>", method)
+            # printImmOffset (the load/store offsets) prints a decimal number
+            # where printOperand prints hex; keep that so listings match.
+            decimal = (rec.get("PrintMethod") or "").startswith("printImmOffset")
             if m:
-                info = ("imm", None, None, tuple(int(x) for x in m.groups()))
+                info = ("imm", None, None, tuple(int(x) for x in m.groups()) + (int(decimal),))
             else:
                 # A plain Operand with no EncoderMethod is llvm-mc's generic
                 # Imm: the assembler range-checks it against the width of its
                 # encoding fields (signed or unsigned), so it carries no
-                # immxstep parameters.
+                # immxstep parameters. Its DecoderMethod still says how
+                # llvm-objdump reads it back: decodeSImmOperand<N> prints a
+                # signed value, anything else (decodeUImmOperand<N>, program
+                # addresses) an unsigned one.
                 if method:
                     raise ValueError("unsupported encoder %s for %s" % (method, name))
-                info = ("imm", None, None, (0, 1, 0, 0, 0))
+                signed = (rec.get("DecoderMethod") or "").startswith("decodeSImmOperand<")
+                info = ("imm", None, None, (0, 1, 0, 0, 0 if signed else 1, int(decimal)))
         else:
             raise ValueError("unsupported operand type " + name)
         operand_types[name] = info
@@ -252,7 +259,7 @@ def main():
     w("enum aie2p_operand_kind { AIE2P_OP_REG, AIE2P_OP_IMM };")
     w("struct aie2p_field { uint8_t from, to, width; };")
     w("struct aie2p_operand { const char *name; uint8_t kind; uint16_t cls; uint16_t rule, rules;")
-    w("  uint8_t imm_bits, imm_negative, imm_unsigned; uint16_t imm_step; int16_t imm_offset;")
+    w("  uint8_t imm_bits, imm_negative, imm_unsigned, imm_decimal; uint16_t imm_step; int16_t imm_offset;")
     w("  int8_t tied; uint16_t first_field; uint8_t fields; };")
     fields = []
     operand_rows = []
@@ -264,12 +271,12 @@ def main():
             ff = len(fields)
             fields.extend(ranges)
             if kind == "imm":
-                bits, step, offset, neg, uns = imm
-                operand_rows.append((name, 1, 0xffff, 0, 0, bits, neg, uns, step, offset,
+                bits, step, offset, neg, uns, dec = imm
+                operand_rows.append((name, 1, 0xffff, 0, 0, bits, neg, uns, dec, step, offset,
                                      names.index(tie) if tie else -1, ff, len(ranges)))
             else:
                 rule, nrules = encoder_start.get(method, (0, 0))
-                operand_rows.append((name, 0, class_id[cls], rule, nrules, 0, 0, 0, 1, 0,
+                operand_rows.append((name, 0, class_id[cls], rule, nrules, 0, 0, 0, 0, 1, 0,
                                      names.index(tie) if tie else -1, ff, len(ranges)))
         inst_rows.append((n, asm, slot, size, width, fixed, first_op, len(ops)))
     w("static const struct aie2p_field aie2p_fields[] = {")
@@ -278,7 +285,7 @@ def main():
     w("};")
     w("static const struct aie2p_operand aie2p_operands[] = {")
     for x in operand_rows:
-        w("  {%s, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d}," % ((c_string(x[0]),) + x[1:]))
+        w("  {%s, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d}," % ((c_string(x[0]),) + x[1:]))
     w("};")
     w("struct aie2p_inst { const char *name, *asm_string; uint8_t slot, size, width;")
     w("  uint64_t fixed; uint16_t first_operand; uint8_t operands; };")

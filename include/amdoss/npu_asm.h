@@ -33,6 +33,22 @@ int amdoss_aie2p_assemble(const char *source, uint8_t **out, size_t *out_size,
 int amdoss_aie2p_write_elf(const uint8_t *code, size_t code_size,
                            uint8_t **out, size_t *out_size);
 
+/* Decode the bundle at code[0..size) into assembler text that
+ * amdoss_aie2p_encode() turns back into the same bytes (slots joined by
+ * "; ", NOP slots left out where the bundle encodes the same without them).
+ * Returns the bundle size in bytes or a negative errno: -EINVAL for an
+ * undecodable bundle, -EOVERFLOW if text is too small, -ENODATA if size is
+ * shorter than the bundle's format. */
+int amdoss_aie2p_decode(const uint8_t *code, size_t size, char *text, size_t text_size);
+
+/* Disassemble a program image into one bundle per line, each followed by
+ * a comment with its address and bytes. The listing starts with
+ * ".return_align 0" and assembles back to the same image; a run of bytes
+ * that does not decode is refused with -EINVAL and *error_offset set.
+ * Output is malloc()'d and NUL-terminated. */
+int amdoss_aie2p_disassemble(const uint8_t *code, size_t size, char **out,
+                             size_t *error_offset);
+
 const char *amdoss_aie2p_last_error(void);
 
 #ifdef __cplusplus
