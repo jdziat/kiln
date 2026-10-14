@@ -3,11 +3,22 @@
 #
 # Build with:  tools/build-gpu-module.sh
 # or:          make -C /lib/modules/$(uname -r)/build M=$PWD modules
+#
+# The same source files are compiled a second time by CMakeLists.txt into the
+# host library amdoss_gpu_logic (against driver/amdoss_gpu/shim) so their
+# hardware-independent logic can be unit-tested.  A file therefore keeps
+# kernel-only code - locking, DRM device registration, file_operations - inside
+# `#ifdef AMDOSS_GPU_KERNEL_BUILD`, which is defined HERE and nowhere else.
+# Everything outside that guard must compile against the shim.
 
 obj-m := amdoss_gpu.o
 amdoss_gpu-y := \
 	amdoss_gpu_drv.o \
 	amdoss_gpu_discovery.o \
-	amdoss_gpu_gmc.o
+	amdoss_gpu_gmc.o \
+	amdoss_gpu_mem.o \
+	amdoss_gpu_gfx.o \
+	amdoss_gpu_drm.o \
+	amdoss_gpu_kfd.o
 
-ccflags-y += -I$(src)
+ccflags-y += -I$(src) -DAMDOSS_GPU_KERNEL_BUILD
