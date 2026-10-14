@@ -1197,4 +1197,8 @@ header (rows, device generation, columns, memory-tile rows, op count, byte
 size) followed by one record per op, with `memref.global` constants inlined
 into the blockwrite payloads. Of the 45 `npu_insts.mlir` files in the local
 MLIR-AIE tree, 44 match a vendor instruction file byte for byte. The remaining
-one, the 11264-wide SwiGLU, has no vendor stream beside it to compare with.
+one, the 11264-wide SwiGLU, has no vendor stream in the MLIR-AIE tree to
+compare with. Its vendor stream does exist in this repository as
+`tests/fixtures/npu_swiglu_hang.insts.bin`, and the in-tree design
+`tests/npu_designs/swiglu_hang/` regenerates it byte for byte (`eca55607...`);
+`npu-design-npu_swiglu_hang-insts.bin` holds that comparison.

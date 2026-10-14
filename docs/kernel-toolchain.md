@@ -487,7 +487,8 @@ checked-in fixtures.
 `amdoss-npu-run` runs an image without a host program. Each `--buffer` is one
 external DDR argument in instruction-stream order. A buffer can be loaded
 from `in=FILE`, filled with `fill=BYTE`, saved with `out=FILE`, and compared
-with `expect=FILE`:
+with `expect=FILE`, which must be exactly the buffer size; `expect_prefix=FILE`
+compares only a leading prefix of the buffer:
 
 ```sh
 amdoss-npu-run kernel.pdi insts.bin \
@@ -516,6 +517,7 @@ amdoss_add_gpu_kernel(my_gpu_kernel SOURCE kernel.s)
 amdoss_add_npu_kernel(my_npu_kernel
   CORE core.s                 # AIE2P assembly for the compute tile
   # or CORES 0,2=stage1.s 0,3=stage2.s, one program per compute tile
+  # or DMA_ONLY, for an image with no compute-tile program (no CORE/CORES)
   PLACED placed.mlir          # or IR input_physical.mlir
   RUNTIME npu_insts.mlir      # optional; compiled from PLACED, else IR
   TILE 0,2                    # optional; column,row of the core

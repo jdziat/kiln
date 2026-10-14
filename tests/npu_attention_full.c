@@ -8,9 +8,7 @@
  * from one submission. With V = identity the PV output must equal the softmax
  * output bit for bit, which isolates the fusion from numeric error. */
 #include "amdoss/npu.h"
-#define AMDOSS_TEST_NPU_SOFTMAX_ROWS 64u
-#define AMDOSS_TEST_NPU_SOFTMAX_COLS 1024u
-#define AMDOSS_TEST_NPU_SOFTMAX_COLUMNS 1u
+#include "npu_design_shapes.h"
 #include "npu_fixture_file.h"
 
 #include <errno.h>

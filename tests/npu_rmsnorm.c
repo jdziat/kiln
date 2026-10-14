@@ -4,9 +4,7 @@
  * and compare every output against a scalar reference. */
 #include "amdoss/npu.h"
 #include "npu_fixture_file.h"
-#define AMDOSS_TEST_NPU_RMSNORM_ROWS 128u
-#define AMDOSS_TEST_NPU_RMSNORM_COLS 1024u
-#define AMDOSS_TEST_NPU_RMSNORM_COLUMNS 8u
+#include "npu_design_shapes.h"
 
 #include <errno.h>
 #include <math.h>

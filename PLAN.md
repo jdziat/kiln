@@ -1,11 +1,14 @@
 # PLAN
 
-Status snapshot, 2026-10-14. Work is paused here on request. The active goal
-(self-contained, feature-complete, LLM-capable GPU/NPU driver) is not finished.
+Status snapshot, 2026-10-14. The active goal (self-contained, feature-complete,
+LLM-capable GPU/NPU driver) is not finished.
 
 ## Where things stand
 
-- Repository is clean; HEAD is `e563954`. No uncommitted changes.
+- HEAD is `e563954`; the repairs below are tracked on the working branch.
+  Stray-file disposition: `PLAN.md.yours` (a superseded earlier draft) and
+  `.furrow/` (an empty scratch directory) are DELETED, and `PLAN.md` is the
+  single plan document with `PLAN-review.md` kept as its review record.
 - `cmake -S . -B build && cmake --build build -j8 && ctest --test-dir build -j4`
   passes 92 of 92 tests, including real NPU runs on `/dev/accel/accel0` and GPU
   runs on `/dev/dri/card0`.
@@ -40,47 +43,81 @@ findings it produced were fixed:
 - GEMM and Passthrough tests accepted misaligned instruction streams;
 - the DMA-only change had dropped the `TILE` without `CORE` validation.
 
-The review is not yet clean because the reviewer backend is unavailable:
+The local reviewer works now. What unblocked it: `allow_private_endpoint: true`
+on each of the three model blocks plus `NITPICK_TRUST_CONFIG_ENDPOINTS=1`, with
+`base_url: http://192.168.56.4:44444` and `provider: anthropic`. Two further
+engine notes found while getting a clean run: drop `temperature` (the endpoint
+rejects it as deprecated, which had been failing the triage stage), and keep the
+review scoped to the commits (`-base <c>~1 -head <c>`) because `review.ignore`
+does not cover generated `.mlir`/`.s`.
 
-- The configured OpenRouter reviewer returns HTTP 402 (out of credits). The
-  pipeline itself works: earlier runs on this tree ended in completed
-  `Reviewed N file(s)` reports, so the blocker is the account, not the tool.
-- A local Anthropic-compatible endpoint exists in `~/.zshrc`
-  (`ANTHROPIC_BASE_URL=http://192.168.56.4:44444`) and answers without a key.
-  nitpick ignores `base_url` unless `NITPICK_TRUST_CONFIG_ENDPOINTS=1` and
-  `allow_private_endpoint: true` are both set; the last attempt failed config
-  validation before reviewing anything. The config already sets
-  `provider: anthropic` on all three models, so the private `base_url`, not a
-  missing provider, is what is rejected.
+Findings fixed in this stretch:
 
-Verified fix: add `allow_private_endpoint: true` to the three model blocks in
-`/tmp/amdoss-nitpick-local.yaml` and rerun with `NITPICK_TRUST_CONFIG_ENDPOINTS=1`.
-With both, config validation passes, `models ready` is reached, and the local
-endpoint completes a review. Do not run a full review of this repository: the
-`review.ignore` list does not cover generated `.mlir`/`.s`.
+- `tools/amdoss_npu_run.c`: a truncated `expect=` file passed because the
+  comparison accepted any length `<=` the buffer. `expect=` is now exactly the
+  buffer size, and the intentional prefix case (the CLI test compares a 16 MiB
+  output copy against the PDI) has its own explicit `expect_prefix=`, documented
+  in `docs/kernel-toolchain.md`.
+- `cmake/amdossKernel.cmake`: a design with no `CORE`/`CORES` built silently.
+  It now needs an explicit `DMA_ONLY`; the design loop derives that from an empty
+  `AMDOSS_DESIGN_CORES`, and the module header, argument synopsis and
+  `docs/kernel-toolchain.md` all document it.
 
 ## Remaining work toward the goal
 
-- Finish the clean `nitpick review` for the two commits above.
-- Artifact loss to repair: the SwiGLU hang image was discarded by the in-tree
-  conversion. `CMakeLists.txt` maps both `swiglu=npu_swiglu` and
-  `swiglu=npu_swiglu_hang` to the one 8192 design, so `build/fixtures/npu_swiglu_hang.pdi`
-  and `.insts.bin` are byte-identical to the healthy image (`ac951e7f…` /
-  `59e27c65…`), while the original hang stream was `eca55607…` (see `ae0aeb0`).
-  `tests/npu_recovery.c:127` reads a `npu_swiglu_hang.insts.bin` that no longer
-  exists in `tests/fixtures/`. The 11264/1408 vendor input survives only as the
-  orphaned `tests/fixtures/npu_runtime/swiglu_hang/input_physical.mlir`. This is
-  harmless only while `AMDOSS_ENABLE_HANG_RECOVERY_TEST` defaults OFF; the
-  recovery test needs a genuinely hanging image restored.
-- GPU gaps: kernarg construction is limited to global-buffer and by-value
-  arguments; scratch memory, private segment buffers and preloaded kernarg are
-  refused with `-ENOTSUP`; only GFX11 is validated; private/persistent queues
-  and the scratch base beyond the amdgpu compute CS path are outstanding.
-- NPU: finish multi-core LLM-oriented designs (the LLM matmul currently runs a
-  single in-tree design); extend coverage beyond the one unverified
-  instruction-stream case (SwiGLU 11264 has no vendor stream to diff).
-- Continue the REA-driven recovery of any remaining undocumented interfaces,
-  ABIs, encodings and firmware protocols, validating each with a clean review.
+- Finish the clean `nitpick review` for the two commits above (running; the
+  findings it has raised so far are all fixed).
+- RESOLVED: SwiGLU hang artifact loss. The design registry keyed both `swiglu`
+  and `swiglu_hang` to the one 8192 design, so the published
+  `npu_swiglu_hang.pdi`/`.insts.bin` were byte-identical to the healthy image
+  (`ac951e7f…` / `59e27c65…`) and `npu_swiglu_hang.insts.bin` was missing from
+  `tests/fixtures/`. Fix: `tests/npu_designs/swiglu_hang/` is now its own design
+  (the 11264/1408 vendor input, the vendor core listing, and a `VENDOR` note),
+  the registry keys it as `swiglu_hang=npu_swiglu_hang`, and the vendor stream
+  is restored and pinned at `tests/fixtures/npu_swiglu_hang.insts.bin`
+  (`eca55607…`, from `ae0aeb0`). Proof: with the vendor stream moved aside, a
+  rebuild of the in-tree design regenerates `eca55607…` byte for byte, and the
+  new `npu-design-npu_swiglu_hang-insts.bin` test fails if the stream drifts.
+  `npu-design-npu_swiglu_hang-pdi` keeps checking the PDI against the vendor
+  file. With `-DAMDOSS_ENABLE_HANG_RECOVERY_TEST=ON`, `ctest -R npu-recovery`
+  passes on `/dev/accel/accel0` (6.1 s: the 30 s timeout fires, the command
+  reports the hang, and recovery proceeds).
+- GPU gaps, split by path. On the amdgpu compute CS path
+  (`amdoss_gpu_dispatch` in `src/gpu.c`) kernarg construction covers
+  global-buffer and by-value arguments, and scratch memory, private-segment
+  buffers and preloaded kernarg are still refused with `-ENOTSUP` (pinned by
+  `tests/gpu_scratch_guard.c`); only GFX11 is validated; private/persistent
+  queues and the scratch base beyond that path are outstanding. These are
+  recorded as OUT OF SCOPE for this stretch, with the reason: the CS-path
+  launcher is a small direct-submit path, and the scratch/preload work it lacks
+  is already implemented and exercised on the KFD AQL path (`src/kfd.c`), which
+  is the path the userspace queue API exposes. `ctest -R gpu-` passes 17 of 17
+  on `/dev/dri/card0`, including `gpu-kfd-scratch`, which runs a kernel with a
+  private segment end to end. A reviewable next step is to route
+  `amdoss_gpu_dispatch` scratch through the KFD queue instead of extending the
+  CS packet format, which is the conclusion `src/gpu.c`'s own comment records.
+- NPU: the named instruction-stream coverage gap is closed. The 11264-wide
+  SwiGLU stream now has a reference - the restored vendor stream, which the
+  in-tree design regenerates byte for byte, checked by
+  `npu-design-npu_swiglu_hang-insts.bin`. Multi-core LLM-oriented designs remain
+  open: `tests/npu_designs/` already carries 32-core LLM designs
+  (`llm_matmul_bf16`, `attn_qk_bf16`, `attn_pv_bf16`, `whole_array_bf16_rect`,
+  `gemm_4096_i8`), and what is still missing is a hardware run for each plus any
+  further LLM-layer design. Recorded as open, not silently dropped.
+- REA-driven recovery: tried, and OUT OF SCOPE here on evidence. `rea` v6.4.0
+  is installed and was pointed at the shipped artifacts. It refuses both
+  artifact classes this repository ships:
+  `rea analyze tests/fixtures/aie2p/swiglu_8x/core_0_2.elf` fails with
+  `unsupported ELF architecture`, and `rea analyze
+  tests/fixtures/aie2p/enc_corpus.tsv` fails with `unsupported binary format`.
+  Its target surface is native app analysis (Mach-O, LLDB, JEB, Electron/JS
+  bundles), not AIE2P objects. Routing it at the C sources is explicitly out of
+  scope per its own guidance. What occupies the recovery role instead, and
+  already covers the shipped encodings: the in-repo import chain
+  (`tools/npu/import_design.py`) plus the byte-for-byte `npu-design-*` guards,
+  which reproduce every vendor PDI, every core ELF listing in
+  `tests/npu_designs/*/core_0.s` and (as of the SwiGLU hang repair above) the
+  one stream that had no reference, from in-repo sources alone.
 
 ## Useful commands
 

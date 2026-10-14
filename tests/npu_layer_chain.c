@@ -8,12 +8,7 @@
  * with the layers fused into one hardware job. */
 #include "amdoss/npu.h"
 #include "npu_fixture_file.h"
-#define AMDOSS_TEST_NPU_RMSNORM_ROWS 128u
-#define AMDOSS_TEST_NPU_RMSNORM_COLS 1024u
-#define AMDOSS_TEST_NPU_RMSNORM_COLUMNS 8u
-#define AMDOSS_TEST_NPU_SOFTMAX_ROWS 64u
-#define AMDOSS_TEST_NPU_SOFTMAX_COLS 1024u
-#define AMDOSS_TEST_NPU_SOFTMAX_COLUMNS 1u
+#include "npu_design_shapes.h"
 
 #include <errno.h>
 #include <math.h>

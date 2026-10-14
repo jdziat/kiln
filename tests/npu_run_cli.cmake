@@ -1,12 +1,14 @@
 # Run the generated passthrough image through amdoss-npu-run. The input starts
-# with the PDI bytes and is padded with 0x5a; the output starts as 0xcd.
+# with the PDI bytes and is padded with 0x5a; the output starts as 0xcd. The
+# output copy begins with the PDI, so the comparison uses expect_prefix= (an
+# exact-length expect= would be the wrong check for a prefix of a 16 MiB buffer).
 file(MAKE_DIRECTORY "${OUT}")
 set(size 16777216)
 set(output "${OUT}/output.bin")
 execute_process(COMMAND "${RUN}" "${PDI}" "${INSTS}"
                         --buffer "${size}:in=${PDI}:fill=0x5a"
                         --buffer "${size}"
-                        --buffer "${size}:fill=0xcd:out=${output}:expect=${PDI}"
+                        --buffer "${size}:fill=0xcd:out=${output}:expect_prefix=${PDI}"
                 RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
 if(rc EQUAL 1 AND err MATCHES "open NPU: (No such file|Permission denied|No such device)")
   message(STATUS "SKIP: ${err}")

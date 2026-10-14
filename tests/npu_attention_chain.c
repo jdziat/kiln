@@ -7,9 +7,7 @@
  * softmax only sees the GEMM's output if the firmware ran both commands in
  * order from a single submission. */
 #include "amdoss/npu.h"
-#define AMDOSS_TEST_NPU_SOFTMAX_ROWS 64u
-#define AMDOSS_TEST_NPU_SOFTMAX_COLS 1024u
-#define AMDOSS_TEST_NPU_SOFTMAX_COLUMNS 1u
+#include "npu_design_shapes.h"
 #include "npu_fixture_file.h"
 
 #include <errno.h>

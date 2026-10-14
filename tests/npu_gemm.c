@@ -6,9 +6,7 @@
 #include "amdoss/npu.h"
 #include "npu_fixture_file.h"
 
-#define AMDOSS_TEST_NPU_GEMM_M 64u
-#define AMDOSS_TEST_NPU_GEMM_K 64u
-#define AMDOSS_TEST_NPU_GEMM_N 64u
+#include "npu_design_shapes.h"
 
 #include <errno.h>
 #include <stdint.h>

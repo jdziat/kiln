@@ -15,6 +15,7 @@ struct host_buffer {
   const char *input;
   const char *output;
   const char *expect;
+  const char *expect_prefix;
   int fill;
   amdoss_npu_buffer *bo;
 };
@@ -23,7 +24,10 @@ static void usage(FILE *out, const char *argv0)
 {
   fprintf(out,
           "usage: %s [--columns N] [--timeout-ms N] image.pdi insts.bin\n"
-          "       --buffer SIZE[:in=FILE][:out=FILE][:expect=FILE][:fill=BYTE] ...\n",
+          "       --buffer SIZE[:in=FILE][:out=FILE][:expect=FILE]"
+          "[:expect_prefix=FILE][:fill=BYTE] ...\n"
+          "       expect= FILE must be exactly SIZE bytes; expect_prefix= compares a"
+          " leading prefix\n",
           argv0);
 }
 
@@ -77,6 +81,8 @@ static int parse_buffer(char *spec, struct host_buffer *b)
     if (!strncmp(field, "in=", 3) && field[3]) b->input = field + 3;
     else if (!strncmp(field, "out=", 4) && field[4]) b->output = field + 4;
     else if (!strncmp(field, "expect=", 7) && field[7]) b->expect = field + 7;
+    else if (!strncmp(field, "expect_prefix=", 14) && field[14])
+      b->expect_prefix = field + 14;
     else if (!strncmp(field, "fill=", 5) && field[5]) {
       char *end;
       long v = strtol(field + 5, &end, 0);
@@ -86,6 +92,7 @@ static int parse_buffer(char *spec, struct host_buffer *b)
       return -EINVAL;
     }
   }
+  if (b->expect && b->expect_prefix) return -EINVAL;
   return 0;
 }
 
@@ -239,11 +246,17 @@ int main(int argc, char **argv)
       result = fail(b->output, rc);
       goto out;
     }
-    if (b->expect) {
+    /* parse_buffer rejects giving both, so exactly one of these names the file. */
+    const char *expect = b->expect ? b->expect : b->expect_prefix;
+    if (expect) {
       size_t n = 0;
-      void *data = read_file(b->expect, &n);
-      if (!data || n > b->size || memcmp(map, data, n)) {
-        fprintf(stderr, "buffer %zu does not match %s\n", i, b->expect);
+      void *data = read_file(expect, &n);
+      int bad = !data || n > b->size ||
+                (b->expect ? n != b->size : 0) ||
+                memcmp(map, data, n);
+      if (bad) {
+        fprintf(stderr, "buffer %zu does not match %s%s\n", i, expect,
+                b->expect && data && n != b->size ? " (wrong size)" : "");
         free(data);
         goto out;
       }

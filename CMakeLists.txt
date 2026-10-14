@@ -206,7 +206,7 @@ set(amdoss_npu_designs
   rmsnorm=npu_rmsnorm_bf16
   rope_bf16=npu_rope_bf16
   swiglu=npu_swiglu
-  swiglu=npu_swiglu_hang
+  swiglu_hang=npu_swiglu_hang
   vector_add=npu_vector_add
   whole_array_bf16=npu_whole_array_bf16
   whole_array_bf16_rect=npu_whole_array_bf16_rect
@@ -219,9 +219,18 @@ foreach(entry IN LISTS amdoss_npu_designs)
   set(source ${CMAKE_CURRENT_SOURCE_DIR}/tests/npu_designs/${design})
   if(NOT design IN_LIST amdoss_built_designs)
     include(${source}/cores.cmake)
+    # A design whose cores.cmake leaves AMDOSS_DESIGN_CORES empty is DMA-only
+    # (its image has no compute-tile program); say so explicitly rather than
+    # letting an empty core set pass as a compute image.
+    if(AMDOSS_DESIGN_CORES)
+      set(design_dma_only "")
+    else()
+      set(design_dma_only "DMA_ONLY")
+    endif()
     # Vendor core programs are software pipelined: they read registers one
     # iteration late on purpose, which the hazard check cannot tell apart.
     amdoss_add_npu_kernel(amdoss-design-${design}
+      ${design_dma_only}
       CORES ${AMDOSS_DESIGN_CORES}
       IR ${source}/input_physical.mlir
       OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/npu-designs/${design}

@@ -13,11 +13,13 @@
 #                         [RUNTIME <npu_insts.mlir>]
 #                         [OUTPUT_DIR <dir>] [HEADER <file.h>]
 #                         [SYMBOL <prefix>] [DEPENDS <file-or-target>...]
-#                         [NO_HAZARD_CHECK])
+#                         [DMA_ONLY] [NO_HAZARD_CHECK])
 #       Assemble AIE2P core programs, lower physical IR to CDOs, and pack
 #       them into a PDI. CORE puts one program on TILE (default 0,2); CORES
 #       gives each compute tile its own program, which may be the same file
-#       for several tiles. Omit both for a DMA-only design. PLACED first generates physical IR with
+#       for several tiles. Pass DMA_ONLY (and no CORE/CORES) for a design
+#       whose image has no compute-tile program; omitting both without
+#       DMA_ONLY is a configure error. PLACED first generates physical IR with
 #       amdoss-npu-irgen and compiles its runtime tasks with amdoss-npu-runtime.
 #       It also writes symbols.s (CORE) or symbols_<col>_<row>.s (CORES): the
 #       FIFO buffer and lock names each core program is assembled with, in
@@ -88,13 +90,14 @@ function(amdoss_add_gpu_kernel name)
 endfunction()
 
 function(amdoss_add_npu_kernel name)
-  cmake_parse_arguments(PARSE_ARGV 1 ARG "NO_HAZARD_CHECK"
+  cmake_parse_arguments(PARSE_ARGV 1 ARG "NO_HAZARD_CHECK;DMA_ONLY"
     "CORE;IR;PLACED;RUNTIME;TILE;OUTPUT_DIR;HEADER;SYMBOL" "CORES;DEPENDS")
   if((ARG_CORE AND ARG_CORES) OR
      (ARG_TILE AND NOT ARG_CORE) OR ARG_UNPARSED_ARGUMENTS OR
+     (ARG_DMA_ONLY AND (ARG_CORE OR ARG_CORES)) OR
      (ARG_IR AND ARG_PLACED) OR (NOT ARG_IR AND NOT ARG_PLACED))
     message(FATAL_ERROR "amdoss_add_npu_kernel(${name} [CORE <file.s> [TILE <col,row>] | "
-                        "CORES <col,row>=<file.s>...] "
+                        "CORES <col,row>=<file.s>... | DMA_ONLY] "
                         "(IR <physical.mlir> | PLACED <placed.mlir>) ...)")
   endif()
   _amdoss_tool(AMDOSS_AIE2P_AS amdoss-aie2p-as)
@@ -104,6 +107,10 @@ function(amdoss_add_npu_kernel name)
   # cores: parallel lists of "col,row" tiles and absolute program paths.
   set(core_tiles "")
   set(core_files "")
+  if(NOT ARG_CORE AND NOT ARG_CORES AND NOT ARG_DMA_ONLY)
+    message(FATAL_ERROR "amdoss_add_npu_kernel(${name}): no CORE/CORES given; "
+                        "pass DMA_ONLY to state that the image has no core program")
+  endif()
   if(ARG_CORE)
     set(tile "0,2")
     if(ARG_TILE)

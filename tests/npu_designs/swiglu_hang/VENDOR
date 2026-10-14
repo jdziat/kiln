@@ -1,0 +1,5 @@
+MLIR-AIE programming_examples/ml/llm_inference/norms/build/swiglu_11264.mlir.prj
+input_physical.mlir is the vendor aiecc output for the 11264-wide design; the
+hang fixture npu_swiglu_hang.* is this design. core_0.s is the vendor core ELF
+listing, shared with the 8192 design (the core program is width-independent).
+Imported with tools/npu/import_design.py from tests/fixtures/npu_runtime/swiglu_hang.
