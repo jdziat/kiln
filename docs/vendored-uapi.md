@@ -24,6 +24,8 @@ Local adjustments:
 - `drm.h` drops the `#include "drm_mode.h"` line because the mode-setting
   definitions are not used and `drm_mode.h` is not vendored.
 - `amdgpu_drm.h` includes the vendored `drm.h` by relative path.
+- `amdxdna_accel.h` includes the vendored `drm.h` by relative path instead of
+  the kernel or libdrm copy.
 - `kfd_ioctl.h` includes the vendored `drm.h` by relative path and wraps its
   body in `#pragma GCC diagnostic ignored "-Wpedantic"` because several kernel
   enums intentionally exceed the range of `int`, which would otherwise trip the

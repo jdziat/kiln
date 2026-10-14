@@ -1,5 +1,5 @@
 #include <amdoss/gpu.h>
-#include <libdrm/amdgpu_drm.h>
+#include <amdoss/uapi/amdgpu_drm.h>
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
