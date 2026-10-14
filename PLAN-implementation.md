@@ -130,22 +130,23 @@ unreachable through the API even though the UAPI defines
 **Gap.** "any scratch use outside this launcher path are outstanding".
 
 **State.** `amdoss_gpu_launch_kernel` already routes a private-segment kernel
-to the KFD AQL queue (`kernel_needs_kfd`, `src/gpu.c:1464`). What remains is
-calling `amdoss_gpu_dispatch` directly with a kernel that has a private segment:
-the PM4 preamble does not program a flat-scratch base or private-segment size.
+to the KFD AQL queue (`kernel_needs_kfd`, `src/gpu.c`). The remaining case is
+calling `amdoss_gpu_dispatch` directly with a kernel that uses a private
+segment.
 
-**Missing interface (named).** The CS path would need `PKT3_WRITE_DATA` to the
-GFX11 flat-scratch base register plus the private-segment size in the user-SGPR
-map. The tree carries no GFX11 register header (the vendored UAPI is KFD and
-amdgpu DRM only), and the register value cannot be read from a header on this
-machine, so the plan records the gap rather than guessing a register number that
-would corrupt a dispatch.
+**Missing interface (measured, not guessed).** `struct amdoss_gpu_dispatch`
+(`include/amdoss/gpu.h:157`) has fields for code, code_offset, vgpr_count,
+lds_bytes, user_data, workgroup_size and grid_workgroups — and **no
+private-segment or scratch field of any kind**. The CS path therefore cannot
+even express "this kernel needs scratch", so there is nothing for it to
+program. Programming the GFX11 flat-scratch base would additionally need
+`PKT3_WRITE_DATA` to a flat-scratch register whose address is not in this
+tree (the vendored UAPI is KFD and amdgpu DRM only), so guessing one would
+corrupt a real dispatch.
 
-**What is implemented.** `amdoss_gpu_dispatch` refuses such a dispatch with
-`-ENOTSUP` up front, naming the flat-scratch interface, instead of silently
-programming a dispatch with no scratch base. The launcher path keeps working.
-
-**Files.** `src/gpu.c` (the refusal and its comment), `tests/gpu_dispatch.c`.
+**What holds instead.** The CS path keeps the KFD route for scratch (the
+launcher), and `amdoss_gpu_dispatch` keeps its `-ENOTSUP` for anything it
+cannot encode. The plan records the absent interface rather than inventing it.
 
 **Acceptance.**
 `ctest --test-dir build -R gpu-dispatch`

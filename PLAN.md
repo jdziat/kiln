@@ -83,6 +83,9 @@ Findings fixed in this stretch:
 
 ## Remaining work toward the goal
 
+The implementation plan for these items, with the files each touches and one
+acceptance command per item, is `PLAN-implementation.md`.
+
 - DONE: clean `nitpick review`. Verdict and disposition in `PLAN-review.md`,
   section "Review round 2". The reviewer endpoint answers; the findings it raised
   in both rounds are fixed or refuted, and `ctest` is 95 of 95 with no skips.
