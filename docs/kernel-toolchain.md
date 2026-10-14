@@ -299,7 +299,9 @@ result lands reads the old value, and a write that lands before an earlier
 one is overwritten by it. The assembler therefore runs a static hazard
 check by default. `amdoss-aie2p-as --check` reports each hazard and exits
 nonzero, and `amdoss-aie2p-objdump --check` does the same on an existing ELF
-or raw image. `amdoss_add_npu_kernel` passes `--check` to the assembler, so
+or raw image. The assembler names both ends of a hazard by source file and
+line, for example `kernel.s:15 (0x0020): read-after-write: reads x0 5 cycle(s)
+after it is written at kernel.s:10 (0x0014); needs 7`. `amdoss_add_npu_kernel` passes `--check` to the assembler, so
 a core program that would misread its own results fails the build; a program
 whose schedule the checker cannot see through can opt out with
 `NO_HAZARD_CHECK`.

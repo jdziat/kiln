@@ -27,6 +27,12 @@ int amdoss_aie2p_encode(const char *bundle, uint8_t out[AMDOSS_AIE2P_MAX_BUNDLE]
 int amdoss_aie2p_assemble(const char *source, uint8_t **out, size_t *out_size,
                           unsigned *error_line);
 
+/* As amdoss_aie2p_assemble, and also return a malloc()'d map with one
+ * 1-based source line per output byte (0 for alignment padding), so tools
+ * can report a byte offset as the line that produced it. lines may be NULL. */
+int amdoss_aie2p_assemble_lines(const char *source, uint8_t **out, size_t *out_size,
+                                unsigned **lines, unsigned *error_line);
+
 /* Wrap program-memory code in a loadable AIE2P ELF32 executable whose one
  * PT_LOAD segment starts at program address 0. The result is accepted by
  * the AIE ELF loader that bootgen and the XRT toolchain use. */

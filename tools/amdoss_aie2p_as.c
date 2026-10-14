@@ -37,8 +37,28 @@ static char *read_text(const char *path) {
  * can precede the core source. Each gets a trailing newline. */
 enum { MAX_INPUTS = 16 };
 
+/* Turn a line of the concatenated source into an input file and its line. */
+static const char *source_line(const unsigned *lines, size_t n_in, char *const *in, unsigned *line) {
+    size_t k = 0;
+    while (k + 1 < n_in && *line > lines[k]) *line -= lines[k++];
+    return in[k];
+}
+
+/* Name a byte offset by the source line that produced it. */
+static void print_place(const char *out, const unsigned *map, size_t offset, const unsigned *lines,
+                        size_t n_in, char *const *in) {
+    unsigned line = map ? map[offset] : 0;
+    if (line) {
+        const char *file = source_line(lines, n_in, in, &line);
+        fprintf(stderr, "%s:%u (0x%04zx)", file, line, offset);
+    } else {
+        fprintf(stderr, "%s+0x%04zx", out, offset);
+    }
+}
+
 int main(int argc, char **argv) {
-    const char *out = NULL, *in[MAX_INPUTS];
+    const char *out = NULL;
+    char *in[MAX_INPUTS];
     size_t n_in = 0;
     int raw = 0, check = 0;
     for (int i = 1; i < argc; ++i) {
@@ -81,13 +101,13 @@ int main(int argc, char **argv) {
     uint8_t *code = NULL, *file = NULL;
     size_t code_size = 0, file_size = 0;
     unsigned line = 0;
-    int rc = amdoss_aie2p_assemble(src, &code, &code_size, &line);
+    unsigned *map = NULL;
+    int rc = amdoss_aie2p_assemble_lines(src, &code, &code_size, check ? &map : NULL, &line);
     free(src);
     if (rc) {
         const char *why = amdoss_aie2p_last_error();
-        size_t k = 0;
-        while (k + 1 < n_in && line > lines[k]) line -= lines[k++];
-        fprintf(stderr, "%s:%u: %s\n", in[k], line, why[0] ? why : rc < 0 ? strerror(-rc) : "assembly failed");
+        const char *file = source_line(lines, n_in, in, &line);
+        fprintf(stderr, "%s:%u: %s\n", file, line, why[0] ? why : rc < 0 ? strerror(-rc) : "assembly failed");
         return 1;
     }
     if (check) {
@@ -98,15 +118,20 @@ int main(int argc, char **argv) {
         if (rc) {
             fprintf(stderr, "%s: cannot decode the bundle at 0x%zx\n", out, bad);
             free(code);
+            free(map);
             return 1;
         }
-        for (size_t i = 0; i < count && i < SHOWN; ++i)
-            fprintf(stderr, "%s: %s %s: 0x%04zx writes, 0x%04zx %s %u cycle(s) later, needs %u\n",
-                    out, h[i].kind == AMDOSS_AIE2P_HAZARD_RAW ? "read-after-write" : "write-after-write",
-                    h[i].reg, h[i].writer, h[i].reader,
-                    h[i].kind == AMDOSS_AIE2P_HAZARD_RAW ? "reads it" : "writes it",
-                    h[i].distance, h[i].need);
+        for (size_t i = 0; i < count && i < SHOWN; ++i) {
+            int raw_hazard = h[i].kind == AMDOSS_AIE2P_HAZARD_RAW;
+            print_place(out, map, h[i].reader, lines, n_in, in);
+            fprintf(stderr, ": %s %s %u cycle(s) after it is written at ",
+                    raw_hazard ? "read-after-write: reads" : "write-after-write: writes", h[i].reg,
+                    h[i].distance);
+            print_place(out, map, h[i].writer, lines, n_in, in);
+            fprintf(stderr, "; needs %u\n", h[i].need);
+        }
         if (count > SHOWN) fprintf(stderr, "%s: %zu more hazards\n", out, count - SHOWN);
+        free(map);
         if (count) { free(code); return 1; }
     }
     if (raw) {

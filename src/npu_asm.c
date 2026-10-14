@@ -301,7 +301,7 @@ int amdoss_aie2p_encode(const char *bundle, uint8_t out[AMDOSS_AIE2P_MAX_BUNDLE]
 struct label { char name[TOKEN_SIZE]; size_t offset; int pass; };
 /* call_slots counts the delay-slot bundles still due after a jl. Return
  * addresses are padded to 16 bytes unless .return_align 0 turned it off. */
-struct program { uint8_t *code; size_t size, cap; struct label *labels; size_t nlabels, label_cap; int moved, seen_pass, call_slots, no_return_align; };
+struct program { uint8_t *code; size_t size, cap; struct label *labels; size_t nlabels, label_cap; int moved, seen_pass, call_slots, no_return_align; unsigned *lines; };
 
 /* AIE2P branches run five delay-slot bundles. */
 enum { DELAY_SLOTS = 5, RETURN_ALIGN = 16 };
@@ -537,7 +537,10 @@ static int assemble_pass(struct program *p, const char *source, int final, unsig
         uint8_t bytes[AMDOSS_AIE2P_MAX_BUNDLE];
         int n = amdoss_aie2p_encode(resolved, bytes);
         if (n < 0) return n;
+        size_t at = p->size;
         if ((rc = append_bytes(p, bytes, (size_t)n))) return rc;
+        if (final && p->lines)
+            for (size_t k = at; k < p->size; ++k) p->lines[k] = line_no;
         /* Pad a call's return address (the bundle after its five delay
          * slots) to 16 bytes, as LLVM-AIE's AIEMachineAlignment does for
          * every call. On hardware, square_plus7.s stalled after a return to
@@ -553,9 +556,11 @@ static int assemble_pass(struct program *p, const char *source, int final, unsig
     return 0;
 }
 
-int amdoss_aie2p_assemble(const char *source, uint8_t **out, size_t *out_size, unsigned *error_line) {
+int amdoss_aie2p_assemble_lines(const char *source, uint8_t **out, size_t *out_size,
+                                unsigned **lines, unsigned *error_line) {
     if (out) *out = NULL;
     if (out_size) *out_size = 0;
+    if (lines) *lines = NULL;
     if (error_line) *error_line = 0;
     last_error[0] = 0;
     if (!source || !out || !out_size) return fail(-EINVAL, "missing argument", NULL);
@@ -566,14 +571,21 @@ int amdoss_aie2p_assemble(const char *source, uint8_t **out, size_t *out_size, u
     int rc = assemble_pass(&p, source, 0, error_line);
     for (int round = 0; !rc && p.moved && round < 16; ++round) rc = assemble_pass(&p, source, 0, error_line);
     if (!rc && p.moved) rc = fail(-ELOOP, "label layout does not converge", NULL);
+    /* The last layout pass fixed every offset; size the map from it. */
+    if (!rc && lines && !(p.lines = calloc(p.size ? p.size : 1, sizeof *p.lines))) rc = -ENOMEM;
     if (!rc) rc = assemble_pass(&p, source, 1, error_line);
     if (!rc && p.moved) rc = fail(-ELOOP, "label layout does not converge", NULL);
     free(p.labels);
-    if (rc) { free(p.code); return rc; }
+    if (rc) { free(p.code); free(p.lines); return rc; }
     if (!p.code && !(p.code = malloc(1))) return -ENOMEM;
+    if (lines) *lines = p.lines;
     *out = p.code;
     *out_size = p.size;
     return 0;
+}
+
+int amdoss_aie2p_assemble(const char *source, uint8_t **out, size_t *out_size, unsigned *error_line) {
+    return amdoss_aie2p_assemble_lines(source, out, out_size, NULL, error_line);
 }
 
 static void le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
