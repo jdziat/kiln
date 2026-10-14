@@ -37,10 +37,17 @@ LLM-capable GPU/NPU driver) is not finished.
   for the CLI hardware test, and consistent skip/cleanup when generated
   fixtures are missing or malformed.
 
-## Open item: clean nitpick review
+## Clean nitpick review: DONE
 
-`nitpick review` was run repeatedly against `cf06bbf..working tree` and the
-findings it produced were fixed:
+The review round is closed, verdict recorded in `PLAN-review.md`. Two rounds ran
+against `505d86d..HEAD`; every finding is either fixed here or refuted with a
+command. The last round read 37 files and raised one warning (the `npu-run-cli`
+skip, refuted below) and one info (the tightened `--elfs` contract, now
+documented). Note when re-running: `claude-haiku-5-5` refuses `temperature`, so
+triage must use a model that accepts it.
+
+Earlier in the same review, against `cf06bbf..working tree`, these findings were
+produced and fixed:
 
 - fixture-load failure paths leaked buffers and one returned 1 instead of
   skipping;
@@ -70,8 +77,9 @@ Findings fixed in this stretch:
 
 ## Remaining work toward the goal
 
-- Finish the clean `nitpick review` for the commits through `6471441` (the
-  reviewer endpoint answers again; the findings it raised earlier are fixed).
+- DONE: clean `nitpick review`. Verdict and disposition in `PLAN-review.md`,
+  section "Review round 2". The reviewer endpoint answers; the findings it raised
+  in both rounds are fixed or refuted, and `ctest` is 95 of 95 with no skips.
 - RESOLVED: SwiGLU hang artifact loss. The design registry keyed both `swiglu`
   and `swiglu_hang` to the one 8192 design, so the published
   `npu_swiglu_hang.pdi`/`.insts.bin` were byte-identical to the healthy image
