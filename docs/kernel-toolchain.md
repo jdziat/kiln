@@ -303,12 +303,21 @@ hardware. Tile placement, broadcast, packet-switched FIFOs and compiling core
 regions remain outside this stage.
 
 `amdoss-npu-runtime` replaces MLIR-AIE's runtime BD materialization, shim
-allocation, BD ID assignment and DMA-task lowering. It compiles single-BD
-shim tasks over static rank-one buffers, linear transfers, start, await and
-free, explicit BD IDs, burst lengths, repeats and completion tokens. The
-twelve generator fixtures produce `insts.bin` byte-identical to MLIR-AIE.
-Await releases a task's BD ID, so an awaited or freed task cannot restart.
-Strided, chained, memtile and core runtime transfers are rejected.
+allocation, BD ID assignment, DMA-task and `dma_memcpy_nd` lowering. It
+compiles shim transfers over static rank-one buffers with up to four
+strided dimensions (three wraps plus the BD iteration), `dma_configure_task_for`
+single-BD tasks with start, await and free, `dma_memcpy_nd` and `dma_wait`,
+shim `writebd`, raw `write32`/`maskwrite32`/`address_patch`, explicit BD
+IDs, burst lengths, repeats and completion tokens. Await releases a task's BD
+ID, so an awaited or freed task cannot restart. BD chains, memtile and core
+runtime BDs, and zero padding are rejected.
+
+Every NPU2 design in the local MLIR-AIE example builds (37, including GEMM,
+cascade GEMM, RMSNorm, softmax, RoPE and SwiGLU) compiles to an `insts.bin`
+byte-identical to MLIR-AIE's. `tests/fixtures/npu_runtime` keeps a sample;
+the build compiles the LLM matmul, RoPE and SwiGLU hardware-test streams from
+their placed designs into `build/fixtures`, which tests read before the
+checked-in fixtures.
 
 ## Building kernels from CMake
 

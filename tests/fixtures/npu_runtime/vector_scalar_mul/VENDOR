@@ -1,0 +1,2 @@
+MLIR-AIE programming_examples/basic/vector_scalar_mul/build/aie_in1_size.mlir.prj
+input_physical.mlir and npu_insts.mlir are vendor aiecc outputs.

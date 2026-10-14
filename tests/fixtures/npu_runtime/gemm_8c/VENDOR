@@ -1,0 +1,2 @@
+MLIR-AIE programming_examples/basic/matrix_multiplication/whole_array/build_i8/aie.mlir.prj
+input_physical.mlir and npu_insts.mlir are vendor aiecc outputs.

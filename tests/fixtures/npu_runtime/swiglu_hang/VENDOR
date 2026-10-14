@@ -1,0 +1,2 @@
+MLIR-AIE programming_examples/ml/llm_inference/norms/build/swiglu_11264.mlir.prj
+input_physical.mlir is a vendor aiecc output; insts.bin is built in-repo.

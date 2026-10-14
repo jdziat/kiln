@@ -1,0 +1,2 @@
+MLIR-AIE programming_examples/basic/matrix_multiplication/cascade/build/aie_512x512x512_32x32x32_4c.mlir.prj
+input_physical.mlir and npu_insts.mlir are vendor aiecc outputs.

@@ -1,0 +1,2 @@
+MLIR-AIE programming_examples/ml/llm_inference/softmax/build/softmax_2048x32.mlir.prj
+input_physical.mlir and npu_insts.mlir are vendor aiecc outputs.

@@ -37,12 +37,20 @@ static void *amdoss_test_read_fixture(const char *path, size_t *out_size)
   return data;
 }
 
-/* Read the fixture named leaf relative to AMDOSS_TEST_FIXTURES_DIR, falling
- * back to tests/fixtures in the current directory. */
+/* Read the fixture named leaf. Build-generated fixtures under
+ * AMDOSS_TEST_GENERATED_DIR take precedence over the checked-in ones under
+ * AMDOSS_TEST_FIXTURES_DIR (default tests/fixtures). */
 static void *amdoss_test_read_named_fixture(const char *leaf, size_t *out_size)
 {
-  const char *dir = getenv("AMDOSS_TEST_FIXTURES_DIR");
+  const char *generated = getenv("AMDOSS_TEST_GENERATED_DIR");
   char path[4096];
+  if (generated && *generated) {
+    snprintf(path, sizeof(path), "%s/%s", generated, leaf);
+    void *data = amdoss_test_read_fixture(path, out_size);
+    if (data)
+      return data;
+  }
+  const char *dir = getenv("AMDOSS_TEST_FIXTURES_DIR");
   if (dir && *dir)
     snprintf(path, sizeof(path), "%s/%s", dir, leaf);
   else

@@ -38,6 +38,8 @@ target_link_libraries(amdoss-as PRIVATE amdoss_asm)
 target_compile_options(amdoss-as PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
 add_executable(amdoss-codeobj-test tests/codeobj.c)
+# Build-generated fixtures; tests read them before tests/fixtures.
+set(AMDOSS_GENERATED_FIXTURES ${CMAKE_CURRENT_BINARY_DIR}/fixtures)
 target_include_directories(amdoss-codeobj-test PRIVATE include)
 target_link_libraries(amdoss-codeobj-test PRIVATE amdoss_asm)
 target_compile_options(amdoss-codeobj-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -84,7 +86,7 @@ add_executable(amdoss-npu-pdi-test tests/npu_pdi.c)
 target_link_libraries(amdoss-npu-pdi-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-pdi-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME npu-pdi COMMAND amdoss-npu-pdi-test)
-set_tests_properties(npu-pdi PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+set_tests_properties(npu-pdi PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}")
 add_executable(amdoss-npu-cdo-test tests/npu_cdo.c)
 add_executable(amdoss-npu-insts-test tests/npu_insts.c)
 target_link_libraries(amdoss-npu-insts-test PRIVATE amdoss_npu)
@@ -112,26 +114,26 @@ add_executable(amdoss-npu-irgen-test tests/npu_irgen.c)
 target_link_libraries(amdoss-npu-irgen-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-irgen-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME npu-irgen COMMAND amdoss-npu-irgen-test)
-set_tests_properties(npu-irgen PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+set_tests_properties(npu-irgen PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}")
 
 add_executable(amdoss-npu-runtime-test tests/npu_runtime.c)
 target_link_libraries(amdoss-npu-runtime-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-runtime-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME npu-runtime COMMAND amdoss-npu-runtime-test)
-set_tests_properties(npu-runtime PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+set_tests_properties(npu-runtime PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}")
 
 add_executable(amdoss-npu-placed-test tests/npu_placed.c)
 target_link_libraries(amdoss-npu-placed-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-placed-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME npu-placed COMMAND amdoss-npu-placed-test)
-set_tests_properties(npu-placed PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+set_tests_properties(npu-placed PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}")
 add_test(NAME npu-dump COMMAND amdoss-npu-dump-test)
-set_tests_properties(npu-dump PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
-set_tests_properties(npu-insts PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+set_tests_properties(npu-dump PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}")
+set_tests_properties(npu-insts PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}")
 target_link_libraries(amdoss-npu-cdo-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-cdo-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME npu-cdo COMMAND amdoss-npu-cdo-test)
-set_tests_properties(npu-cdo PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+set_tests_properties(npu-cdo PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}")
 add_test(NAME npu-kernel-build-cli
          COMMAND ${CMAKE_COMMAND}
                  -DAS=$<TARGET_FILE:amdoss-aie2p-as>
@@ -148,7 +150,7 @@ add_executable(amdoss-npu-asm-test tests/npu_asm.c)
 target_link_libraries(amdoss-npu-asm-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-asm-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME npu-asm COMMAND amdoss-npu-asm-test)
-set_tests_properties(npu-asm PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+set_tests_properties(npu-asm PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}")
 # The CLI end to end: assemble the vector-add core and compare with the
 # vendor .text, then check that a bad option is refused.
 add_test(NAME npu-aie2p-as-cli
@@ -158,6 +160,24 @@ add_test(NAME npu-aie2p-as-cli
                  -DREF=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/aie2p/vector_scalar_add_text.bin
                  -DOUT=${CMAKE_CURRENT_BINARY_DIR}/vector_scalar_add.bin
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/cli.cmake)
+
+# Compile the instruction streams of vendor-placed LLM designs with the in-repo
+# runtime compiler; hardware tests read them from the generated fixture dir.
+set(amdoss_generated_insts)
+foreach(design llm_matmul_bf16 rope_bf16 swiglu swiglu_hang)
+  set(source ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/npu_runtime/${design}/input_physical.mlir)
+  set(runtime ${AMDOSS_GENERATED_FIXTURES}/npu_${design}.npu_insts.mlir)
+  set(insts ${AMDOSS_GENERATED_FIXTURES}/npu_${design}.insts.bin)
+  add_custom_command(OUTPUT ${insts}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${AMDOSS_GENERATED_FIXTURES}
+    COMMAND amdoss-npu-runtime ${source} ${runtime}
+    COMMAND amdoss-npu-insts -o ${insts} ${runtime}
+    DEPENDS ${source} amdoss-npu-runtime amdoss-npu-insts
+    COMMENT "Compiling NPU runtime ${design}"
+    VERBATIM)
+  list(APPEND amdoss_generated_insts ${insts})
+endforeach()
+add_custom_target(amdoss-generated-fixtures ALL DEPENDS ${amdoss_generated_insts})
 
 add_executable(amdoss-npu-smoke tests/npu_smoke.c)
 target_link_libraries(amdoss-npu-smoke PRIVATE amdoss_npu)
@@ -337,58 +357,58 @@ add_test(NAME kernel-toolchain-package
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernel-consumer/kernel_consumer.cmake)
 add_test(NAME npu-whole-array COMMAND amdoss-npu-whole-array-test)
 set_tests_properties(npu-whole-array PROPERTIES
-  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}"
   SKIP_RETURN_CODE 77)
 add_test(NAME npu-whole-array-bf16 COMMAND amdoss-npu-whole-array-bf16-test)
 set_tests_properties(npu-whole-array-bf16 PROPERTIES
-  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}"
   SKIP_RETURN_CODE 77)
 add_test(NAME npu-whole-array-bf16-rect COMMAND amdoss-npu-whole-array-bf16-rect-test)
 set_tests_properties(npu-whole-array-bf16-rect PROPERTIES
-  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}"
   SKIP_RETURN_CODE 77)
 add_test(NAME npu-gemm-4096 COMMAND amdoss-npu-gemm-4096-test)
 add_test(NAME npu-llm-matmul-bf16 COMMAND amdoss-npu-llm-matmul-bf16-test)
 set_tests_properties(npu-llm-matmul-bf16 PROPERTIES
-  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}"
   SKIP_RETURN_CODE 77)
 set_tests_properties(npu-gemm-4096 PROPERTIES
-  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}"
   SKIP_RETURN_CODE 77)
 add_test(NAME npu-swiglu COMMAND amdoss-npu-swiglu-test)
 set_tests_properties(npu-swiglu PROPERTIES
-  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}"
   SKIP_RETURN_CODE 77)
 add_test(NAME npu-rope COMMAND amdoss-npu-rope-test)
 set_tests_properties(npu-rope PROPERTIES
-  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}"
   SKIP_RETURN_CODE 77)
 add_test(NAME npu-pipeline COMMAND amdoss-npu-pipeline-test)
 set_tests_properties(npu-pipeline PROPERTIES
-  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}"
   SKIP_RETURN_CODE 77)
 add_test(NAME npu-parallel COMMAND amdoss-npu-parallel-test)
 set_tests_properties(npu-parallel PROPERTIES
-  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}"
   SKIP_RETURN_CODE 77)
 add_test(NAME npu-cmd-chain COMMAND amdoss-npu-cmd-chain-test)
 set_tests_properties(npu-cmd-chain PROPERTIES
-  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}"
   SKIP_RETURN_CODE 77)
 add_test(NAME npu-layer-chain COMMAND amdoss-npu-layer-chain-test)
 set_tests_properties(npu-layer-chain PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME npu-attention-chain COMMAND amdoss-npu-attention-chain-test)
 set_tests_properties(npu-attention-chain PROPERTIES
-  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}"
   SKIP_RETURN_CODE 77)
 add_test(NAME npu-attention-full COMMAND amdoss-npu-attention-full-test)
 set_tests_properties(npu-attention-full PROPERTIES
-  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}"
   SKIP_RETURN_CODE 77)
 if(AMDOSS_ENABLE_HANG_RECOVERY_TEST)
   add_test(NAME npu-recovery COMMAND amdoss-npu-recovery-test)
   set_tests_properties(npu-recovery PROPERTIES
-    ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+    ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}"
     SKIP_RETURN_CODE 77)
 endif()
 add_test(NAME npu-debug-buffer COMMAND amdoss-npu-debug-buffer-test)
@@ -406,7 +426,7 @@ add_test(NAME gpu-npu-dmabuf COMMAND amdoss-gpu-npu-dmabuf-test)
 set_tests_properties(gpu-npu-dmabuf PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME gpu-npu-pipeline COMMAND amdoss-gpu-npu-pipeline-test)
 set_tests_properties(gpu-npu-pipeline PROPERTIES
-  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}"
   SKIP_RETURN_CODE 77)
 add_test(NAME gpu-kernel COMMAND amdoss-gpu-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/vadd.co)
 add_test(NAME gpu-multi-kernel COMMAND amdoss-gpu-multi-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/pair.co)

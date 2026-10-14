@@ -1,0 +1,2 @@
+MLIR-AIE programming_examples/ml/llm_inference/matmul/build/aie_512x512x512_64x64x32.mlir.prj
+input_physical.mlir is a vendor aiecc output; insts.bin is built in-repo.
