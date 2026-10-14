@@ -26,7 +26,21 @@ struct npu_route_path {
     size_t count;
 };
 
-/* Route independent circuit streams on an AIE2P partition. No packet sharing
+/* One virtual connection expands to one switchbox connection and up to two
+ * shim mux connections. Mux entries precede/follow the switch in data order.
+ * On failure the output is unchanged. This validates one connection, not
+ * resource conflicts across independent paths. */
+struct npu_route_physical {
+    struct npu_route_connect switchbox;
+    struct npu_route_connect mux[2];
+    size_t mux_count;
+};
+int npu_route_physical_connection(int columns,
+                                  const struct npu_route_connect *connection,
+                                  struct npu_route_physical *output);
+
+/* Route independent circuit streams on an AIE2P partition. Successful paths
+ * also expand to disjoint physical switchbox ports. No packet sharing
  * or multicast is implied by duplicate endpoints: those return -EINVAL.
  * Returns malloc-owned paths on success; output is NULL on failure.
  * -ENOSPC means the negotiated-congestion iteration limit was reached.

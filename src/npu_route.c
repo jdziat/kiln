@@ -13,7 +13,7 @@ enum { CHANNELS = 8, PORTS = NPU_BUNDLE_COUNT * CHANNELS,
 
 struct node {
     double distance;
-    unsigned history, used;
+    unsigned history, used, physical_used;
     int predecessor, visited;
 };
 
@@ -39,6 +39,52 @@ static int valid_port(int columns, struct npu_route_port p, int output) {
     return p.channel >= 0 && p.channel < count;
 }
 
+/* AIE2P shim DMA/NOC/PLIO endpoints reach the switch through its South
+ * ports. Mapping recovered in MLIR-AIE AIECreatePathFindFlows.cpp,
+ * ConvertFlowsToInterconnect; mux North ports face switchbox South ports.
+ * The virtual side is checked by valid_port, and each mux North channel is
+ * checked as the adjacent switchbox South channel below. */
+static int shim_channel(struct npu_route_port p, int output) {
+    if (p.bundle == NPU_DMA)
+        return output ? p.channel + 2 : (p.channel ? 7 : 3);
+    if (p.bundle == NPU_NOC)
+        return output ? p.channel + 2 : p.channel + (p.channel < 2 ? 2 : 4);
+    if (p.bundle == NPU_PLIO) return p.channel;
+    return -1;
+}
+
+int npu_route_physical_connection(int columns,
+                                  const struct npu_route_connect *connection,
+                                  struct npu_route_physical *output) {
+    if (!connection || !output) return -EINVAL;
+    struct npu_route_port src = connection->source, dst = connection->dest;
+    if (columns < 1 || columns > 8 || src.col != dst.col || src.row != dst.row ||
+        !valid_port(columns, src, 0) || !valid_port(columns, dst, 1))
+        return -EINVAL;
+    struct npu_route_physical result = {.switchbox = *connection};
+    if (src.row == 0) {
+        int input = shim_channel(src, 0), out = shim_channel(dst, 1);
+        if (input >= 0) {
+            struct npu_route_port north = {src.col, 0, NPU_NORTH, input};
+            result.mux[result.mux_count++] = (struct npu_route_connect){src, north};
+            result.switchbox.source.bundle = NPU_SOUTH;
+            result.switchbox.source.channel = input;
+        }
+        if (out >= 0) {
+            struct npu_route_port north = {dst.col, 0, NPU_NORTH, out};
+            result.mux[result.mux_count++] = (struct npu_route_connect){north, dst};
+            result.switchbox.dest.bundle = NPU_SOUTH;
+            result.switchbox.dest.channel = out;
+        }
+    }
+    src = result.switchbox.source;
+    dst = result.switchbox.dest;
+    if (!npu_route_legal(columns, src.col, src.row, src.bundle, src.channel,
+                         dst.bundle, dst.channel)) return -EINVAL;
+    *output = result;
+    return 0;
+}
+
 static void relax(struct node *nodes, int from, int to) {
     if (nodes[to].visited) return;
     double cost = (1.0 + nodes[to].history * 0.1) *
@@ -50,12 +96,21 @@ static void relax(struct node *nodes, int from, int to) {
     }
 }
 
+static int routable_edge(int columns, struct npu_route_port src,
+                         enum npu_bundle bundle, int channel) {
+    struct npu_route_connect c = {src, {src.col, src.row, bundle, channel}};
+    struct npu_route_physical ignored;
+    return src.row ? npu_route_edge(columns, src.col, src.row, src.bundle,
+                                    src.channel, bundle, channel) :
+                     !npu_route_physical_connection(columns, &c, &ignored);
+}
+
 static void successors(struct node *nodes, int columns, int id) {
     struct npu_route_port p = port_at(id);
     if (id % TILE_NODES < PORTS) {
         for (int b = 0; b < NPU_BUNDLE_COUNT; ++b)
             for (int ch = 0; ch < npu_route_dest_ports(columns, p.col, p.row, b); ++ch)
-                if (npu_route_edge(columns, p.col, p.row, p.bundle, p.channel, b, ch)) {
+                if (routable_edge(columns, p, b, ch)) {
                     struct npu_route_port dest = {p.col, p.row, b, ch};
                     relax(nodes, id, port_id(dest, 1));
                 }
@@ -114,6 +169,35 @@ static int shortest_path(struct node *nodes, int columns,
     return 0;
 }
 
+/* Shim virtual endpoints can share a physical switch port, e.g. DMA 0 and
+ * NOC 1 both enter through South 3. Count all expanded ports, but penalize an
+ * unchanged port only for usage beyond the virtual-node conflict check. */
+static int physical_conflicts(struct node *nodes, int columns,
+                              const struct npu_route_path *paths, size_t count) {
+    int total = columns * ROWS * TILE_NODES, conflicts = 0;
+    for (int n = 0; n < total; ++n) nodes[n].physical_used = 0;
+    for (int pass = 0; pass < 2; ++pass)
+        for (size_t i = 0; i < count; ++i)
+            for (size_t j = 0; j < paths[i].count; ++j) {
+                struct npu_route_physical p;
+                if (npu_route_physical_connection(columns, &paths[i].connects[j], &p))
+                    return -EINVAL;
+                int ids[] = {port_id(p.switchbox.source, 0), port_id(p.switchbox.dest, 1)};
+                int virtual_ids[] = {port_id(paths[i].connects[j].source, 0),
+                                     port_id(paths[i].connects[j].dest, 1)};
+                for (int k = 0; k < 2; ++k) {
+                    if (!pass) {
+                        ++nodes[ids[k]].physical_used;
+                    } else if (nodes[ids[k]].physical_used >
+                               (ids[k] == virtual_ids[k] ? nodes[ids[k]].used : 1)) {
+                        ++nodes[virtual_ids[k]].history;
+                        ++conflicts;
+                    }
+                }
+            }
+    return conflicts;
+}
+
 void npu_route_paths_free(struct npu_route_path *paths, size_t count) {
     if (!paths) return;
     for (size_t i = 0; i < count; ++i) free(paths[i].connects);
@@ -156,6 +240,12 @@ int npu_route_circuits(int columns, const struct npu_route_flow *flows,
                 ++nodes[n].history;
                 ++conflicts;
             }
+        int physical = physical_conflicts(nodes, columns, paths, count);
+        if (physical < 0) {
+            rc = physical;
+            goto done;
+        }
+        conflicts += physical;
         if (!conflicts) {
             *output = paths;
             free(nodes);

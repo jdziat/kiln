@@ -4,6 +4,13 @@ enable_testing()
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
+# Installed toolchain executables find the shared libraries installed beside
+# them without LD_LIBRARY_PATH.
+if(NOT DEFINED CMAKE_INSTALL_RPATH)
+  file(RELATIVE_PATH AMDOSS_BIN_TO_LIB
+       "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
+  set(CMAKE_INSTALL_RPATH "$ORIGIN/${AMDOSS_BIN_TO_LIB}")
+endif()
 # amdoss_add_gpu_kernel()/amdoss_add_npu_kernel(), also installed for consumers.
 include(cmake/amdossKernel.cmake)
 option(AMDOSS_ENABLE_HANG_RECOVERY_TEST
@@ -397,6 +404,18 @@ if(AMDOSS_HAVE_CLANG_KERNELS)
     add_test(NAME gpu-code-object-v4 COMMAND amdoss-gpu-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/vadd_v4.co)
     add_test(NAME gpu-code-object-v5 COMMAND amdoss-gpu-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/vadd_v5.co)
     set_tests_properties(gpu-code-object-v4 gpu-code-object-v5 PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+# NPU hardware tests share the driver's device-global hardware-context table.
+# Serialize them so npu-parallel's context-count checks see only its contexts.
+set_tests_properties(npu-smoke npu-passthrough npu-gemm npu-rmsnorm npu-softmax
+                     npu-chained npu-custom-kernel npu-whole-array
+                     npu-whole-array-bf16 npu-whole-array-bf16-rect npu-gemm-4096
+                     npu-llm-matmul-bf16 npu-swiglu npu-rope npu-pipeline
+                     npu-parallel npu-cmd-chain npu-layer-chain npu-attention-chain
+                     npu-attention-full npu-debug-buffer gpu-npu-dmabuf
+                     gpu-npu-pipeline PROPERTIES RESOURCE_LOCK amdoss-npu-device)
+if(AMDOSS_ENABLE_HANG_RECOVERY_TEST)
+  set_tests_properties(npu-recovery PROPERTIES RESOURCE_LOCK amdoss-npu-device)
 endif()
 add_executable(amdoss-npu-config-test tests/npu_config.c)
 target_include_directories(amdoss-npu-config-test PRIVATE include)
