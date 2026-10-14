@@ -64,10 +64,10 @@ fail() { echo "FAIL: $*" >&2; echo "FAIL: replacement GPU build did not complete
 # ---- 1. locate the upstream source clone -----------------------------------
 CLONE="${REPLACEMENT_CLONE:-}"
 if [ -z "$CLONE" ]; then
-	for c in "$REPO/../build-replacement/linux-7.0.14" \
+	for c in "$REPO/build-replacement/linux-7.0.14" \
+	         "$REPO/../build-replacement/linux-7.0.14" \
 	         "$HOME/code/xdna-driver/build-replacement/linux-7.0.14"; do
 		[ -f "$c/drivers/gpu/drm/amd/amdgpu/amdgpu_trace.h" ] || continue
-		[ -d "$c/.git" ] || continue
 		CLONE="$(cd "$c" && pwd)"; break
 	done
 fi
@@ -87,6 +87,10 @@ restore_trace_path() {
 	local rel="$1" f="$CLONE/$1" want have
 	[ -f "$f" ] || fail "missing trace header: $f"
 	want="$(git -C "$CLONE" show "HEAD:$rel" 2>/dev/null | grep -m1 '^#define TRACE_INCLUDE_PATH')"
+	if [ -z "$want" ] && [ ! -d "$CLONE/.git" ]; then
+		# tarball clone: the pristine upstream value is TRACE_INCLUDE_PATH .
+		want="#define TRACE_INCLUDE_PATH ."
+	fi
 	[ -n "$want" ] || fail "cannot read upstream TRACE_INCLUDE_PATH for $rel"
 	have="$(grep -m1 '^#define TRACE_INCLUDE_PATH' "$f")"
 	if [ "$have" = "$want" ]; then

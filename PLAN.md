@@ -18,8 +18,13 @@ LLM-capable GPU/NPU driver) is not finished.
   draft files were removed; and `.furrow/` is harness-generated state (`family-id`/`workspace-id`) now
   covered by `.gitignore`, so it no longer shows as dirty.
 - `cmake -S . -B build && cmake --build build -j8 && ctest --test-dir build -j4`
-  passes 95 of 95 tests, re-run at `57e687e` in this working copy (4.6 s), with
-  zero skips: the NPU tests ran against `/dev/accel/accel0` (PCI 0000:c6:00.1,
+  passed 95 of 95 tests at `57e687e` **while a GPU was bound**; the figures in
+  this paragraph, and the "95 of 95 with zero skips" claims at §131 and §96, are
+  historical. Re-measured 2026-10-14 23:47 UTC on this node: **101 tests total,
+  83 passed, 18 skipped (all `gpu-*`, exit 77 because no GPU is bound — the
+  stock `amdgpu` is stuck in `Unloading` after a 22:15 kernel oops), 0 failed**
+  (`bash tools/verify-baseline.sh` → 101/101 "passed" counting skips). The two
+  counts differ because the suite grew from 95 to 101 tests after `57e687e`: the NPU tests ran against `/dev/accel/accel0` (PCI 0000:c6:00.1,
   AIE 8x6, fw 1.1.2) and the GPU tests against the render node
   `/dev/dri/renderD128` (`amdoss_gpu_open(NULL)` resolves it through
   `/dev/dri/by-path/pci-0000:c5:00.0-render` - no test opens `card0`).
@@ -93,7 +98,9 @@ harness rather than the deliverable.
 
 - DONE: clean `nitpick review`. Verdict and disposition in `PLAN-review.md`,
   section "Review round 2". The reviewer endpoint answers; the findings it raised
-  in both rounds are fixed or refuted, and `ctest` is 95 of 95 with no skips.
+  in both rounds are fixed or refuted, and `ctest` then read 95 of 95 with no
+  skips (historical: measured against a bound GPU; see the 2026-10-14 re-measurement
+  in the bullet above — 101 total / 83 passed / 18 skipped / 0 failed).
 - RESOLVED: SwiGLU hang artifact loss. The design registry keyed both `swiglu`
   and `swiglu_hang` to the one 8192 design, so the published
   `npu_swiglu_hang.pdi`/`.insts.bin` were byte-identical to the healthy image
@@ -126,9 +133,11 @@ harness rather than the deliverable.
   it can program; its kernarg construction covers global-buffer and by-value
   arguments. Still open: only GFX11 targets are validated, and private/persistent
   queues and any scratch use outside this launcher path are outstanding.
-  `ctest -R gpu-` passes 17 of 17 on the GPU render node
-  (`/dev/dri/renderD128`), including `gpu-scratch-guard` and `gpu-kfd-scratch`;
-  the full suite passes 95 of 95 with zero skips.
+  `ctest -R gpu-` passed 17 of 17 on the GPU render node
+  (`/dev/dri/renderD128`) **while a GPU was bound** — re-measured 2026-10-14 23:47 UTC
+  with nothing bound: `gpu-` is 23 tests, 5 passed / 18 skipped / 0 failed; the full
+  suite is 101 total / 83 passed / 18 skipped / 0 failed. The "zero skips" line holds
+  only on a bound GPU, which this node currently is not.
 - NPU: the named instruction-stream coverage gap is closed. The 11264-wide
   SwiGLU stream now has a reference - the restored vendor stream, which the
   in-tree design regenerates byte for byte, checked by

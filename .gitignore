@@ -2,3 +2,10 @@
 /build-*/
 __pycache__/
 .furrow/
+
+# Scratch plan copies written by review/round-trip tooling (never commit these).
+PLAN.md.yours
+PLAN.md.yours.yours
+*.yours
+/Testing/
+/dist/
