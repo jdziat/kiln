@@ -1,3 +1,9 @@
--- Configuring done (0.0s)
+-- The C compiler identification is GNU 13.3.0
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: /usr/bin/cc - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Configuring done (0.1s)
 -- Generating done (0.1s)
--- Build files have been written to: /home/jdziat/.codeaf/v3/projects/-home-jdziat-code-amd-npu-oss/3fa4ec70c8cf4ba4/trees/42/build-drv-gpu
+-- Build files have been written to: /home/jdziat/.codeaf/v3/projects/-home-jdziat-code-amd-npu-oss/3fa4ec70c8cf4ba4/trees/66/build-drv-gpu
