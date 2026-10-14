@@ -8,7 +8,7 @@
 
 /* Read an entire file. Returns a malloc'd buffer and sets *out_size, or NULL
  * on failure. The caller frees the buffer. */
-static void *amdoss_test_read_fixture(const char *path, size_t *out_size)
+static inline void *amdoss_test_read_fixture(const char *path, size_t *out_size)
 {
   FILE *file = fopen(path, "rb");
   if (!file)
@@ -40,7 +40,7 @@ static void *amdoss_test_read_fixture(const char *path, size_t *out_size)
 /* Read the fixture named leaf. Build-generated fixtures under
  * AMDOSS_TEST_GENERATED_DIR take precedence over the checked-in ones under
  * AMDOSS_TEST_FIXTURES_DIR (default tests/fixtures). */
-static void *amdoss_test_read_named_fixture(const char *leaf, size_t *out_size)
+static inline void *amdoss_test_read_named_fixture(const char *leaf, size_t *out_size)
 {
   const char *generated = getenv("AMDOSS_TEST_GENERATED_DIR");
   char path[4096];

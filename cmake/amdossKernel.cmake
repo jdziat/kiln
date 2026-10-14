@@ -149,7 +149,9 @@ function(amdoss_add_npu_kernel name)
   set(runtime "${ir}")
   if(ARG_RUNTIME)
     get_filename_component(runtime "${ARG_RUNTIME}" ABSOLUTE)
-  elseif(ARG_PLACED)
+  else()
+    # Physical IR (given, or generated from PLACED) still holds runtime DMA
+    # tasks; lower them to the aiex.npu.* ops amdoss-npu-insts encodes.
     _amdoss_tool(AMDOSS_NPU_RUNTIME amdoss-npu-runtime runtime_depends)
     set(runtime "${dir}/npu_insts.mlir")
     add_custom_command(OUTPUT "${runtime}"

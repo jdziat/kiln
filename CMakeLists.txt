@@ -190,7 +190,7 @@ add_test(NAME npu-aie2p-objdump-cli
 # Compile the instruction streams of vendor-placed LLM designs with the in-repo
 # runtime compiler; hardware tests read them from the generated fixture dir.
 set(amdoss_generated_insts)
-foreach(design llm_matmul_bf16 rope_bf16 swiglu swiglu_hang)
+foreach(design rope_bf16 swiglu swiglu_hang)
   set(source ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/npu_runtime/${design}/input_physical.mlir)
   set(runtime ${AMDOSS_GENERATED_FIXTURES}/npu_${design}.npu_insts.mlir)
   set(insts ${AMDOSS_GENERATED_FIXTURES}/npu_${design}.insts.bin)
@@ -298,7 +298,28 @@ target_compile_options(amdoss-npu-whole-array-bf16-test PRIVATE -Wall -Wextra -W
 add_executable(amdoss-npu-whole-array-bf16-rect-test tests/npu_whole_array_bf16_rect.c)
 target_link_libraries(amdoss-npu-whole-array-bf16-rect-test PRIVATE amdoss_npu m)
 target_compile_options(amdoss-npu-whole-array-bf16-rect-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+# The 32-core LLM bf16 matmul, built from its core listing and the placed
+# physical IR with the in-repo assembler, CDO writer and PDI packer. The
+# hardware test runs this image; tests/npu_pdi.c separately requires it to
+# match the vendor PDI fixture byte for byte.
+set(amdoss_llm_matmul_cores)
+foreach(row 2 3 4 5)
+  foreach(col 0 1 2 3 4 5 6 7)
+    list(APPEND amdoss_llm_matmul_cores
+      "${col},${row}=${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/llm_matmul_bf16/mm_core.s")
+  endforeach()
+endforeach()
+amdoss_add_npu_kernel(amdoss-llm-matmul-bf16
+  CORES ${amdoss_llm_matmul_cores}
+  IR ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/npu_runtime/llm_matmul_bf16/input_physical.mlir
+  OUTPUT_DIR ${AMDOSS_GENERATED_FIXTURES}/llm_matmul_bf16
+  NO_HAZARD_CHECK
+  DEPENDS amdoss-aie2p-as amdoss-npu-runtime amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts)
 add_executable(amdoss-npu-llm-matmul-bf16-test tests/npu_llm_matmul_bf16.c)
+add_dependencies(amdoss-npu-llm-matmul-bf16-test amdoss-llm-matmul-bf16)
+target_compile_definitions(amdoss-npu-llm-matmul-bf16-test PRIVATE
+  "LLM_MATMUL_PDI=\"${amdoss-llm-matmul-bf16_PDI}\""
+  "LLM_MATMUL_INSTS=\"${amdoss-llm-matmul-bf16_INSTS}\"")
 target_link_libraries(amdoss-npu-llm-matmul-bf16-test PRIVATE amdoss_npu m)
 target_compile_options(amdoss-npu-llm-matmul-bf16-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-npu-gemm-4096-test tests/npu_gemm_4096.c)
@@ -443,6 +464,11 @@ set_tests_properties(npu-whole-array-bf16-rect PROPERTIES
   SKIP_RETURN_CODE 77)
 add_test(NAME npu-gemm-4096 COMMAND amdoss-npu-gemm-4096-test)
 add_test(NAME npu-llm-matmul-bf16 COMMAND amdoss-npu-llm-matmul-bf16-test)
+# The in-repo build of that image must equal the vendor-built PDI fixture.
+add_test(NAME npu-llm-matmul-bf16-pdi
+         COMMAND ${CMAKE_COMMAND} -E compare_files
+                 ${amdoss-llm-matmul-bf16_PDI}
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/npu_llm_matmul_bf16.pdi)
 set_tests_properties(npu-llm-matmul-bf16 PROPERTIES
   ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES}"
   SKIP_RETURN_CODE 77)

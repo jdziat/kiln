@@ -954,6 +954,14 @@ while its partial sums are rounded to bf16, so the error is the accumulator
 precision the design chose, not a wrong product: every one matches the model,
 and all are within 2^-7 of sum_k |A B| at K <= 1024.
 
+The image is now built in this tree. `tests/aie2p/llm_matmul_bf16/mm_core.s`
+is `amdoss-aie2p-objdump`'s listing of the vendor core program (all 32 cores
+run the same bytes); `amdoss_add_npu_kernel` assembles it for every compute
+tile and lowers `tests/fixtures/npu_runtime/llm_matmul_bf16/input_physical.mlir`
+to CDOs, a PDI and an instruction stream. `npu-llm-matmul-bf16-pdi` requires
+that PDI to equal the vendor-built fixture byte for byte, and the hardware
+test loads the in-repo build instead of the fixture.
+
 The `npu-llm-matmul-bf16` CTest runs the 512x512x512 build from these fixtures
 with random integer A and B in [-4, 4] and checks all 262144 outputs bit for bit
 against the host model:
