@@ -23,21 +23,35 @@ static char *read_all(FILE *f, size_t *size) {
 }
 
 int main(int argc, char **argv) {
-    int symbols = argc == 4 && !strcmp(argv[1], "--symbols");
-    if (argc != 3 && !symbols) {
-        fprintf(stderr, "usage: %s [--symbols] placed.mlir output\n"
-                        "  --symbols writes AIE2P assembler .equ lines for core FIFO buffers and locks\n",
-                argv[0]);
+    int symbols = 0, tiled = 0;
+    unsigned col = 0, row = 0;
+    const char *prog = argv[0];
+    if (argc >= 2 && !strcmp(argv[1], "--symbols")) { symbols = 1; ++argv; --argc; }
+    if (symbols && argc >= 3 && !strcmp(argv[1], "--tile")) {
+        char end;
+        if (sscanf(argv[2], "%u,%u%c", &col, &row, &end) != 2) {
+            fprintf(stderr, "%s: bad --tile '%s' (want col,row)\n", prog, argv[2]);
+            return 2;
+        }
+        tiled = 1;
+        argv += 2;
+        argc -= 2;
+    }
+    if (argc != 3) {
+        fprintf(stderr, "usage: %s [--symbols [--tile col,row]] placed.mlir output\n"
+                        "  --symbols writes AIE2P assembler .equ lines for core FIFO buffers and locks\n"
+                        "  --tile limits them to one core's FIFO ends, in that core's address view\n",
+                prog);
         return 2;
     }
-    argv += symbols;
     FILE *in = strcmp(argv[1], "-") ? fopen(argv[1], "rb") : stdin;
     if (!in) { perror(argv[1]); return 1; }
     size_t size = 0, out_size = 0;
     char *text = read_all(in, &size), *out = NULL, error[256] = {0};
     if (in != stdin) fclose(in);
     if (!text) { fprintf(stderr, "%s: read failed\n", argv[1]); return 1; }
-    int rc = (symbols ? amdoss_npu_irgen_symbols : amdoss_npu_irgen)(text, size, &out, &out_size,
+    int rc = tiled ? amdoss_npu_irgen_tile_symbols(text, size, col, row, &out, &out_size, error, sizeof error)
+           : (symbols ? amdoss_npu_irgen_symbols : amdoss_npu_irgen)(text, size, &out, &out_size,
                                                                     error, sizeof error);
     free(text);
     if (rc) { fprintf(stderr, "%s: %s\n", argv[1], error[0] ? error : strerror(-rc)); return 1; }

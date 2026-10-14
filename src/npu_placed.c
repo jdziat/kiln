@@ -172,7 +172,9 @@ static int assigned_op(struct parser *p, struct npu_placed *d) {
             take(p, ")") || take(p, "{") || take(p, "aie.end") || take(p, "}"))
             return -EINVAL;
         if (d->tiles[t].row < 2 || d->tiles[t].core) return fail(p, "invalid or duplicate core");
-        d->tiles[t].core = 1;
+        int cores = 0;
+        for (size_t i = 0; i < d->tile_count; ++i) cores += d->tiles[i].core != 0;
+        d->tiles[t].core = cores + 1;
         return 0;
     }
     if (d->tile_count == NPU_PLACED_TILES) return fail(p, "too many tiles");

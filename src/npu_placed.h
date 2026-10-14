@@ -9,7 +9,7 @@ enum { NPU_PLACED_TILES = 48, NPU_PLACED_FIFOS = 96, NPU_PLACED_LINKS = 48,
 struct npu_placed_tile {
     char name[NPU_PLACED_NAME];
     unsigned col, row;
-    int core;
+    int core; /* 0: no core; else 1 + position among the aie.core ops */
 };
 struct npu_placed_fifo {
     char name[NPU_PLACED_NAME];

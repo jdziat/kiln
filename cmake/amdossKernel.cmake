@@ -7,17 +7,25 @@
 #       Assemble an AMDHSA code object with amdoss-as. Creates the target
 #       <name> and sets <name>_CODE_OBJECT to the .co path.
 #
-#   amdoss_add_npu_kernel(<name> CORE <file.s> (IR <physical.mlir> | PLACED <placed.mlir>)
-#                         [RUNTIME <npu_insts.mlir>] [TILE <col,row>]
+#   amdoss_add_npu_kernel(<name> (CORE <file.s> [TILE <col,row>] |
+#                                 CORES <col,row>=<file.s>...)
+#                         (IR <physical.mlir> | PLACED <placed.mlir>)
+#                         [RUNTIME <npu_insts.mlir>]
 #                         [OUTPUT_DIR <dir>] [HEADER <file.h>]
 #                         [SYMBOL <prefix>] [DEPENDS <file-or-target>...])
-#       Assemble one AIE2P core program, lower physical IR to CDOs, and pack
-#       them into a PDI. PLACED first generates physical IR with
+#       Assemble AIE2P core programs, lower physical IR to CDOs, and pack
+#       them into a PDI. CORE puts one program on TILE (default 0,2); CORES
+#       gives each compute tile its own program, which may be the same file
+#       for several tiles. PLACED first generates physical IR with
 #       amdoss-npu-irgen and compiles its runtime tasks with amdoss-npu-runtime.
+#       It also writes symbols.s (CORE) or symbols_<col>_<row>.s (CORES): the
+#       FIFO buffer and lock names each core program is assembled with, in
+#       that core's address view (see docs/kernel-toolchain.md).
 #       An explicit RUNTIME supplies already lowered instruction IR, converted to
 #       insts.bin. HEADER embeds both in a C header as <SYMBOL>_pdi and
 #       <SYMBOL>_insts with <SYMBOL>_PDI_SIZE and <SYMBOL>_INSTS_SIZE. Creates
-#       the target <name> and sets <name>_PDI, <name>_INSTS and <name>_ELF.
+#       the target <name> and sets <name>_PDI and <name>_INSTS, and <name>_ELF
+#       to the core ELF (CORE) or the list of core ELFs (CORES).
 #
 # The tools come from AMDOSS_AS, AMDOSS_AIE2P_AS, AMDOSS_NPU_IRGEN, AMDOSS_NPU_CDO,
 # AMDOSS_NPU_RUNTIME, AMDOSS_NPU_PDI and AMDOSS_NPU_INSTS when set, otherwise from the amdoss::
@@ -78,21 +86,41 @@ endfunction()
 
 function(amdoss_add_npu_kernel name)
   cmake_parse_arguments(PARSE_ARGV 1 ARG ""
-    "CORE;IR;PLACED;RUNTIME;TILE;OUTPUT_DIR;HEADER;SYMBOL" "DEPENDS")
-  if(NOT ARG_CORE OR ARG_UNPARSED_ARGUMENTS OR
+    "CORE;IR;PLACED;RUNTIME;TILE;OUTPUT_DIR;HEADER;SYMBOL" "CORES;DEPENDS")
+  if((NOT ARG_CORE AND NOT ARG_CORES) OR (ARG_CORE AND ARG_CORES) OR
+     (ARG_TILE AND ARG_CORES) OR ARG_UNPARSED_ARGUMENTS OR
      (ARG_IR AND ARG_PLACED) OR (NOT ARG_IR AND NOT ARG_PLACED))
-    message(FATAL_ERROR "amdoss_add_npu_kernel(${name} CORE <file.s> "
+    message(FATAL_ERROR "amdoss_add_npu_kernel(${name} (CORE <file.s> [TILE <col,row>] | "
+                        "CORES <col,row>=<file.s>...) "
                         "(IR <physical.mlir> | PLACED <placed.mlir>) ...)")
   endif()
   _amdoss_tool(AMDOSS_AIE2P_AS amdoss-aie2p-as)
   _amdoss_tool(AMDOSS_NPU_CDO amdoss-npu-cdo)
   _amdoss_tool(AMDOSS_NPU_PDI amdoss-npu-pdi)
   _amdoss_tool(AMDOSS_NPU_INSTS amdoss-npu-insts)
-  get_filename_component(core "${ARG_CORE}" ABSOLUTE)
-  set(tile "0,2")
-  if(ARG_TILE)
-    set(tile "${ARG_TILE}")
+  # cores: parallel lists of "col,row" tiles and absolute program paths.
+  set(core_tiles "")
+  set(core_files "")
+  if(ARG_CORE)
+    set(tile "0,2")
+    if(ARG_TILE)
+      set(tile "${ARG_TILE}")
+    endif()
+    set(ARG_CORES "${tile}=${ARG_CORE}")
   endif()
+  foreach(spec IN LISTS ARG_CORES)
+    if(NOT spec MATCHES "^([0-9]+),([0-9]+)=(.+)$")
+      message(FATAL_ERROR "amdoss_add_npu_kernel(${name}): CORES entry '${spec}' "
+                          "is not <col,row>=<file.s>")
+    endif()
+    set(tile "${CMAKE_MATCH_1},${CMAKE_MATCH_2}")
+    if(tile IN_LIST core_tiles)
+      message(FATAL_ERROR "amdoss_add_npu_kernel(${name}): tile ${tile} has two programs")
+    endif()
+    get_filename_component(file "${CMAKE_MATCH_3}" ABSOLUTE)
+    list(APPEND core_tiles "${tile}")
+    list(APPEND core_files "${file}")
+  endforeach()
   set(dir "${CMAKE_CURRENT_BINARY_DIR}/${name}")
   if(ARG_OUTPUT_DIR)
     get_filename_component(dir "${ARG_OUTPUT_DIR}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_BINARY_DIR}")
@@ -103,25 +131,15 @@ function(amdoss_add_npu_kernel name)
   endif()
 
   file(MAKE_DIRECTORY "${dir}")
-  set(core_inputs "${core}")
   if(ARG_PLACED)
     _amdoss_tool(AMDOSS_NPU_IRGEN amdoss-npu-irgen irgen_depends)
     get_filename_component(placed "${ARG_PLACED}" ABSOLUTE)
     set(ir "${dir}/input_physical.mlir")
-    set(symbols "${dir}/symbols.s")
     add_custom_command(OUTPUT "${ir}"
       COMMAND "${AMDOSS_NPU_IRGEN}" "${placed}" "${ir}"
       DEPENDS "${placed}" ${irgen_depends}
       COMMENT "Generating NPU physical design ${name}"
       VERBATIM)
-    # The core program sees FIFO buffers and locks by name: <fifo>_buff_<n>,
-    # <fifo>_prod_lock, <fifo>_cons_lock, <fifo>_depth and <fifo>_bytes.
-    add_custom_command(OUTPUT "${symbols}"
-      COMMAND "${AMDOSS_NPU_IRGEN}" --symbols "${placed}" "${symbols}"
-      DEPENDS "${placed}" ${irgen_depends}
-      COMMENT "Generating NPU core symbols ${name}"
-      VERBATIM)
-    set(core_inputs "${symbols}" "${core}")
   else()
     get_filename_component(ir "${ARG_IR}" ABSOLUTE)
   endif()
@@ -137,19 +155,48 @@ function(amdoss_add_npu_kernel name)
       COMMENT "Compiling NPU runtime tasks ${name}"
       VERBATIM)
   endif()
-  set(elf "${dir}/core.elf")
   set(cdos "${dir}/elfs.cdo" "${dir}/init.cdo" "${dir}/enable.cdo")
   set(pdi "${dir}/image.pdi")
   set(insts "${dir}/insts.bin")
-  add_custom_command(OUTPUT "${elf}"
-    COMMAND "${AMDOSS_AIE2P_AS}" -o "${elf}" ${core_inputs}
-    DEPENDS ${core_inputs} ${ARG_DEPENDS}
-    COMMENT "Assembling NPU core ${name}"
-    VERBATIM)
+  set(elfs "")
+  set(core_args "")
+  list(LENGTH core_tiles n_cores)
+  math(EXPR last "${n_cores} - 1")
+  foreach(i RANGE ${last})
+    list(GET core_tiles ${i} tile)
+    list(GET core_files ${i} file)
+    if(ARG_CORE)
+      set(elf "${dir}/core.elf")
+      set(symbols "${dir}/symbols.s")
+    else()
+      string(REPLACE "," "_" tag "${tile}")
+      set(elf "${dir}/core_${tag}.elf")
+      set(symbols "${dir}/symbols_${tag}.s")
+    endif()
+    set(core_prefix "")
+    if(ARG_PLACED)
+      # Each core program sees its own FIFO ends by name, in its own address
+      # view: <fifo>_buff_<n>, <fifo>_prod_lock, <fifo>_cons_lock,
+      # <fifo>_depth and <fifo>_bytes.
+      add_custom_command(OUTPUT "${symbols}"
+        COMMAND "${AMDOSS_NPU_IRGEN}" --symbols --tile "${tile}" "${placed}" "${symbols}"
+        DEPENDS "${placed}" ${irgen_depends}
+        COMMENT "Generating NPU core symbols ${name} (${tile})"
+        VERBATIM)
+      set(core_prefix "${symbols}")
+    endif()
+    add_custom_command(OUTPUT "${elf}"
+      COMMAND "${AMDOSS_AIE2P_AS}" -o "${elf}" ${core_prefix} "${file}"
+      DEPENDS ${core_prefix} "${file}" ${ARG_DEPENDS}
+      COMMENT "Assembling NPU core ${name} (${tile})"
+      VERBATIM)
+    list(APPEND elfs "${elf}")
+    list(APPEND core_args --core "${tile}=${elf}")
+  endforeach()
   add_custom_command(OUTPUT ${cdos}
-    COMMAND "${AMDOSS_NPU_CDO}" --elfs "${dir}/elfs.cdo" --core "${tile}=${elf}"
+    COMMAND "${AMDOSS_NPU_CDO}" --elfs "${dir}/elfs.cdo" ${core_args}
             --init "${dir}/init.cdo" --enable "${dir}/enable.cdo" "${ir}"
-    DEPENDS "${elf}" "${ir}"
+    DEPENDS ${elfs} "${ir}"
     COMMENT "Lowering NPU design ${name} to CDOs"
     VERBATIM)
   add_custom_command(OUTPUT "${pdi}"
@@ -175,7 +222,7 @@ function(amdoss_add_npu_kernel name)
     list(APPEND outputs "${header}")
   endif()
   add_custom_target(${name} DEPENDS ${outputs})
-  set(${name}_ELF "${elf}" PARENT_SCOPE)
+  set(${name}_ELF "${elfs}" PARENT_SCOPE)
   set(${name}_PDI "${pdi}" PARENT_SCOPE)
   set(${name}_INSTS "${insts}" PARENT_SCOPE)
 endfunction()

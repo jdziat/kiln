@@ -98,6 +98,38 @@ static int check_symbols(const char *root) {
     CHECK(!strstr(out, "in_buff") && !strstr(out, "out_fwd"));
     free(out);
     free(ir);
+    /* Shared-memory FIFOs from tile (1, 3) to each neighbour: every far end
+     * names the owner ring through its south, west or north view (data base
+     * 0x40000 + 0x10000 * view, locks 16 * view) or, for the west neighbour,
+     * through its own memory, where MLIR-AIE puts that ring. */
+    snprintf(path, sizeof path, "%s/npu_irgen/neighbors/placed.mlir", root);
+    free(placed);
+    placed = read_file(path, &placed_size);
+    CHECK(placed);
+    static const struct { unsigned col, row; const char *line; } views[] = {
+        {1, 3, ".equ toN_buff_0, 0x70480\n"}, {1, 3, ".equ toS_prod_lock, 0x34\n"},
+        {1, 3, ".equ toW_buff_0, 0x50400\n"}, {1, 3, ".equ toW_cons_lock, 0x11\n"},
+        {1, 4, ".equ toN_buff_0, 0x40480\n"}, {1, 4, ".equ toN_cons_lock, 0x3\n"},
+        {1, 2, ".equ toS_buff_1, 0x6c000\n"}, {1, 2, ".equ toS_prod_lock, 0x24\n"},
+        {2, 3, ".equ toE_buff_0, 0x50400\n"}, {2, 3, ".equ toE_cons_lock, 0x17\n"},
+        {0, 3, ".equ toW_buff_0, 0x70400\n"}, {0, 3, ".equ toW_prod_lock, 0x30\n"},
+    };
+    for (size_t i = 0; i < sizeof views / sizeof views[0]; ++i) {
+        rc = amdoss_npu_irgen_tile_symbols(placed, placed_size, views[i].col, views[i].row,
+                                           &out, &size, error, sizeof error);
+        CHECK(!rc && out);
+        if (!strstr(out, views[i].line))
+            fprintf(stderr, "tile (%u, %u) lacks %s%s", views[i].col, views[i].row, views[i].line, out);
+        CHECK(strstr(out, views[i].line));
+        free(out);
+    }
+    /* Each core sees only its own ends; an undeclared tile is refused. */
+    CHECK(!amdoss_npu_irgen_tile_symbols(placed, placed_size, 1, 4, &out, &size, error, sizeof error));
+    CHECK(!strstr(out, "toS") && !strstr(out, "toE"));
+    free(out);
+    out = (char *)1;
+    CHECK(amdoss_npu_irgen_tile_symbols(placed, placed_size, 3, 3, &out, &size, error, sizeof error) == -ENOENT);
+    CHECK(!out && strstr(error, "(3, 3)"));
     /* FIFO names that cannot be assembler symbols are refused. */
     static const char dashed[] =
         "module { aie.device(npu2_1col) { %t = aie.tile(0, 2) %s = aie.tile(0, 0)\n"
@@ -122,7 +154,9 @@ int main(void) {
     if (!root) root = "tests/fixtures";
     if (check_symbols(root)) return 1;
     const char *cases[] = {"big", "ctl", "depth3", "direct", "linked", "lk_eq",
-                           "lk_out_big", "lk_out_small", "lk_up", "mt", "twocol", "vadd", "vector_scalar_add_asm"};
+                           "lk_out_big", "lk_out_small", "lk_up", "matvec_bf16", "mt",
+                           "neighbors", "pipeline2_asm", "twocol", "vadd",
+                           "vector_scalar_add_asm"};
     int failed = 0;
     for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) failed |= check_case(root, cases[i]);
     char *out = (char *)1, error[64];

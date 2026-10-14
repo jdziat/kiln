@@ -18,6 +18,7 @@
  * one memtile ring owned by the larger FIFO element; equal sizes keep the input. */
 struct endpoint {
     unsigned tile, owner, depth, unit_bits, units, channel, lock[2], bd[128];
+    int shared; /* adjacent compute tiles: no DMA, both cores use owner memory */
     const char *type;
     uint32_t address[128];
     unsigned bank[128];
@@ -55,6 +56,34 @@ static void print(struct lowering *g, const char *format, ...) {
     va_end(ap);
 }
 
+/* AIE2 core (cc, cr) reaches the data memory and locks of its own tile, the
+ * west neighbour, and the compute tiles directly north and south of it
+ * (MLIR-AIE AIE2TargetModel::isLegalMemAffinity). */
+static int core_reaches(const struct npu_placed_tile *core, const struct npu_placed_tile *mem) {
+    if (core->row < 2 || mem->row < 2) return 0;
+    if (core->row == mem->row) return mem->col == core->col || mem->col + 1 == core->col;
+    return mem->col == core->col && (mem->row == core->row + 1 || mem->row + 1 == core->row);
+}
+
+/* Index of mem's memory module in core's address view: south, west, north,
+ * east (self). Data bases are 0x40000 + 0x10000 * index; locks 16 * index. */
+static unsigned view_index(const struct npu_placed_tile *core, const struct npu_placed_tile *mem) {
+    if (mem->row + 1 == core->row) return 0;
+    if (mem->col + 1 == core->col) return 1;
+    if (mem->row == core->row + 1) return 2;
+    return 3;
+}
+
+/* MLIR-AIE's column control overlay routes TileControl -> South:0 only in
+ * columns whose shim tile the design declares; it records the tiles before
+ * creating any missing shim, so a column of only compute tiles gets none. */
+static unsigned control_columns(const struct npu_placed *d) {
+    unsigned control = 0;
+    for (unsigned t = 0; t < d->tile_count; ++t)
+        if (!d->tiles[t].row) control |= 1u << d->tiles[t].col;
+    return control;
+}
+
 static int prepare(struct lowering *g) {
     struct npu_placed *d = g->design;
     for (size_t t = 0; t < d->tile_count; ++t)
@@ -70,9 +99,15 @@ static int prepare(struct lowering *g) {
         e->depth = d->tiles[e->tile].row ? f->depth : 0;
         const struct npu_placed_tile *p = &d->tiles[f->producer];
         const struct npu_placed_tile *c = &d->tiles[f->consumer];
-        /* A compute-to-compute FIFO needs shared-memory lowering, not DMA. */
-        if (f->producer == f->consumer || (p->row >= 2 && c->row >= 2))
-            return -ENOTSUP;
+        if (f->producer == f->consumer) return -ENOTSUP;
+        /* Neighbouring cores share one ring through the memory interface.
+         * MLIR-AIE places it on the producer unless only the producer can
+         * reach the consumer's memory (objectFifo share_direction). */
+        if (i & 1 && (core_reaches(c, p) || core_reaches(p, c))) {
+            unsigned owner = core_reaches(c, p) ? i - 1 : i;
+            g->ends[i - 1].owner = e->owner = owner;
+            g->ends[i - 1].shared = e->shared = 1;
+        }
     }
     for (size_t i = 0; i < d->link_count; ++i) {
         unsigned a = d->links[i].input * 2 + 1, b = d->links[i].output * 2;
@@ -95,6 +130,7 @@ static int prepare(struct lowering *g) {
                 if (rc) return rc;
             }
         }
+        if (e->shared) continue;
         int rc = npu_resource_channel(r, !(i & 1), &e->channel);
         if (rc) return rc;
         unsigned depth = g->ends[e->owner].depth;
@@ -129,17 +165,26 @@ static int prepare(struct lowering *g) {
             e->bank[element[b]] = buffers[b].bank;
         }
     }
+    /* Shared-memory FIFOs have no stream; their paths stay empty. */
     struct npu_route_flow flows[NPU_PLACED_FIFOS];
+    unsigned routed[NPU_PLACED_FIFOS], count = 0;
     for (unsigned f = 0; f < d->fifo_count; ++f) {
         struct endpoint *a = &g->ends[2*f], *b = &g->ends[2*f+1];
+        if (a->shared) continue;
         const struct npu_placed_tile *p = &d->tiles[a->tile], *c = &d->tiles[b->tile];
-        flows[f] = (struct npu_route_flow){
+        routed[count] = f;
+        flows[count++] = (struct npu_route_flow){
             {(int)p->col, (int)p->row, NPU_DMA, (int)a->channel},
             {(int)c->col, (int)c->row, NPU_DMA, (int)b->channel}};
     }
-    unsigned control = 0;
-    for (unsigned t = 0; t < d->tile_count; ++t) control |= 1u << d->tiles[t].col;
-    return npu_pathfinder((int)d->columns, control, flows, d->fifo_count, &g->paths);
+    struct npu_route_path *paths = NULL;
+    int rc = npu_pathfinder((int)d->columns, control_columns(d), flows, count, &paths);
+    if (rc) return rc;
+    g->paths = calloc(d->fifo_count ? d->fifo_count : 1, sizeof *g->paths);
+    if (!g->paths) { npu_route_paths_free(paths, count); return -ENOMEM; }
+    for (unsigned k = 0; k < count; ++k) g->paths[routed[k]] = paths[k];
+    free(paths);
+    return 0;
 }
 
 static void name(struct lowering *g, char *buf, size_t size, const char *kind,
@@ -177,7 +222,7 @@ static void emit_dma(struct lowering *g, unsigned tile) {
     const struct npu_placed_tile *t = &d->tiles[tile];
     unsigned ends[NPU_PLACED_FIFOS * 2], count = 0;
     for (unsigned i = 0; i < d->fifo_count * 2; ++i)
-        if (g->ends[i].tile == tile) ends[count++] = i;
+        if (g->ends[i].tile == tile && !g->ends[i].shared) ends[count++] = i;
     if (!count) return;
     print(g, "    %%mem_%u_%u = aie.%s(%%tile_%u_%u) {\n", t->col, t->row,
           t->row == 1 ? "memtile_dma" : "mem", t->col, t->row);
@@ -288,10 +333,11 @@ static int emit_routes(struct lowering *g) {
     const struct npu_placed *d = g->design;
     unsigned active[9][ROWS] = {{0}}, declared[9][ROWS] = {{0}};
     unsigned order[9 * ROWS][2], ordered = 0, seen[9][ROWS] = {{0}};
+    unsigned control = control_columns(d);
     for (unsigned i = 0; i < d->tile_count; ++i) {
         const struct npu_placed_tile *t = &d->tiles[i];
         declared[t->col][t->row] = 1;
-        active[t->col][0] = 1;
+        if (control & (1u << t->col)) active[t->col][0] = 1;
     }
     /* The reference creates switchboxes while rewriting each circuit flow,
      * visiting that flow's switch settings in tile-coordinate order. Columns
@@ -319,7 +365,7 @@ static int emit_routes(struct lowering *g) {
             if (rc) return rc;
             emit_connect(g, &p.switchbox);
         }
-        if (!r) print(g, "      %%amsel_%u = aie.amsel<5> (3)\n"
+        if (!r && control & (1u << c)) print(g, "      %%amsel_%u = aie.amsel<5> (3)\n"
                           "      %%master_%u = aie.masterset(South : 0, %%amsel_%u) {keep_pkt_header = true}\n"
                           "      aie.packet_rules(TileControl : 0) {\n"
                           "        aie.rule(31, 15, %%amsel_%u)\n      }\n", c, c, c, c);
@@ -363,14 +409,22 @@ static int symbol_name_ok(const char *s) {
 
 /* Describe each compute-tile FIFO end in the core's own address space as
  * assembler .equ lines. AIE2P cores see their own data memory at 0x70000 and
- * their own locks from 48 (the east neighbour slot, which is the tile itself). */
-static int emit_symbols(struct lowering *g, char *diagnostic, size_t diagnostic_size) {
+ * their own locks from 48 (the east neighbour slot, which is the tile itself).
+ * The far end of a shared-memory FIFO sees the owner's ring through the
+ * south (0x40000, locks 0), west (0x50000, 16) or north (0x60000, 32) view. */
+static int emit_symbols(struct lowering *g, int col, int row, char *diagnostic, size_t diagnostic_size) {
     const struct npu_placed *d = g->design;
+    int seen = col < 0;
+    for (unsigned t = 0; t < d->tile_count; ++t)
+        if (d->tiles[t].col == (unsigned)col && d->tiles[t].row == (unsigned)row) seen = 1;
     print(g, "// Generated by amdoss-npu-irgen: core-local FIFO buffers and locks.\n");
     for (unsigned i = 0; i < d->fifo_count * 2; ++i) {
         const struct endpoint *e = &g->ends[i];
         const struct npu_placed_tile *t = &d->tiles[e->tile];
-        if (t->row < 2 || e->owner != i) continue;
+        if (col >= 0 && (t->col != (unsigned)col || t->row != (unsigned)row)) continue;
+        if (t->row < 2 || (e->owner != i && !e->shared)) continue;
+        const struct endpoint *o = &g->ends[e->owner];
+        unsigned view = view_index(t, &d->tiles[o->tile]);
         const char *fifo = d->fifos[i / 2].name;
         if (!symbol_name_ok(fifo)) {
             if (diagnostic_size)
@@ -379,17 +433,27 @@ static int emit_symbols(struct lowering *g, char *diagnostic, size_t diagnostic_
                          fifo, SYMBOL_FIFO_MAX);
             return -EINVAL;
         }
-        print(g, "// @%s: %s of tile (%u, %u)\n", fifo, i & 1 ? "consumer" : "producer", t->col, t->row);
-        for (unsigned b = 0; b < e->depth; ++b)
-            print(g, ".equ %s_buff_%u, 0x%x\n", fifo, b, 0x70000u + e->address[b]);
-        print(g, ".equ %s_prod_lock, 0x%x\n.equ %s_cons_lock, 0x%x\n", fifo, 48 + e->lock[0], fifo, 48 + e->lock[1]);
-        print(g, ".equ %s_depth, %u\n.equ %s_bytes, %u\n", fifo, e->depth, fifo, e->units * (e->unit_bits / 8));
+        /* The parser refuses same-tile FIFOs, so a tile filter writes each
+         * name once. Without one, a shared FIFO is listed from both views. */
+        print(g, "// @%s: %s of tile (%u, %u)%s\n", fifo, i & 1 ? "consumer" : "producer",
+              t->col, t->row, e->shared ? ", shared memory" : "");
+        for (unsigned b = 0; b < o->depth; ++b)
+            print(g, ".equ %s_buff_%u, 0x%x\n", fifo, b, 0x40000u + 0x10000u * view + o->address[b]);
+        print(g, ".equ %s_prod_lock, 0x%x\n.equ %s_cons_lock, 0x%x\n",
+              fifo, 16 * view + o->lock[0], fifo, 16 * view + o->lock[1]);
+        print(g, ".equ %s_depth, %u\n.equ %s_bytes, %u\n", fifo, o->depth, fifo, o->units * (o->unit_bits / 8));
+    }
+    if (!seen) {
+        if (diagnostic_size)
+            snprintf(diagnostic, diagnostic_size, "tile (%d, %d) is not in the design", col, row);
+        return -ENOENT;
     }
     return g->error;
 }
 
-static int lower(const char *text, size_t size, int symbols, char **out, size_t *out_size,
-                 char *diagnostic, size_t diagnostic_size) {
+/* symbols: 0 physical IR, 1 symbol lines (col < 0 means every tile). */
+static int lower(const char *text, size_t size, int symbols, int col, int row,
+                 char **out, size_t *out_size, char *diagnostic, size_t diagnostic_size) {
     if (out) *out = NULL;
     if (out_size) *out_size = 0;
     if (diagnostic && diagnostic_size) *diagnostic = 0;
@@ -401,7 +465,7 @@ static int lower(const char *text, size_t size, int symbols, char **out, size_t 
     rc = prepare(g);
     if (rc) goto done;
     if (symbols) {
-        rc = emit_symbols(g, diagnostic, diagnostic_size);
+        rc = emit_symbols(g, col, row, diagnostic, diagnostic_size);
         if (!rc) { *out = g->text; *out_size = g->size; g->text = NULL; }
         goto done;
     }
@@ -414,9 +478,11 @@ static int lower(const char *text, size_t size, int symbols, char **out, size_t 
               tile->col, tile->row, tile->col, tile->row, controller[tile->row]);
     }
     emit_buffers(g);
-    for (unsigned t = 0; t < d->tile_count; ++t) if (d->tiles[t].core)
-        print(g, "    %%core_%u = aie.core(%%tile_%u_%u) {\n      aie.end\n    } {stack_size = 1024 : i32}\n",
-              t, d->tiles[t].col, d->tiles[t].row);
+    /* Cores keep their source order; the CDO resets them in that order. */
+    for (int k = 1; k <= (int)d->tile_count; ++k)
+        for (unsigned t = 0; t < d->tile_count; ++t) if (d->tiles[t].core == k)
+            print(g, "    %%core_%u = aie.core(%%tile_%u_%u) {\n      aie.end\n    } {stack_size = 1024 : i32}\n",
+                  t, d->tiles[t].col, d->tiles[t].row);
     if (d->runtime_size) { print(g, "    "); emit_runtime(g, text); }
     unsigned emitted[NPU_PLACED_TILES] = {0};
     for (unsigned i = 0; i < d->fifo_count * 2; ++i) {
@@ -427,8 +493,7 @@ static int lower(const char *text, size_t size, int symbols, char **out, size_t 
                   d->fifos[i/2].name, t->col, i & 1 ? "S2MM" : "MM2S", e->channel);
         else if (!emitted[e->tile]++) emit_dma(g, e->tile);
     }
-    unsigned control = 0;
-    for (unsigned t = 0; t < d->tile_count; ++t) control |= 1u << d->tiles[t].col;
+    unsigned control = control_columns(d);
     for (unsigned c = 0; c < d->columns; ++c) {
         if (!(control & (1u << c))) continue;
         print(g, "    aie.packet_flow(15) {\n"
@@ -452,10 +517,21 @@ static int lower(const char *text, size_t size, int symbols, char **out, size_t 
 
 int amdoss_npu_irgen(const char *text, size_t size, char **out, size_t *out_size,
                      char *diagnostic, size_t diagnostic_size) {
-    return lower(text, size, 0, out, out_size, diagnostic, diagnostic_size);
+    return lower(text, size, 0, -1, -1, out, out_size, diagnostic, diagnostic_size);
 }
 
 int amdoss_npu_irgen_symbols(const char *text, size_t size, char **out, size_t *out_size,
                              char *diagnostic, size_t diagnostic_size) {
-    return lower(text, size, 1, out, out_size, diagnostic, diagnostic_size);
+    return lower(text, size, 1, -1, -1, out, out_size, diagnostic, diagnostic_size);
+}
+
+int amdoss_npu_irgen_tile_symbols(const char *text, size_t size, unsigned col, unsigned row,
+                                  char **out, size_t *out_size,
+                                  char *diagnostic, size_t diagnostic_size) {
+    if (col > 63 || row > 63) {
+        if (out) *out = NULL;
+        if (out_size) *out_size = 0;
+        return -EINVAL;
+    }
+    return lower(text, size, 1, (int)col, (int)row, out, out_size, diagnostic, diagnostic_size);
 }
