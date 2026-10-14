@@ -122,6 +122,11 @@ struct amdoss_kfd_queue {
   struct amdoss_kfd_buffer *signal;
   volatile int64_t *signal_ptr;
   uint32_t *packets;             /* the CPU-usable ring half */
+  uint32_t queue_type;           /* KFD_IOC_QUEUE_TYPE_* */
+  volatile uint32_t *wptr_mem;   /* SDMA: engine polls this for wptr<<2 */
+  uint32_t wptr_dwords;          /* SDMA: producer index, in dwords */
+  uint32_t ring_dwords;          /* SDMA: ring capacity, in dwords */
+  uint64_t sdma_seq;             /* SDMA: completion fence values issued */
 };
 
 #define KFD_DOORBELL_PAGE_BYTES 8192u /* GFX9+: 1024 eight-byte doorbells */
@@ -432,7 +437,7 @@ static uint32_t kfd_pow2_ceil(uint32_t value) {
   return value + 1;
 }
 
-int amdoss_kfd_queue_create(amdoss_kfd *kfd, uint32_t ring_entries, amdoss_kfd_queue **out) {
+static int kfd_queue_create_aql(amdoss_kfd *kfd, uint32_t ring_entries, amdoss_kfd_queue **out) {
   if (!out) return -EINVAL;
   *out = NULL;
   if (check_kfd(kfd) || !kfd->cwsr_size) return -EINVAL;
@@ -504,6 +509,7 @@ int amdoss_kfd_queue_create(amdoss_kfd *kfd, uint32_t ring_entries, amdoss_kfd_q
   args.ring_size = (uint32_t)ring_bytes;
   args.gpu_id = kfd->gpu_id;
   args.queue_type = KFD_IOC_QUEUE_TYPE_COMPUTE_AQL;
+  queue->queue_type = (uint32_t)args.queue_type;
   args.queue_percentage = 100;
   args.queue_priority = 7;
   args.write_pointer_address = queue->control->address +
@@ -724,3 +730,157 @@ void amdoss_kfd_close(amdoss_kfd *kfd) {
   free(kfd);
 }
 
+/* ---- SDMA queues ------------------------------------------------------- */
+
+/* KFD builds an SDMA queue in PM4 format: the ring is a command stream of
+ * dwords, not AQL packets, so queue->packets / the amd_queue header do not
+ * apply. The kernel's v11 MQD programs only ring, wptr and rptr for an SDMA
+ * queue (kfd_mqd_manager_v11.c update_mqd_sdma; kfd_queue.c skips EOP and the
+ * CWSR area for anything that is not a compute queue), and the engine polls the
+ * userspace wptr memory for the byte value wptr << 2 (amdgpu sdma_v6_0.c
+ * sdma_v6_0_ring_set_wptr). */
+static int kfd_queue_create_sdma(amdoss_kfd *kfd, uint32_t ring_entries,
+                                 amdoss_kfd_queue **out) {
+  if (!out) return -EINVAL;
+  *out = NULL;
+  if (check_kfd(kfd)) return -EINVAL;
+  if (!ring_entries || ring_entries > (1u << 20)) return -EINVAL;
+
+  amdoss_kfd_queue *queue = calloc(1, sizeof(*queue));
+  if (!queue) return -ENOMEM;
+  queue->kfd = kfd;
+  queue->ring_entries = kfd_pow2_ceil(ring_entries);
+  queue->ring_mask = queue->ring_entries - 1;
+  /* One ring entry is one SDMA dword. */
+  uint64_t ring_bytes = (uint64_t)queue->ring_entries * 4;
+  if (ring_bytes < KFD_MIN_QUEUE_RING_SIZE) ring_bytes = KFD_MIN_QUEUE_RING_SIZE;
+
+  int rc = kfd_doorbells(kfd);
+  if (rc) goto fail;
+
+  rc = kfd_make_buffer(kfd, ring_bytes, KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED,
+                       ring_bytes, &queue->ring);
+  if (rc) goto fail;
+  queue->packets = NULL;
+
+  uint64_t control_size = 4096;
+  rc = kfd_make_buffer(kfd, control_size, KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED,
+                       control_size, &queue->control);
+  if (rc) goto fail;
+  /* The engine polls this u32 for the byte write pointer. */
+  queue->wptr_mem = queue->control->mapping;
+  *queue->wptr_mem = 0;
+
+  struct kfd_ioctl_create_queue_args args;
+  memset(&args, 0, sizeof(args));
+  args.ring_base_address = queue->ring->address;
+  args.ring_size = (uint32_t)ring_bytes;
+  args.gpu_id = kfd->gpu_id;
+  args.queue_type = KFD_IOC_QUEUE_TYPE_SDMA;
+  args.queue_percentage = 100;
+  args.queue_priority = 7;
+  args.write_pointer_address = queue->control->address;
+  args.read_pointer_address = queue->control->address + 4;
+  /* SDMA queues take no EOP buffer and no CWSR area. */
+  rc = call_ioctl(kfd->fd, AMDKFD_IOC_CREATE_QUEUE, &args);
+  if (rc) goto fail;
+  queue->queue_id = args.queue_id;
+  queue->created = 1;
+  queue->queue_type = KFD_IOC_QUEUE_TYPE_SDMA;
+  queue->ring_dwords = (uint32_t)(ring_bytes / 4);
+
+  size_t mask = KFD_DOORBELL_PAGE_BYTES - 1;
+  size_t off = (size_t)(args.doorbell_offset & mask);
+  if (off + sizeof(uint64_t) > KFD_DOORBELL_PAGE_BYTES) { rc = -EINVAL; goto fail; }
+  queue->doorbell_offset = args.doorbell_offset;
+  queue->doorbell = (volatile uint64_t *)((unsigned char *)kfd->doorbells + off);
+
+  queue->next = kfd->queues;
+  kfd->queues = queue;
+  *out = queue;
+  return 0;
+
+fail:
+  amdoss_kfd_queue_destroy(queue);
+  return rc;
+}
+
+int amdoss_kfd_queue_create_type(amdoss_kfd *kfd, uint32_t queue_type,
+                                 uint32_t ring_entries, amdoss_kfd_queue **out) {
+  switch (queue_type) {
+  case KFD_IOC_QUEUE_TYPE_COMPUTE_AQL:
+  case KFD_IOC_QUEUE_TYPE_COMPUTE:
+    return kfd_queue_create_aql(kfd, ring_entries, out);
+  case KFD_IOC_QUEUE_TYPE_SDMA:
+    return kfd_queue_create_sdma(kfd, ring_entries, out);
+  default:
+    /* SDMA_XGMI needs an XGMI-connected peer, which this tree never sets up. */
+    return -ENOTSUP;
+  }
+}
+
+int amdoss_kfd_queue_create(amdoss_kfd *kfd, uint32_t ring_entries,
+                            amdoss_kfd_queue **out) {
+  return kfd_queue_create_aql(kfd, ring_entries, out);
+}
+
+/* One linear copy, then a fence at the end of the stream. The packet layout is
+ * the kernel's own (sdma_v6_0_0_pkt_open.h): op in the low byte of dword 0,
+ * sub_op in bits 8..15, then dlp/pde/count, src/dst lo, src/dst hi, count,
+ * and the fence is op 5 with an uncached mtype. */
+int amdoss_kfd_sdma_copy(amdoss_kfd_queue *queue, uint64_t src, uint64_t dst,
+                         uint32_t bytes) {
+  if (!queue || queue->queue_type != KFD_IOC_QUEUE_TYPE_SDMA) return -EINVAL;
+  if (!bytes || (bytes & 3)) return -EINVAL;
+  if (!src || !dst || (src & 3) || (dst & 3)) return -EINVAL;
+  if (queue->timed_out) return -EIO;
+
+  uint32_t *ring = queue->ring->mapping;
+  if (!ring) return -EINVAL;
+  const uint32_t total_dw = queue->ring_dwords;
+  /* copy = 7 dwords, fence = 4 dwords. */
+  if (total_dw < 11) return -EINVAL;
+
+  uint64_t seq = ++queue->sdma_seq;
+  uint32_t w = queue->wptr_dwords % total_dw;
+  uint32_t ring_slots = 0;
+  uint32_t pkt[11];
+  /* Field order is the kernel's sdma_v6_0_emit_copy_buffer: op|sub_op, then
+   * count-1, the endian-swap word, then src lo/hi and dst lo/hi. */
+  pkt[0] = (1u << 0) | (0u << 8);                    /* COPY, sub_op COPY_LINEAR */
+  pkt[1] = bytes - 1;
+  pkt[2] = 0;                                        /* src/dst endian swap */
+  pkt[3] = (uint32_t)src;
+  pkt[4] = (uint32_t)(src >> 32);
+  pkt[5] = (uint32_t)dst;
+  pkt[6] = (uint32_t)(dst >> 32);
+  pkt[7] = (5u << 0) | (3u << 16);                   /* FENCE, mtype 3 (UC) */
+  pkt[8] = (uint32_t)queue->control->address;        /* fence target lo */
+  pkt[9] = (uint32_t)(queue->control->address >> 32);
+  pkt[10] = (uint32_t)seq;
+
+  for (uint32_t i = 0; i < 11; i++) ring[(w + i) % total_dw] = pkt[i];
+  ring_slots = 11;
+  if (w + ring_slots > total_dw) {
+    /* Wrapped: the engine stops at the ring end, so the tail must be a NOP. */
+    for (uint32_t i = w; i < total_dw; i++) ring[i] = 0;
+    queue->wptr_dwords = (uint32_t)(total_dw + (ring_slots - (total_dw - w)));
+  } else {
+    queue->wptr_dwords += ring_slots;
+  }
+
+  /* The engine reads the write pointer from memory as bytes. */
+  *queue->wptr_mem = queue->wptr_dwords << 2;
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  *queue->doorbell = (uint64_t)(queue->wptr_dwords << 2);
+
+  /* Wait for the fence value to appear in the target dword. */
+  volatile uint32_t *fence = (volatile uint32_t *)queue->control->mapping;
+  for (int i = 0; i < KFD_DISPATCH_TIMEOUT_SEC * 1000; i++) {
+    if (fence[0] == (uint32_t)seq) return 0;
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000 };
+    nanosleep(&ts, NULL);
+  }
+  queue->timed_out = 1;
+  return -ETIMEDOUT;
+}

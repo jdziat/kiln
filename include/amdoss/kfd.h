@@ -62,6 +62,20 @@ int amdoss_kfd_queue_create(amdoss_kfd *kfd, uint32_t ring_entries,
                             amdoss_kfd_queue **out_queue);
 void amdoss_kfd_queue_destroy(amdoss_kfd_queue *queue);
 
+/* Create a queue of an explicit KFD_IOC_QUEUE_TYPE_*. COMPUTE, COMPUTE_AQL and
+ * SDMA are reachable; SDMA_XGMI and SDMA_BY_ENG_ID return -ENOTSUP because this
+ * tree never sets up an XGMI peer or an engine id. */
+int amdoss_kfd_queue_create_type(amdoss_kfd *kfd, uint32_t queue_type,
+                                 uint32_t ring_entries, amdoss_kfd_queue **out);
+
+/* One SDMA linear copy on an SDMA queue, then a fence. The call is synchronous
+ * and returns once the engine has written the fence, so the destination can be
+ * read on return. src/dst are GPU addresses (4-byte aligned), bytes is a
+ * multiple of 4. Returns -EINVAL on a non-SDMA queue or bad arguments,
+ * -ETIMEDOUT when the fence does not land within 10 seconds. */
+int amdoss_kfd_sdma_copy(amdoss_kfd_queue *queue, uint64_t src, uint64_t dst,
+                         uint32_t bytes);
+
 /* One AQL kernel dispatch. kernel_object is the GPU address of an AMDHSA
  * kernel descriptor (the .kd symbol); kernarg_address is the GPU address of the
  * packed kernarg segment. grid counts work-items, not workgroups. The call is
