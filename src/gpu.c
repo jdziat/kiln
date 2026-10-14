@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <amdoss/gpu.h>
+#include <amdoss/kfd.h>
 
 #include <amdoss/uapi/amdgpu_drm.h>
 #include <amdoss/uapi/drm.h>
@@ -25,6 +26,14 @@ struct amdoss_gpu {
     uint64_t vm_end;
     uint64_t vm_next;
     uint64_t vm_alignment;
+    /* Lazily created KFD state for kernels the render-node CS path cannot run.
+     * The AQL queue is bound to this object's own render fd (gpu->fd), so KFD
+     * and the CS allocator share one process VM and buffers from
+     * amdoss_gpu_buffer_alloc are addressable without a copy. kfd_unavailable
+     * is sticky: 0 until a creation is attempted, then -ENOTSUP. */
+    amdoss_kfd *kfd;
+    amdoss_kfd_queue *kfd_queue;
+    int kfd_unavailable;
 };
 struct gpu_va_mapping {
     uint64_t address;
@@ -201,6 +210,8 @@ int amdoss_gpu_open(const char *path, amdoss_gpu **out_gpu) {
 
 void amdoss_gpu_close(amdoss_gpu *gpu) {
     if (!gpu) return;
+    if (gpu->kfd_queue) amdoss_kfd_queue_destroy(gpu->kfd_queue);
+    if (gpu->kfd) amdoss_kfd_close(gpu->kfd);
     if (gpu->fd >= 0) close(gpu->fd);
     free(gpu);
 }
@@ -1446,6 +1457,76 @@ static uint32_t emit_compute_preamble(uint32_t *words, uint64_t pc,
     return n;
 }
 
+/* Non-zero when the render-node CS path cannot run this kernel and the KFD
+ * AQL path must. The PM4 preamble in amdoss_gpu_dispatch does not program a
+ * scratch/private segment or the flat-scratch state, cannot preload kernarg,
+ * and hard-codes an AMDHSA user-SGPR map of at most eight dwords. KFD's AQL
+ * queue lets the CP build all of that from the kernel descriptor instead. */
+static int kernel_needs_kfd(const struct amdoss_gpu_kernel_impl *k) {
+    if (k->private_segment_size) return 1;
+    if (k->kernel_code_properties & (1u << 0)) return 1; /* private segment buffer SGPR */
+    if (k->kernarg_preload) return 1;
+    uint16_t props = k->kernel_code_properties;
+    uint32_t count = 0;
+    if (props & (1u << 1)) count += 2;   /* dispatch ptr */
+    if (props & (1u << 2)) count += 2;   /* queue ptr */
+    if (props & (1u << 3)) count += 2;   /* kernarg ptr */
+    if (props & (1u << 4)) count += 2;   /* dispatch id */
+    if (props & (1u << 5)) count += 2;   /* flat scratch init */
+    if (props & (1u << 6)) count += 1;   /* private segment size */
+    return !(props & (1u << 3)) || count > 8;
+}
+
+/* Lazily create the KFD AQL queue bound to this GPU's render fd and cache it
+ * on the object. The first failure is sticky, so a machine without a usable
+ * /dev/kfd is probed once, not on every launch. Returns -ENOTSUP when KFD is
+ * genuinely unavailable (no node, open fails, or no queue can be created). */
+static int gpu_kfd_queue_get(amdoss_gpu *gpu, amdoss_kfd_queue **out) {
+    if (gpu->kfd_queue) { *out = gpu->kfd_queue; return 0; }
+    if (gpu->kfd_unavailable) return gpu->kfd_unavailable;
+    amdoss_kfd *kfd = NULL;
+    int r = amdoss_kfd_open(NULL, gpu->fd, &kfd);
+    if (!r) r = amdoss_kfd_queue_create(kfd, 64, &gpu->kfd_queue);
+    if (r) {
+        if (kfd) amdoss_kfd_close(kfd);
+        gpu->kfd = NULL;
+        gpu->kfd_unavailable = -ENOTSUP;
+        return gpu->kfd_unavailable;
+    }
+    gpu->kfd = kfd;
+    *out = gpu->kfd_queue;
+    return 0;
+}
+
+/* Dispatch a loaded kernel through the cached AQL queue. The kernarg buffer is
+ * the one the launcher already packed; KFD and the render node share one
+ * process VM, so its address is valid here without a copy. AQL's grid counts
+ * work-items, so scale the workgroup counts by the block size. */
+static int launch_kernel_kfd(amdoss_gpu *gpu, const amdoss_gpu_code_object *object,
+                             const struct amdoss_gpu_kernel *kernel,
+                             const struct amdoss_gpu_kernel_impl *k,
+                             amdoss_gpu_buffer *kernarg) {
+    amdoss_kfd_queue *queue = NULL;
+    int r = gpu_kfd_queue_get(gpu, &queue);
+    if (r) return r;
+    uint32_t grid[3];
+    for (int i = 0; i < 3; ++i) {
+        uint64_t items = (uint64_t)kernel->grid_workgroups[i] * kernel->workgroup_size[i];
+        if (!items || items > UINT32_MAX) return -EINVAL;
+        grid[i] = (uint32_t)items;
+    }
+    struct amdoss_kfd_dispatch dispatch = {
+        .kernel_object = amdoss_gpu_code_object_kernel_descriptor(object, kernel->kernel_index),
+        .kernarg_address = amdoss_gpu_buffer_address(kernarg),
+        .grid = { grid[0], grid[1], grid[2] },
+        .block = { kernel->workgroup_size[0], kernel->workgroup_size[1],
+                   kernel->workgroup_size[2] },
+        .private_segment_size = k->private_segment_size,
+        .group_segment_size = k->group_segment_size,
+    };
+    return amdoss_kfd_dispatch(queue, &dispatch);
+}
+
 int amdoss_gpu_launch_kernel(amdoss_gpu *gpu, const amdoss_gpu_code_object *object,
                              const struct amdoss_gpu_kernel *kernel) {
     if (check_gpu(gpu) || !object || object->gpu != gpu || !kernel ||
@@ -1455,13 +1536,12 @@ int amdoss_gpu_launch_kernel(amdoss_gpu *gpu, const amdoss_gpu_code_object *obje
     const struct amdoss_gpu_kernel_impl *k = &object->kernels[kernel->kernel_index];
     if (!k->entry_offset || k->entry_offset % 256 || k->entry_offset >= object->buffer->size)
         return -EINVAL;
-    /* Scratch memory needs a queue-level scratch base that the amdgpu
-     * compute CS path does not program, and private segment buffers and
-     * preloaded kernargs need state this launcher does not build. Refuse
-     * these instead of hanging the queue or using a wrong register map. */
-    if (k->private_segment_size || (k->kernel_code_properties & (1u << 0)) ||
-        k->kernarg_preload)
-        return -ENOTSUP;
+    /* Scratch memory needs a queue-level scratch base that the amdgpu compute
+     * CS path does not program, so a kernel that needs a private segment (or
+     * the flat-scratch state, preloaded kernarg, or a wider user-SGPR map)
+     * runs on the KFD AQL queue instead of being refused. The CS path still
+     * serves the kernels it can program. */
+    int use_kfd = kernel_needs_kfd(k);
     if (k->max_flat_workgroup_size) {
         uint64_t threads = 1;
         for (int i = 0; i < 3; ++i) {
@@ -1471,7 +1551,8 @@ int amdoss_gpu_launch_kernel(amdoss_gpu *gpu, const amdoss_gpu_code_object *obje
         if (threads > k->max_flat_workgroup_size) return -EINVAL;
     }
 
-    /* Packed kernarg segment in its own GTT buffer. */
+    /* Packed kernarg segment in its own GTT buffer. The render-node CS path
+     * and KFD share this address space, so the same buffer serves both. */
     uint64_t kernarg_size = k->kernarg_size ? k->kernarg_size : 8;
     amdoss_gpu_buffer *kernarg = NULL;
     void *kernarg_map = NULL;
@@ -1485,6 +1566,18 @@ int amdoss_gpu_launch_kernel(amdoss_gpu *gpu, const amdoss_gpu_code_object *obje
     memcpy(kernarg_map, kernel->kernarg, kernarg_size);
     r = amdoss_gpu_buffer_unmap(kernarg);
     if (r) { amdoss_gpu_buffer_free(kernarg); return r; }
+    for (uint32_t i = 0; i < kernel->buffer_count; ++i) {
+        if (!kernel->buffers[i] || kernel->buffers[i]->gpu != gpu) {
+            amdoss_gpu_buffer_free(kernarg);
+            return -EINVAL;
+        }
+    }
+
+    if (use_kfd) {
+        r = launch_kernel_kfd(gpu, object, kernel, k, kernarg);
+        amdoss_gpu_buffer_free(kernarg);
+        return r;
+    }
 
     uint64_t kernarg_address = amdoss_gpu_buffer_address(kernarg);
     /* AMDHSA system SGPR order: dispatch ptr, queue ptr, kernarg ptr, dispatch
@@ -1502,18 +1595,11 @@ int amdoss_gpu_launch_kernel(amdoss_gpu *gpu, const amdoss_gpu_code_object *obje
     if (props & (1u << 4)) { user_data[count++] = 0; user_data[count++] = 0; }
     if (props & (1u << 5)) { user_data[count++] = 0; user_data[count++] = 0; }
     if (props & (1u << 6)) user_data[count++] = 0;
-    if (!(props & (1u << 3)) || count > 8) {
-        amdoss_gpu_buffer_free(kernarg); return -ENOTSUP;
-    }
 
     amdoss_gpu_buffer *buffers[66];
     uint32_t nbuf = 0;
-    for (uint32_t i = 0; i < kernel->buffer_count; ++i) {
-        if (!kernel->buffers[i] || kernel->buffers[i]->gpu != gpu) {
-            amdoss_gpu_buffer_free(kernarg); return -EINVAL;
-        }
+    for (uint32_t i = 0; i < kernel->buffer_count; ++i)
         buffers[nbuf++] = kernel->buffers[i];
-    }
     buffers[nbuf++] = kernarg;
     struct amdoss_gpu_dispatch dispatch = {
         .code = object->buffer,

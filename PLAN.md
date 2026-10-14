@@ -101,20 +101,26 @@ Findings fixed in this stretch:
   file. With `-DAMDOSS_ENABLE_HANG_RECOVERY_TEST=ON`, `ctest -R npu-recovery`
   passes on `/dev/accel/accel0` (6.1 s: the 30 s timeout fires, the command
   reports the hang, and recovery proceeds).
-- GPU gaps, split by path. On the amdgpu compute CS path
-  (`amdoss_gpu_dispatch` in `src/gpu.c`) kernarg construction covers
-  global-buffer and by-value arguments, and scratch memory, private-segment
-  buffers and preloaded kernarg are still refused with `-ENOTSUP` (pinned by
-  `tests/gpu_scratch_guard.c`); only GFX11 is validated; private/persistent
-  queues and the scratch base beyond that path are outstanding. These are
-  recorded as OUT OF SCOPE for this stretch, with the reason: the CS-path
-  launcher is a small direct-submit path, and the scratch/preload work it lacks
-  is already implemented and exercised on the KFD AQL path (`src/kfd.c`), which
-  is the path the userspace queue API exposes. `ctest -R gpu-` passes 17 of 17
-  on the GPU render node (`/dev/dri/renderD128`), including `gpu-kfd-scratch`,
-  which runs a kernel with a private segment end to end. A reviewable next step
-  is to route `amdoss_gpu_dispatch` scratch through the KFD queue instead of extending the
-  CS packet format, which is the conclusion `src/gpu.c`'s own comment records.
+- GPU gaps, split by path. DONE: a kernel that needs a private (scratch)
+  segment now runs through `amdoss_gpu_launch_kernel`. The launcher lazily
+  creates one KFD AQL queue bound to the device's own render fd
+  (`amdoss_gpu_fd`) and caches it on the `amdoss_gpu` object, then routes
+  scratch, flat-scratch, preloaded-kernarg and wider user-SGPR kernels through
+  `amdoss_kfd_dispatch`; render-node buffers are addressable there because KFD
+  and the CS allocator share one process VM, so no copy is needed. `-ENOTSUP`
+  now means only that KFD is unavailable (no `/dev/kfd`, open fails, or no
+  queue can be created), not that a kernel has a private segment.
+  `tests/gpu_scratch_guard.c` was a regression test for the old refusal (it
+  asserted `-ENOTSUP`); it now dispatches `scratch.co` through
+  `amdoss_gpu_launch_kernel` and checks every output against the CPU model
+  `gpu_kfd_scratch.c` uses, and still exits 77 only when no accelerator or KFD
+  node is usable. The CS path (`amdoss_gpu_dispatch`) still serves the kernels
+  it can program; its kernarg construction covers global-buffer and by-value
+  arguments. Still open: only GFX11 targets are validated, and private/persistent
+  queues and any scratch use outside this launcher path are outstanding.
+  `ctest -R gpu-` passes 17 of 17 on the GPU render node
+  (`/dev/dri/renderD128`), including `gpu-scratch-guard` and `gpu-kfd-scratch`;
+  the full suite passes 95 of 95 with zero skips.
 - NPU: the named instruction-stream coverage gap is closed. The 11264-wide
   SwiGLU stream now has a reference - the restored vendor stream, which the
   in-tree design regenerates byte for byte, checked by

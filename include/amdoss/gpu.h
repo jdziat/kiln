@@ -256,10 +256,14 @@ struct amdoss_gpu_kernel {
     uint32_t buffer_count;
 };
 
-/* Launch a kernel from a loaded code object on compute ring 0 and wait for it
- * to finish. kernarg is copied into a driver-owned buffer, so it may be freed
- * after the call returns. Every buffer the kernel reads or writes must be
- * listed. */
+/* Launch a kernel from a loaded code object and wait for it to finish. A
+ * kernel that needs a private (scratch) segment, flat-scratch state, preloaded
+ * kernarg, or a user-SGPR map the PM4 encoder cannot build is run through a
+ * lazily created KFD AQL queue bound to this device's render node; the rest
+ * use the GFX11 compute CS path. -ENOTSUP means only that the KFD path is
+ * unavailable (no /dev/kfd, open fails, or no queue can be created). kernarg
+ * is copied into a driver-owned buffer, so it may be freed after the call
+ * returns. Every buffer the kernel reads or writes must be listed. */
 int amdoss_gpu_launch_kernel(amdoss_gpu *gpu, const amdoss_gpu_code_object *object,
                              const struct amdoss_gpu_kernel *kernel);
 
