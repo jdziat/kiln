@@ -1,2 +1,3 @@
 MLIR-AIE programming_examples/ml/llm_inference/norms/build/swiglu_8192.mlir.prj
 input_physical.mlir is a vendor aiecc output; insts.bin is built in-repo.
+llm_norms.py builds RMSNorm, RoPE and SwiGLU under ml/llm_inference/norms.

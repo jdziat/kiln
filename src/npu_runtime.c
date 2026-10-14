@@ -100,8 +100,23 @@ static int number(struct parser *p, unsigned *out) {
 #define LIMIT 256
 #define NAME 128
 /* used: BDs held by live DMA tasks. pinned: BDs written by dma_memcpy_nd or
- * writebd, which automatic task BD assignment must not reuse. */
-struct tile { char name[NAME]; unsigned col, row, packet, has_packet, used, pinned; };
+ * writebd, which automatic task BD assignment must not reuse. queued: BDs
+ * pushed by dma_memcpy_nd and not yet retired, per queue (direction * 2 +
+ * channel; direction 0 is S2MM). written: BDs written by writebd, whose queue
+ * the raw register writes choose. A dma_wait on a queue retires that queue.
+ *
+ * An S2MM wait also retires the tile's MM2S queues and written BDs. This is
+ * MLIR-AIE's runtime contract, not an inference: designs never wait on an
+ * MM2S queue and reuse input BD IDs after the output wait alone (the vendor
+ * cascade_4c GEMM refills BDs 1..10 on both MM2S channels after waiting only
+ * on S2MM 0). Retiring per queue would reject those designs. A sequence whose
+ * output does not depend on an input stream on the same tile breaks that
+ * contract and must not rely on this check. Other S2MM queues stay pending. */
+struct tile { char name[NAME]; unsigned col, row, packet, has_packet, used, pinned, queued[4], written; };
+
+static unsigned pending(const struct tile *t) {
+    return t->queued[0] | t->queued[1] | t->queued[2] | t->queued[3] | t->written;
+}
 struct allocation { char name[NAME], tile[NAME]; unsigned direction, channel; };
 struct argument { char name[NAME], type[16]; unsigned elements, bytes; };
 struct task { char name[NAME]; unsigned tile, allocation, bd, token, repeat, started, freed; };
@@ -235,7 +250,8 @@ static int shim_dims(struct parser *p, unsigned bytes, const uint64_t sizes[4],
     for (int i = 0; i < 4; ++i) {
         if (!sizes[i]) return fail(p, "DMA size %d must be positive", i);
         if (i < 3 && sizes[i] > 1 && !strides[i]) return fail(p, "DMA stride %d must be positive", i);
-        if ((i || strides[i] != 1) && strides[i] * bytes % 4)
+        /* A size-1 dimension's stride is never applied. */
+        if (sizes[i] > 1 && (i || strides[i] != 1) && strides[i] * bytes % 4)
             return fail(p, "DMA stride %d is not a multiple of 4 bytes", i);
     }
     if (sizes[0] * bytes % 4) return fail(p, "DMA size 0 is not a multiple of 4 bytes");
@@ -248,7 +264,9 @@ static int shim_dims(struct parser *p, unsigned bytes, const uint64_t sizes[4],
     if (strides[0] * bytes >= 4 && bytes <= 4) step[0] = strides[0] * bytes / 4 - 1;
     for (int i = 1; i < 4; ++i)
         if (sizes[i] > 1 && strides[i]) step[i] = strides[i] * bytes / 4 - 1;
-    if ((!linear && hw[0] > 1023) || hw[1] > 1023 || hw[3] > 63)
+    /* A strided outer dimension is the 6-bit BD iteration count; a zero-stride
+     * one only repeats the queued BD, an 8-bit field. */
+    if ((!linear && hw[0] > 1023) || hw[1] > 1023 || hw[3] > (strides[3] ? 63u : 255u))
         return fail(p, "DMA wrap exceeds shim hardware range");
     for (int i = 0; i < 4; ++i)
         if (step[i] >= (1u << 20) && (i < 3 || hw[3])) return fail(p, "DMA stride exceeds shim hardware range");
@@ -260,6 +278,9 @@ static int shim_dims(struct parser *p, unsigned bytes, const uint64_t sizes[4],
         b->d1_size = (uint32_t)hw[1]; b->d1_stride = (uint32_t)step[1];
         b->d2_stride = (uint32_t)step[2];
     }
+    /* As in MLIR-AIE, the queue repeat also carries a strided outer count:
+     * each repeat re-runs the BD and advances iteration_current by one, so
+     * the iteration fields offset the run rather than add more of them. */
     b->repeat = (uint32_t)hw[3];
     if (sizes[3] > 1 && strides[3]) { b->iter_size = (uint32_t)hw[3]; b->iter_stride = (uint32_t)step[3]; }
     return 0;
@@ -428,6 +449,9 @@ static int memcpy_nd(struct runtime *r) {
     const struct allocation *al = &r->allocations[alloc];
     struct tile *shim = &r->tiles[tile];
     if (shim->used & (1u << bd)) return fail(p, "dma_memcpy_nd BD %u is held by a live DMA task", bd);
+    if (pending(shim) & (1u << bd))
+        return fail(p, "dma_memcpy_nd reuses BD %u before a dma_wait retires it", bd);
+    shim->queued[al->direction * 2 + al->channel] |= 1u << bd;
     shim->pinned |= 1u << bd;
     /* MLIR-AIE always issues a completion token for S2MM transfers. */
     if (!al->direction) token = 1;
@@ -441,6 +465,10 @@ static int dma_wait(struct runtime *r) {
     unsigned alloc, tile;
     if (take(p, "aiex.npu.dma_wait") || take(p, "{") || take(p, "symbol") || take(p, "=") ||
         symbol(p, '@', name, NAME) || take(p, "}") || find_allocation(r, name, &alloc, &tile)) return -EINVAL;
+    struct tile *t = &r->tiles[tile];
+    const struct allocation *a = &r->allocations[alloc];
+    t->queued[a->direction * 2 + a->channel] = 0;
+    if (!a->direction) t->queued[2] = t->queued[3] = t->written = 0;
     return emit_sync(r, &r->tiles[tile], &r->allocations[alloc]);
 }
 
@@ -474,8 +502,9 @@ static int passthrough(struct runtime *r) {
         if (!is(p, ",")) break;
         next(p);
     }
-    size_t end = p->at;
-    if (take(p, "}")) return -EINVAL;
+    if (!is(p, "}")) return fail(p, "expected '}'");
+    size_t end = p->start + p->length; /* copy through the closing brace */
+    next(p);
     if ((seen & required) != required) return fail(p, "%s is missing a required attribute", ops[op][0]);
     unsigned tile_bits = op == 1 ? 24 : 12;
     if (op != 2 && (seen & tile_bits) && (seen & tile_bits) != tile_bits)
@@ -531,6 +560,8 @@ static int writebd(struct runtime *r) {
     for (unsigned k = 0; k < WB_COUNT; ++k)
         if (!seen[k]) return fail(p, "writebd is missing %s", names[k]);
     if (v[WB_ROW]) return fail(p, "runtime writebd supports only shim tiles");
+    /* Shim BDs have no d2 wrap; a nonzero d2_size would be dropped silently. */
+    if (v[WB_D2_SIZE]) return fail(p, "shim BDs have no d2_size field");
     if (v[WB_D0_ZA] || v[WB_D0_ZB] || v[WB_D1_ZA] || v[WB_D1_ZB] || v[WB_D2_ZA] || v[WB_D2_ZB])
         return fail(p, "zero padding is only available on memtiles");
     unsigned encoding;
@@ -538,8 +569,10 @@ static int writebd(struct runtime *r) {
     for (unsigned i = 0; i < r->ntile; ++i) {
         struct tile *t = &r->tiles[i];
         if (t->col != v[WB_COLUMN] || t->row) continue;
-        if (t->used & (1u << v[WB_ID])) return fail(p, "writebd BD %u is held by a live DMA task", v[WB_ID]);
+        if ((t->used | pending(t)) & (1u << v[WB_ID]))
+            return fail(p, "writebd BD %u is held by a pending transfer", v[WB_ID]);
         t->pinned |= 1u << v[WB_ID];
+        t->written |= 1u << v[WB_ID];
     }
     unsigned id = r->nbd++;
     uint32_t w[8] = {
@@ -656,10 +689,10 @@ static int configure(struct runtime *r) {
         if (take(p, "}")) return -EINVAL;
     }
     if (t->repeat > 255) return fail(p, "repeat count exceeds hardware limit");
-    /* A zero-stride outer dimension is a queue repeat, which a task expresses
+    /* The outer dimension runs through queue repeats, which a task expresses
      * only through its repeat_count (one less than the dimension's size). */
-    if (b.repeat && !b.iter_size && t->repeat != b.repeat)
-        return fail(p, "zero-stride outer DMA dimension of size %u needs repeat_count = %u",
+    if (b.repeat && t->repeat != b.repeat)
+        return fail(p, "outer DMA dimension of size %u needs repeat_count = %u",
                     b.repeat + 1, b.repeat);
     if (seen & 2) {
         if (t->bd >= 16 || ((tile->used | tile->pinned) & (1u << t->bd)))

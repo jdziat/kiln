@@ -114,6 +114,32 @@ static int strided_layout(const char *base) {
     return ok;
 }
 
+/* A dma_wait syncs one queue. Waiting on one S2MM channel leaves a BD queued
+ * on the other S2MM channel pending, while an S2MM wait retires the inputs. */
+static int queues_retire_separately(void) {
+    static const char *base =
+        "module {\n  aie.device(npu2_1col) {\n    %%shim = aie.tile(0, 0) {controller_id = #aie.packet_info<pkt_type = 0, pkt_id = 15>}\n"
+        "    aie.shim_dma_allocation @in(%%shim, MM2S, 0)\n"
+        "    aie.shim_dma_allocation @out0(%%shim, S2MM, 0)\n"
+        "    aie.shim_dma_allocation @out1(%%shim, S2MM, 1)\n"
+        "    aie.runtime_sequence(%%arg0: memref<16xi32>) {\n"
+        "      aiex.npu.dma_memcpy_nd(%%arg0[0, 0, 0, 0][1, 1, 1, 16][0, 0, 0, 1]) {id = 0 : i64, metadata = @in} : memref<16xi32>\n"
+        "      aiex.npu.dma_memcpy_nd(%%arg0[0, 0, 0, 0][1, 1, 1, 16][0, 0, 0, 1]) {id = 1 : i64, metadata = @out1} : memref<16xi32>\n"
+        "      aiex.npu.dma_memcpy_nd(%%arg0[0, 0, 0, 0][1, 1, 1, 16][0, 0, 0, 1]) {id = 2 : i64, metadata = @out0} : memref<16xi32>\n"
+        "      aiex.npu.dma_wait {symbol = @out0}\n"
+        "      aiex.npu.dma_memcpy_nd(%%arg0[0, 0, 0, 0][1, 1, 1, 16][0, 0, 0, 1]) {id = %u : i64, metadata = @in} : memref<16xi32>\n"
+        "    }\n  }\n}\n";
+    char text[2048], *out = NULL, diagnostic[256];
+    size_t size = 0;
+    snprintf(text, sizeof text, base, 0u); /* the input queue was retired */
+    int rc = amdoss_npu_runtime(text, strlen(text), &out, &size, diagnostic, sizeof diagnostic);
+    int ok = !rc;
+    if (!ok) fprintf(stderr, "FAIL retired input BD: %s\n", diagnostic);
+    free(out);
+    snprintf(text, sizeof text, base, 1u); /* out1 was never waited on */
+    return rejects(text, "before a dma_wait") && ok;
+}
+
 static int rejections(void) {
     static const char *base =
         "module {\n  aie.device(npu2_1col) {\n    %%shim = aie.tile(0, 0) {controller_id = #aie.packet_info<pkt_type = 0, pkt_id = 15>}\n"
@@ -131,10 +157,34 @@ static int rejections(void) {
              "        aie.dma_bd(%arg0 : memref<16xi32>, 0, 16) {bd_id = 0 : i32}\n"
              "        aie.end\n      }\n");
     ok &= rejects(bad, "invalid or occupied DMA BD ID");
-    /* Wraps and steps must fit their register fields. */
+    /* Reprogramming a queued BD before a dma_wait would rewrite a pending
+     * transfer's descriptor. */
     snprintf(bad, sizeof bad, base,
-             "      aiex.npu.dma_memcpy_nd(%arg0[0, 0, 0, 0][65, 1, 1, 4][0, 0, 0, 1]) {id = 0 : i64, metadata = @in_shim_alloc} : memref<16xi32>\n");
-    ok &= rejects(bad, "wrap exceeds shim hardware range");
+             "      aiex.npu.dma_memcpy_nd(%arg0[0, 0, 0, 0][1, 1, 1, 16][0, 0, 0, 1]) {id = 0 : i64, metadata = @in_shim_alloc} : memref<16xi32>\n"
+             "      aiex.npu.dma_memcpy_nd(%arg1[0, 0, 0, 0][1, 1, 1, 16][0, 0, 0, 1]) {id = 0 : i64, metadata = @in_shim_alloc} : memref<16xi32>\n");
+    ok &= rejects(bad, "before a dma_wait");
+    ok &= queues_retire_separately();
+    /* A zero-stride outer dimension is a queue repeat (8 bits), wider than
+     * the 6-bit strided iteration count. */
+    {
+        char text[2048], *out = NULL, diagnostic[256];
+        size_t size = 0;
+        snprintf(text, sizeof text, base,
+                 "      aiex.npu.dma_memcpy_nd(%arg0[0, 0, 0, 0][200, 1, 1, 16][0, 0, 0, 1]) {id = 0 : i64, metadata = @in_shim_alloc} : memref<16xi32>\n");
+        int rc = amdoss_npu_runtime(text, strlen(text), &out, &size, diagnostic, sizeof diagnostic);
+        if (rc || !strstr(out, "value = 13041664 : ui32")) {
+            fprintf(stderr, "FAIL zero-stride repeat of 200: %s\n", rc ? diagnostic : out);
+            ok = 0;
+        }
+        free(out);
+    }
+    /* Wraps must fit their register fields: a strided outer count of 65
+     * overflows the 6-bit iteration wrap. */
+    ok &= rejects("module {\n  aie.device(npu2_1col) {\n    %shim = aie.tile(0, 0)\n"
+                  "    aie.shim_dma_allocation @in_shim_alloc(%shim, MM2S, 0)\n"
+                  "    aie.runtime_sequence(%arg0: memref<1024xi32>) {\n"
+                  "      aiex.npu.dma_memcpy_nd(%arg0[0, 0, 0, 0][65, 1, 1, 4][4, 0, 0, 1]) {id = 0 : i64, metadata = @in_shim_alloc} : memref<1024xi32>\n"
+                  "    }\n  }\n}\n", "wrap exceeds shim hardware range");
     /* Sub-word strided d0 and zero-stride task repeats have no exact encoding. */
     snprintf(bad, sizeof bad, base,
              "      %0 = aiex.dma_configure_task_for @in_shim_alloc {\n"

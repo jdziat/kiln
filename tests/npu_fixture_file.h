@@ -47,8 +47,10 @@ static void *amdoss_test_read_named_fixture(const char *leaf, size_t *out_size)
   if (generated && *generated) {
     snprintf(path, sizeof(path), "%s/%s", generated, leaf);
     void *data = amdoss_test_read_fixture(path, out_size);
-    if (data)
+    /* An empty file is an interrupted generation run, not a fixture. */
+    if (data && *out_size)
       return data;
+    free(data);
   }
   const char *dir = getenv("AMDOSS_TEST_FIXTURES_DIR");
   if (dir && *dir)
