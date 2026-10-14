@@ -128,3 +128,20 @@ build/amdoss-npu-run --help
 ctest --test-dir build -R 'npu-design-|npu-run-cli' -V
 ```
 
+
+## Review findings still open
+
+The local `nitpick review` of `505d86d..HEAD` reports no warning, three info
+items; two of them are real and are recorded here as work, not dropped:
+
+- `tests/npu_gemm.c`, `npu_passthrough.c`, `npu_rmsnorm.c`,
+  `npu_layer_chain.c`, `npu_softmax.c`: a generated fixture that is present but
+  malformed (`insts_size % 4`) still exits 77, the same code as "no NPU", so
+  end-to-end coverage can vanish silently. Only a missing file should skip; a
+  malformed one should fail with 1.
+- The same three tests let a missing `.pdi` skip on a machine with a working NPU.
+
+The DMA_ONLY finding is fixed: an empty `AMDOSS_DESIGN_CORES` now needs a
+`# DMA-only design` marker in the design's `cores.cmake` to configure
+(`CMakeLists.txt`), so a wrong variable name in a normal design fails the
+configure instead of building as a compute-less image.

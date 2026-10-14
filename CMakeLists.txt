@@ -225,6 +225,13 @@ foreach(entry IN LISTS amdoss_npu_designs)
     if(AMDOSS_DESIGN_CORES)
       set(design_dma_only "")
     else()
+      # Only a design that says so is DMA-only; an empty list anywhere else is
+      # a broken cores.cmake and must not configure as a compute-less image.
+      file(STRINGS ${source}/cores.cmake design_dma_marker REGEX "^# *DMA-only")
+      if(NOT design_dma_marker)
+        message(FATAL_ERROR "${design}: cores.cmake left AMDOSS_DESIGN_CORES "
+                            "empty without a '# DMA-only design' marker")
+      endif()
       set(design_dma_only "DMA_ONLY")
     endif()
     # Vendor core programs are software pipelined: they read registers one
