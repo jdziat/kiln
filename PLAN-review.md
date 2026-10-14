@@ -280,3 +280,68 @@ artifacts, not to the plan.
     ctest --test-dir build -N
     ctest --test-dir build -R npu-design
     grep -c compare_files build/CTestTestfile.cmake
+
+---
+
+# Review round 2: the fixture SKIP-vs-fail repair and the REA decision
+
+holds: the five defects flagged in round 1 are closed in the tree, each checked
+by a command below, and the repair landed in this review passes 95 of 95 tests at
+`c9c47fb` with no skips.
+
+## Defects from round 1, re-checked against the tree
+
+1. **SKIP-vs-fail.** Closed. `return 77` now appears only next to the
+   accelerator-open failure. Nineteen NPU tests loaded or checked fixtures before
+   opening the accelerator; twelve of them were reordered so the open failure is
+   what skips, and a missing, empty or misaligned `.pdi`/`.insts.bin` now exits 1
+   with a `FAIL:` diagnostic. Shown by
+   `AMDOSS_TEST_FIXTURES_DIR=/tmp/emptyfix build/amdoss-npu-gemm-test` → exit 1,
+   `FAIL: generated NPU fixtures not found or malformed`, where it used to be 77.
+   Kept fixed by `npu-fixture-missing-fails` and
+   `npu-fixture-missing-fails-swiglu`, which run the test once with the real
+   fixtures and once with none and assert the direction that applies to the host.
+2. **SwiGLU hang artifact.** Closed. `sha256sum tests/fixtures/npu_swiglu_hang.insts.bin`
+   is `eca5560785…`, byte-identical to `git show ae0aeb0:tests/fixtures/npu_swiglu_hang.insts.bin`
+   and different from the healthy stream `59e27c6519…`. `npu-design-npu_swiglu_hang-insts.bin`
+   rebuilds it, so the restored stream is reproducible, not just present.
+3. **DMA-only configure guard.** Closed. `AMDOSS_DESIGN_CORES` is now unset
+   before each design `cores.cmake` is included, so a misspelled variable no
+   longer inherits the previous design's core set. Proved by adding a design whose
+   `cores.cmake` sets a misspelled variable and re-running configure: it fails
+   with "cores.cmake left AMDOSS_DESIGN_CORES empty without a '# DMA-only design'
+   marker".
+4. **PLAN.md reconciled.** Closed. It now states `c9c47fb` and 95 of 95, drops the
+   two fixture findings as fixed, marks the multi-core LLM-layer designs as
+   covered by hardware runs, and records `PLAN.md.yours` (tracked, awaiting the
+   person's word) and `.furrow/` (absent) as `git status --porcelain` reports them.
+5. **Review backend.** Up. `nitpick review -base 505d86d -head c9c47fb` completed
+   its file analysis (37 files) with the corrected config in
+   `.review/nitpick-local.yaml`; the `claude-haiku-5-5` triage stage refuses
+   `temperature`, so triage ran on `claude-sonnet-5-5` instead.
+
+## Findings raised in round 2 and their disposition
+
+- *Guard tests share one FIXDIR and skip the NPU resource lock* - fixed: each
+  guard test has its own scratch directory and both take `amdoss-npu-device`.
+- *Guard treats any /dev/accel node as a usable accelerator* - fixed: the guard no
+  longer inspects node permissions; it runs the test and reads its exit code.
+- *DMA-only guard misses a cores.cmake that never sets the variable* - fixed as
+  defect 3 above, with the configure failure that shows it.
+- *Bare `--elfs` with no cores is now a usage error* - deliberate; now documented
+  in `docs/kernel-toolchain.md` next to the command.
+- *`npu-run-cli` skip code 77 is unreachable from a `cmake -P` script* - does not
+  hold. The reviewer did not read `tests/npu_run_cli.cmake`, which calls
+  `cmake_language(EXIT 77)` on the no-accelerator path; that form works in script
+  mode on this CMake (`cmake -P` with `cmake_language(EXIT 77)` exits 77), so
+  `SKIP_RETURN_CODE 77` matches. The claim that it needs CMake 3.29 is wrong here.
+
+## Reproduction commands
+
+    ctest --test-dir build -j4
+    ctest --test-dir build -N
+    AMDOSS_TEST_FIXTURES_DIR=/tmp/emptyfix AMDOSS_TEST_GENERATED_DIR=/tmp/emptyfix build/amdoss-npu-gemm-test; echo $?
+    grep -rn "return 77" tests/npu_*.c
+    sha256sum tests/fixtures/npu_swiglu_hang.insts.bin
+    git show ae0aeb0:tests/fixtures/npu_swiglu_hang.insts.bin | sha256sum
+    cmake -P <(echo 'cmake_language(EXIT 77)'); echo $?
