@@ -63,7 +63,7 @@ Fragments live in `driver/intree-fold/config/` and are Kconfig line lists:
 | file | first line |
 |---|---|
 | `config/amdxdna.fragment` | `CONFIG_DRM_ACCEL_AMDXDNA=y` |
-| `config/amdgpu.fragment` | `CONFIG_DRM_AMDGPU=y` (plus `CONFIG_DRM_AMDKFD=y`) |
+| `config/amdgpu.fragment` | `CONFIG_DRM_AMDGPU=y`, `CONFIG_DRM_AMDOSS_GPU=y`, `CONFIG_HSA_AMD=y` (kfd's symbol is `HSA_AMD`, not `DRM_AMDKFD`) |
 
 Merge them onto the running kernel's config and let the kernel resolve
 dependencies with its own Kconfig machinery, then let `olddefconfig` fill in the

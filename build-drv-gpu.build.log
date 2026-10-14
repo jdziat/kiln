@@ -1,0 +1,8 @@
+[100%] Built target amdoss_gpu_logic
+[100%] Built target amdoss-drv-gpu-discovery-test
+[ 66%] Built target amdoss_gpu_logic
+[100%] Built target amdoss-drv-gpu-address-test
+[ 66%] Built target amdoss_gpu_logic
+[100%] Built target amdoss-drv-gpu-drm-test
+[100%] Built target amdoss_gpu_logic
+[100%] Built target amdoss-drv-gpu-kfd-test

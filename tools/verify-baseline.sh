@@ -7,7 +7,11 @@
 #   ctest --test-dir build
 #
 # The build exit code alone is not trusted: the ctest summary is parsed and the
-# script exits nonzero unless every one of the 97 baseline tests passed.
+# script exits nonzero unless EVERY test passed (0 failed, 100%).  The 97-test
+# baseline registered at commit 1aef2da is the floor: the tree may legitimately
+# register more tests as this project adds its own (drv-gpu-*), and a suite that
+# grew while staying 100% green is a pass, not a failure.  Override the floor
+# with AMDOSS_BASELINE_FLOOR=<n>.
 set -u -o pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,7 +19,7 @@ cd "$REPO_ROOT"
 
 BUILD_DIR="build"
 JOBS=32
-EXPECTED_TESTS=97
+BASELINE_FLOOR="${AMDOSS_BASELINE_FLOOR:-97}"
 
 echo "== verify-baseline: $REPO_ROOT =="
 
@@ -58,8 +62,8 @@ echo "PASS: $((TOTAL - FAILED))/$TOTAL tests ($PERCENT%), failed=$FAILED"
 
 rm -f "$CTEST_LOG"
 
-if [ "$FAILED" -ne 0 ] || [ "$TOTAL" -ne "$EXPECTED_TESTS" ] || [ "$CTEST_RC" -ne 0 ]; then
-    echo "verify-baseline: FAIL (expected $EXPECTED_TESTS/$EXPECTED_TESTS pass, got $((TOTAL - FAILED))/$TOTAL, failed=$FAILED, ctest exit=$CTEST_RC)" >&2
+if [ "$FAILED" -ne 0 ] || [ "$PERCENT" -ne 100 ] || [ "$TOTAL" -lt "$BASELINE_FLOOR" ] || [ "$CTEST_RC" -ne 0 ]; then
+    echo "verify-baseline: FAIL (need 100% pass, no failures, and >= $BASELINE_FLOOR tests; got $((TOTAL - FAILED))/$TOTAL, failed=$FAILED, ctest exit=$CTEST_RC)" >&2
     exit 1
 fi
 
