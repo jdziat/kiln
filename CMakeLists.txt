@@ -463,6 +463,35 @@ if(CLANG_EXECUTABLE AND LLD_EXECUTABLE)
     set(AMDOSS_HAVE_CLANG_KERNELS TRUE)
 endif()
 
+# ---------------------------------------------------------------------------
+# amdoss GPU module logic, host-verified (PLAN-driver.md Phase 3b).
+#
+# The kernel module (driver/amdoss_gpu, built by tools/build-gpu-module.sh)
+# cannot run without hardware. Its hardware-independent logic - IP-discovery
+# table parsing, BAR/VRAM address math, the DRM render-node minor and the
+# /dev/kfd ABI - is therefore compiled a second time, here, against the host
+# shim in driver/amdoss_gpu/shim, and unit-tested as drv-gpu-* tests. The shim
+# is not on the kernel include path, so the module build is unaffected.
+# ---------------------------------------------------------------------------
+set(AMDOSS_GPU_LOGIC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/driver/amdoss_gpu)
+add_library(amdoss_gpu_logic STATIC
+    ${AMDOSS_GPU_LOGIC_DIR}/amdoss_gpu_discovery.c
+    ${AMDOSS_GPU_LOGIC_DIR}/amdoss_gpu_gmc.c
+    ${AMDOSS_GPU_LOGIC_DIR}/amdoss_gpu_mem.c
+    ${AMDOSS_GPU_LOGIC_DIR}/amdoss_gpu_gfx.c
+    ${AMDOSS_GPU_LOGIC_DIR}/amdoss_gpu_drm.c
+    ${AMDOSS_GPU_LOGIC_DIR}/amdoss_gpu_kfd.c
+    ${AMDOSS_GPU_LOGIC_DIR}/shim/amdoss_stubs.c)
+target_include_directories(amdoss_gpu_logic PUBLIC
+    ${AMDOSS_GPU_LOGIC_DIR} ${AMDOSS_GPU_LOGIC_DIR}/shim)
+target_compile_options(amdoss_gpu_logic PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+foreach(t discovery address drm kfd)
+    add_executable(amdoss-drv-gpu-${t}-test tests/drv-gpu-${t}.c)
+    target_link_libraries(amdoss-drv-gpu-${t}-test PRIVATE amdoss_gpu_logic)
+    target_compile_options(amdoss-drv-gpu-${t}-test PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME drv-gpu-${t} COMMAND amdoss-drv-gpu-${t}-test)
+endforeach()
 add_custom_target(amdoss-kernel-code DEPENDS ${AMDOSS_KERNEL_OUTPUTS})
 add_executable(amdoss-gpu-kernel-test tests/gpu_kernel.c)
 add_dependencies(amdoss-gpu-kernel-test amdoss-kernel-code)
