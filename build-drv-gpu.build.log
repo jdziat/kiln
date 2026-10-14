@@ -1,2 +1,24 @@
+[  0%] Building C object CMakeFiles/amdoss_gpu_logic.dir/driver/amdoss_gpu/amdoss_gpu_discovery.c.o
+[ 50%] Building C object CMakeFiles/amdoss_gpu_logic.dir/driver/amdoss_gpu/amdoss_gpu_gmc.c.o
+[ 50%] Building C object CMakeFiles/amdoss_gpu_logic.dir/driver/amdoss_gpu/amdoss_gpu_mem.c.o
+[ 50%] Building C object CMakeFiles/amdoss_gpu_logic.dir/driver/amdoss_gpu/amdoss_gpu_drm.c.o
+[ 50%] Building C object CMakeFiles/amdoss_gpu_logic.dir/driver/amdoss_gpu/amdoss_gpu_kfd.c.o
+[ 50%] Building C object CMakeFiles/amdoss_gpu_logic.dir/driver/amdoss_gpu/amdoss_gpu_gfx.c.o
+[100%] Building C object CMakeFiles/amdoss_gpu_logic.dir/driver/amdoss_gpu/shim/amdoss_stubs.c.o
+[100%] Linking C static library libamdoss_gpu_logic.a
+[100%] Built target amdoss_gpu_logic
+[100%] Building C object CMakeFiles/amdoss-drv-gpu-discovery-test.dir/tests/drv-gpu-discovery.c.o
+[100%] Linking C executable amdoss-drv-gpu-discovery-test
+[100%] Built target amdoss-drv-gpu-discovery-test
 [ 66%] Built target amdoss_gpu_logic
+[100%] Building C object CMakeFiles/amdoss-drv-gpu-address-test.dir/tests/drv-gpu-address.c.o
+[100%] Linking C executable amdoss-drv-gpu-address-test
+[100%] Built target amdoss-drv-gpu-address-test
+[ 66%] Built target amdoss_gpu_logic
+[ 66%] Building C object CMakeFiles/amdoss-drv-gpu-drm-test.dir/tests/drv-gpu-drm.c.o
+[100%] Linking C executable amdoss-drv-gpu-drm-test
 [100%] Built target amdoss-drv-gpu-drm-test
+[100%] Built target amdoss_gpu_logic
+[100%] Building C object CMakeFiles/amdoss-drv-gpu-kfd-test.dir/tests/drv-gpu-kfd.c.o
+[100%] Linking C executable amdoss-drv-gpu-kfd-test
+[100%] Built target amdoss-drv-gpu-kfd-test
