@@ -47,9 +47,12 @@ static void *amdoss_test_read_named_fixture(const char *leaf, size_t *out_size)
   if (generated && *generated) {
     snprintf(path, sizeof(path), "%s/%s", generated, leaf);
     void *data = amdoss_test_read_fixture(path, out_size);
-    /* An empty file is an interrupted generation run, not a fixture. */
+    /* An empty file is an interrupted generation run, not a fixture; say
+     * so, since the checked-in copy then stands in for the build output. */
     if (data && *out_size)
       return data;
+    if (data)
+      fprintf(stderr, "warning: %s is empty, using the checked-in fixture\n", path);
     free(data);
   }
   const char *dir = getenv("AMDOSS_TEST_FIXTURES_DIR");

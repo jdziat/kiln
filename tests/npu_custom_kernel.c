@@ -3,15 +3,16 @@
  * program, pack its CDOs into a PDI, lower the runtime sequence to an NPU
  * instruction stream, load the result on the NPU and check the arithmetic.
  *
- * Unlike the other NPU tests, the image here is not a checked-in fixture. The
- * custom_kernel_build.cmake step built it from tests/aie2p/vector_scalar_add3.s
- * using only amdoss-aie2p-as, amdoss-npu-cdo, amdoss-npu-pdi and
- * amdoss-npu-insts, and embedded the bytes in the generated header below. The
- * kernel is the vector-scalar-add program with every scalar +1 replaced by +3,
- * so the output must be input + 3; a copied vendor image would produce +1 and
- * fail. */
+ * Unlike the other NPU tests, the image here is not a checked-in fixture.
+ * amdoss_add_npu_kernel built it at build time from a placed design and core
+ * assembly with only the in-repo tools, and embedded the bytes in the header
+ * named by KERNEL_HEADER. KERNEL_SYMBOL is its embed prefix and KERNEL_EXPECT
+ * the function the core computes, so each image is checked against its own
+ * arithmetic and no vendor image can pass:
+ *   add3:       tests/aie2p/vector_scalar_add3.s, input + 3 (vendor adds 1)
+ *   square7:    tests/aie2p/square_plus7.s, written from scratch, input^2 + 7 */
 #include "amdoss/npu.h"
-#include "custom_kernel_add3.h"
+#include KERNEL_HEADER
 
 #include <errno.h>
 #include <stdint.h>
@@ -20,8 +21,17 @@
 #include <string.h>
 
 #define COUNT 1024u
-#define SCALAR_ADD 3u
 #define NPU_TIMEOUT_MS 30000u
+#define JOIN2(a, b) a##b
+#define JOIN(a, b) JOIN2(a, b)
+#define IMAGE(suffix) JOIN(KERNEL_SYMBOL, suffix)
+#define TEXT2(x) #x
+#define TEXT(x) TEXT2(x)
+
+static uint32_t expect(uint32_t x)
+{
+  return KERNEL_EXPECT;
+}
 
 #define CHECK(x) do { \
   if (!(x)) { \
@@ -48,8 +58,6 @@ int main(void)
   int result = 1;
   uint32_t reference[COUNT];
 
-  CHECK(amdoss_test_add3_PDI_SIZE == 3264u);
-  CHECK(amdoss_test_add3_INSTS_SIZE == 300u);
   int rc = amdoss_npu_open(&npu, NULL);
   if (rc == -ENODEV || rc == -ENOENT || rc == -EACCES) {
     fprintf(stderr, "SKIP: no usable AMDXDNA accelerator (%s)\n", strerror(-rc));
@@ -58,9 +66,9 @@ int main(void)
   if (check_rc(rc, "open"))
     return 1;
 
-  if (check_rc(amdoss_npu_buffer_create(npu, amdoss_test_add3_PDI_SIZE,
+  if (check_rc(amdoss_npu_buffer_create(npu, IMAGE(_PDI_SIZE),
                                         AMDOSS_NPU_BUFFER_DEVICE, &pdi), "pdi") ||
-      check_rc(amdoss_npu_buffer_create(npu, amdoss_test_add3_INSTS_SIZE,
+      check_rc(amdoss_npu_buffer_create(npu, IMAGE(_INSTS_SIZE),
                                         AMDOSS_NPU_BUFFER_DEVICE, &instruction), "insts") ||
       check_rc(amdoss_npu_buffer_create(npu, COUNT * sizeof(uint32_t),
                                         AMDOSS_NPU_BUFFER_SHMEM, &input), "input") ||
@@ -69,10 +77,10 @@ int main(void)
       check_rc(amdoss_npu_buffer_create(npu, 4096, AMDOSS_NPU_BUFFER_COMMAND, &command), "command"))
     goto done;
 
-  memcpy(amdoss_npu_buffer_map(pdi), amdoss_test_add3_pdi, amdoss_test_add3_PDI_SIZE);
+  memcpy(amdoss_npu_buffer_map(pdi), IMAGE(_pdi), IMAGE(_PDI_SIZE));
   uint32_t *stream = amdoss_npu_buffer_map(instruction);
-  memcpy(stream, amdoss_test_add3_insts, amdoss_test_add3_INSTS_SIZE);
-  size_t stream_words = amdoss_test_add3_INSTS_SIZE / sizeof(uint32_t);
+  memcpy(stream, IMAGE(_insts), IMAGE(_INSTS_SIZE));
+  size_t stream_words = IMAGE(_INSTS_SIZE) / sizeof(uint32_t);
 
   if (check_rc(amdoss_npu_context_create(npu, 1, 0, &context), "context"))
     goto done;
@@ -85,7 +93,7 @@ int main(void)
   uint32_t *out = amdoss_npu_buffer_map(output);
   for (unsigned i = 0; i < COUNT; ++i) {
     in[i] = (uint32_t)((int32_t)((i * 37u) % 2001u) - 1000);
-    reference[i] = in[i] + SCALAR_ADD;
+    reference[i] = expect(in[i]);
   }
   memset(out, 0xcd, COUNT * sizeof(uint32_t));
 
@@ -131,16 +139,19 @@ int main(void)
   if (check_rc(amdoss_npu_buffer_sync(output, 1, 0, COUNT * sizeof(uint32_t)), "read back"))
     goto done;
 
+  unsigned wrong = 0;
   for (unsigned i = 0; i < COUNT; ++i) {
-    if (out[i] != reference[i]) {
+    if (out[i] != reference[i] && wrong++ < 8)
       fprintf(stderr, "output[%u] = %d, expected %d\n",
               i, (int32_t)out[i], (int32_t)reference[i]);
-      goto done;
-    }
+  }
+  if (wrong) {
+    fprintf(stderr, "%u of %u outputs wrong\n", wrong, COUNT);
+    goto done;
   }
 
-  printf("PASS: custom kernel built in-repo ran on the NPU (%u outputs, input+%u)\n",
-         COUNT, SCALAR_ADD);
+  printf("PASS: %s, built in-repo, ran on the NPU (%u outputs, x -> %s)\n",
+         KERNEL_SOURCE, COUNT, TEXT(KERNEL_EXPECT));
   result = 0;
 
 done:

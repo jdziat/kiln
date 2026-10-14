@@ -106,6 +106,13 @@ static int check_symbols(const char *root) {
     out = NULL;
     CHECK(amdoss_npu_irgen_symbols(dashed, sizeof dashed - 1, &out, &size, error, sizeof error) == -EINVAL);
     CHECK(!out && strstr(error, "a-b"));
+    /* So are names too long for the assembler's symbol tokens. */
+    static const char longer[] =
+        "module { aie.device(npu2_1col) { %t = aie.tile(0, 2) %s = aie.tile(0, 0)\n"
+        "aie.objectfifo @a_fifo_name_that_is_far_too_long_for_symbols(%s, {%t}, 2 : i32) : !aie.objectfifo<memref<64xi32>>\n"
+        "%c = aie.core(%t) { aie.end } aie.runtime_sequence(%a: memref<64xi32>) { } } }";
+    CHECK(amdoss_npu_irgen_symbols(longer, sizeof longer - 1, &out, &size, error, sizeof error) == -EINVAL);
+    CHECK(!out && strstr(error, "at most"));
     free(placed);
     return 0;
 }

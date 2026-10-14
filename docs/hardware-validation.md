@@ -1107,6 +1107,7 @@ west interface is always the adjacent column). The tile address is
 | `npu-insts` | Regenerates the vector-add and passthrough `insts.bin` from `npu_insts.mlir` and checks malformed input is refused |
 | `npu-dump` | Decodes the vector-add PDI command by command, checks the partition id, size and first commands, and requires corrupt or truncated images to be refused |
 | `npu-custom-kernel` | Runs on the NPU an image the build produced from `tests/aie2p/vector_scalar_add3.s`, a core that adds 3 where the vendor kernel adds 1, and checks all 1,024 outputs |
+| `npu-custom-square` | Runs on the NPU an image the build produced from `tests/aie2p/square_plus7.s`, a core written from scratch that computes `x * x + 7` through a called subroutine, and checks all 1,024 outputs |
 | `kernel-toolchain-package` | Installs the build, builds a GPU and an NPU kernel in `tests/kernel-consumer` through `find_package(amdoss)` and the `amdoss_add_*_kernel` rules, and requires the NPU image to match the in-tree one |
 
 `tests/fixtures/aie2p/enc_corpus.tsv` holds 1,601 unique bundles taken from 946

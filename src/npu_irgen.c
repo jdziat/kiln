@@ -348,7 +348,13 @@ static int emit_routes(struct lowering *g) {
     return g->error;
 }
 
+/* The assembler keeps symbols and "#symbol+offset" operands in 64-byte
+ * tokens. The longest generated name is <fifo>_cons_lock or _buff_127 (+10),
+ * so a 40-byte FIFO name leaves room for a "+0xNNNNN" offset. */
+enum { SYMBOL_FIFO_MAX = 40 };
+
 static int symbol_name_ok(const char *s) {
+    if (strlen(s) > SYMBOL_FIFO_MAX) return 0;
     if (!(*s == '_' || *s == '.' || isalpha((unsigned char)*s))) return 0;
     for (; *s; ++s)
         if (!(*s == '_' || *s == '.' || *s == '$' || isalnum((unsigned char)*s))) return 0;
@@ -368,7 +374,9 @@ static int emit_symbols(struct lowering *g, char *diagnostic, size_t diagnostic_
         const char *fifo = d->fifos[i / 2].name;
         if (!symbol_name_ok(fifo)) {
             if (diagnostic_size)
-                snprintf(diagnostic, diagnostic_size, "FIFO @%s is not a valid assembler symbol", fifo);
+                snprintf(diagnostic, diagnostic_size,
+                         "FIFO @%s is not a valid assembler symbol (letters, digits, '_', '.', '$'; at most %d bytes)",
+                         fifo, SYMBOL_FIFO_MAX);
             return -EINVAL;
         }
         print(g, "// @%s: %s of tile (%u, %u)\n", fifo, i & 1 ? "consumer" : "producer", t->col, t->row);

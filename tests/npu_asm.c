@@ -190,6 +190,24 @@ static int check_labels(void) {
     rc = amdoss_aie2p_assemble(".equ b, 0x78000\n  movxm p0, #b+08\n", &e, &es, &line);
     if (rc != -EINVAL || e || line != 2) { fprintf(stderr, "FAIL spliced offset: rc=%d\n", rc); fail = 1; }
     free(e);
+
+    /* A call's return address (after five delay slots) is padded to 16
+     * bytes: 2 + 6 (jl) + 5 * 2 = 18 bytes, so the next bundle lands at 32.
+     * .return_align 0 keeps the exact layout, and a call inside another
+     * call's delay slots is refused. */
+    static const char call[] = "  nop\n  jl #f\n  nop\n  nop\n  nop\n  nop\n  nop\nf:\n  ret lr\n";
+    e = g = NULL;
+    rc = amdoss_aie2p_assemble(call, &e, &es, &line);
+    if (rc || es < 34 || e[18] || e[31]) { fprintf(stderr, "FAIL return align: rc=%d size=%zu\n", rc, es); fail = 1; }
+    char exact[sizeof call + 32];
+    snprintf(exact, sizeof exact, ".return_align 0\n%s", call);
+    rc = amdoss_aie2p_assemble(exact, &g, &gs, &line);
+    if (rc || gs != 22) { fprintf(stderr, "FAIL .return_align 0: rc=%d size=%zu\n", rc, gs); fail = 1; }
+    free(e); free(g);
+    e = NULL;
+    rc = amdoss_aie2p_assemble("f:\n  jl #f\n  jl #f\n", &e, &es, &line);
+    if (rc != -EINVAL || e || line != 3) { fprintf(stderr, "FAIL call in delay slot: rc=%d\n", rc); fail = 1; }
+    free(e);
     return fail;
 }
 

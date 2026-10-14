@@ -7,6 +7,8 @@
 // Buffer addresses and lock ids are the names amdoss-npu-irgen --symbols
 // derives from the placed design (in_fwd_*, out_*); amdoss_add_npu_kernel
 // assembles that generated file ahead of this one.
+// Like vector_scalar_add.s, keep LLVM-AIE's unaligned return addresses.
+.return_align 0
 __start:
 	jl #_main_init
 	movxm sp, #0x70000

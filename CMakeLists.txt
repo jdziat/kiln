@@ -181,23 +181,30 @@ add_custom_target(amdoss-generated-fixtures ALL DEPENDS ${amdoss_generated_insts
 
 add_executable(amdoss-npu-smoke tests/npu_smoke.c)
 target_link_libraries(amdoss-npu-smoke PRIVATE amdoss_npu)
-# Build an NPU image from custom core assembly with the in-repo toolchain at
-# build time and embed it, so the npu-custom-kernel test runs what this build
-# produced. The core computes input + 3; vendor images compute input + 1.
-set(AMDOSS_CUSTOM_KERNEL_DIR ${CMAKE_CURRENT_BINARY_DIR}/custom-kernel-add3)
-amdoss_add_npu_kernel(amdoss-custom-add3
-  CORE ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/vector_scalar_add3.s
-  PLACED ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/npu_irgen/vector_scalar_add_asm/placed.mlir
-  OUTPUT_DIR ${AMDOSS_CUSTOM_KERNEL_DIR}
-  HEADER ${AMDOSS_CUSTOM_KERNEL_DIR}/custom_kernel_add3.h
-  SYMBOL amdoss_test_add3
-  DEPENDS amdoss-aie2p-as amdoss-npu-irgen amdoss-npu-runtime amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts)
-add_executable(amdoss-npu-custom-kernel-test tests/npu_custom_kernel.c
-               ${AMDOSS_CUSTOM_KERNEL_DIR}/custom_kernel_add3.h)
-add_dependencies(amdoss-npu-custom-kernel-test amdoss-custom-add3)
-target_include_directories(amdoss-npu-custom-kernel-test PRIVATE ${AMDOSS_CUSTOM_KERNEL_DIR})
-target_link_libraries(amdoss-npu-custom-kernel-test PRIVATE amdoss_npu)
-target_compile_options(amdoss-npu-custom-kernel-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+# Build NPU images from custom core assembly with the in-repo toolchain at
+# build time and embed them, so the custom-kernel tests run what this build
+# produced. Each checks its own arithmetic, which no vendor image computes.
+function(amdoss_custom_kernel_test test name core expect)
+  set(dir ${CMAKE_CURRENT_BINARY_DIR}/custom-kernel-${name})
+  amdoss_add_npu_kernel(amdoss-custom-${name}
+    CORE ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/${core}
+    PLACED ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/npu_irgen/vector_scalar_add_asm/placed.mlir
+    OUTPUT_DIR ${dir}
+    HEADER ${dir}/kernel.h
+    SYMBOL amdoss_test_${name}
+    DEPENDS amdoss-aie2p-as amdoss-npu-irgen amdoss-npu-runtime amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts)
+  add_executable(amdoss-npu-custom-${name}-test tests/npu_custom_kernel.c ${dir}/kernel.h)
+  add_dependencies(amdoss-npu-custom-${name}-test amdoss-custom-${name})
+  target_compile_definitions(amdoss-npu-custom-${name}-test PRIVATE
+    "KERNEL_HEADER=\"${dir}/kernel.h\"" KERNEL_SYMBOL=amdoss_test_${name}
+    "KERNEL_EXPECT=${expect}" "KERNEL_SOURCE=\"${core}\"")
+  target_link_libraries(amdoss-npu-custom-${name}-test PRIVATE amdoss_npu)
+  target_compile_options(amdoss-npu-custom-${name}-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME ${test} COMMAND amdoss-npu-custom-${name}-test)
+  set_tests_properties(${test} PROPERTIES SKIP_RETURN_CODE 77)
+endfunction()
+amdoss_custom_kernel_test(npu-custom-kernel add3 vector_scalar_add3.s "x + 3u")
+amdoss_custom_kernel_test(npu-custom-square square7 square_plus7.s "x * x + 7u")
 add_executable(amdoss-npu-passthrough-test tests/npu_passthrough.c)
 target_link_libraries(amdoss-npu-passthrough-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-passthrough-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -347,8 +354,6 @@ set_tests_properties(npu-smoke npu-passthrough npu-gemm npu-rmsnorm npu-softmax
                      PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME npu-chained COMMAND amdoss-npu-chained-test)
 set_tests_properties(npu-chained PROPERTIES SKIP_RETURN_CODE 77)
-add_test(NAME npu-custom-kernel COMMAND amdoss-npu-custom-kernel-test)
-set_tests_properties(npu-custom-kernel PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME kernel-toolchain-package
          COMMAND ${CMAKE_COMMAND}
                  -DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}
@@ -446,7 +451,7 @@ endif()
 # NPU hardware tests share the driver's device-global hardware-context table.
 # Serialize them so npu-parallel's context-count checks see only its contexts.
 set_tests_properties(npu-smoke npu-passthrough npu-gemm npu-rmsnorm npu-softmax
-                     npu-chained npu-custom-kernel npu-whole-array
+                     npu-chained npu-custom-kernel npu-custom-square npu-whole-array
                      npu-whole-array-bf16 npu-whole-array-bf16-rect npu-gemm-4096
                      npu-llm-matmul-bf16 npu-swiglu npu-rope npu-pipeline
                      npu-parallel npu-cmd-chain npu-layer-chain npu-attention-chain

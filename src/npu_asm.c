@@ -299,7 +299,24 @@ int amdoss_aie2p_encode(const char *bundle, uint8_t out[AMDOSS_AIE2P_MAX_BUNDLE]
 }
 
 struct label { char name[TOKEN_SIZE]; size_t offset; int pass; };
-struct program { uint8_t *code; size_t size, cap; struct label *labels; size_t nlabels, label_cap; int moved, seen_pass; };
+/* call_slots counts the delay-slot bundles still due after a jl. Return
+ * addresses are padded to 16 bytes unless .return_align 0 turned it off. */
+struct program { uint8_t *code; size_t size, cap; struct label *labels; size_t nlabels, label_cap; int moved, seen_pass, call_slots, no_return_align; };
+
+/* AIE2P branches run five delay-slot bundles. */
+enum { DELAY_SLOTS = 5, RETURN_ALIGN = 16 };
+
+/* Does this bundle hold a call (jl in any slot)? */
+static int is_call(const char *bundle) {
+    for (const char *s = bundle; *s;) {
+        while (isspace((unsigned char)*s)) ++s;
+        if (!strncasecmp(s, "jl", 2) && (isspace((unsigned char)s[2]) || !s[2])) return 1;
+        s = strchr(s, ';');
+        if (!s) break;
+        ++s;
+    }
+    return 0;
+}
 
 static int append_bytes(struct program *p, const uint8_t *bytes, size_t n) {
     if (n > SIZE_MAX - p->size) return -EOVERFLOW;
@@ -443,6 +460,8 @@ static int assemble_pass(struct program *p, const char *source, int final, unsig
     const char *cursor = source;
     p->size = 0;
     p->moved = 0;
+    p->call_slots = 0;
+    p->no_return_align = 0;
     ++p->seen_pass;
     while (*cursor) {
         const char *e = strchr(cursor, '\n');
@@ -494,6 +513,15 @@ static int assemble_pass(struct program *p, const char *source, int final, unsig
         if (*s == '.') {
             unsigned long shift;
             char *num;
+            if (!strncmp(s, ".return_align", 13) && isspace((unsigned char)s[13])) {
+                /* .return_align 16 (default) or 0, for transcribed code whose
+                 * call never returns and must keep its exact layout. */
+                shift = strtoul(s + 13, &num, 0);
+                while (isspace((unsigned char)*num)) ++num;
+                if (*num || (shift != 0 && shift != RETURN_ALIGN)) return fail(-EINVAL, "bad .return_align: %s", s);
+                p->no_return_align = shift == 0;
+                continue;
+            }
             if (!strncmp(s, ".p2align", 8) && isspace((unsigned char)s[8])) {
                 shift = strtoul(s + 8, &num, 0);
                 if (*num || shift > 12) return fail(-EINVAL, "bad .p2align: %s", s);
@@ -506,6 +534,16 @@ static int assemble_pass(struct program *p, const char *source, int final, unsig
         int n = amdoss_aie2p_encode(resolved, bytes);
         if (n < 0) return n;
         if ((rc = append_bytes(p, bytes, (size_t)n))) return rc;
+        /* Pad a call's return address (the bundle after its five delay
+         * slots) to 16 bytes, as LLVM-AIE's AIEMachineAlignment does for
+         * every call. On hardware, square_plus7.s stalled after a return to
+         * 0x4c, 0x58 or 0x64 and ran with every 16-byte-aligned return. */
+        int in_slot = p->call_slots > 0;
+        if (in_slot && --p->call_slots == 0 && !p->no_return_align && (rc = pad_to(p, RETURN_ALIGN))) return rc;
+        if (is_call(resolved)) {
+            if (in_slot) return fail(-EINVAL, "call in a delay slot: %s", s);
+            p->call_slots = DELAY_SLOTS;
+        }
     }
     if (error_line) *error_line = 0;
     return 0;

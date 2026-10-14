@@ -304,6 +304,36 @@ uses a constant anywhere a label fits, and allows an offset such as
 `#out_buff_0+0x40`. `amdoss_add_npu_kernel(... PLACED ...)` generates and
 prepends the symbols file on its own.
 
+### Calls and return addresses
+
+AIE2P branches, calls and returns each run five delay-slot bundles. The
+core resumes after a call at the bundle following those five slots, and
+that return address must sit on a 16-byte boundary. On hardware,
+`tests/aie2p/square_plus7.s` with returns at `0x4c`, `0x58` or `0x64`
+stopped processing after a few buffers or hung the context. With every
+return aligned it ran correctly over repeated runs. LLVM-AIE's
+`AIEMachineAlignment` pass pads calls the same way, so the assembler pads
+each return address with NOP bundles. It refuses a call inside another
+call's delay slots. `.return_align 0` turns padding off for code
+transcribed byte for byte from LLVM output whose layout must not move.
+The two vector-scalar-add sources use it.
+
+### A kernel written from scratch
+
+`tests/aie2p/square_plus7.s` computes `out = in * in + 7` on the
+vector-scalar-add placement. No vendor kernel computes this. It shows
+the shape of a hand-written core: a ping/pong loop calls `process` once
+per buffer, and `process` acquires the input's `cons_lock` and the
+output's `prod_lock`, walks the buffer with post-incremented `lda`/`st`,
+then releases the opposite locks. The pipeline is exposed and the
+assembler does not insert stalls, so the source spaces dependent
+instructions itself. LLVM-AIE's AIE2P itineraries (`AIE2PGenSchedule.td`)
+give the latencies: a loaded value is ready 7 cycles after `lda`, a scalar
+`mul` result after 2, and `add` after 1. The kernel pads more than that
+(it is not tuned for speed). The
+`npu-custom-square` test builds it through `amdoss_add_npu_kernel` and
+checks all 1,024 outputs on the NPU.
+
 `amdoss-npu-dump image.pdi` prints every configuration command in a PDI
 or CDO as a tile, register and value (`-v` adds DMA payloads), so two
 images can be compared with `diff`. It checks the header checksums and
