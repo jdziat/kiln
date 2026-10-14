@@ -278,6 +278,10 @@ amdoss-npu-runtime input_physical.mlir npu_insts.mlir
 amdoss-npu-insts -o insts.bin npu_insts.mlir
 ```
 
+`amdoss-npu-cdo --elfs` must be told which cores the ELF set covers: either
+`--core COL,ROW=core.elf` once per core, or `--no-cores` for an empty set.
+Writing an ELF-less `elfs.cdo` needs the explicit `--no-cores`.
+
 `amdoss-aie2p-objdump core.elf` (or `--raw program.bin`) turns a core program back
 into assembly, one bundle per line with its address and bytes in a comment.
 The listing starts with `.return_align 0` so `amdoss-aie2p-as` puts every

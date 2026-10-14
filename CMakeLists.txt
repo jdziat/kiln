@@ -218,6 +218,10 @@ foreach(entry IN LISTS amdoss_npu_designs)
   string(REGEX REPLACE "^[^=]*=" "" fixture "${entry}")
   set(source ${CMAKE_CURRENT_SOURCE_DIR}/tests/npu_designs/${design})
   if(NOT design IN_LIST amdoss_built_designs)
+    # include() does not reset a variable, so clear it first: otherwise a
+    # cores.cmake with a misspelled variable name inherits the previous
+    # design's core set and builds a wrongly-placed image instead of failing.
+    unset(AMDOSS_DESIGN_CORES)
     include(${source}/cores.cmake)
     # A design whose cores.cmake leaves AMDOSS_DESIGN_CORES empty is DMA-only
     # (its image has no compute-tile program); say so explicitly rather than
@@ -481,12 +485,14 @@ target_compile_options(amdoss-gpu-matvec-test PRIVATE -Wall -Wextra -Wpedantic -
 # else. Once an accelerator opens, a missing fixture must fail the build.
 add_test(NAME npu-fixture-missing-fails
          COMMAND ${CMAKE_COMMAND} -DBIN=$<TARGET_FILE:amdoss-npu-gemm-test>
-                 -DFIXDIR=${CMAKE_CURRENT_BINARY_DIR}/npu-fixture-fail-guard
+                 -DFIXDIR=${CMAKE_CURRENT_BINARY_DIR}/npu-fixture-fail-guard-gemm
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/npuFixtureFailGuard.cmake)
 add_test(NAME npu-fixture-missing-fails-swiglu
          COMMAND ${CMAKE_COMMAND} -DBIN=$<TARGET_FILE:amdoss-npu-swiglu-test>
-                 -DFIXDIR=${CMAKE_CURRENT_BINARY_DIR}/npu-fixture-fail-guard
+                 -DFIXDIR=${CMAKE_CURRENT_BINARY_DIR}/npu-fixture-fail-guard-swiglu
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/npuFixtureFailGuard.cmake)
+set_tests_properties(npu-fixture-missing-fails npu-fixture-missing-fails-swiglu
+                     PROPERTIES RESOURCE_LOCK amdoss-npu-device)
 add_test(NAME npu-smoke COMMAND amdoss-npu-smoke)
 add_test(NAME npu-passthrough COMMAND amdoss-npu-passthrough-test)
 add_test(NAME npu-gemm COMMAND amdoss-npu-gemm-test)
