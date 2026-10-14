@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+# Out-of-tree Kbuild for the amdoss GPU module (PLAN-driver.md Phase 3a/3b).
+#
+# Build with:  tools/build-gpu-module.sh
+# or:          make -C /lib/modules/$(uname -r)/build M=$PWD modules
+
+obj-m := amdoss_gpu.o
+amdoss_gpu-y := \
+	amdoss_gpu_drv.o \
+	amdoss_gpu_discovery.o \
+	amdoss_gpu_gmc.o
+
+ccflags-y += -I$(src)
