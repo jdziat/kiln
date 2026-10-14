@@ -8,8 +8,13 @@
  * subgraph (normalize, then score-activation) driven entirely through the
  * driver. */
 #include "amdoss/npu.h"
-#include "npu_rmsnorm_fixture.h"
-#include "npu_softmax_fixture.h"
+#include "npu_fixture_file.h"
+#define AMDOSS_TEST_NPU_RMSNORM_ROWS 128u
+#define AMDOSS_TEST_NPU_RMSNORM_COLS 1024u
+#define AMDOSS_TEST_NPU_RMSNORM_COLUMNS 8u
+#define AMDOSS_TEST_NPU_SOFTMAX_ROWS 64u
+#define AMDOSS_TEST_NPU_SOFTMAX_COLS 1024u
+#define AMDOSS_TEST_NPU_SOFTMAX_COLUMNS 1u
 
 #include <errno.h>
 #include <math.h>
@@ -132,6 +137,26 @@ int main(void)
     fprintf(stderr, "SKIP: no usable AMDXDNA accelerator (%s)\n", strerror(-rc));
     return 77;
   }
+  size_t amdoss_test_npu_rmsnorm_pdi_len = 0;
+  uint8_t *amdoss_test_npu_rmsnorm_pdi = amdoss_test_read_named_fixture("npu_rmsnorm_bf16.pdi", &amdoss_test_npu_rmsnorm_pdi_len);
+  size_t amdoss_test_npu_rmsnorm_insts_len = 0;
+  uint8_t *amdoss_test_npu_rmsnorm_insts = amdoss_test_read_named_fixture("npu_rmsnorm_bf16.insts.bin", &amdoss_test_npu_rmsnorm_insts_len);
+  if (!amdoss_test_npu_rmsnorm_pdi || !amdoss_test_npu_rmsnorm_insts) {
+    free(amdoss_test_npu_rmsnorm_pdi);
+    free(amdoss_test_npu_rmsnorm_insts);
+    amdoss_npu_close(npu);
+    return 1;
+  }
+  size_t amdoss_test_npu_softmax_pdi_len = 0;
+  uint8_t *amdoss_test_npu_softmax_pdi = amdoss_test_read_named_fixture("npu_softmax.pdi", &amdoss_test_npu_softmax_pdi_len);
+  size_t amdoss_test_npu_softmax_insts_len = 0;
+  uint8_t *amdoss_test_npu_softmax_insts = amdoss_test_read_named_fixture("npu_softmax.insts.bin", &amdoss_test_npu_softmax_insts_len);
+  if (!amdoss_test_npu_softmax_pdi || !amdoss_test_npu_softmax_insts) {
+    free(amdoss_test_npu_softmax_pdi);
+    free(amdoss_test_npu_softmax_insts);
+    amdoss_npu_close(npu);
+    return 1;
+  }
   if (check_rc(rc, "open"))
     return 1;
 
@@ -154,16 +179,16 @@ int main(void)
   memset(amdoss_npu_buffer_map(smax), 0xcd, bytes);
 
   if (check_rc(prepare_layer(npu, &rms, amdoss_test_npu_rmsnorm_pdi,
-                            sizeof(amdoss_test_npu_rmsnorm_pdi),
+                            amdoss_test_npu_rmsnorm_pdi_len,
                             amdoss_test_npu_rmsnorm_insts,
-                            sizeof(amdoss_test_npu_rmsnorm_insts),
+                            amdoss_test_npu_rmsnorm_insts_len,
                             AMDOSS_TEST_NPU_RMSNORM_COLUMNS, x, norm, bytes),
                "prepare RMSNorm"))
     goto out;
   if (check_rc(prepare_layer(npu, &soft, amdoss_test_npu_softmax_pdi,
-                            sizeof(amdoss_test_npu_softmax_pdi),
+                            amdoss_test_npu_softmax_pdi_len,
                             amdoss_test_npu_softmax_insts,
-                            sizeof(amdoss_test_npu_softmax_insts),
+                            amdoss_test_npu_softmax_insts_len,
                             AMDOSS_TEST_NPU_SOFTMAX_COLUMNS, norm, smax, bytes),
                "prepare softmax"))
     goto out;
@@ -234,6 +259,10 @@ int main(void)
   result = 0;
 
 out:
+  free(amdoss_test_npu_softmax_pdi);
+  free(amdoss_test_npu_softmax_insts);
+  free(amdoss_test_npu_rmsnorm_pdi);
+  free(amdoss_test_npu_rmsnorm_insts);
   destroy_layer(npu, &soft);
   destroy_layer(npu, &rms);
   amdoss_npu_buffer_destroy(smax);

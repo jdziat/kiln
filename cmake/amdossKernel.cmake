@@ -7,8 +7,8 @@
 #       Assemble an AMDHSA code object with amdoss-as. Creates the target
 #       <name> and sets <name>_CODE_OBJECT to the .co path.
 #
-#   amdoss_add_npu_kernel(<name> (CORE <file.s> [TILE <col,row>] |
-#                                 CORES <col,row>=<file.s>...)
+#   amdoss_add_npu_kernel(<name> [CORE <file.s> [TILE <col,row>] |
+#                                 CORES <col,row>=<file.s>...]
 #                         (IR <physical.mlir> | PLACED <placed.mlir>)
 #                         [RUNTIME <npu_insts.mlir>]
 #                         [OUTPUT_DIR <dir>] [HEADER <file.h>]
@@ -17,7 +17,7 @@
 #       Assemble AIE2P core programs, lower physical IR to CDOs, and pack
 #       them into a PDI. CORE puts one program on TILE (default 0,2); CORES
 #       gives each compute tile its own program, which may be the same file
-#       for several tiles. PLACED first generates physical IR with
+#       for several tiles. Omit both for a DMA-only design. PLACED first generates physical IR with
 #       amdoss-npu-irgen and compiles its runtime tasks with amdoss-npu-runtime.
 #       It also writes symbols.s (CORE) or symbols_<col>_<row>.s (CORES): the
 #       FIFO buffer and lock names each core program is assembled with, in
@@ -90,11 +90,11 @@ endfunction()
 function(amdoss_add_npu_kernel name)
   cmake_parse_arguments(PARSE_ARGV 1 ARG "NO_HAZARD_CHECK"
     "CORE;IR;PLACED;RUNTIME;TILE;OUTPUT_DIR;HEADER;SYMBOL" "CORES;DEPENDS")
-  if((NOT ARG_CORE AND NOT ARG_CORES) OR (ARG_CORE AND ARG_CORES) OR
+  if((ARG_CORE AND ARG_CORES) OR
      (ARG_TILE AND ARG_CORES) OR ARG_UNPARSED_ARGUMENTS OR
      (ARG_IR AND ARG_PLACED) OR (NOT ARG_IR AND NOT ARG_PLACED))
-    message(FATAL_ERROR "amdoss_add_npu_kernel(${name} (CORE <file.s> [TILE <col,row>] | "
-                        "CORES <col,row>=<file.s>...) "
+    message(FATAL_ERROR "amdoss_add_npu_kernel(${name} [CORE <file.s> [TILE <col,row>] | "
+                        "CORES <col,row>=<file.s>...] "
                         "(IR <physical.mlir> | PLACED <placed.mlir>) ...)")
   endif()
   _amdoss_tool(AMDOSS_AIE2P_AS amdoss-aie2p-as)
@@ -181,8 +181,12 @@ function(amdoss_add_npu_kernel name)
   file(CONFIGURE OUTPUT "${check_stamp}" CONTENT "${check_mode}
 ")
   list(LENGTH core_tiles n_cores)
-  math(EXPR last "${n_cores} - 1")
-  foreach(i RANGE ${last})
+  set(core_indices "")
+  if(n_cores GREATER 0)
+    math(EXPR last "${n_cores} - 1")
+    set(core_indices RANGE ${last})
+  endif()
+  foreach(i ${core_indices})
     list(GET core_tiles ${i} tile)
     list(GET core_files ${i} file)
     if(ARG_CORE)

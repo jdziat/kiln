@@ -1,0 +1,2 @@
+MLIR-AIE programming_examples/basic/passthrough_dmas, aiecc project aie.mlir.prj.
+input_physical.mlir is copied unchanged. The design has no compute cores.

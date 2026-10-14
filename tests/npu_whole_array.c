@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* End-to-end NPU test using only artifacts in this repository: run the
- * embedded-or-fixture MLIR-AIE npu2 8-column int8 256x256x256 whole-array
+ * in-repo-built MLIR-AIE npu2 8-column int8 256x256x256 whole-array
  * GEMM and compare every output against a scalar reference. This is the first
  * verified multi-column design through the driver. */
 #include "amdoss/npu.h"

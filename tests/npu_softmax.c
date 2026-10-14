@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 /* End-to-end NPU test using only artifacts in this repository: run the
- * embedded MLIR-AIE npu2 bf16 softmax design over 64 rows of 1024 values and
+ * in-repo-built MLIR-AIE npu2 bf16 softmax design over 64 rows of 1024 values and
  * compare every output against a scalar softmax reference. */
 #include "amdoss/npu.h"
-#include "npu_softmax_fixture.h"
+#include "npu_fixture_file.h"
+#define AMDOSS_TEST_NPU_SOFTMAX_ROWS 64u
+#define AMDOSS_TEST_NPU_SOFTMAX_COLS 1024u
+#define AMDOSS_TEST_NPU_SOFTMAX_COLUMNS 1u
 
 #include <errno.h>
 #include <math.h>
@@ -65,6 +68,16 @@ int main(void)
     fprintf(stderr, "SKIP: no usable AMDXDNA accelerator (%s)\n", strerror(-rc));
     return 77;
   }
+  size_t amdoss_test_npu_softmax_pdi_len = 0;
+  uint8_t *amdoss_test_npu_softmax_pdi = amdoss_test_read_named_fixture("npu_softmax.pdi", &amdoss_test_npu_softmax_pdi_len);
+  size_t amdoss_test_npu_softmax_insts_len = 0;
+  uint8_t *amdoss_test_npu_softmax_insts = amdoss_test_read_named_fixture("npu_softmax.insts.bin", &amdoss_test_npu_softmax_insts_len);
+  if (!amdoss_test_npu_softmax_pdi || !amdoss_test_npu_softmax_insts) {
+    free(amdoss_test_npu_softmax_pdi);
+    free(amdoss_test_npu_softmax_insts);
+    amdoss_npu_close(npu);
+    return 1;
+  }
   if (check_rc(rc, "open"))
     return 1;
 
@@ -86,9 +99,9 @@ int main(void)
   for (size_t i = 0; i < count; ++i)
     packed[i] = to_bf16(input[i]);
 
-  if (check_rc(amdoss_npu_buffer_create(npu, sizeof(amdoss_test_npu_softmax_pdi),
+  if (check_rc(amdoss_npu_buffer_create(npu, amdoss_test_npu_softmax_pdi_len,
                                         AMDOSS_NPU_BUFFER_DEVICE, &pdi), "pdi buffer") ||
-      check_rc(amdoss_npu_buffer_create(npu, sizeof(amdoss_test_npu_softmax_insts),
+      check_rc(amdoss_npu_buffer_create(npu, amdoss_test_npu_softmax_insts_len,
                                         AMDOSS_NPU_BUFFER_DEVICE, &instruction), "instruction buffer") ||
       check_rc(amdoss_npu_buffer_create(npu, bytes, AMDOSS_NPU_BUFFER_SHMEM, &x_bo), "input buffer") ||
       check_rc(amdoss_npu_buffer_create(npu, bytes, AMDOSS_NPU_BUFFER_SHMEM, &y_bo), "output buffer") ||
@@ -96,11 +109,11 @@ int main(void)
     goto out;
 
   memcpy(amdoss_npu_buffer_map(pdi), amdoss_test_npu_softmax_pdi,
-         sizeof(amdoss_test_npu_softmax_pdi));
+         amdoss_test_npu_softmax_pdi_len);
   uint32_t *words = amdoss_npu_buffer_map(instruction);
-  memcpy(words, amdoss_test_npu_softmax_insts, sizeof(amdoss_test_npu_softmax_insts));
-  CHECK(sizeof(amdoss_test_npu_softmax_insts) % 4 == 0);
-  size_t word_count = sizeof(amdoss_test_npu_softmax_insts) / 4;
+  memcpy(words, amdoss_test_npu_softmax_insts, amdoss_test_npu_softmax_insts_len);
+  CHECK(amdoss_test_npu_softmax_insts_len % 4 == 0);
+  size_t word_count = amdoss_test_npu_softmax_insts_len / 4;
 
   uint8_t *x_map = amdoss_npu_buffer_map(x_bo);
   uint8_t *y_map = amdoss_npu_buffer_map(y_bo);
@@ -191,6 +204,8 @@ int main(void)
   result = 0;
 
 out:
+  free(amdoss_test_npu_softmax_pdi);
+  free(amdoss_test_npu_softmax_insts);
   if (context)
     amdoss_npu_context_destroy(npu, context);
   amdoss_npu_buffer_destroy(command);

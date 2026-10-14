@@ -1,0 +1,3 @@
+MLIR-AIE programming_examples/basic/matrix_multiplication/single_core, built with
+NPU2=1 M=64 K=64 N=64 m=32 k=32 n=32 dtype_in=i16 dtype_out=i32.
+The aiecc project is aie_64x64x64_32x32x32.mlir.prj.

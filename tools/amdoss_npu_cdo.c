@@ -149,7 +149,7 @@ int main(int argc, char **argv) {
             in = argv[i];
         }
     }
-    if ((elfs != NULL) != (n_cores != 0) || (!in && (init || enable)) ||
+    if ((!elfs && n_cores) || (!in && (init || enable)) ||
         (in && !init && !enable) || (!in && !elfs)) {
         fprintf(stderr, "usage: %s [--init init.cdo] [--enable enable.cdo] [input_physical.mlir]\n"
                         "       [--elfs elfs.cdo --core COL,ROW=core.elf ...]\n", argv[0]);

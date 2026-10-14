@@ -198,8 +198,11 @@ add_test(NAME npu-aie2p-objdump-cli
 set(amdoss_npu_designs
   attn_pv_bf16=npu_attn_pv_bf16
   attn_qk_bf16=npu_attn_qk_bf16
+  gemm=npu_gemm
   gemm_4096_i8=npu_gemm_4096_i8
   llm_matmul_bf16=npu_llm_matmul_bf16
+  passthrough=npu_passthrough
+  softmax=npu_softmax
   rmsnorm=npu_rmsnorm_bf16
   rope_bf16=npu_rope_bf16
   swiglu=npu_swiglu
@@ -617,3 +620,6 @@ write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/amdossConfigVersion
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/amdossConfig.cmake
   ${CMAKE_CURRENT_BINARY_DIR}/amdossConfigVersion.cmake
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/amdoss)
+
+set_tests_properties(npu-gemm npu-passthrough npu-rmsnorm npu-softmax npu-chained npu-layer-chain npu-attention-chain npu-attention-full PROPERTIES
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES};AMDOSS_TEST_REQUIRE_GENERATED=1")

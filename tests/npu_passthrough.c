@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /* End-to-end NPU test using only artifacts in this repository: load the
- * embedded MLIR-AIE npu2_1col passthrough PDI, configure a CU, patch the two
+ * in-repo-built MLIR-AIE npu2_1col passthrough PDI, configure a CU, patch the two
  * DDR addresses, submit a 16 MiB DMA copy, and verify every byte. */
 #include "amdoss/npu.h"
-#include "npu_passthrough_fixture.h"
+#include "npu_fixture_file.h"
+
+#define AMDOSS_TEST_NPU_PASSTHROUGH_SIZE (16u * 1024u * 1024u)
 
 #include <errno.h>
 #include <stdint.h>
@@ -35,6 +37,8 @@ int main(void)
   uint32_t context = 0;
   uint64_t sequence = 0;
   int result = 1;
+  size_t pdi_size = 0, insts_size = 0;
+  uint8_t *pdi_data = NULL, *insts = NULL;
 
   int rc = amdoss_npu_open(&npu, NULL);
   if (rc == -ENODEV || rc == -ENOENT || rc == -EACCES) {
@@ -43,10 +47,14 @@ int main(void)
   }
   if (check_rc(rc, "open"))
     return 1;
+  pdi_data = amdoss_test_read_named_fixture("npu_passthrough.pdi", &pdi_size);
+  insts = amdoss_test_read_named_fixture("npu_passthrough.insts.bin", &insts_size);
+  if (!pdi_data || !insts)
+    goto out;
 
-  if (check_rc(amdoss_npu_buffer_create(npu, sizeof(amdoss_test_npu_passthrough_pdi),
+  if (check_rc(amdoss_npu_buffer_create(npu, pdi_size,
                                         AMDOSS_NPU_BUFFER_DEVICE, &pdi), "pdi buffer") ||
-      check_rc(amdoss_npu_buffer_create(npu, sizeof(amdoss_test_npu_passthrough_insts),
+      check_rc(amdoss_npu_buffer_create(npu, insts_size,
                                         AMDOSS_NPU_BUFFER_DEVICE, &instruction), "instruction buffer") ||
       check_rc(amdoss_npu_buffer_create(npu, size, AMDOSS_NPU_BUFFER_SHMEM, &source), "source buffer") ||
       check_rc(amdoss_npu_buffer_create(npu, size, AMDOSS_NPU_BUFFER_SHMEM, &unused), "unused buffer") ||
@@ -54,13 +62,13 @@ int main(void)
       check_rc(amdoss_npu_buffer_create(npu, 4096, AMDOSS_NPU_BUFFER_COMMAND, &command), "command buffer"))
     goto out;
 
-  memcpy(amdoss_npu_buffer_map(pdi), amdoss_test_npu_passthrough_pdi,
-         sizeof(amdoss_test_npu_passthrough_pdi));
+  memcpy(amdoss_npu_buffer_map(pdi), pdi_data,
+         pdi_size);
   uint32_t *words = amdoss_npu_buffer_map(instruction);
-  memcpy(words, amdoss_test_npu_passthrough_insts,
-         sizeof(amdoss_test_npu_passthrough_insts));
-  size_t word_count = sizeof(amdoss_test_npu_passthrough_insts) / 4;
-  CHECK(word_count * 4 == sizeof(amdoss_test_npu_passthrough_insts));
+  memcpy(words, insts,
+         insts_size);
+  size_t word_count = insts_size / 4;
+  CHECK(word_count * 4 == insts_size);
 
   if (check_rc(amdoss_npu_context_create(npu, 1, 0, &context), "context create"))
     goto out;
@@ -143,6 +151,8 @@ int main(void)
   result = 0;
 
 out:
+  free(pdi_data);
+  free(insts);
   if (context)
     amdoss_npu_context_destroy(npu, context);
   amdoss_npu_buffer_destroy(command);

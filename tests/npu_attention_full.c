@@ -8,7 +8,9 @@
  * from one submission. With V = identity the PV output must equal the softmax
  * output bit for bit, which isolates the fusion from numeric error. */
 #include "amdoss/npu.h"
-#include "npu_softmax_fixture.h"
+#define AMDOSS_TEST_NPU_SOFTMAX_ROWS 64u
+#define AMDOSS_TEST_NPU_SOFTMAX_COLS 1024u
+#define AMDOSS_TEST_NPU_SOFTMAX_COLUMNS 1u
 #include "npu_fixture_file.h"
 
 #include <errno.h>
@@ -158,6 +160,16 @@ int main(void)
     result = 77;
     goto out;
   }
+  size_t amdoss_test_npu_softmax_pdi_len = 0;
+  uint8_t *amdoss_test_npu_softmax_pdi = amdoss_test_read_named_fixture("npu_softmax.pdi", &amdoss_test_npu_softmax_pdi_len);
+  size_t amdoss_test_npu_softmax_insts_len = 0;
+  uint8_t *amdoss_test_npu_softmax_insts = amdoss_test_read_named_fixture("npu_softmax.insts.bin", &amdoss_test_npu_softmax_insts_len);
+  if (!amdoss_test_npu_softmax_pdi || !amdoss_test_npu_softmax_insts) {
+    free(amdoss_test_npu_softmax_pdi);
+    free(amdoss_test_npu_softmax_insts);
+    amdoss_npu_close(npu);
+    return 1;
+  }
   if (check_rc(rc, "open"))
     goto out;
 
@@ -170,8 +182,8 @@ int main(void)
       check_rc(amdoss_npu_buffer_create(npu, qk_pdi_size, AMDOSS_NPU_BUFFER_DEVICE, &qk_pdi_bo), "qk pdi") ||
       check_rc(amdoss_npu_buffer_create(npu, qk_insts_size, AMDOSS_NPU_BUFFER_DEVICE, &qk_inst), "qk inst") ||
       check_rc(amdoss_npu_buffer_create(npu, 4096, AMDOSS_NPU_BUFFER_COMMAND, &qk_cmd), "qk cmd") ||
-      check_rc(amdoss_npu_buffer_create(npu, sizeof(amdoss_test_npu_softmax_pdi), AMDOSS_NPU_BUFFER_DEVICE, &sm_pdi_bo), "sm pdi") ||
-      check_rc(amdoss_npu_buffer_create(npu, sizeof(amdoss_test_npu_softmax_insts), AMDOSS_NPU_BUFFER_DEVICE, &sm_inst), "sm inst") ||
+      check_rc(amdoss_npu_buffer_create(npu, amdoss_test_npu_softmax_pdi_len, AMDOSS_NPU_BUFFER_DEVICE, &sm_pdi_bo), "sm pdi") ||
+      check_rc(amdoss_npu_buffer_create(npu, amdoss_test_npu_softmax_insts_len, AMDOSS_NPU_BUFFER_DEVICE, &sm_inst), "sm inst") ||
       check_rc(amdoss_npu_buffer_create(npu, 4096, AMDOSS_NPU_BUFFER_COMMAND, &sm_cmd), "sm cmd") ||
       check_rc(amdoss_npu_buffer_create(npu, pv_pdi_size, AMDOSS_NPU_BUFFER_DEVICE, &pv_pdi_bo), "pv pdi") ||
       check_rc(amdoss_npu_buffer_create(npu, pv_insts_size, AMDOSS_NPU_BUFFER_DEVICE, &pv_inst), "pv inst") ||
@@ -180,7 +192,7 @@ int main(void)
     goto out;
 
   memcpy(amdoss_npu_buffer_map(qk_pdi_bo), qk_pdi, qk_pdi_size);
-  memcpy(amdoss_npu_buffer_map(sm_pdi_bo), amdoss_test_npu_softmax_pdi, sizeof(amdoss_test_npu_softmax_pdi));
+  memcpy(amdoss_npu_buffer_map(sm_pdi_bo), amdoss_test_npu_softmax_pdi, amdoss_test_npu_softmax_pdi_len);
   memcpy(amdoss_npu_buffer_map(pv_pdi_bo), pv_pdi, pv_pdi_size);
 
   /* Q and K: small integers divided by 16 (exact powers of two in bf16), so
@@ -216,7 +228,7 @@ int main(void)
   if (check_rc(encode_gemm(qk_inst, qk_cmd, qk_insts, qk_insts_size, q, k, s,
                            q_bytes, k_bytes, s_bytes, 0), "encode QK") ||
       check_rc(encode_pair(sm_inst, sm_cmd, amdoss_test_npu_softmax_insts,
-                           sizeof(amdoss_test_npu_softmax_insts), s, p,
+                           amdoss_test_npu_softmax_insts_len, s, p,
                            s_bytes, p_bytes, 1), "encode softmax") ||
       check_rc(encode_gemm(pv_inst, pv_cmd, pv_insts, pv_insts_size, p, v, o,
                            p_bytes, v_bytes, o_bytes, 2), "encode PV"))
@@ -310,6 +322,8 @@ int main(void)
   result = 0;
 
 out:
+  free(amdoss_test_npu_softmax_pdi);
+  free(amdoss_test_npu_softmax_insts);
   if (context)
     amdoss_npu_context_destroy(npu, context);
   amdoss_npu_buffer_destroy(chain);

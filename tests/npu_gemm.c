@@ -1,10 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 /* End-to-end NPU test using only artifacts in this repository: load the
- * embedded MLIR-AIE npu2_1col 64x64x64 int16 GEMM PDI, configure one CU, patch
+ * in-repo-built MLIR-AIE npu2_1col 64x64x64 int16 GEMM PDI, configure one CU, patch
  * the three DDR addresses, submit the matmul, and compare every output element
  * against a reference product. */
 #include "amdoss/npu.h"
-#include "npu_gemm_fixture.h"
+#include "npu_fixture_file.h"
+
+#define AMDOSS_TEST_NPU_GEMM_M 64u
+#define AMDOSS_TEST_NPU_GEMM_K 64u
+#define AMDOSS_TEST_NPU_GEMM_N 64u
 
 #include <errno.h>
 #include <stdint.h>
@@ -43,6 +47,8 @@ int main(void)
   uint32_t context = 0;
   uint64_t sequence = 0;
   int result = 1;
+  size_t pdi_size = 0, insts_size = 0;
+  uint8_t *pdi_data = NULL, *insts = NULL;
 
   int rc = amdoss_npu_open(&npu, NULL);
   if (rc == -ENODEV || rc == -ENOENT || rc == -EACCES) {
@@ -51,6 +57,10 @@ int main(void)
   }
   if (check_rc(rc, "open"))
     return 1;
+  pdi_data = amdoss_test_read_named_fixture("npu_gemm.pdi", &pdi_size);
+  insts = amdoss_test_read_named_fixture("npu_gemm.insts.bin", &insts_size);
+  if (!pdi_data || !insts)
+    goto out;
 
   a = malloc(a_bytes);
   b = malloc(b_bytes);
@@ -71,9 +81,9 @@ int main(void)
     }
   }
 
-  if (check_rc(amdoss_npu_buffer_create(npu, sizeof(amdoss_test_npu_gemm_pdi),
+  if (check_rc(amdoss_npu_buffer_create(npu, pdi_size,
                                         AMDOSS_NPU_BUFFER_DEVICE, &pdi), "pdi buffer") ||
-      check_rc(amdoss_npu_buffer_create(npu, sizeof(amdoss_test_npu_gemm_insts),
+      check_rc(amdoss_npu_buffer_create(npu, insts_size,
                                         AMDOSS_NPU_BUFFER_DEVICE, &instruction), "instruction buffer") ||
       check_rc(amdoss_npu_buffer_create(npu, a_bytes, AMDOSS_NPU_BUFFER_SHMEM, &a_bo), "A buffer") ||
       check_rc(amdoss_npu_buffer_create(npu, b_bytes, AMDOSS_NPU_BUFFER_SHMEM, &b_bo), "B buffer") ||
@@ -81,12 +91,12 @@ int main(void)
       check_rc(amdoss_npu_buffer_create(npu, 4096, AMDOSS_NPU_BUFFER_COMMAND, &command), "command buffer"))
     goto out;
 
-  memcpy(amdoss_npu_buffer_map(pdi), amdoss_test_npu_gemm_pdi,
-         sizeof(amdoss_test_npu_gemm_pdi));
+  memcpy(amdoss_npu_buffer_map(pdi), pdi_data,
+         pdi_size);
   uint32_t *words = amdoss_npu_buffer_map(instruction);
-  memcpy(words, amdoss_test_npu_gemm_insts, sizeof(amdoss_test_npu_gemm_insts));
-  CHECK(sizeof(amdoss_test_npu_gemm_insts) % 4 == 0);
-  size_t word_count = sizeof(amdoss_test_npu_gemm_insts) / 4;
+  memcpy(words, insts, insts_size);
+  CHECK(insts_size % 4 == 0);
+  size_t word_count = insts_size / 4;
 
   uint8_t *a_map = amdoss_npu_buffer_map(a_bo);
   uint8_t *b_map = amdoss_npu_buffer_map(b_bo);
@@ -168,6 +178,8 @@ int main(void)
   result = 0;
 
 out:
+  free(pdi_data);
+  free(insts);
   if (context)
     amdoss_npu_context_destroy(npu, context);
   amdoss_npu_buffer_destroy(command);

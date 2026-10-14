@@ -12,7 +12,7 @@ whose in-repo rebuild was not byte-identical to the vendor `main.pdi`.
 At build time `amdoss_add_npu_kernel` assembles every core with
 `amdoss-aie2p-as`, writes the CDOs with `amdoss-npu-cdo`, packs the PDI with
 `amdoss-npu-pdi`, and lowers the runtime sequence with `amdoss-npu-runtime`
-and `amdoss-npu-insts`. The `npu-design-*` tests require each of the 11 PDIs
+and `amdoss-npu-insts`. The `npu-design-*` tests require each of the 15 PDIs
 and 11 instruction streams to equal the checked-in vendor fixture byte for
 byte, and the hardware tests run with `AMDOSS_TEST_REQUIRE_GENERATED=1`, so a
 test fails instead of falling back to a fixture when the build did not
@@ -26,9 +26,12 @@ produce its image. The fixtures remain only as the comparison oracle.
 | `whole_array_bf16_rect` | 32 | `npu_whole_array_bf16_rect` |
 | `whole_array_bf16`, `whole_array_i8` | 16 each | `npu_whole_array_bf16`, `npu_whole_array_i8` |
 | `swiglu` | 8 | `npu_swiglu`, `npu_swiglu_hang` |
-| `rmsnorm` | 8 | (no hardware test yet) |
+| `rmsnorm` | 8 | `npu_rmsnorm_bf16` |
+| `softmax` | 4 | `npu_softmax` |
 | `rope_bf16` | 4 | `npu_rope_bf16` |
+| `gemm` | 1 | `npu_gemm` |
 | `vector_add` | 1 | `npu_vector_add` |
+| `passthrough` | 0 | `npu_passthrough` |
 
 The core programs are vendor code in assembly form: this repository can
 rebuild and run them, but they were compiled by LLVM-AIE from MLIR-AIE's
@@ -278,9 +281,8 @@ three `memref<4194304xi32>` arguments and whose patch indices are `{0, 2}`, was
 run with `--patches 0=16777216,2=16777216 --fill 0=0x5A --output-index 2
 --expect-copy 0` and reported all 16777216 bytes copied from buffer 0.
 
-That same fixture is embedded in `tests/npu_passthrough_fixture.h`, so the
-`npu-passthrough` CTest exercises the whole path without an external MLIR-AIE
-checkout. The embedded copy is byte-identical to
+The `npu-passthrough` CTest runs the in-tree build of `tests/npu_designs/passthrough`.
+The generated image is byte-identical to
 `programming_examples/basic/passthrough_dmas/build/aie.mlir.prj/main.pdi`
 (SHA-256 `9c06f5c66372ce174f79ef5bbff254acbe3b08c82fa13ef9c2b1eb60d9e0c214`)
 and `build/insts.bin`
@@ -298,7 +300,8 @@ i32 --b-col-maj 0`, producing a 4144-byte PDI
 (SHA-256 `74e92ff3beb339f98c82c37aa0bd514bf9d287469fd8b226c82dd8a375f0e3f8`)
 and a 660-byte instruction stream with patch indices `{0, 1, 2}`
 (SHA-256 `3ff55d6d05e4280bcd2fbca9ee82303224142c9333bd2e981cba1094ab25dfcc`).
-Both artifacts are embedded in `tests/npu_gemm_fixture.h`.
+The test runs the in-tree build of `tests/npu_designs/gemm`, and
+`npu-design-npu_gemm-*` checks both outputs against these hashes.
 
 The `npu-gemm` CTest fills A with `(i*K+j)%7+1` and B with `(i*N+j)%5+1`,
 resolves the three DDR patches, submits the design through the amdoss NPU
@@ -324,7 +327,7 @@ library. Its 45760-byte PDI
 (SHA-256 `e0faccf23cbd96682e21e57c60fc23503d0708aed0705e8784cb8f519482c36e`)
 and 2288-byte instruction stream with patch indices `{0, 1}`
 (SHA-256 `4104b0588a2b6009726b7aa415a575e983a135b5f12eb258222d72c969094a8d`)
-are embedded in `tests/npu_rmsnorm_fixture.h`.
+are rebuilt from `tests/npu_designs/rmsnorm` and checked byte for byte.
 
 The `npu-rmsnorm` CTest fills each row with values that bf16 represents exactly,
 resolves the two DDR patches, requests an 8-column context, submits the design,
@@ -352,7 +355,7 @@ independent rows of 1024 values on one AIE column. Its 15104-byte PDI
 (SHA-256 `8452486129f6d33690c512e69431a4a74615b10ff27337e85b19a4a29fac74e2`)
 and 300-byte instruction stream with patch indices `{0, 1}`
 (SHA-256 `d50ff4dc0b78c8763f509626d53e58b5f1c6b08183a286ed7fdfe4335cbe52f7`)
-are embedded in `tests/npu_softmax_fixture.h`.
+are rebuilt from `tests/npu_designs/softmax` and checked byte for byte.
 
 The `npu-softmax` CTest fills the input with values bf16 represents exactly,
 submits the design, confirms ERT state 4, and compares every output against a

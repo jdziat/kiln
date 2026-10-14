@@ -7,7 +7,9 @@
  * softmax only sees the GEMM's output if the firmware ran both commands in
  * order from a single submission. */
 #include "amdoss/npu.h"
-#include "npu_softmax_fixture.h"
+#define AMDOSS_TEST_NPU_SOFTMAX_ROWS 64u
+#define AMDOSS_TEST_NPU_SOFTMAX_COLS 1024u
+#define AMDOSS_TEST_NPU_SOFTMAX_COLUMNS 1u
 #include "npu_fixture_file.h"
 
 #include <errno.h>
@@ -115,6 +117,16 @@ int main(void)
     result = 77;
     goto out;
   }
+  size_t amdoss_test_npu_softmax_pdi_len = 0;
+  uint8_t *amdoss_test_npu_softmax_pdi = amdoss_test_read_named_fixture("npu_softmax.pdi", &amdoss_test_npu_softmax_pdi_len);
+  size_t amdoss_test_npu_softmax_insts_len = 0;
+  uint8_t *amdoss_test_npu_softmax_insts = amdoss_test_read_named_fixture("npu_softmax.insts.bin", &amdoss_test_npu_softmax_insts_len);
+  if (!amdoss_test_npu_softmax_pdi || !amdoss_test_npu_softmax_insts) {
+    free(amdoss_test_npu_softmax_pdi);
+    free(amdoss_test_npu_softmax_insts);
+    amdoss_npu_close(npu);
+    return 1;
+  }
   if (check_rc(rc, "open"))
     goto out;
 
@@ -124,8 +136,8 @@ int main(void)
       check_rc(amdoss_npu_buffer_create(npu, gemm_a_bytes, AMDOSS_NPU_BUFFER_SHMEM, &a_bo), "A") ||
       check_rc(amdoss_npu_buffer_create(npu, gemm_b_bytes, AMDOSS_NPU_BUFFER_SHMEM, &b_bo), "B") ||
       check_rc(amdoss_npu_buffer_create(npu, gemm_c_bytes, AMDOSS_NPU_BUFFER_SHMEM, &c_bo), "C") ||
-      check_rc(amdoss_npu_buffer_create(npu, sizeof(amdoss_test_npu_softmax_pdi), AMDOSS_NPU_BUFFER_DEVICE, &sm_pdi), "sm pdi") ||
-      check_rc(amdoss_npu_buffer_create(npu, sizeof(amdoss_test_npu_softmax_insts), AMDOSS_NPU_BUFFER_DEVICE, &sm_inst), "sm inst") ||
+      check_rc(amdoss_npu_buffer_create(npu, amdoss_test_npu_softmax_pdi_len, AMDOSS_NPU_BUFFER_DEVICE, &sm_pdi), "sm pdi") ||
+      check_rc(amdoss_npu_buffer_create(npu, amdoss_test_npu_softmax_insts_len, AMDOSS_NPU_BUFFER_DEVICE, &sm_inst), "sm inst") ||
       check_rc(amdoss_npu_buffer_create(npu, 4096, AMDOSS_NPU_BUFFER_COMMAND, &sm_cmd), "sm cmd") ||
       check_rc(amdoss_npu_buffer_create(npu, smax_out_bytes, AMDOSS_NPU_BUFFER_SHMEM, &sm_out), "sm out") ||
       check_rc(amdoss_npu_buffer_create(npu, 4096, AMDOSS_NPU_BUFFER_COMMAND, &chain), "chain"))
@@ -133,7 +145,7 @@ int main(void)
 
   memcpy(amdoss_npu_buffer_map(gemm_pdi), gemm_pdi_data, gemm_pdi_size);
   memcpy(amdoss_npu_buffer_map(sm_pdi), amdoss_test_npu_softmax_pdi,
-         sizeof(amdoss_test_npu_softmax_pdi));
+         amdoss_test_npu_softmax_pdi_len);
 
   /* Deterministic A and B: small integers (exact in bf16) so the scores are a
    * reproducible integer product. */
@@ -192,7 +204,7 @@ int main(void)
       goto out;
   }
   if (check_rc(encode_layer(sm_inst, sm_cmd, amdoss_test_npu_softmax_insts,
-                            sizeof(amdoss_test_npu_softmax_insts),
+                            amdoss_test_npu_softmax_insts_len,
                             smax_in_bytes, c_bo, sm_out, 1), "encode softmax"))
     goto out;
 
@@ -255,6 +267,8 @@ int main(void)
   result = 0;
 
 out:
+  free(amdoss_test_npu_softmax_pdi);
+  free(amdoss_test_npu_softmax_insts);
   if (context)
     amdoss_npu_context_destroy(npu, context);
   amdoss_npu_buffer_destroy(chain);
