@@ -166,6 +166,16 @@ add_test(NAME npu-aie2p-as-cli
 
 # The objdump CLI disassembles a raw program and a vendor ELF; each listing
 # must reassemble to the same bytes.
+# Run amdoss-aie2p-as --check: the correctly spaced program assembles, the
+# shortened one is refused with a read-after-write hazard.
+add_test(NAME npu-aie2p-hazard-cli
+         COMMAND ${CMAKE_COMMAND}
+                 -DAS=$<TARGET_FILE:amdoss-aie2p-as>
+                 -DOK=${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/hazard_ok.s
+                 -DSHORT=${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/hazard_short.s
+                 -DOUT=${CMAKE_CURRENT_BINARY_DIR}/npu-aie2p-hazard.elf
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/hazard.cmake)
+
 add_test(NAME npu-aie2p-objdump-cli
          COMMAND ${CMAKE_COMMAND}
                  -DOBJDUMP=$<TARGET_FILE:amdoss-aie2p-objdump>

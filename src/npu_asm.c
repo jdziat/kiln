@@ -748,14 +748,22 @@ static int decode_inst(const struct aie2p_inst *in, const uint64_t *slot, char *
     return 0;
 }
 
-static int decode_slot(unsigned slot_id, const uint64_t *slot, char *text, size_t size) {
+static int decode_slot(unsigned slot_id, const uint64_t *slot, char *text, size_t size,
+                       const struct aie2p_inst **found) {
     for (size_t i = 0; i < sizeof aie2p_insts / sizeof *aie2p_insts; ++i) {
         const struct aie2p_inst *in = &aie2p_insts[i];
         if (in->slot != slot_id) continue;
-        if (!decode_inst(in, slot, text, size)) return 0;
+        if (!decode_inst(in, slot, text, size)) { *found = in; return 0; }
     }
     return -EINVAL;
 }
+
+/* One decoded bundle: the instruction in each slot and that slot's bits. */
+struct decoded {
+    unsigned slots;
+    const struct aie2p_inst *inst[MAX_SLOTS];
+    uint64_t bits[MAX_SLOTS][2];
+};
 
 static int is_slot_nop(const char *text) {
     static const char *const nops[] = {"nopx", "nopa", "nopb", "nopxm", "nopm", "nops", "nopv"};
@@ -763,7 +771,8 @@ static int is_slot_nop(const char *text) {
     return 0;
 }
 
-int amdoss_aie2p_decode(const uint8_t *code, size_t size, char *text, size_t text_size) {
+static int decode_bundle(const uint8_t *code, size_t size, char *text, size_t text_size,
+                         struct decoded *d) {
     if (!code || !text || !text_size) return -EINVAL;
     if (!size) return -ENODATA;
     int bytes = bundle_size(code[0]);
@@ -771,6 +780,8 @@ int amdoss_aie2p_decode(const uint8_t *code, size_t size, char *text, size_t tex
     uint64_t packet[2] = {0, 0};
     for (int i = 0; i < bytes; ++i) packet[i / 8] |= (uint64_t)code[i] << (8 * (i % 8));
     char slots[AIE2P_SLOT_COUNT][160];
+    const struct aie2p_inst *insts[MAX_SLOTS];
+    uint64_t slot_bits[MAX_SLOTS][2];
     int found = 0;
     for (size_t i = 0; i < sizeof aie2p_formats / sizeof *aie2p_formats && !found; ++i) {
         const struct aie2p_format *fmt = &aie2p_formats[i];
@@ -792,7 +803,9 @@ int amdoss_aie2p_decode(const uint8_t *code, size_t size, char *text, size_t tex
             const struct aie2p_slot_field *f = &fmt->field[s];
             uint64_t bits[2] = {get_bits(packet, f->offset, f->width > 64 ? 64 : f->width),
                                 f->width > 64 ? get_bits(packet, f->offset + 64, f->width - 64) : 0};
-            ok = !decode_slot(f->slot, bits, slots[s], sizeof slots[s]);
+            ok = !decode_slot(f->slot, bits, slots[s], sizeof slots[s], &insts[s]);
+            slot_bits[s][0] = bits[0];
+            slot_bits[s][1] = bits[1];
         }
         if (!ok) continue;
         /* Join the slots, dropping slot NOPs when the bundle still encodes
@@ -819,8 +832,20 @@ int amdoss_aie2p_decode(const uint8_t *code, size_t size, char *text, size_t tex
             if (amdoss_aie2p_encode(text, again) != bytes || memcmp(again, code, (size_t)bytes)) continue;
         }
         found = 1;
+        if (d) {
+            d->slots = fmt->slots;
+            for (unsigned s = 0; s < fmt->slots; ++s) {
+                d->inst[s] = insts[s];
+                d->bits[s][0] = slot_bits[s][0];
+                d->bits[s][1] = slot_bits[s][1];
+            }
+        }
     }
     return found ? bytes : -EINVAL;
+}
+
+int amdoss_aie2p_decode(const uint8_t *code, size_t size, char *text, size_t text_size) {
+    return decode_bundle(code, size, text, text_size, NULL);
 }
 
 int amdoss_aie2p_disassemble(const uint8_t *code, size_t size, char **out, size_t *error_offset) {
@@ -854,5 +879,231 @@ int amdoss_aie2p_disassemble(const uint8_t *code, size_t size, char **out, size_
         at += (size_t)bytes;
     }
     *out = buf;
+    return 0;
+}
+
+/* ---- Pipeline hazard check ----
+ * AIE2P has no register interlocks: a consumer that issues too soon reads
+ * the old value. The tables carry LLVM-AIE's itinerary for every operand
+ * (the cycle it is read or written, counted from issue, and its bypass),
+ * and LLVM-AIE's scheduler keeps a reader at least
+ *   def_cycle - use_cycle + 1 (one less over a shared bypass)
+ * cycles behind its writer (AIEBaseInstrInfo::getSignedOperandLatency). The
+ * check walks every path from each write through fall-through, delay slots
+ * and static branch targets, one cycle per bundle, and reports reads that
+ * come too early and later writes that would land first. It assumes no
+ * stalls (a stall only adds distance) and ignores memory dependences and
+ * zero-overhead loops.
+ *
+ * An early read is not always a mistake: it returns the register's old
+ * value, which compiled code uses on purpose. A call's delay-slot bundles
+ * belong before the call (LLVM-AIE schedules them there, so a prologue in
+ * the slots can still save the old lr); the check follows that rule.
+ * Software-pipelined loops that read the previous iteration's load are
+ * reported, since the intent is not visible in the code. */
+enum { HAZARD_WINDOW = 10, CALL_MIN_CYCLES = 1 + DELAY_SLOTS };
+
+struct bundle_info { size_t offset; int bytes; struct decoded d; };
+
+struct hazard_ctx {
+    const struct bundle_info *b;
+    size_t nb;
+    struct amdoss_aie2p_hazard *out;
+    size_t max, count;
+};
+
+static int operand_reg(const struct aie2p_operand *o, const uint64_t *slot) {
+    uint64_t raw = operand_value(o, slot);
+    unsigned w = operand_width(o);
+    uint64_t mask = w >= 64 ? ~UINT64_C(0) : (UINT64_C(1) << w) - 1;
+    for (int r = 0; r < AIE2P_REG_COUNT; ++r) {
+        uint64_t enc;
+        if (!encode_reg(o, r, &enc) && (enc & mask) == raw) return r;
+    }
+    return -1;
+}
+
+static int units_overlap(int a, int b) {
+    const struct aie2p_reg_units *ua = &aie2p_reg_units[a], *ub = &aie2p_reg_units[b];
+    for (unsigned i = 0; i < ua->count; ++i)
+        for (unsigned j = 0; j < ub->count; ++j)
+            if (aie2p_unit_list[ua->first + i] == aie2p_unit_list[ub->first + j]) return 1;
+    return 0;
+}
+
+/* Every register access of one slot instruction. */
+struct access { int reg, def; unsigned cycle, bypass; };
+
+static unsigned slot_accesses(const struct aie2p_inst *in, const uint64_t *slot, struct access *a, unsigned max) {
+    unsigned n = 0;
+    if (!in->timed) return 0;
+    for (unsigned k = 0; k < in->operands && n < max; ++k) {
+        const struct aie2p_operand *o = &aie2p_operands[in->first_operand + k];
+        if (o->kind != AIE2P_OP_REG || !o->cycle) continue;
+        const struct aie2p_operand *src = o;
+        if (!o->fields && o->tied >= 0) src = &aie2p_operands[in->first_operand + o->tied];
+        int reg = operand_reg(src, slot);
+        if (reg < 0) continue;
+        a[n++] = (struct access){reg, o->def, o->cycle, o->bypass};
+    }
+    for (unsigned k = 0; k < in->implicits && n < max; ++k) {
+        const struct aie2p_implicit *im = &aie2p_implicits[in->first_implicit + k];
+        if (im->cycle) a[n++] = (struct access){im->reg, im->def, im->cycle, im->bypass};
+    }
+    return n;
+}
+
+static void add_hazard(struct hazard_ctx *c, int kind, size_t writer, size_t reader, int reg,
+                       unsigned need, unsigned distance) {
+    for (size_t i = 0; i < c->count && i < c->max; ++i) {
+        struct amdoss_aie2p_hazard *h = &c->out[i];
+        if (h->kind == kind && h->writer == writer && h->reader == reader &&
+            !strcmp(h->reg, aie2p_regs[reg].name)) {
+            if (distance < h->distance) h->distance = distance;
+            return;
+        }
+    }
+    if (c->count < c->max) {
+        struct amdoss_aie2p_hazard *h = &c->out[c->count];
+        h->kind = kind;
+        h->writer = writer;
+        h->reader = reader;
+        h->need = need;
+        h->distance = distance;
+        snprintf(h->reg, sizeof h->reg, "%s", aie2p_regs[reg].name);
+    }
+    ++c->count;
+}
+
+static size_t bundle_at(const struct hazard_ctx *c, uint64_t offset) {
+    size_t lo = 0, hi = c->nb;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (c->b[mid].offset < offset) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < c->nb && c->b[lo].offset == offset ? lo : SIZE_MAX;
+}
+
+/* Branch kinds by LLVM-AIE opcode name. */
+enum { BR_NONE, BR_JUMP, BR_COND, BR_CALL, BR_STOP };
+
+static int branch_of(const struct decoded *d, uint64_t *target, int *has_target) {
+    *has_target = 0;
+    for (unsigned s = 0; s < d->slots; ++s) {
+        const struct aie2p_inst *in = d->inst[s];
+        if (!(in->flags & AIE2P_DELAY_SLOT)) continue;
+        for (unsigned k = 0; k < in->operands; ++k) {
+            const struct aie2p_operand *o = &aie2p_operands[in->first_operand + k];
+            if (o->kind == AIE2P_OP_IMM) { *target = operand_value(o, d->bits[s]); *has_target = 1; }
+        }
+        if (!strncmp(in->name, "RET", 3)) return BR_STOP;
+        if (!strncmp(in->name, "JL", 2)) return BR_CALL;
+        if (!strncmp(in->name, "JNZ", 3) || !strncmp(in->name, "JZ", 2)) return BR_COND;
+        return BR_JUMP;
+    }
+    return BR_NONE;
+}
+
+/* skip: bundles at the start of the walk that logically precede the write
+ * (the delay slots of the branch that makes it). */
+struct pending_write { size_t writer; int reg; unsigned cycle, bypass, skip; };
+
+/* Visit bundle i at the given distance from the write, then its successors.
+ * countdown is how many delay-slot bundles remain before branch br takes
+ * effect (0: none pending). */
+static void walk(struct hazard_ctx *c, const struct pending_write *w, size_t i, unsigned dist,
+                 unsigned countdown, size_t br) {
+    while (i < c->nb && dist < HAZARD_WINDOW) {
+        const struct bundle_info *bi = &c->b[i];
+        int killed = 0;
+        if (dist > w->skip) {
+            for (unsigned s = 0; s < bi->d.slots; ++s) {
+                struct access a[24];
+                unsigned n = slot_accesses(bi->d.inst[s], bi->d.bits[s], a, 24);
+                for (unsigned k = 0; k < n; ++k) {
+                    if (!units_overlap(a[k].reg, w->reg)) continue;
+                    if (!a[k].def) {
+                        int need = (int)w->cycle - (int)a[k].cycle + 1 -
+                                   (w->bypass && w->bypass == a[k].bypass ? 1 : 0);
+                        if ((int)dist < need)
+                            add_hazard(c, AMDOSS_AIE2P_HAZARD_RAW, c->b[w->writer].offset, bi->offset,
+                                       w->reg, (unsigned)need, dist);
+                    } else {
+                        if (dist + a[k].cycle <= w->cycle)
+                            add_hazard(c, AMDOSS_AIE2P_HAZARD_WAW, c->b[w->writer].offset, bi->offset,
+                                       w->reg, w->cycle - a[k].cycle + 1, dist);
+                        killed = 1;
+                    }
+                }
+            }
+        }
+        if (killed) return;
+        if (countdown) {
+            if (--countdown) { ++i; ++dist; continue; }
+            uint64_t target;
+            int has_target;
+            int kind = branch_of(&c->b[br].d, &target, &has_target);
+            size_t t = has_target ? bundle_at(c, target) : SIZE_MAX;
+            if (kind == BR_CALL) {
+                if (t != SIZE_MAX) walk(c, w, t, dist + 1, 0, 0);
+                /* The callee runs at least a ret and its delay slots. */
+                walk(c, w, i + 1, dist + 1 + CALL_MIN_CYCLES, 0, 0);
+                return;
+            }
+            if (kind == BR_COND) {
+                if (t != SIZE_MAX) walk(c, w, t, dist + 1, 0, 0);
+                ++i;
+                ++dist;
+                continue;
+            }
+            if (kind == BR_JUMP && t != SIZE_MAX) { i = t; ++dist; continue; }
+            return;
+        }
+        uint64_t target;
+        int has_target;
+        if (branch_of(&bi->d, &target, &has_target) != BR_NONE) { countdown = DELAY_SLOTS; br = i; }
+        ++i;
+        ++dist;
+    }
+}
+
+int amdoss_aie2p_check(const uint8_t *code, size_t size, struct amdoss_aie2p_hazard *out, size_t max,
+                       size_t *count, size_t *error_offset) {
+    if (count) *count = 0;
+    if (error_offset) *error_offset = 0;
+    if (!count || (!code && size) || (!out && max)) return -EINVAL;
+    size_t cap = size / 2 + 1;
+    struct bundle_info *b = calloc(cap, sizeof *b);
+    if (!b) return -ENOMEM;
+    size_t nb = 0;
+    for (size_t at = 0; at < size;) {
+        char text[1024];
+        int bytes = decode_bundle(code + at, size - at, text, sizeof text, &b[nb].d);
+        if (bytes < 0) {
+            free(b);
+            if (error_offset) *error_offset = at;
+            return -EINVAL;
+        }
+        b[nb].offset = at;
+        b[nb].bytes = bytes;
+        ++nb;
+        at += (size_t)bytes;
+    }
+    struct hazard_ctx c = {b, nb, out, max, 0};
+    for (size_t i = 0; i < nb; ++i) {
+        for (unsigned s = 0; s < b[i].d.slots; ++s) {
+            struct access a[24];
+            unsigned n = slot_accesses(b[i].d.inst[s], b[i].d.bits[s], a, 24);
+            for (unsigned k = 0; k < n; ++k) {
+                if (!a[k].def || a[k].cycle <= 1) continue;
+                unsigned skip = (b[i].d.inst[s]->flags & AIE2P_DELAY_SLOT) ? DELAY_SLOTS : 0;
+                struct pending_write w = {i, a[k].reg, a[k].cycle, a[k].bypass, skip};
+                walk(&c, &w, i, 0, 0, 0);
+            }
+        }
+    }
+    free(b);
+    *count = c.count;
     return 0;
 }

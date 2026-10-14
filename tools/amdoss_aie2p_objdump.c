@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /* amdoss-aie2p-objdump: disassemble AIE2P core code from an ELF (the PT_LOAD
  * segment at program address 0) or a raw program image. The listing
- * reassembles with amdoss-aie2p-as to the same bytes. */
+ * reassembles with amdoss-aie2p-as to the same bytes. --check instead
+ * reports pipeline hazards and exits 1 if there are any. */
 #include "amdoss/npu_asm.h"
 
 #include <errno.h>
@@ -33,16 +34,17 @@ static int elf_text(const uint8_t *p, size_t size, const uint8_t **code, size_t 
 }
 
 int main(int argc, char **argv) {
-    int raw = 0;
+    int raw = 0, check = 0;
     const char *in = NULL;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--raw")) raw = 1;
+        else if (!strcmp(argv[i], "--check")) check = 1;
         else if (*argv[i] == '-' && argv[i][1]) { fprintf(stderr, "%s: unknown option %s\n", argv[0], argv[i]); return 2; }
         else if (in) { fprintf(stderr, "%s: one input at a time\n", argv[0]); return 2; }
         else in = argv[i];
     }
     if (!in) {
-        fprintf(stderr, "usage: %s [--raw] core.elf|program.bin\n", argv[0]);
+        fprintf(stderr, "usage: %s [--raw] [--check] core.elf|program.bin\n", argv[0]);
         return 2;
     }
     FILE *f = strcmp(in, "-") ? fopen(in, "rb") : stdin;
@@ -74,6 +76,26 @@ int main(int argc, char **argv) {
             free(data);
             return 1;
         }
+    }
+    if (check) {
+        enum { SHOWN = 64 };
+        struct amdoss_aie2p_hazard h[SHOWN];
+        size_t count = 0, bad = 0;
+        int rc = amdoss_aie2p_check(code, code_size, h, SHOWN, &count, &bad);
+        if (rc) {
+            fprintf(stderr, "%s: cannot decode the bundle at 0x%zx\n", in, bad);
+            free(data);
+            return 1;
+        }
+        for (size_t i = 0; i < count && i < SHOWN; ++i)
+            printf("%s: %s %s: 0x%04zx writes, 0x%04zx %s %u cycle(s) later, needs %u\n", in,
+                   h[i].kind == AMDOSS_AIE2P_HAZARD_RAW ? "read-after-write" : "write-after-write",
+                   h[i].reg, h[i].writer, h[i].reader,
+                   h[i].kind == AMDOSS_AIE2P_HAZARD_RAW ? "reads it" : "writes it",
+                   h[i].distance, h[i].need);
+        if (count > SHOWN) printf("%s: %zu more hazards\n", in, count - SHOWN);
+        free(data);
+        return count ? 1 : 0;
     }
     char *text = NULL;
     size_t bad = 0;

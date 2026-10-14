@@ -101,6 +101,34 @@ def main():
 
     class_members = {c: sorted(set(members(c)), key=reg_index.get) for c in classes}
 
+    # Pipeline timing from the AIE2P itineraries (AIE2PSchedule.td): the
+    # cycle, counted from issue, at which each operand is read or written,
+    # and its forwarding path. LLVM-AIE's scheduler requires a consumer to
+    # issue at least def_cycle - use_cycle + 1 cycles after its producer,
+    # one cycle fewer when both name the same bypass. Operand cycles follow
+    # MachineInstr order: explicit defs, explicit uses, implicit defs,
+    # implicit uses.
+    itin = {J[k]["TheClass"]["def"]: J[k] for k in io["InstrItinData"]}
+    bypass_id = {b["def"]: i + 1 for i, b in enumerate(J["AIE2PItineraries"]["BP"])}
+
+    def timing(n):
+        it = itin.get(J[n]["Itinerary"]["def"])
+        if not it:
+            return [], []
+        return it["OperandCycles"], [bypass_id.get(b["def"], 0) for b in it["Bypasses"]]
+
+    # Register units: the leaf registers a register overlaps (dm0 covers
+    # bmll0..bmhh0, x0 covers wl0 and wh0), so a write to one is seen by a
+    # read of another.
+    def leaves(r):
+        subs = J[r].get("SubRegs") or []
+        if not subs:
+            return [r]
+        out = []
+        for x in subs:
+            out += leaves(x["def"])
+        return out
+
     operand_types = {}
     used_classes = set()
 
@@ -177,7 +205,14 @@ def main():
                 else:
                     ranges.append([src, dst, 1])
             ops.append((name, typ, kind, cls, method, imm, ranges, ties.get(name, "")))
-        rows.append((n, r["AsmString"], slot_index[r["Slot"]["def"]], r["Size"], len(r["Inst"]), fixed, ops))
+        cycles, bypasses = timing(n)
+        implicit = [(x["def"], 1) for x in r.get("Defs", [])] + [(x["def"], 0) for x in r.get("Uses", [])]
+        if cycles and len(cycles) != len(operands) + len(implicit):
+            raise ValueError("itinerary of %s has %d operand cycles for %d operands"
+                             % (n, len(cycles), len(operands) + len(implicit)))
+        flags = (1 if r["hasDelaySlot"] else 0)
+        rows.append((n, r["AsmString"], slot_index[r["Slot"]["def"]], r["Size"], len(r["Inst"]), fixed, ops,
+                     len(args(r["OutOperandList"])), cycles, bypasses, implicit, flags))
 
     formats = []
     for n in io["AIE2PCompositeInst"]:
@@ -241,6 +276,25 @@ def main():
     for c, (a, b) in zip(class_list, starts):
         w("  {%s, %d, %d}," % (c_string(c), a, b))
     w("};")
+    units = sorted({u for r in regs for u in leaves(r)}, key=reg_index.get)
+    unit_index = {u: i for i, u in enumerate(units)}
+    w("enum { AIE2P_UNIT_COUNT = %d };" % len(units))
+    w("/* Register units each register overlaps, AIE2P_REG_COUNT lists. */")
+    w("struct aie2p_reg_units { uint16_t first; uint8_t count; };")
+    unit_list = []
+    unit_rows = []
+    for r in regs:
+        u = sorted({unit_index[x] for x in leaves(r)})
+        unit_rows.append((len(unit_list), len(u)))
+        unit_list += u
+    w("static const uint16_t aie2p_unit_list[] = {")
+    for i in range(0, len(unit_list), 16):
+        w("  " + ", ".join(str(x) for x in unit_list[i:i + 16]) + ",")
+    w("};")
+    w("static const struct aie2p_reg_units aie2p_reg_units[] = {")
+    for a, b in unit_rows:
+        w("  {%d, %d}," % (a, b))
+    w("};")
     rules = []
     encoder_start = {}
     for method in sorted(encoders):
@@ -260,38 +314,56 @@ def main():
     w("struct aie2p_field { uint8_t from, to, width; };")
     w("struct aie2p_operand { const char *name; uint8_t kind; uint16_t cls; uint16_t rule, rules;")
     w("  uint8_t imm_bits, imm_negative, imm_unsigned, imm_decimal; uint16_t imm_step; int16_t imm_offset;")
-    w("  int8_t tied; uint16_t first_field; uint8_t fields; };")
+    w("  int8_t tied; uint16_t first_field; uint8_t fields; uint8_t def, cycle, bypass; };")
     fields = []
     operand_rows = []
     inst_rows = []
-    for n, asm, slot, size, width, fixed, ops in rows:
+    implicit_rows = []
+    for n, asm, slot, size, width, fixed, ops, outs, cycles, bypasses, implicit, flags in rows:
         first_op = len(operand_rows)
         names = [o[0] for o in ops]
-        for name, typ, kind, cls, method, imm, ranges, tie in ops:
+        for i, (name, typ, kind, cls, method, imm, ranges, tie) in enumerate(ops):
             ff = len(fields)
             fields.extend(ranges)
+            timing_row = (int(i < outs), cycles[i] if i < len(cycles) else 0,
+                          bypasses[i] if i < len(bypasses) else 0)
             if kind == "imm":
                 bits, step, offset, neg, uns, dec = imm
                 operand_rows.append((name, 1, 0xffff, 0, 0, bits, neg, uns, dec, step, offset,
-                                     names.index(tie) if tie else -1, ff, len(ranges)))
+                                     names.index(tie) if tie else -1, ff, len(ranges)) + timing_row)
             else:
                 rule, nrules = encoder_start.get(method, (0, 0))
                 operand_rows.append((name, 0, class_id[cls], rule, nrules, 0, 0, 0, 0, 1, 0,
-                                     names.index(tie) if tie else -1, ff, len(ranges)))
-        inst_rows.append((n, asm, slot, size, width, fixed, first_op, len(ops)))
+                                     names.index(tie) if tie else -1, ff, len(ranges)) + timing_row)
+        first_imp = len(implicit_rows)
+        for j, (reg, is_def) in enumerate(implicit):
+            k = len(ops) + j
+            implicit_rows.append((reg_index[reg], is_def, cycles[k] if k < len(cycles) else 0,
+                                  bypasses[k] if k < len(bypasses) else 0))
+        inst_rows.append((n, asm, slot, size, width, fixed, first_op, len(ops), first_imp,
+                          len(implicit), int(bool(cycles)), flags))
     w("static const struct aie2p_field aie2p_fields[] = {")
     for f in fields:
         w("  {%d, %d, %d}," % tuple(f))
     w("};")
     w("static const struct aie2p_operand aie2p_operands[] = {")
     for x in operand_rows:
-        w("  {%s, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d}," % ((c_string(x[0]),) + x[1:]))
+        w("  {%s, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d}," % ((c_string(x[0]),) + x[1:]))
     w("};")
+    w("/* Registers an instruction reads or writes without naming them. */")
+    w("struct aie2p_implicit { uint16_t reg; uint8_t def, cycle, bypass; };")
+    w("static const struct aie2p_implicit aie2p_implicits[] = {")
+    for x in implicit_rows:
+        w("  {%d, %d, %d, %d}," % x)
+    w("};")
+    w("enum { AIE2P_DELAY_SLOT = 1 };")
     w("struct aie2p_inst { const char *name, *asm_string; uint8_t slot, size, width;")
-    w("  uint64_t fixed; uint16_t first_operand; uint8_t operands; };")
+    w("  uint64_t fixed; uint16_t first_operand; uint8_t operands;")
+    w("  uint16_t first_implicit; uint8_t implicits, timed, flags; };")
     w("static const struct aie2p_inst aie2p_insts[] = {")
-    for n, asm, slot, size, width, fixed, first, count in inst_rows:
-        w("  {%s, %s, %d, %d, %d, UINT64_C(0x%x), %d, %d}," % (c_string(n), c_string(asm), slot, size, width, fixed, first, count))
+    for n, asm, slot, size, width, fixed, first, count, fi, ni, timed, flags in inst_rows:
+        w("  {%s, %s, %d, %d, %d, UINT64_C(0x%x), %d, %d, %d, %d, %d, %d}," % (
+            c_string(n), c_string(asm), slot, size, width, fixed, first, count, fi, ni, timed, flags))
     w("};")
     w("struct aie2p_slot_field { uint8_t slot, offset, width; };")
     w("struct aie2p_format { const char *name; uint8_t size; uint16_t mask; uint64_t fixed_lo, fixed_hi;")

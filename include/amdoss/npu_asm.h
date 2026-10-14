@@ -49,6 +49,24 @@ int amdoss_aie2p_decode(const uint8_t *code, size_t size, char *text, size_t tex
 int amdoss_aie2p_disassemble(const uint8_t *code, size_t size, char **out,
                              size_t *error_offset);
 
+/* A pipeline hazard: AIE2P has no interlocks, so reading a register before
+ * its writer's result lands reads the old value (RAW), and a later write
+ * that lands before an earlier one is overwritten by it (WAW). */
+enum { AMDOSS_AIE2P_HAZARD_RAW = 1, AMDOSS_AIE2P_HAZARD_WAW = 2 };
+struct amdoss_aie2p_hazard {
+    int kind;
+    size_t writer, reader;  /* bundle offsets in the program */
+    char reg[16];
+    unsigned need;          /* cycles the reader must trail the writer */
+    unsigned distance;      /* cycles it trails by on the shortest path */
+};
+
+/* Check a program image (program address 0) against LLVM-AIE's AIE2P
+ * itineraries. Up to max hazards go to out; *count gets the total found.
+ * Returns 0, or -EINVAL with *error_offset at a bundle it cannot decode. */
+int amdoss_aie2p_check(const uint8_t *code, size_t size, struct amdoss_aie2p_hazard *out,
+                       size_t max, size_t *count, size_t *error_offset);
+
 const char *amdoss_aie2p_last_error(void);
 
 #ifdef __cplusplus

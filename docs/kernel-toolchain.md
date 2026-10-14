@@ -292,6 +292,41 @@ the 980 distinct AIE2P core ELFs in the local MLIR-AIE example builds
 `llvm-objdump --triple=aie2p`; `npu-aie2p-objdump-cli` keeps a golden listing of
 one vendor SwiGLU core.
 
+### Checking pipeline hazards
+
+AIE2P has no interlocks: a bundle that reads a register before its writer's
+result lands reads the old value, and a write that lands before an earlier
+one is overwritten by it. The assembler therefore runs a static hazard
+check by default. `amdoss-aie2p-as --check` reports each hazard and exits
+nonzero, and `amdoss-aie2p-objdump --check` does the same on an existing ELF
+or raw image. `amdoss_add_npu_kernel` passes `--check` to the assembler, so
+a core program that would misread its own results fails the build; a program
+whose schedule the checker cannot see through can opt out with
+`NO_HAZARD_CHECK`.
+
+The model comes from LLVM-AIE's scheduling tables. Each instruction's
+operands carry an itinerary cycle relative to issue and a bypass name; a
+reader trails its writer by the encoded cycle count plus one, one less when
+they share a bypass. A vector load is normally usable seven cycles later,
+`vmul.f` feeds `vadd.f` after six, and so on. Bundles after a branch stay no
+wider than the five delay slots, and a `call`'s return is at least six
+cycles later. The checker walks each straight-line path within a ten-cycle
+window and intersects the read and written register sets of instructions
+that share a unit.
+
+The checker sees the code, not the intent, so it reports the loads that
+software-pipelined loops deliberately read one iteration late; the vendor
+SwiGLU core is one example. It cannot prove a program wrong, only flag the
+pairs whose spacing is too short for the recovered timing, so a clean report
+means every dependent pair in the window is spaced as the tables require.
+The seven-bundle gap in `tests/aie2p/bf16_square_add.s` is exactly what the
+checker asks for; the NPU runs a version with that spacing correctly and
+gets 1023 of 1024 outputs wrong when one bundle of separation is removed,
+which is how the timing model was confirmed against the hardware.
+`npu-aie2p-hazard-cli` builds the checked-in `hazard_ok.s` and requires
+`hazard_short.s`, two bundles tighter, to be refused.
+
+
 ### Naming FIFO buffers and locks from core code
 
 A core program has to know where the generator put each FIFO buffer and

@@ -15,6 +15,8 @@
 #                         [SYMBOL <prefix>] [DEPENDS <file-or-target>...])
 #       Assemble AIE2P core programs, lower physical IR to CDOs, and pack
 #       them into a PDI. CORE puts one program on TILE (default 0,2); CORES
+#       NO_HAZARD_CHECK skips the assembler's register pipeline hazard check
+#       (AIE2P has no interlocks, so --check is on by default).
 #       gives each compute tile its own program, which may be the same file
 #       for several tiles. PLACED first generates physical IR with
 #       amdoss-npu-irgen and compiles its runtime tasks with amdoss-npu-runtime.
@@ -86,7 +88,7 @@ endfunction()
 
 function(amdoss_add_npu_kernel name)
   cmake_parse_arguments(PARSE_ARGV 1 ARG ""
-    "CORE;IR;PLACED;RUNTIME;TILE;OUTPUT_DIR;HEADER;SYMBOL" "CORES;DEPENDS")
+    "CORE;IR;PLACED;RUNTIME;TILE;OUTPUT_DIR;HEADER;SYMBOL;NO_HAZARD_CHECK" "CORES;DEPENDS")
   if((NOT ARG_CORE AND NOT ARG_CORES) OR (ARG_CORE AND ARG_CORES) OR
      (ARG_TILE AND ARG_CORES) OR ARG_UNPARSED_ARGUMENTS OR
      (ARG_IR AND ARG_PLACED) OR (NOT ARG_IR AND NOT ARG_PLACED))
@@ -160,6 +162,14 @@ function(amdoss_add_npu_kernel name)
   set(insts "${dir}/insts.bin")
   set(elfs "")
   set(core_args "")
+  # AIE2P has no interlocks, so the assembler can reject a program that reads
+  # a register before its writer's result lands. A program that relies on an
+  # intentional schedule (or a software-pipelined loop the checker cannot see
+  # through) can turn the check off with NO_HAZARD_CHECK.
+  set(check --check)
+  if(ARG_NO_HAZARD_CHECK)
+    set(check "")
+  endif()
   list(LENGTH core_tiles n_cores)
   math(EXPR last "${n_cores} - 1")
   foreach(i RANGE ${last})
@@ -186,7 +196,7 @@ function(amdoss_add_npu_kernel name)
       set(core_prefix "${symbols}")
     endif()
     add_custom_command(OUTPUT "${elf}"
-      COMMAND "${AMDOSS_AIE2P_AS}" -o "${elf}" ${core_prefix} "${file}"
+      COMMAND "${AMDOSS_AIE2P_AS}" ${check} -o "${elf}" ${core_prefix} "${file}"
       DEPENDS ${core_prefix} "${file}" ${ARG_DEPENDS}
       COMMENT "Assembling NPU core ${name} (${tile})"
       VERBATIM)

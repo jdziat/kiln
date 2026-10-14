@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
-/* amdoss-aie2p-as: assemble AIE2P core code into raw program memory or ELF. */
+/* amdoss-aie2p-as: assemble AIE2P core code into raw program memory or ELF.
+ * --check additionally reports register pipeline hazards (AIE2P has no
+ * interlocks) and exits 1 if the program has any. */
 #include "amdoss/npu_asm.h"
 
 #include <errno.h>
@@ -38,17 +40,18 @@ enum { MAX_INPUTS = 16 };
 int main(int argc, char **argv) {
     const char *out = NULL, *in[MAX_INPUTS];
     size_t n_in = 0;
-    int raw = 0;
+    int raw = 0, check = 0;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--raw")) raw = 1;
+        else if (!strcmp(argv[i], "--check")) check = 1;
         else if (strcmp(argv[i], "-o") == 0) { fprintf(stderr, "%s: -o needs an argument\n", argv[0]); return 2; }
         else if (*argv[i] == '-' && argv[i][1]) { fprintf(stderr, "%s: unknown option %s\n", argv[0], argv[i]); return 2; }
         else if (n_in == MAX_INPUTS) { fprintf(stderr, "%s: more than %d inputs\n", argv[0], MAX_INPUTS); return 2; }
         else in[n_in++] = argv[i];
     }
     if (!n_in || !out) {
-        fprintf(stderr, "usage: %s [--raw] -o output input.s...\n", argv[0]);
+        fprintf(stderr, "usage: %s [--raw] [--check] -o output input.s...\n", argv[0]);
         return 2;
     }
     char *src = NULL;
@@ -86,6 +89,25 @@ int main(int argc, char **argv) {
         while (k + 1 < n_in && line > lines[k]) line -= lines[k++];
         fprintf(stderr, "%s:%u: %s\n", in[k], line, why[0] ? why : rc < 0 ? strerror(-rc) : "assembly failed");
         return 1;
+    }
+    if (check) {
+        enum { SHOWN = 64 };
+        struct amdoss_aie2p_hazard h[SHOWN];
+        size_t count = 0, bad = 0;
+        rc = amdoss_aie2p_check(code, code_size, h, SHOWN, &count, &bad);
+        if (rc) {
+            fprintf(stderr, "%s: cannot decode the bundle at 0x%zx\n", out, bad);
+            free(code);
+            return 1;
+        }
+        for (size_t i = 0; i < count && i < SHOWN; ++i)
+            fprintf(stderr, "%s: %s %s: 0x%04zx writes, 0x%04zx %s %u cycle(s) later, needs %u\n",
+                    out, h[i].kind == AMDOSS_AIE2P_HAZARD_RAW ? "read-after-write" : "write-after-write",
+                    h[i].reg, h[i].writer, h[i].reader,
+                    h[i].kind == AMDOSS_AIE2P_HAZARD_RAW ? "reads it" : "writes it",
+                    h[i].distance, h[i].need);
+        if (count > SHOWN) fprintf(stderr, "%s: %zu more hazards\n", out, count - SHOWN);
+        if (count) { free(code); return 1; }
     }
     if (raw) {
         file = code;
