@@ -5,18 +5,25 @@ LLM-capable GPU/NPU driver) is not finished.
 
 ## Where things stand
 
-- HEAD is `2775968`; the repairs below are tracked on the working branch. The last
-  clean rebuild was measured there and the commits after it only touch this
-  document.
+- HEAD is `57e687e` on branch `kfd-aql`. The clean rebuild below was re-measured
+  at that commit in this working copy; the only commits between it and the
+  earlier `2775968` are `381faba` and `57e687e`, and both touch only `PLAN.md`
+  and `PLAN-review.md`.
   Stray-file disposition, as `git status --porcelain` shows it: `PLAN.md` and
   `PLAN-review.md` are the plan document and its review record, and both are
-  tracked. `PLAN.md.yours` is also TRACKED now - it is a superseded draft of the
-  person's own file, so it is left in place pending their word rather than
-  deleted. `.furrow/` (harness-generated `family-id`/`workspace-id`) is not
-  present; if the harness recreates it, leave it untracked.
+  tracked. `PLAN.md.yours` is NOT tracked - `git ls-files` omits it and
+  `git status --porcelain` reports it as `??` - it is a superseded draft of the
+  person's own file, so it is left in place untracked pending their word rather
+  than deleted. `.furrow/` (harness-generated `family-id`/`workspace-id`) is
+  present and also untracked: `git check-ignore .furrow` exits 1, so it is not
+  in `.gitignore`. Both await the person's call on keep-versus-delete and
+  leave-versus-ignore.
 - `cmake -S . -B build && cmake --build build -j8 && ctest --test-dir build -j4`
-  passes 95 of 95 tests at the HEAD above, including real NPU runs on
-  `/dev/accel/accel0` and GPU runs on `/dev/dri/card0`; no test skipped.
+  passes 95 of 95 tests, re-run at `57e687e` in this working copy (4.6 s), with
+  zero skips: the NPU tests ran against `/dev/accel/accel0` (PCI 0000:c6:00.1,
+  AIE 8x6, fw 1.1.2) and the GPU tests against the render node
+  `/dev/dri/renderD128` (`amdoss_gpu_open(NULL)` resolves it through
+  `/dev/dri/by-path/pci-0000:c5:00.0-render` - no test opens `card0`).
 - Every NPU hardware test image is now built from in-repo sources. The last four
   embedded vendor byte arrays (GEMM, Passthrough, RMSNorm, Softmax) were
   converted; the design sources live under `tests/npu_designs/<design>/`, and
@@ -105,8 +112,8 @@ Findings fixed in this stretch:
   launcher is a small direct-submit path, and the scratch/preload work it lacks
   is already implemented and exercised on the KFD AQL path (`src/kfd.c`), which
   is the path the userspace queue API exposes. `ctest -R gpu-` passes 17 of 17
-  on `/dev/dri/card0`, including `gpu-kfd-scratch`, which runs a kernel with a
-  private segment end to end. A reviewable next step is to route
+  on the GPU render node (`/dev/dri/renderD128`), including `gpu-kfd-scratch`,
+  which runs a kernel with a private segment end to end. A reviewable next step is to route
   `amdoss_gpu_dispatch` scratch through the KFD queue instead of extending the
   CS packet format, which is the conclusion `src/gpu.c`'s own comment records.
 - NPU: the named instruction-stream coverage gap is closed. The 11264-wide
