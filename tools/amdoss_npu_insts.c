@@ -52,6 +52,10 @@ static int write_file(const char *path, const void *data, size_t size) {
 int main(int argc, char **argv) {
     const char *in = NULL, *out = NULL, *sequence = NULL;
     for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+            printf("usage: %s [--sequence NAME] -o insts.bin npu_insts.mlir\n", argv[0]);
+            return 0;
+        }
         if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--sequence") && i + 1 < argc) sequence = argv[++i];
         else if (*argv[i] == '-' && argv[i][1]) {

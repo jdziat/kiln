@@ -30,6 +30,7 @@ static char *read_all(FILE *f, size_t *len) {
 int main(int argc, char **argv) {
     const char *in = NULL, *out = "a.co";
     for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { printf("usage: %s [-o out.co] kernel.s\n", argv[0]); return 0; }
         if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
         else if (!in) in = argv[i];
         else { fprintf(stderr, "usage: %s [-o out.co] kernel.s\n", argv[0]); return 2; }

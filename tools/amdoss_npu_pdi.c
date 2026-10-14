@@ -19,6 +19,10 @@ static int load(const char *path, void **data, size_t *size) {
 int main(int argc, char **argv) {
     const char *out=NULL;
     int first=1;
+    if (argc==2 && (!strcmp(argv[1],"--help") || !strcmp(argv[1],"-h"))) {
+        printf("usage: %s -o out.pdi elfs.cdo init.cdo enable.cdo...\n",argv[0]);
+        return 0;
+    }
     if (argc>2 && !strcmp(argv[1],"-o")) { out=argv[2]; first=3; }
     if (!out || first>=argc) {
         fprintf(stderr,"usage: %s -o out.pdi elfs.cdo init.cdo enable.cdo...\n",argv[0]);

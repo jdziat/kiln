@@ -26,6 +26,12 @@ int main(int argc, char **argv) {
     int symbols = 0, tiled = 0;
     unsigned col = 0, row = 0;
     const char *prog = argv[0];
+    if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
+        printf("usage: %s [--symbols [--tile col,row]] placed.mlir output\n"
+               "  --symbols writes AIE2P assembler .equ lines for core FIFO buffers and locks\n"
+               "  --tile limits them to one core's FIFO ends, in that core's address view\n", prog);
+        return 0;
+    }
     if (argc >= 2 && !strcmp(argv[1], "--symbols")) { symbols = 1; ++argv; --argc; }
     if (symbols && argc >= 3 && !strcmp(argv[1], "--tile")) {
         char end;

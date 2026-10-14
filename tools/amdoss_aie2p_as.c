@@ -62,6 +62,12 @@ int main(int argc, char **argv) {
     size_t n_in = 0;
     int raw = 0, check = 0;
     for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+            printf("usage: %s [--raw] [--check] -o output input.s...\n"
+                   "  --raw    write program memory instead of an ELF\n"
+                   "  --check  reject register pipeline hazards\n", argv[0]);
+            return 0;
+        }
         if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--raw")) raw = 1;
         else if (!strcmp(argv[i], "--check")) check = 1;

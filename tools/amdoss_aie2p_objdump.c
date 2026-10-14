@@ -37,6 +37,12 @@ int main(int argc, char **argv) {
     int raw = 0, check = 0;
     const char *in = NULL;
     for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+            printf("usage: %s [--raw] [--check] core.elf|program.bin\n"
+                   "  --raw    read program memory instead of an ELF\n"
+                   "  --check  report register pipeline hazards instead of a listing\n", argv[0]);
+            return 0;
+        }
         if (!strcmp(argv[i], "--raw")) raw = 1;
         else if (!strcmp(argv[i], "--check")) check = 1;
         else if (*argv[i] == '-' && argv[i][1]) { fprintf(stderr, "%s: unknown option %s\n", argv[0], argv[i]); return 2; }

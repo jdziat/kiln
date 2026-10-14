@@ -23,6 +23,10 @@ static char *read_all(FILE *f, size_t *size) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
+        printf("usage: %s physical.mlir npu_insts.mlir\n", argv[0]);
+        return 0;
+    }
     if (argc != 3) {
         fprintf(stderr, "usage: %s physical.mlir npu_insts.mlir\n", argv[0]);
         return 2;

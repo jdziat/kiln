@@ -121,6 +121,11 @@ int main(int argc, char **argv) {
     struct core_arg cores[MAX_CORES];
     size_t n_cores = 0;
     for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+            printf("usage: %s [--init init.cdo] [--enable enable.cdo] [input_physical.mlir]\n"
+                   "       [--elfs elfs.cdo --core COL,ROW=core.elf ...]\n", argv[0]);
+            return 0;
+        }
         if (!strcmp(argv[i], "--init") && i + 1 < argc) init = argv[++i];
         else if (!strcmp(argv[i], "--enable") && i + 1 < argc) enable = argv[++i];
         else if (!strcmp(argv[i], "--elfs") && i + 1 < argc) elfs = argv[++i];

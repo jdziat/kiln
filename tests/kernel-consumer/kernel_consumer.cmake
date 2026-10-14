@@ -29,9 +29,14 @@ function(run what)
 endfunction()
 
 run("install" "${CMAKE_COMMAND}" --install "${BUILD_DIR}" --prefix "${prefix}")
-foreach(tool amdoss-as amdoss-aie2p-as amdoss-npu-irgen amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts)
+foreach(tool amdoss-as amdoss-aie2p-as amdoss-aie2p-objdump amdoss-npu-irgen amdoss-npu-cdo
+             amdoss-npu-pdi amdoss-npu-runtime amdoss-npu-insts)
   if(NOT EXISTS "${prefix}/bin/${tool}")
     message(FATAL_ERROR "install did not provide bin/${tool}")
+  endif()
+  execute_process(COMMAND "${prefix}/bin/${tool}" --help RESULT_VARIABLE rc OUTPUT_VARIABLE out)
+  if(NOT rc EQUAL 0 OR NOT out MATCHES "^usage: ")
+    message(FATAL_ERROR "bin/${tool} --help failed (${rc}): ${out}")
   endif()
 endforeach()
 run("configure consumer" "${CMAKE_COMMAND}"
