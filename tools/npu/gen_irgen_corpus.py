@@ -26,6 +26,12 @@ PIPELINE = (
     "aie-create-pathfinder-flows))"
 )
 
+RUNTIME_PIPELINE = (
+    "builtin.module(aie.device("
+    "aie-materialize-bd-chains,aie-substitute-shim-dma-allocations,"
+    "aie-assign-runtime-sequence-bd-ids,aie-dma-tasks-to-npu,aie-dma-to-npu))"
+)
+
 ROOT = pathlib.Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "npu_irgen"
 
 
@@ -34,18 +40,35 @@ def main():
     ap.add_argument("--aie-opt", default="aie-opt")
     ap.add_argument("cases", nargs="*")
     args = ap.parse_args()
-    # Cases marked VENDOR keep the input_physical.mlir aiecc itself produced.
-    cases = args.cases or sorted(p.name for p in ROOT.iterdir()
-                                 if (p / "placed.mlir").exists() and not (p / "VENDOR").exists())
+    cases = args.cases or sorted(p.name for p in ROOT.iterdir() if (p / "placed.mlir").exists())
     for name in cases:
         d = ROOT / name
         out = d / "input_physical.mlir"
-        r = subprocess.run([args.aie_opt, "--pass-pipeline=" + PIPELINE,
-                            str(d / "placed.mlir"), "-o", str(out)],
-                           capture_output=True, text=True)
+        # Cases marked VENDOR keep the input_physical.mlir aiecc produced.
+        if (d / "VENDOR").exists() or (d / "input_physical.mlir").is_symlink():
+            r = subprocess.CompletedProcess([], 0, "", "")
+        else:
+            r = subprocess.run([args.aie_opt, "--pass-pipeline=" + PIPELINE,
+                                str(d / "placed.mlir"), "-o", str(out)],
+                               capture_output=True, text=True)
         if r.returncode:
             sys.exit("%s: aie-opt failed:\n%s" % (name, r.stderr))
-        print("wrote", out.relative_to(ROOT.parents[2]))
+        insts = d / "npu_insts.mlir"
+        if (d / "VENDOR").exists() and insts.exists():
+            continue
+        staged = insts.with_name(insts.name + ".tmp")
+        r = subprocess.run([args.aie_opt, "--pass-pipeline=" + RUNTIME_PIPELINE,
+                            str(out), "-o", str(staged)], capture_output=True, text=True)
+        if r.returncode:
+            staged.unlink(missing_ok=True)
+            # MLIR-AIE cannot lower the linked case's runtime symbols. Any
+            # other failure means the vendor pipeline or toolchain changed.
+            if name == "linked" and "no shim DMA allocation found for symbol" in r.stderr:
+                print("%s: no runtime fixture: unresolved linked runtime symbol" % name)
+                continue
+            sys.exit("%s: runtime aie-opt failed with exit %d:\n%s" % (name, r.returncode, r.stderr))
+        staged.replace(insts)
+        print("wrote", out.relative_to(ROOT.parents[2]), insts.relative_to(ROOT.parents[2]))
 
 
 if __name__ == "__main__":

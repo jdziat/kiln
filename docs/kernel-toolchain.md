@@ -255,7 +255,7 @@ come from clang's `.sgpr_count`/`.vgpr_count` metadata, so they move with it.
 
 ## NPU kernels
 
-The NPU side has its own five-stage pipeline, also built only from this
+The NPU side has its own six-stage pipeline, also built only from this
 repository. Each stage is a library call with a matching CLI:
 
 | Stage | CLI | Input | Output |
@@ -264,6 +264,7 @@ repository. Each stage is a library call with a matching CLI:
 | Physical design | `amdoss-npu-irgen` | Placed object-FIFO MLIR | Locks, buffers, DMA BDs and routes |
 | Array configuration | `amdoss-npu-cdo` | MLIR-AIE physical IR plus one ELF per core | `elfs`, `init` and `enable` CDOs |
 | Image packer | `amdoss-npu-pdi` | The three CDOs | PDI loaded by the firmware |
+| Runtime tasks | `amdoss-npu-runtime` | Physical runtime DMA tasks | `npu_insts.mlir` |
 | Runtime sequence | `amdoss-npu-insts` | `npu_insts.mlir` (the `aiex.npu.*` ops) | `insts.bin` |
 
 ```sh
@@ -272,6 +273,7 @@ amdoss-npu-irgen placed.mlir input_physical.mlir
 amdoss-npu-cdo --elfs elfs.cdo --core 0,2=core.elf \
     --init init.cdo --enable enable.cdo input_physical.mlir
 amdoss-npu-pdi -o kernel.pdi elfs.cdo init.cdo enable.cdo
+amdoss-npu-runtime input_physical.mlir npu_insts.mlir
 amdoss-npu-insts -o insts.bin npu_insts.mlir
 ```
 
@@ -300,9 +302,17 @@ kernel produce init and enable CDOs byte-identical to MLIR-AIE output. The
 hardware. Tile placement, broadcast, packet-switched FIFOs and compiling core
 regions remain outside this stage.
 
+`amdoss-npu-runtime` replaces MLIR-AIE's runtime BD materialization, shim
+allocation, BD ID assignment and DMA-task lowering. It compiles single-BD
+shim tasks over static rank-one buffers, linear transfers, start, await and
+free, explicit BD IDs, burst lengths, repeats and completion tokens. The
+twelve generator fixtures produce `insts.bin` byte-identical to MLIR-AIE.
+Await releases a task's BD ID, so an awaited or freed task cannot restart.
+Strided, chained, memtile and core runtime transfers are rejected.
+
 ## Building kernels from CMake
 
-`cmake --install` puts the five tools in `bin/` and exports them as
+`cmake --install` puts the six tools in `bin/` and exports them as
 `amdoss::amdoss-as`, `amdoss::amdoss-aie2p-as` and `amdoss::amdoss-npu-*`.
 `find_package(amdoss)` also loads `amdossKernel.cmake`, which wraps both
 pipelines in a build rule each:
@@ -316,7 +326,7 @@ amdoss_add_gpu_kernel(my_gpu_kernel SOURCE kernel.s)
 amdoss_add_npu_kernel(my_npu_kernel
   CORE core.s                 # AIE2P assembly for the compute tile
   PLACED placed.mlir          # or IR input_physical.mlir
-  RUNTIME npu_insts.mlir      # required with PLACED; defaults to IR
+  RUNTIME npu_insts.mlir      # optional; compiled from PLACED, else IR
   TILE 0,2                    # optional; column,row of the core
   HEADER my_kernel.h          # optional; embeds the PDI and insts.bin
   SYMBOL my_kernel)           # my_kernel_pdi[], my_kernel_insts[], *_SIZE
@@ -324,7 +334,7 @@ amdoss_add_npu_kernel(my_npu_kernel
 ```
 
 Each rule creates a target of the given name and reruns when the source or a
-tool changes. Set `AMDOSS_AS`, `AMDOSS_AIE2P_AS`, `AMDOSS_NPU_IRGEN`, `AMDOSS_NPU_CDO`,
+tool changes. Set `AMDOSS_AS`, `AMDOSS_AIE2P_AS`, `AMDOSS_NPU_IRGEN`, `AMDOSS_NPU_RUNTIME`, `AMDOSS_NPU_CDO`,
 `AMDOSS_NPU_PDI` or `AMDOSS_NPU_INSTS` to use a different tool binary.
 This tree uses the same module for the `npu-custom-kernel` image. The
 `kernel-toolchain-package` test installs the build into a scratch prefix,

@@ -13,13 +13,14 @@
 #                         [SYMBOL <prefix>] [DEPENDS <file-or-target>...])
 #       Assemble one AIE2P core program, lower physical IR to CDOs, and pack
 #       them into a PDI. PLACED first generates physical IR with
-#       amdoss-npu-irgen and requires RUNTIME. RUNTIME (default: IR) is lowered to
+#       amdoss-npu-irgen and compiles its runtime tasks with amdoss-npu-runtime.
+#       An explicit RUNTIME supplies already lowered instruction IR, converted to
 #       insts.bin. HEADER embeds both in a C header as <SYMBOL>_pdi and
 #       <SYMBOL>_insts with <SYMBOL>_PDI_SIZE and <SYMBOL>_INSTS_SIZE. Creates
 #       the target <name> and sets <name>_PDI, <name>_INSTS and <name>_ELF.
 #
 # The tools come from AMDOSS_AS, AMDOSS_AIE2P_AS, AMDOSS_NPU_IRGEN, AMDOSS_NPU_CDO,
-# AMDOSS_NPU_PDI and AMDOSS_NPU_INSTS when set, otherwise from the amdoss::
+# AMDOSS_NPU_RUNTIME, AMDOSS_NPU_PDI and AMDOSS_NPU_INSTS when set, otherwise from the amdoss::
 # imported executables, otherwise from PATH.
 
 include_guard(GLOBAL)
@@ -79,10 +80,9 @@ function(amdoss_add_npu_kernel name)
   cmake_parse_arguments(PARSE_ARGV 1 ARG ""
     "CORE;IR;PLACED;RUNTIME;TILE;OUTPUT_DIR;HEADER;SYMBOL" "DEPENDS")
   if(NOT ARG_CORE OR ARG_UNPARSED_ARGUMENTS OR
-     (ARG_IR AND ARG_PLACED) OR (NOT ARG_IR AND NOT ARG_PLACED) OR
-     (ARG_PLACED AND NOT ARG_RUNTIME))
+     (ARG_IR AND ARG_PLACED) OR (NOT ARG_IR AND NOT ARG_PLACED))
     message(FATAL_ERROR "amdoss_add_npu_kernel(${name} CORE <file.s> "
-                        "(IR <physical.mlir> | PLACED <placed.mlir> RUNTIME <insts.mlir>) ...)")
+                        "(IR <physical.mlir> | PLACED <placed.mlir>) ...)")
   endif()
   _amdoss_tool(AMDOSS_AIE2P_AS amdoss-aie2p-as)
   _amdoss_tool(AMDOSS_NPU_CDO amdoss-npu-cdo)
@@ -118,6 +118,14 @@ function(amdoss_add_npu_kernel name)
   set(runtime "${ir}")
   if(ARG_RUNTIME)
     get_filename_component(runtime "${ARG_RUNTIME}" ABSOLUTE)
+  elseif(ARG_PLACED)
+    _amdoss_tool(AMDOSS_NPU_RUNTIME amdoss-npu-runtime runtime_depends)
+    set(runtime "${dir}/npu_insts.mlir")
+    add_custom_command(OUTPUT "${runtime}"
+      COMMAND "${AMDOSS_NPU_RUNTIME}" "${ir}" "${runtime}"
+      DEPENDS "${ir}" ${runtime_depends}
+      COMMENT "Compiling NPU runtime tasks ${name}"
+      VERBATIM)
   endif()
   set(elf "${dir}/core.elf")
   set(cdos "${dir}/elfs.cdo" "${dir}/init.cdo" "${dir}/enable.cdo")
