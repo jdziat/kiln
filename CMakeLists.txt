@@ -495,11 +495,8 @@ add_test(NAME npu-fixture-missing-fails-swiglu
                  -DREAL_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures
                  -DREAL_GENERATED=${CMAKE_CURRENT_BINARY_DIR}/fixtures
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/npuFixtureFailGuard.cmake)
-# CMake script mode can only exit 0 or 1, so a host without a usable
-# accelerator is reported as a skip through the output marker.
 set_tests_properties(npu-fixture-missing-fails npu-fixture-missing-fails-swiglu
                      PROPERTIES SKIP_RETURN_CODE 77
-                     SKIP_REGULAR_EXPRESSION "SKIPPED: no usable accelerator"
                      RESOURCE_LOCK amdoss-npu-device)
 add_test(NAME npu-smoke COMMAND amdoss-npu-smoke)
 add_test(NAME npu-passthrough COMMAND amdoss-npu-passthrough-test)
