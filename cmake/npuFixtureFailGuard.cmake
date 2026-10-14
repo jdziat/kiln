@@ -2,52 +2,59 @@
 # fixture is missing". Exit 77 (CTest SKIP) is reserved for the former; once an
 # accelerator opens, a missing or malformed fixture must FAIL with exit 1.
 #
-# Usage: cmake -DBIN=<test binary> [-DFIXDIR=<scratch dir>] -P npuFixtureFailGuard.cmake
-if(NOT BIN)
-  message(FATAL_ERROR "BIN not set")
-endif()
-if(NOT FIXDIR)
-  message(FATAL_ERROR "FIXDIR not set")
-endif()
-
-# Probe the accelerator the way the tests do: a /dev/accel/accel<N> node counts
-# only if this process can open it read/write. A node that exists but cannot be
-# opened (-EACCES) or is not an amdxdna device (-ENODEV/-ENOTTY) still skips.
-file(GLOB accelerators /dev/accel/accel*)
-set(have_accel FALSE)
-foreach(node IN LISTS accelerators)
-  if(EXISTS "${node}" AND NOT IS_DIRECTORY "${node}" AND
-     IS_READABLE "${node}" AND IS_WRITABLE "${node}")
-    set(have_accel TRUE)
+# The probe uses the test binary's own open path rather than a permissions test,
+# so it agrees with the tests on hosts whose /dev/accel node is a different
+# driver, unreadable, or absent.
+#
+# Usage:
+#   cmake -DBIN=<test binary> -DFIXDIR=<scratch dir> -DREAL_FIXTURES=<dir>
+#         -P npuFixtureFailGuard.cmake
+foreach(v BIN FIXDIR REAL_FIXTURES REAL_GENERATED)
+  if(NOT ${v})
+    message(FATAL_ERROR "${v} not set")
   endif()
 endforeach()
 
 file(MAKE_DIRECTORY "${FIXDIR}")
 
+# 1. With the real fixtures the test either runs (0) or finds no accelerator (77).
+execute_process(
+  COMMAND "${CMAKE_COMMAND}" -E env
+          "AMDOSS_TEST_FIXTURES_DIR=${REAL_FIXTURES}"
+          "AMDOSS_TEST_GENERATED_DIR=${REAL_GENERATED}"
+          "${BIN}"
+  RESULT_VARIABLE rc_real
+  OUTPUT_VARIABLE out_real
+  ERROR_VARIABLE err_real)
+
+# 2. With no fixtures at all it must fail if an accelerator opened, else skip.
 execute_process(
   COMMAND "${CMAKE_COMMAND}" -E env
           "AMDOSS_TEST_FIXTURES_DIR=${FIXDIR}"
           "AMDOSS_TEST_GENERATED_DIR=${FIXDIR}"
           "${BIN}"
-  RESULT_VARIABLE rc
-  OUTPUT_VARIABLE out
-  ERROR_VARIABLE err)
+  RESULT_VARIABLE rc_empty
+  OUTPUT_VARIABLE out_empty
+  ERROR_VARIABLE err_empty)
 
-if(have_accel)
-  # An accelerator opens, so a missing fixture is a real defect in this build.
-  if(NOT rc EQUAL 1)
+if(rc_real EQUAL 77)
+  # No accelerator this binary can use: skipping is the correct outcome and a
+  # merely absent fixture must not turn that into a hard failure.
+  if(NOT rc_empty EQUAL 77)
     message(FATAL_ERROR
-      "expected exit 1 for a missing fixture on a machine with an accelerator, got ${rc}\n${out}${err}")
+      "no accelerator, so a missing fixture must still skip with 77, got ${rc_empty}\n${out_empty}${err_empty}")
   endif()
-  string(FIND "${err}" "FAIL:" pos)
+  message(STATUS "fixture-fail guard holds (no usable accelerator; rc=77)")
+elseif(rc_real EQUAL 0)
+  if(NOT rc_empty EQUAL 1)
+    message(FATAL_ERROR
+      "accelerator works, so a missing fixture must FAIL with 1, got ${rc_empty}\n${out_empty}${err_empty}")
+  endif()
+  string(FIND "${err_empty}" "FAIL:" pos)
   if(pos EQUAL -1)
-    message(FATAL_ERROR "expected a FAIL: diagnostic on stderr, got:\n${err}")
+    message(FATAL_ERROR "expected a FAIL: diagnostic on stderr, got:\n${err_empty}")
   endif()
+  message(STATUS "fixture-fail guard holds (accelerator works; missing fixture rc=1)")
 else()
-  # No accelerator this process can open: skipping is the correct outcome, and
-  # a fixture that is merely absent must not turn that into a hard failure.
-  if(NOT rc EQUAL 77)
-    message(FATAL_ERROR "expected exit 77 without an accelerator, got ${rc}\n${out}${err}")
-  endif()
+  message(FATAL_ERROR "the test failed with real fixtures (rc=${rc_real})\n${out_real}${err_real}")
 endif()
-message(STATUS "fixture-fail guard holds (accelerator=${have_accel}, rc=${rc})")

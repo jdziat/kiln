@@ -486,10 +486,14 @@ target_compile_options(amdoss-gpu-matvec-test PRIVATE -Wall -Wextra -Wpedantic -
 add_test(NAME npu-fixture-missing-fails
          COMMAND ${CMAKE_COMMAND} -DBIN=$<TARGET_FILE:amdoss-npu-gemm-test>
                  -DFIXDIR=${CMAKE_CURRENT_BINARY_DIR}/npu-fixture-fail-guard-gemm
+                 -DREAL_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures
+                 -DREAL_GENERATED=${CMAKE_CURRENT_BINARY_DIR}/fixtures
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/npuFixtureFailGuard.cmake)
 add_test(NAME npu-fixture-missing-fails-swiglu
          COMMAND ${CMAKE_COMMAND} -DBIN=$<TARGET_FILE:amdoss-npu-swiglu-test>
                  -DFIXDIR=${CMAKE_CURRENT_BINARY_DIR}/npu-fixture-fail-guard-swiglu
+                 -DREAL_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures
+                 -DREAL_GENERATED=${CMAKE_CURRENT_BINARY_DIR}/fixtures
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/npuFixtureFailGuard.cmake)
 set_tests_properties(npu-fixture-missing-fails npu-fixture-missing-fails-swiglu
                      PROPERTIES RESOURCE_LOCK amdoss-npu-device)
