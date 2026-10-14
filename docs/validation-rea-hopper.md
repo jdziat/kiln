@@ -398,12 +398,18 @@ live amdxdna srcversion/version: 6F5B77B55CC24D3356DA6B5 / 0.1
 
 ### Phase 0 — prove the build
 
-*Command:* `bash build-replacement/check-phase0.sh` (owned by t-y5fpyg).
-*Verdict:* **not yet determinable, because the modules do not exist.** At the
-time of this validation `build-replacement/` contains only a pristine
-`linux-7.0.14` source tree and no `amdgpu.ko`/`amdxcp.ko`
-(`find build-replacement -name '*.ko'` → empty), so there is nothing for REA to
-lay out. The Phase-0 comparison baselines that *are* established here are the
+*Command:* `bash tools/build-replacement-gpu.sh` then
+`bash tools/check-replacement-build.sh` (the current in-tree harness; the
+earlier `build-replacement/check-phase0.sh` recorded below was a sibling-tree
+instrument, superseded).
+*Verdict (updated in-tree):* **holds.** The replacement `amdgpu.ko`/`amdxcp.ko`
+now exist under `xdna-driver/build-replacement/linux-7.0.14/` and were validated
+by REA against the live modules; see `docs/driver-status/phase0.md` and
+`docs/validation-evidence/replacement-build.txt`. The record *below* is the
+earlier snapshot of this page, kept as measured: at that time
+`build-replacement/` contained only a pristine `linux-7.0.14` source tree and no
+`amdgpu.ko`/`amdxcp.ko` (`find build-replacement -name '*.ko'` → empty), so there
+was nothing for REA to lay out. The Phase-0 comparison baselines that *are* established here are the
 shipped `amdxcp` (srcversion `FB3A474BD2C0F09236F28FA`,
 vermagic `7.0.0-38-generic`) and the shipped `amdgpu`
 (srcversion `9BDBC866F55BF296F1B7FA2`), both above; the rebuild must show
@@ -445,8 +451,11 @@ is the artifact such a provenance claim can be pinned to.
 ### Phase 3 — own the GPU bring-up
 
 *Command:* `modinfo`/`srcversion` beside `lsmod`, plus `ctest -R 'gpu-'`.
-*Verdict:* **does not hold yet.** `0000:c5:00.0` is bound to the stock `amdgpu`
+*Verdict:* **no live bind — does not hold on the live node, and cannot until the
+person rebinds the function.** `0000:c5:00.0` is bound to the stock `amdgpu`
 (srcversion `9BDBC866F55BF296F1B7FA2`), which is the shipped module, not ours;
+the live-node pass is gated on **G1**, the person's rebind decision, which never
+blocks the build (`docs/driver-status/gated-steps.md`);
 the live `renderD128` is owned by that same stock driver:
 
 ```text
@@ -535,16 +544,79 @@ Places where what is implemented today does not match `PLAN-driver.md`:
 
 | Phase | Verdict | Producing command |
 | --- | --- | --- |
-| 0 — prove the build | does not hold yet (no module built) | `find build-replacement -name '*.ko'`; `bash build-replacement/check-phase0.sh` |
+| 0 — prove the build | **holds**: replacement `amdgpu`+`amdxcp` build with the running kernel's vermagic; validated by REA (see `docs/driver-status/phase0.md`) | `bash tools/build-replacement-gpu.sh`; `bash tools/check-replacement-build.sh` |
 | 1 — bind our own module | does not hold (bound module is AMD's rebuild, `version: 0.1`) | `modinfo -F version` + `lsmod`/sysfs |
 | 2 — own the NPU queue path | holds for AIE2P images; source-move unverified | `ctest -R npu-design` (27/27) |
-| 3 — own the GPU bring-up | does not hold (stock `amdgpu` bound) | `modinfo -F srcversion` + `lsmod` |
+| 3 — own the GPU bring-up | logic proof green; live-node pass **gated on G1**, the person's rebind of `0000:c5:00.0` (no live bind claimed) | `docs/validation-evidence/gpu-suite-status.txt`; `docs/driver-status/gated-steps.md` |
 | 4 — converge, in-tree | not yet determinable | `modinfo -F vermagic` of booted module |
 
 No phase is fully verified end-to-end; two are positively refuted by the
 machine's current state, one is verified only in its image-recovery half, and
 two cannot be determined until their tasks land. That is the honest result of
 validating now.
+
+## Replacement GPU module set — REA/Hopper native-ELF usability and four-axis validation
+
+Added by task `t-9q6wjt` (Part B). Full evidence:
+`docs/validation-evidence/rea-replacement-module-set.txt`, raw captures under
+`docs/validation-evidence/replacement-rea-raw/`. Checked by
+`tools/check-replacement-rea.sh`.
+
+The replacement GPU module set is the upstream stable **v7.0.14** `amdgpu.ko` +
+`amdxcp.ko` that task A builds into
+`build-replacement/linux-7.0.14/drivers/gpu/drm/amd/`. Both hash exactly as record
+A published them (`amdgpu f9758fb34ce2bb41...`, `amdxcp 77cda56ccf6725c3...`),
+verified again in this run.
+
+### Honest REA/Hopper usability measurement for native ELF on this host
+
+- **Hopper refuses.** `rea list-architectures <built amdgpu.ko>` returns
+  `code: capability_unavailable / category: unsupported_provider`, verbatim
+  reason `Native macOS utilities require macOS.` Hopper is installed
+  (`/opt/hopper/bin/Hopper`, `rea doctor` healthy) but its native utilities are
+  macOS-only, so it cannot touch an ELF here. This matches the earlier finding in
+  `docs/validation-evidence/rea-layout-shipped-amdgpu.txt` and is NOT re-derived
+  as a success.
+- **pwntools-elf works — this is new for this run.** The earlier capture
+  `rea-layout-shipped-amdgpu.txt` recorded the native ELF provider as unavailable
+  because `REA_PWNTOOLS_PYTHON` was unset. A self-contained interpreter
+  (`python3 -m venv` + `pip install pwntools==4.15.0 pyelftools==0.33
+  unicorn==2.1.2`, all sanctioned by SKILL.md, which never installs Python itself)
+  makes `rea inspect-binary-layout` return **rc 0** with provider
+  `pwntools-elf` on built and live `amdxcp.ko` and on the stripped `amdgpu` pair.
+- **The provider's own input cap.** It rejects the 743 MB `amdgpu.ko` with
+  `code: invalid_request / category: invalid_input`,
+  `reason: out_of_range`, `message: "Selected artifact exceeds 33554432 bytes"`.
+  Worked around by analyzing `strip`-ped copies (18 MB built / 21 MB live), which
+  keep `__ksymtab`, `__versions` and vermagic intact.
+
+### The four axes (summary; commands and verbatim output in the evidence file)
+
+| Axis | Command | Verdict |
+| --- | --- | --- |
+| vermagic | `modinfo -F vermagic` on all four | **measured-match** — identical `7.0.0-38-generic SMP preempt mod_unload modversions` |
+| symbol CRCs | `modprobe --dump-modversions` count + symbol-to-CRC diff | **measured-mismatch, explained** — built amdgpu 1129 vs live 1135; 0 built-only, 0 CRC conflicts, 6 live-only |
+| exported layout | `readelf -SW` / `readelf -p __ksymtab_strings` / `nm`, plus `rea inspect-binary-layout` | **measured-match** — same 4 exported names (amdgpu) and 3 (amdxcp); only `.debug_*` sections differ |
+| srcversion | `modinfo -F srcversion` + `/sys/module/*/srcversion` | **amdxcp measured-match** (`FB3A474BD2C0F09236F28FA`); **amdgpu measured source-tree mismatch** (ours `4F5C8C3B57F8DA15B66C039`, live `9BDBC866F55BF296F1B7FA2`) |
+
+The 1129-vs-1135 gap is a **code-reachability difference, not an ABI break**: the
+six live-only imports (`device_link_add`, `device_link_del`,
+`disable_delayed_work_sync`, `drm_connector_attach_panel_type_property`,
+`enable_delayed_work`, `pm_genpd_remove`) appear in **zero** files of upstream
+v7.0.14 amdgpu (and zero in the distro `amdgpu-6.16.13` source), so our build does
+not reference the APIs the distro-patched module does. All 1129 imports that the
+built module DOES carry resolve against the running kernel's `Module.symvers` with
+matching CRCs (0 unresolved), and modpost reported 0 `disagrees about version`,
+0 `unknown symbol`. **Consequence for loading: nil** — the built module needs no
+symbol the kernel lacks.
+
+### Overall judgement for the replacement GPU module set
+
+All four axes verified with a command and observed output; no axis is left as an
+assertion. vermagic and exported layout match the live modules exactly; the CRC map
+matches on every symbol both sides import; srcversion differs for amdgpu only
+because the source tree differs (upstream v7.0.14 vs the distro patch set), which
+the kernel does not check at load time.
 
 ## Evidence index
 
@@ -556,6 +628,8 @@ Every output quoted above is saved verbatim under `docs/validation-evidence/`:
 | `rea-layout-live-amdxdna.txt` | `rea inspect-binary-layout` on the on-disk dkms `amdxdna.ko` (`/tmp/v6/live-amdxdna.ko`) |
 | `rea-layout-built-amdxdna-live-stripped.txt` | `rea inspect-binary-layout` on the module the machine runs (debug-stripped) |
 | `rea-layout-shipped-amdgpu.txt` | `rea inspect-binary-layout` refusing the 44 MB `amdgpu.ko` |
+| `rea-replacement-module-set.txt` | four-axis vermagic/CRC/layout/srcversion validation, this run |
+| `replacement-rea-raw/` | raw captures: modinfo/-F, `modprobe --dump-modversions` maps, `readelf`, `nm`, REA refusals and successes, `sha256sum` |
 | `rea-layout-shipped-amdxcp.txt` | `rea inspect-binary-layout` on shipped `amdxcp.ko` |
 | `rea-list-architectures-aie2p.txt`, `rea-spelling-and-architecture.txt` | `rea list-architectures` / spelling probes |
 | `hopper-analyze-live-amdxdna.txt`, `ana-hopper.json` | `rea analyze --provider hopper` on the live module |

@@ -39,7 +39,7 @@ follow the phase's own item list.
 
 | Item | Status | Files changed | Rerunnable command → observed |
 | --- | --- | --- | --- |
-| 0.1 Out-of-tree amdgpu/amdkfd-class build against the running kernel, not loaded; report vermagic/srcversion | **implemented (report)** | out-of-tree kernel tree at `/home/jdziat/code/xdna-driver/build-replacement/linux-7.0.14`; harness `build-replacement/{build-phase0.sh,check-phase0.sh,PHASE0-REPORT.md}` | `bash build-replacement/check-phase0.sh` → `PHASE 0 PASS` (RC 0); `amdgpu.ko` vermagic `7.0.0-38-generic SMP preempt mod_unload modversions`, srcversion `227E9DF0DD59E9D9F570B16`; `amdxcp.ko` srcversion `1533BE086C7E5574AD4158C` |
+| 0.1 Out-of-tree amdgpu/amdkfd-class build against the running kernel, not loaded; report vermagic/srcversion | **implemented (build)** | in-tree harness `tools/build-replacement-gpu.sh` over the upstream stable v7.0.14 clone at `/home/jdziat/code/xdna-driver/build-replacement/linux-7.0.14`; artifact record `docs/validation-evidence/replacement-build.txt`; status `docs/driver-status/phase0.md` | `bash tools/build-replacement-gpu.sh` → PASS (no module loaded or installed); `amdgpu.ko` vermagic `7.0.0-38-generic SMP preempt mod_unload modversions`, srcversion `4F5C8C3B57F8DA15B66C039` (shipped reference `9BDBC866F55BF296F1B7FA2`); `amdxcp.ko` srcversion `FB3A474BD2C0F09236F28FA` |
 
 ### Phase 1 — bind our own module
 
@@ -94,40 +94,47 @@ on this hardware, recorded in `docs/driver-status/phase2.md`.
 
 ## 3. Phase 0 — the reproducible command, both modules, and the exact tracepoint failure
 
-Reproduce from the tree root:
+Reproduce from the tree root (the artifact record is
+`docs/validation-evidence/replacement-build.txt`; the status page is
+`docs/driver-status/phase0.md`):
 
 ```
-bash tools/build-npu-module.sh          # NPU module, exit 0, build/amdoss.ko
-cd /home/jdziat/code/xdna-driver && bash build-replacement/check-phase0.sh
+bash tools/build-replacement-gpu.sh     # replacement amdgpu + amdxcp, exit 0, no module loaded
+bash tools/check-replacement-build.sh   # re-derives vermagic + srcversion from the built .ko set
 ```
 
-`check-phase0.sh` re-derives the running kernel's required vermagic, then reads
-both shipped modules from the replacement build tree. Its decisive output is:
+`tools/build-replacement-gpu.sh` builds the upstream stable v7.0.14 clone as an
+external module set against the running kernel's headers, with the load-bearing
+`KCFLAGS="‑I<clone>/inc1/inc2"` shim (see `docs/driver-status/phase0.md`). Its
+decisive output, `bash tools/check-replacement-build.sh`, verbatim:
 
 ```
-=== required vermagic  : 7.0.0-38-generic SMP preempt mod_unload modversions ===
-=== shipped amdgpu srcversion: 9BDBC866F55BF296F1B7FA2 (reference) ===
-OK    ko path   : .../build-replacement/linux-7.0.14/drivers/gpu/drm/amd/amdgpu/amdgpu.ko
+check-replacement-build: modules under /home/jdziat/code/xdna-driver/build-replacement/linux-7.0.14
+  amdgpu: /home/jdziat/code/xdna-driver/build-replacement/linux-7.0.14/drivers/gpu/drm/amd/amdgpu/amdgpu.ko
+      size      : 743271256 B
       vermagic  : 7.0.0-38-generic SMP preempt mod_unload modversions
-      srcversion: 227E9DF0DD59E9D9F570B16
-      vermagic  : MATCH
-      srcversion beside reference: 227E9DF0DD59E9D9F570B16 vs shipped 9BDBC866F55BF296F1B7FA2
-OK    ko path   : .../build-replacement/linux-7.0.14/drivers/gpu/drm/amd/amdxcp/amdxcp.ko
+      srcversion: 4F5C8C3B57F8DA15B66C039
+      shipped   : 9BDBC866F55BF296F1B7FA2  (differs: shipped came from the
+                  distribution's own tree, ours from upstream v7.0.14)
+  amdxcp: /home/jdziat/code/xdna-driver/build-replacement/linux-7.0.14/drivers/gpu/drm/amd/amdxcp/amdxcp.ko
+      size      : 382160 B
       vermagic  : 7.0.0-38-generic SMP preempt mod_unload modversions
-      srcversion: 1533BE086C7E5574AD4158C
-      vermagic  : MATCH
-PHASE 0 PASS: amdgpu.ko and amdxcp.ko both present with vermagic
-             '7.0.0-38-generic SMP preempt mod_unload modversions' and a srcversion each.
+      srcversion: FB3A474BD2C0F09236F28FA
+      shipped   : FB3A474BD2C0F09236F28FA  (identical)
+PASS: amdgpu.ko and amdxcp.ko present, vermagic '7.0.0-38-generic SMP preempt mod_unload modversions', srcversion each.
 ```
 
 So both modules built by us carry the running kernel's vermagic and a srcversion
-each: `amdgpu.ko` `227E9DF0DD59E9D9F570B16`, `amdxcp.ko`
-`1533BE086C7E5574AD4158C`, beside the distribution reference
-`9BDBC866F55BF296F1B7FA2`. The srcversions differ, as expected — the shipped
-module came from the distribution's own source tree, not upstream v7.0.14.
+each: `amdgpu.ko` `4F5C8C3B57F8DA15B66C039`, `amdxcp.ko`
+`FB3A474BD2C0F09236F28FA`, beside the distribution reference
+`9BDBC866F55BF296F1B7FA2`. The `amdgpu` srcversion differs because the shipped
+module came from the distribution's own source tree, not upstream v7.0.14;
+`amdxcp`'s happens to match. srcversion is a hash of the module's sources and is
+not checked at load time — vermagic and symbol CRCs are, and both match
+(`docs/validation-evidence/rea-replacement-module-set.txt`).
 
 **The failure, and the minimal correction.** The build failed on a tracepoint
-header include. Verbatim from `build-replacement/PHASE0-REPORT.md`:
+header include. Verbatim from the original `build-replacement/PHASE0-REPORT.md`:
 
 ```
 drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_trace.h:759
@@ -138,11 +145,13 @@ and the mechanism, also verbatim:
 > `build-replacement/phase0-src -> linux-7.0.14`, points `TRACE_INCLUDE_PATH`
 
 The kernel's own rule — *the path is relative to `define_trace.h`, not the file
-that includes it* — is the whole fault. The minimal correction is to point
-`TRACE_INCLUDE_PATH` at the directory where the kernel build finds the header
-(the `phase0-src` symlink to `linux-7.0.14` plus the corrected
-`TRACE_INCLUDE_PATH`), and nothing else. After that correction the amdgpu/amdxcp
-build completes and `check-phase0.sh` prints `PHASE 0 PASS`.
+that includes it* — is the whole fault. The minimal correction is to resolve the
+header where the kernel build finds it. The current harness does this with an
+empty `inc1/inc2` include shim on `KCFLAGS` rather than an absolute-path source
+rewrite; that is why the current `.ko` bytes differ from the earlier
+`build-phase0.sh` artifacts and why the current recipe is byte-reproducible
+without a symlink. After the correction the amdgpu/amdxcp build completes and
+the checker prints PASS.
 
 ---
 
@@ -308,9 +317,13 @@ Commands run in this run inside `.../trees/42`: `tools/verify-baseline.sh`
 (PASS 3/3), `tools/check-phase4.sh` (RC 0), `sudo tools/check-npu-identity.sh`
 (OK), `tools/build-npu-module.sh` (RC 0), `tools/build-gpu-module.sh` (RC 0),
 `tools/test-gpu-module-logic.sh` (ALL PASSED), `tools/check-drv-gpu.sh drm`
-(PASS), `ctest -R 'gpu-'` (23/23), and
-`bash /home/jdziat/code/xdna-driver/build-replacement/check-phase0.sh`
-(`PHASE 0 PASS`). Consumed, not re-derived:
+(PASS), and
+`bash tools/check-replacement-build.sh` (`PASS`). The `gpu-*` selection is NOT a
+clean pass: `ctest -R 'gpu-'` is 23 tests = 5 RUN and Passed (the four
+`drv-gpu-*` logic proofs and `gpu-code-object-abi`), 16 SKIP (no live device),
+2 NOT RUN (unrelated userspace-NPU build failure) — see
+`docs/validation-evidence/gpu-suite-status.txt`; no live-node pass is claimed.
+Consumed, not re-derived:
 `PLAN-driver.md`, `docs/driver-implementation-status.md`,
 `docs/validation-rea-hopper.md`, `docs/validation-evidence/*`,
 `docs/driver-status/{phase1,phase2,phase3a,phase3b,phase4,gated-steps,suite-baseline}.md`,
