@@ -29,7 +29,7 @@ function(run what)
 endfunction()
 
 run("install" "${CMAKE_COMMAND}" --install "${BUILD_DIR}" --prefix "${prefix}")
-foreach(tool amdoss-as amdoss-aie2p-as amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts)
+foreach(tool amdoss-as amdoss-aie2p-as amdoss-npu-irgen amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts)
   if(NOT EXISTS "${prefix}/bin/${tool}")
     message(FATAL_ERROR "install did not provide bin/${tool}")
   endif()
@@ -38,7 +38,8 @@ run("configure consumer" "${CMAKE_COMMAND}"
     -S "${SOURCE_DIR}/tests/kernel-consumer" -B "${WORK_DIR}/build"
     "-DCMAKE_PREFIX_PATH=${prefix}"
     "-DAMDOSS_TEST_CORE=${SOURCE_DIR}/tests/aie2p/vector_scalar_add3.s"
-    "-DAMDOSS_TEST_IR=${SOURCE_DIR}/tests/fixtures/npu_vector_add_insts/npu_insts.mlir")
+    "-DAMDOSS_TEST_PLACED=${SOURCE_DIR}/tests/fixtures/npu_irgen/vector_scalar_add_asm/placed.mlir"
+    "-DAMDOSS_TEST_RUNTIME=${SOURCE_DIR}/tests/fixtures/npu_vector_add_insts/npu_insts.mlir")
 run("build consumer" "${CMAKE_COMMAND}" --build "${WORK_DIR}/build")
 
 # The consumer's NPU image must be the one the in-tree build produced from the

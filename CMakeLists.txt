@@ -16,7 +16,7 @@ include(cmake/amdossKernel.cmake)
 option(AMDOSS_ENABLE_HANG_RECOVERY_TEST
        "Register the NPU recovery test, which deliberately hangs a hardware queue" OFF)
 add_library(amdoss_npu src/npu.c src/npu_pdi.c src/npu_asm.c src/npu_cdo.c src/npu_insts.c
-            src/npu_resources.c src/npu_route_model.c src/npu_route.c src/npu_placed.c)
+            src/npu_resources.c src/npu_route_model.c src/npu_route.c src/npu_placed.c src/npu_irgen.c src/npu_pathfinder.c)
 add_library(amdoss::npu ALIAS amdoss_npu)
 set_target_properties(amdoss_npu PROPERTIES EXPORT_NAME npu)
 target_include_directories(amdoss_npu PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
@@ -102,6 +102,15 @@ add_executable(amdoss-npu-route-test tests/npu_route.c)
 target_link_libraries(amdoss-npu-route-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-route-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME npu-route COMMAND amdoss-npu-route-test)
+add_executable(amdoss-npu-irgen tools/amdoss_npu_irgen.c)
+target_link_libraries(amdoss-npu-irgen PRIVATE amdoss_npu)
+target_compile_options(amdoss-npu-irgen PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-npu-irgen-test tests/npu_irgen.c)
+target_link_libraries(amdoss-npu-irgen-test PRIVATE amdoss_npu)
+target_compile_options(amdoss-npu-irgen-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME npu-irgen COMMAND amdoss-npu-irgen-test)
+set_tests_properties(npu-irgen PROPERTIES ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+
 add_executable(amdoss-npu-placed-test tests/npu_placed.c)
 target_link_libraries(amdoss-npu-placed-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-placed-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -149,11 +158,12 @@ target_link_libraries(amdoss-npu-smoke PRIVATE amdoss_npu)
 set(AMDOSS_CUSTOM_KERNEL_DIR ${CMAKE_CURRENT_BINARY_DIR}/custom-kernel-add3)
 amdoss_add_npu_kernel(amdoss-custom-add3
   CORE ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/vector_scalar_add3.s
-  IR ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/npu_vector_add_insts/npu_insts.mlir
+  PLACED ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/npu_irgen/vector_scalar_add_asm/placed.mlir
+  RUNTIME ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/npu_vector_add_insts/npu_insts.mlir
   OUTPUT_DIR ${AMDOSS_CUSTOM_KERNEL_DIR}
   HEADER ${AMDOSS_CUSTOM_KERNEL_DIR}/custom_kernel_add3.h
   SYMBOL amdoss_test_add3
-  DEPENDS amdoss-aie2p-as amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts)
+  DEPENDS amdoss-aie2p-as amdoss-npu-irgen amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts)
 add_executable(amdoss-npu-custom-kernel-test tests/npu_custom_kernel.c
                ${AMDOSS_CUSTOM_KERNEL_DIR}/custom_kernel_add3.h)
 add_dependencies(amdoss-npu-custom-kernel-test amdoss-custom-add3)
@@ -445,7 +455,7 @@ install(TARGETS amdoss_npu amdoss_gpu amdoss_kfd EXPORT amdossTargets ARCHIVE DE
 # The kernel toolchain: install the assemblers and packers plus the CMake
 # module that drives them, so an out-of-tree project can build its own GPU and
 # NPU kernels with nothing but find_package(amdoss).
-install(TARGETS amdoss-as amdoss-aie2p-as amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts
+install(TARGETS amdoss-as amdoss-aie2p-as amdoss-npu-irgen amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts
                 amdoss-npu-dump
         EXPORT amdossTargets RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES cmake/amdossKernel.cmake cmake/amdossEmbedKernel.cmake

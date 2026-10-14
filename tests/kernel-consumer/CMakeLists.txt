@@ -7,7 +7,7 @@ project(amdoss_kernel_consumer LANGUAGES C)
 
 find_package(amdoss REQUIRED)
 
-foreach(var AMDOSS_TEST_CORE AMDOSS_TEST_IR)
+foreach(var AMDOSS_TEST_CORE AMDOSS_TEST_PLACED AMDOSS_TEST_RUNTIME)
   if(NOT EXISTS "${${var}}")
     message(FATAL_ERROR "set -D${var}=<path>")
   endif()
@@ -24,7 +24,8 @@ endif()
 
 amdoss_add_npu_kernel(consumer_npu_kernel
   CORE "${AMDOSS_TEST_CORE}"
-  IR "${AMDOSS_TEST_IR}"
+  PLACED "${AMDOSS_TEST_PLACED}"
+  RUNTIME "${AMDOSS_TEST_RUNTIME}"
   OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/npu"
   HEADER "${CMAKE_CURRENT_BINARY_DIR}/consumer_kernel.h"
   SYMBOL consumer_test)

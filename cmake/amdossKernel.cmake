@@ -7,17 +7,18 @@
 #       Assemble an AMDHSA code object with amdoss-as. Creates the target
 #       <name> and sets <name>_CODE_OBJECT to the .co path.
 #
-#   amdoss_add_npu_kernel(<name> CORE <file.s> IR <design.mlir>
+#   amdoss_add_npu_kernel(<name> CORE <file.s> (IR <physical.mlir> | PLACED <placed.mlir>)
 #                         [RUNTIME <npu_insts.mlir>] [TILE <col,row>]
 #                         [OUTPUT_DIR <dir>] [HEADER <file.h>]
 #                         [SYMBOL <prefix>] [DEPENDS <file-or-target>...])
-#       Assemble one AIE2P core program, lower the MLIR-AIE physical IR to
-#       CDOs, and pack them into a PDI. RUNTIME (default: IR) is lowered to
+#       Assemble one AIE2P core program, lower physical IR to CDOs, and pack
+#       them into a PDI. PLACED first generates physical IR with
+#       amdoss-npu-irgen and requires RUNTIME. RUNTIME (default: IR) is lowered to
 #       insts.bin. HEADER embeds both in a C header as <SYMBOL>_pdi and
 #       <SYMBOL>_insts with <SYMBOL>_PDI_SIZE and <SYMBOL>_INSTS_SIZE. Creates
 #       the target <name> and sets <name>_PDI, <name>_INSTS and <name>_ELF.
 #
-# The tools come from AMDOSS_AS, AMDOSS_AIE2P_AS, AMDOSS_NPU_CDO,
+# The tools come from AMDOSS_AS, AMDOSS_AIE2P_AS, AMDOSS_NPU_IRGEN, AMDOSS_NPU_CDO,
 # AMDOSS_NPU_PDI and AMDOSS_NPU_INSTS when set, otherwise from the amdoss::
 # imported executables, otherwise from PATH.
 
@@ -28,6 +29,11 @@ set(_AMDOSS_KERNEL_MODULE_DIR "${CMAKE_CURRENT_LIST_DIR}")
 # Set var to the tool path: an explicit setting wins, then the target (an
 # in-tree executable or an imported one from the installed package), then PATH.
 function(_amdoss_tool var program)
+  set(target_var "")
+  if(ARGC GREATER 2)
+    set(target_var "${ARGV2}")
+    set(${target_var} "" PARENT_SCOPE)
+  endif()
   if(${var})
     return()
   endif()
@@ -36,6 +42,9 @@ function(_amdoss_tool var program)
   foreach(candidate ${program} amdoss::${program})
     if(TARGET ${candidate})
       set(${var} "$<TARGET_FILE:${candidate}>" PARENT_SCOPE)
+      if(target_var)
+        set(${target_var} "${candidate}" PARENT_SCOPE)
+      endif()
       return()
     endif()
   endforeach()
@@ -68,20 +77,18 @@ endfunction()
 
 function(amdoss_add_npu_kernel name)
   cmake_parse_arguments(PARSE_ARGV 1 ARG ""
-    "CORE;IR;RUNTIME;TILE;OUTPUT_DIR;HEADER;SYMBOL" "DEPENDS")
-  if(NOT ARG_CORE OR NOT ARG_IR OR ARG_UNPARSED_ARGUMENTS)
-    message(FATAL_ERROR "amdoss_add_npu_kernel(${name} CORE <file.s> IR <design.mlir> ...)")
+    "CORE;IR;PLACED;RUNTIME;TILE;OUTPUT_DIR;HEADER;SYMBOL" "DEPENDS")
+  if(NOT ARG_CORE OR ARG_UNPARSED_ARGUMENTS OR
+     (ARG_IR AND ARG_PLACED) OR (NOT ARG_IR AND NOT ARG_PLACED) OR
+     (ARG_PLACED AND NOT ARG_RUNTIME))
+    message(FATAL_ERROR "amdoss_add_npu_kernel(${name} CORE <file.s> "
+                        "(IR <physical.mlir> | PLACED <placed.mlir> RUNTIME <insts.mlir>) ...)")
   endif()
   _amdoss_tool(AMDOSS_AIE2P_AS amdoss-aie2p-as)
   _amdoss_tool(AMDOSS_NPU_CDO amdoss-npu-cdo)
   _amdoss_tool(AMDOSS_NPU_PDI amdoss-npu-pdi)
   _amdoss_tool(AMDOSS_NPU_INSTS amdoss-npu-insts)
   get_filename_component(core "${ARG_CORE}" ABSOLUTE)
-  get_filename_component(ir "${ARG_IR}" ABSOLUTE)
-  set(runtime "${ir}")
-  if(ARG_RUNTIME)
-    get_filename_component(runtime "${ARG_RUNTIME}" ABSOLUTE)
-  endif()
   set(tile "0,2")
   if(ARG_TILE)
     set(tile "${ARG_TILE}")
@@ -96,6 +103,22 @@ function(amdoss_add_npu_kernel name)
   endif()
 
   file(MAKE_DIRECTORY "${dir}")
+  if(ARG_PLACED)
+    _amdoss_tool(AMDOSS_NPU_IRGEN amdoss-npu-irgen irgen_depends)
+    get_filename_component(placed "${ARG_PLACED}" ABSOLUTE)
+    set(ir "${dir}/input_physical.mlir")
+    add_custom_command(OUTPUT "${ir}"
+      COMMAND "${AMDOSS_NPU_IRGEN}" "${placed}" "${ir}"
+      DEPENDS "${placed}" ${irgen_depends}
+      COMMENT "Generating NPU physical design ${name}"
+      VERBATIM)
+  else()
+    get_filename_component(ir "${ARG_IR}" ABSOLUTE)
+  endif()
+  set(runtime "${ir}")
+  if(ARG_RUNTIME)
+    get_filename_component(runtime "${ARG_RUNTIME}" ABSOLUTE)
+  endif()
   set(elf "${dir}/core.elf")
   set(cdos "${dir}/elfs.cdo" "${dir}/init.cdo" "${dir}/enable.cdo")
   set(pdi "${dir}/image.pdi")

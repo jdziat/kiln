@@ -255,18 +255,20 @@ come from clang's `.sgpr_count`/`.vgpr_count` metadata, so they move with it.
 
 ## NPU kernels
 
-The NPU side has its own four-stage pipeline, also built only from this
+The NPU side has its own five-stage pipeline, also built only from this
 repository. Each stage is a library call with a matching CLI:
 
 | Stage | CLI | Input | Output |
 | --- | --- | --- | --- |
 | Core assembler | `amdoss-aie2p-as` | AIE2P assembly for one core | Core ELF |
+| Physical design | `amdoss-npu-irgen` | Placed object-FIFO MLIR | Locks, buffers, DMA BDs and routes |
 | Array configuration | `amdoss-npu-cdo` | MLIR-AIE physical IR plus one ELF per core | `elfs`, `init` and `enable` CDOs |
 | Image packer | `amdoss-npu-pdi` | The three CDOs | PDI loaded by the firmware |
 | Runtime sequence | `amdoss-npu-insts` | `npu_insts.mlir` (the `aiex.npu.*` ops) | `insts.bin` |
 
 ```sh
 amdoss-aie2p-as -o core.elf kernel.s
+amdoss-npu-irgen placed.mlir input_physical.mlir
 amdoss-npu-cdo --elfs elfs.cdo --core 0,2=core.elf \
     --init init.cdo --enable enable.cdo input_physical.mlir
 amdoss-npu-pdi -o kernel.pdi elfs.cdo init.cdo enable.cdo
@@ -289,10 +291,14 @@ each scalar `+1` changed to `+3`. No vendor image computes `+3`, so a pass
 shows the in-repo tools built what ran; the unmodified source rebuilds the
 vendor PDI byte for byte and fails the `+3` check.
 
-The array layout, routing and buffer placement still come from MLIR-AIE
-physical IR. The NPU toolchain lowers that IR but does not place or route
-a design itself, so a new data-flow topology starts as an MLIR-AIE design.
-A new core program for an existing topology needs only the assembler.
+`amdoss-npu-irgen` replaces MLIR-AIE's object-FIFO, BD, lock, bank-aware
+buffer, control-overlay and pathfinder passes for placed assembly-core designs.
+It accepts static single-consumer FIFOs and one-to-one zero-offset memtile
+links with empty core regions. Twelve generator fixtures and the vector-add
+kernel produce init and enable CDOs byte-identical to MLIR-AIE output. The
+`npu-custom-kernel` test starts from placed MLIR and runs the result on NPU
+hardware. Tile placement, broadcast, packet-switched FIFOs and compiling core
+regions remain outside this stage.
 
 ## Building kernels from CMake
 
@@ -309,8 +315,8 @@ amdoss_add_gpu_kernel(my_gpu_kernel SOURCE kernel.s)
 
 amdoss_add_npu_kernel(my_npu_kernel
   CORE core.s                 # AIE2P assembly for the compute tile
-  IR input_physical.mlir      # placed and routed MLIR-AIE design
-  RUNTIME npu_insts.mlir      # optional; defaults to IR
+  PLACED placed.mlir          # or IR input_physical.mlir
+  RUNTIME npu_insts.mlir      # required with PLACED; defaults to IR
   TILE 0,2                    # optional; column,row of the core
   HEADER my_kernel.h          # optional; embeds the PDI and insts.bin
   SYMBOL my_kernel)           # my_kernel_pdi[], my_kernel_insts[], *_SIZE
@@ -318,7 +324,7 @@ amdoss_add_npu_kernel(my_npu_kernel
 ```
 
 Each rule creates a target of the given name and reruns when the source or a
-tool changes. Set `AMDOSS_AS`, `AMDOSS_AIE2P_AS`, `AMDOSS_NPU_CDO`,
+tool changes. Set `AMDOSS_AS`, `AMDOSS_AIE2P_AS`, `AMDOSS_NPU_IRGEN`, `AMDOSS_NPU_CDO`,
 `AMDOSS_NPU_PDI` or `AMDOSS_NPU_INSTS` to use a different tool binary.
 This tree uses the same module for the `npu-custom-kernel` image. The
 `kernel-toolchain-package` test installs the build into a scratch prefix,
