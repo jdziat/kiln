@@ -398,12 +398,18 @@ live amdxdna srcversion/version: 6F5B77B55CC24D3356DA6B5 / 0.1
 
 ### Phase 0 — prove the build
 
-*Command:* `bash build-replacement/check-phase0.sh` (owned by t-y5fpyg).
-*Verdict:* **not yet determinable, because the modules do not exist.** At the
-time of this validation `build-replacement/` contains only a pristine
-`linux-7.0.14` source tree and no `amdgpu.ko`/`amdxcp.ko`
-(`find build-replacement -name '*.ko'` → empty), so there is nothing for REA to
-lay out. The Phase-0 comparison baselines that *are* established here are the
+*Command:* `bash tools/build-replacement-gpu.sh` then
+`bash tools/check-replacement-build.sh` (the current in-tree harness; the
+earlier `build-replacement/check-phase0.sh` recorded below was a sibling-tree
+instrument, superseded).
+*Verdict (updated in-tree):* **holds.** The replacement `amdgpu.ko`/`amdxcp.ko`
+now exist under `xdna-driver/build-replacement/linux-7.0.14/` and were validated
+by REA against the live modules; see `docs/driver-status/phase0.md` and
+`docs/validation-evidence/replacement-build.txt`. The record *below* is the
+earlier snapshot of this page, kept as measured: at that time
+`build-replacement/` contained only a pristine `linux-7.0.14` source tree and no
+`amdgpu.ko`/`amdxcp.ko` (`find build-replacement -name '*.ko'` → empty), so there
+was nothing for REA to lay out. The Phase-0 comparison baselines that *are* established here are the
 shipped `amdxcp` (srcversion `FB3A474BD2C0F09236F28FA`,
 vermagic `7.0.0-38-generic`) and the shipped `amdgpu`
 (srcversion `9BDBC866F55BF296F1B7FA2`), both above; the rebuild must show
@@ -445,8 +451,11 @@ is the artifact such a provenance claim can be pinned to.
 ### Phase 3 — own the GPU bring-up
 
 *Command:* `modinfo`/`srcversion` beside `lsmod`, plus `ctest -R 'gpu-'`.
-*Verdict:* **does not hold yet.** `0000:c5:00.0` is bound to the stock `amdgpu`
+*Verdict:* **no live bind — does not hold on the live node, and cannot until the
+person rebinds the function.** `0000:c5:00.0` is bound to the stock `amdgpu`
 (srcversion `9BDBC866F55BF296F1B7FA2`), which is the shipped module, not ours;
+the live-node pass is gated on **G1**, the person's rebind decision, which never
+blocks the build (`docs/driver-status/gated-steps.md`);
 the live `renderD128` is owned by that same stock driver:
 
 ```text
@@ -535,10 +544,10 @@ Places where what is implemented today does not match `PLAN-driver.md`:
 
 | Phase | Verdict | Producing command |
 | --- | --- | --- |
-| 0 — prove the build | does not hold yet (no module built) | `find build-replacement -name '*.ko'`; `bash build-replacement/check-phase0.sh` |
+| 0 — prove the build | **holds**: replacement `amdgpu`+`amdxcp` build with the running kernel's vermagic; validated by REA (see `docs/driver-status/phase0.md`) | `bash tools/build-replacement-gpu.sh`; `bash tools/check-replacement-build.sh` |
 | 1 — bind our own module | does not hold (bound module is AMD's rebuild, `version: 0.1`) | `modinfo -F version` + `lsmod`/sysfs |
 | 2 — own the NPU queue path | holds for AIE2P images; source-move unverified | `ctest -R npu-design` (27/27) |
-| 3 — own the GPU bring-up | does not hold (stock `amdgpu` bound) | `modinfo -F srcversion` + `lsmod` |
+| 3 — own the GPU bring-up | logic proof green; live-node pass **gated on G1**, the person's rebind of `0000:c5:00.0` (no live bind claimed) | `docs/validation-evidence/gpu-suite-status.txt`; `docs/driver-status/gated-steps.md` |
 | 4 — converge, in-tree | not yet determinable | `modinfo -F vermagic` of booted module |
 
 No phase is fully verified end-to-end; two are positively refuted by the

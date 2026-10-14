@@ -114,7 +114,7 @@ All exact commands for G1-G3 are also collected in
 
 | # | Item | Status | Evidence / rerunnable command |
 |---|---|---|---|
-| 0.1 | Build an out-of-tree amdgpu/amdkfd against the running kernel without loading it; report vermagic/srcversion | implemented (report) | The build result and the fallback decision are recorded in `docs/kernel-toolchain.md`; the `7.0.14` upstream tree is checked out under the sibling `xdna-driver/build-replacement/linux-7.0.14`. No module is loaded, unbound or written to `/lib/modules`. |
+| 0.1 | Build an out-of-tree amdgpu/amdkfd against the running kernel without loading it; report vermagic/srcversion | implemented (build) | `bash tools/build-replacement-gpu.sh` → PASS (`amdgpu.ko` srcversion `4F5C8C3B57F8DA15B66C039`, `amdxcp.ko` `FB3A474BD2C0F09236F28FA`, both vermagic `7.0.0-38-generic SMP preempt mod_unload modversions`); re-checked by `bash tools/check-replacement-build.sh`. Artifact record `docs/validation-evidence/replacement-build.txt`; status `docs/driver-status/phase0.md`; build decision in `docs/kernel-toolchain.md`. Upstream v7.0.14 clone at `xdna-driver/build-replacement/linux-7.0.14`. No module is loaded, unbound or written to `/lib/modules`. |
 
 ## Adjacent plan: PLAN-implementation.md (userspace gaps A-D)
 

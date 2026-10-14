@@ -1202,3 +1202,54 @@ compare with. Its vendor stream does exist in this repository as
 `tests/fixtures/npu_swiglu_hang.insts.bin`, and the in-tree design
 `tests/npu_designs/swiglu_hang/` regenerates it byte for byte (`eca55607...`);
 `npu-design-npu_swiglu_hang-insts.bin` holds that comparison.
+
+## Phase 3 status and the REA/Hopper native-ELF result (current)
+
+PLAN-driver.md Phase 3 asks for the GPU bring-up to be ours: `0000:c5:00.0`
+probed and initialised with `amdgpu` never loaded, and `/dev/kfd` serving a
+dispatch. Status against the current artifacts, measured — full per-item
+evidence in `docs/validation-evidence/gpu-suite-status.txt`:
+
+| Item | What holds today | Evidence |
+| --- | --- | --- |
+| 1 — probe/init with `amdgpu` never loaded | module builds and links into a loadable object; **not exercised on hardware** | `docs/validation-evidence/replacement-build.txt`; `docs/driver-status/phase0.md` |
+| 2 — DRM render node | logic proof green (`drv-gpu-drm`, `drv-gpu-discovery`, `drv-gpu-address` Passed); no live node | `docs/validation-evidence/gpu-suite-status.txt` |
+| 3 — `/dev/kfd` ABI, queue validation, scratch layout | logic proof green (`drv-gpu-kfd` Passed); the live-queue tests (`gpu-kfd-queue`, `gpu-kfd-sdma`, `gpu-user-queue`) Skip with the device unavailable | `docs/validation-evidence/gpu-suite-status.txt` |
+| 4 — a live `/dev/kfd` dispatch with `amdgpu` unbound | **gated on the person's decision** to rebind `0000:c5:00.0` (G1); cannot be exercised without it | `docs/driver-status/gated-steps.md` (G1) |
+
+**No live bind and no live-node pass is claimed.** `0000:c5:00.0` is still bound
+to the stock `amdgpu`; the replacement module set is present on disk, not loaded
+and not bound. Item 4 is gated on G1, the person's rebind decision. **G1 blocks
+only the live-node acceptance, never the build** — the module compiles, links
+and validates by construction (`docs/driver-status/phase0.md`).
+
+### REA/Hopper native-ELF result — measured negative
+
+The plan asks for validation with the reverse-engineer skill and Hopper "as
+necessary". On this Linux host **Hopper cannot analyse a native ELF**, and that
+is a measured refusal, not an assumption:
+
+```text
+$ rea list-architectures <built amdgpu.ko>
+error: Analysis failed
+code: capability_unavailable
+category: unsupported_provider
+message: This analysis is unavailable for the current target. Choose another analysis or target.
+retryable: false
+details:
+  provider_id: hopper
+  operation: list_architectures
+  reason: Native macOS utilities require macOS.
+```
+
+Hopper is installed (`/opt/hopper/bin/Hopper`, `rea doctor hopper ok:true`) but
+its native utilities are macOS-only. No Hopper claim for this host is made. The
+fallback `pwntools-elf` provider **did** work once `REA_PWNTOOLS_PYTHON` was set
+(`rea inspect-binary-layout`, rc 0 on both modules; it rejects the 743 MB
+`amdgpu.ko` above the 32 MiB cap, so the stripped 18 MB copy was used). The
+four-axis REA validation of the built module set — vermagic, symbol CRCs,
+exported layout, srcversion — is in
+`docs/validation-evidence/rea-replacement-module-set.txt`, raw captures under
+`docs/validation-evidence/replacement-rea-raw/`, checked by
+`tools/check-replacement-rea.sh`. See also
+`docs/validation-rea-hopper.md` and `docs/driver-status/phase0.md`.
