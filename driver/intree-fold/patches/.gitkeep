@@ -1,0 +1,4 @@
+Patch files land here, named by number:
+  0001-amdxdna-intree-fold.patch   (owned by Phase 4a, t-n3hxqd)
+  0002-amdgpu-intree-fold.patch    (owned by Phase 4b, t-y5l3y6)
+apply-fold.sh applies every *.patch here in numeric order.
