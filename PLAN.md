@@ -5,22 +5,18 @@ LLM-capable GPU/NPU driver) is not finished.
 
 ## Where things stand
 
-- HEAD is `57e687e` on branch `kfd-aql`, and the clean rebuild below was
-  re-measured at that commit in this working copy. The rebuild reported earlier
-  as pinned to `2775968` never had its own test run here: `2775968` sits on a
-  separate task lineage (merge-base `d735a56`), so it is not an ancestor of
-  `57e687e`. The two commits after that measurement point each touch only a plan
-  document: `381faba` changes `PLAN.md`, `57e687e` changes `PLAN-review.md`.
-  Stray-file disposition, as `git status --porcelain` shows it: `PLAN.md` and
-  `PLAN-review.md` are the plan document and its review record, and both are
-  tracked. `PLAN.md.yours` is NOT tracked - `git ls-files` omits it and
-  `git status --porcelain` reports it as `??` - it is a superseded draft of the
-  person's own file, so it is left in place untracked pending their word rather
-  than deleted. `.furrow/` (harness-generated `family-id`/`workspace-id`) is
-  not part of this working copy; where the harness creates it, it is untracked,
-  and it is not covered by `.gitignore`
-  (`git check-ignore .furrow` exits 1). Both strays await the person's call on
-  keep-versus-delete and leave-versus-ignore.
+- The clean rebuild below was measured at `57e687e` on branch `kfd-aql`. An
+  earlier draft pinned it to `2775968`; that commit sits on a separate task
+  lineage (merge-base `d735a56`) and is not an ancestor of `57e687e`, so it
+  never carried this working copy's test run. Every commit after the
+  measurement point touches only plan documents and stray-file cleanup. Stray
+  files, as `git status --porcelain` now shows them: none. `PLAN.md` and
+  `PLAN-review.md` are the plan document and its review record, both tracked;
+  two superseded drafts - `PLAN.md.yours` and the merge by-product
+  `PLAN.md.yours.yours` - were dealt with at the person's call: `PLAN.md.yours`
+  was first untracked (`git rm --cached`, no working-copy delete) and then both
+  draft files were removed; and `.furrow/` is harness-generated state (`family-id`/`workspace-id`) now
+  covered by `.gitignore`, so it no longer shows as dirty.
 - `cmake -S . -B build && cmake --build build -j8 && ctest --test-dir build -j4`
   passes 95 of 95 tests, re-run at `57e687e` in this working copy (4.6 s), with
   zero skips: the NPU tests ran against `/dev/accel/accel0` (PCI 0000:c6:00.1,
