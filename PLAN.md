@@ -17,8 +17,8 @@ LLM-capable GPU/NPU driver) is not finished.
   `git status --porcelain` reports it as `??` - it is a superseded draft of the
   person's own file, so it is left in place untracked pending their word rather
   than deleted. `.furrow/` (harness-generated `family-id`/`workspace-id`) is
-  harness-generated state that is not part of this working copy; where the
-  harness creates it, it is untracked, and it is not covered by `.gitignore`
+  not part of this working copy; where the harness creates it, it is untracked,
+  and it is not covered by `.gitignore`
   (`git check-ignore .furrow` exits 1). Both strays await the person's call on
   keep-versus-delete and leave-versus-ignore.
 - `cmake -S . -B build && cmake --build build -j8 && ctest --test-dir build -j4`
