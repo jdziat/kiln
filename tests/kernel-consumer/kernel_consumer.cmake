@@ -39,8 +39,19 @@ run("configure consumer" "${CMAKE_COMMAND}"
     "-DCMAKE_PREFIX_PATH=${prefix}"
     "-DAMDOSS_TEST_CORE=${SOURCE_DIR}/tests/aie2p/vector_scalar_add3.s"
     "-DAMDOSS_TEST_PLACED=${SOURCE_DIR}/tests/fixtures/npu_irgen/vector_scalar_add_asm/placed.mlir"
-    "-DAMDOSS_TEST_RUNTIME=${SOURCE_DIR}/tests/fixtures/npu_vector_add_insts/npu_insts.mlir")
+    "-DAMDOSS_TEST_RUNTIME=${SOURCE_DIR}/tests/fixtures/npu_vector_add_insts/npu_insts.mlir"
+    "-DAMDOSS_TEST_HAZARD_CORE=${SOURCE_DIR}/tests/aie2p/hazard_short.s")
 run("build consumer" "${CMAKE_COMMAND}" --build "${WORK_DIR}/build")
+
+# The installed rule checks core hazards by default and honours NO_HAZARD_CHECK.
+execute_process(COMMAND "${CMAKE_COMMAND}" --build "${WORK_DIR}/build" --target consumer_hazard_kernel
+                RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+if(rc EQUAL 0 OR NOT "${out}${err}" MATCHES "read-after-write: reads x0")
+  message(FATAL_ERROR "the installed rule did not reject a hazardous core (${rc}):\n${out}\n${err}")
+endif()
+message(STATUS "hazard check rejects a hazardous core: ok")
+run("disable hazard check" "${CMAKE_COMMAND}" -DAMDOSS_TEST_HAZARD_UNCHECKED=ON "${WORK_DIR}/build")
+run("build unchecked core" "${CMAKE_COMMAND}" --build "${WORK_DIR}/build" --target consumer_hazard_kernel)
 
 # The consumer's NPU image must be the one the in-tree build produced from the
 # same sources: the installed tools are the same tools.

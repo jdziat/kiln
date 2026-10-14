@@ -12,17 +12,18 @@
 #                         (IR <physical.mlir> | PLACED <placed.mlir>)
 #                         [RUNTIME <npu_insts.mlir>]
 #                         [OUTPUT_DIR <dir>] [HEADER <file.h>]
-#                         [SYMBOL <prefix>] [DEPENDS <file-or-target>...])
+#                         [SYMBOL <prefix>] [DEPENDS <file-or-target>...]
+#                         [NO_HAZARD_CHECK])
 #       Assemble AIE2P core programs, lower physical IR to CDOs, and pack
 #       them into a PDI. CORE puts one program on TILE (default 0,2); CORES
-#       NO_HAZARD_CHECK skips the assembler's register pipeline hazard check
-#       (AIE2P has no interlocks, so --check is on by default).
 #       gives each compute tile its own program, which may be the same file
 #       for several tiles. PLACED first generates physical IR with
 #       amdoss-npu-irgen and compiles its runtime tasks with amdoss-npu-runtime.
 #       It also writes symbols.s (CORE) or symbols_<col>_<row>.s (CORES): the
 #       FIFO buffer and lock names each core program is assembled with, in
-#       that core's address view (see docs/kernel-toolchain.md).
+#       that core's address view (see docs/kernel-toolchain.md). Core programs
+#       are assembled with --check, which rejects register pipeline hazards;
+#       NO_HAZARD_CHECK skips it for a schedule the checker cannot follow.
 #       An explicit RUNTIME supplies already lowered instruction IR, converted to
 #       insts.bin. HEADER embeds both in a C header as <SYMBOL>_pdi and
 #       <SYMBOL>_insts with <SYMBOL>_PDI_SIZE and <SYMBOL>_INSTS_SIZE. Creates
@@ -87,8 +88,8 @@ function(amdoss_add_gpu_kernel name)
 endfunction()
 
 function(amdoss_add_npu_kernel name)
-  cmake_parse_arguments(PARSE_ARGV 1 ARG ""
-    "CORE;IR;PLACED;RUNTIME;TILE;OUTPUT_DIR;HEADER;SYMBOL;NO_HAZARD_CHECK" "CORES;DEPENDS")
+  cmake_parse_arguments(PARSE_ARGV 1 ARG "NO_HAZARD_CHECK"
+    "CORE;IR;PLACED;RUNTIME;TILE;OUTPUT_DIR;HEADER;SYMBOL" "CORES;DEPENDS")
   if((NOT ARG_CORE AND NOT ARG_CORES) OR (ARG_CORE AND ARG_CORES) OR
      (ARG_TILE AND ARG_CORES) OR ARG_UNPARSED_ARGUMENTS OR
      (ARG_IR AND ARG_PLACED) OR (NOT ARG_IR AND NOT ARG_PLACED))

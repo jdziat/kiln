@@ -33,6 +33,23 @@ if(NOT consumer_npu_kernel_PDI OR NOT consumer_npu_kernel_INSTS)
   message(FATAL_ERROR "amdoss_add_npu_kernel did not report its outputs")
 endif()
 
+if(AMDOSS_TEST_HAZARD_CORE)
+  # The rule's hazard check is on unless the caller turns it off. The
+  # driver script builds this target and expects it to fail, then rebuilds
+  # with AMDOSS_TEST_HAZARD_UNCHECKED set and expects success.
+  set(hazard_option)
+  if(AMDOSS_TEST_HAZARD_UNCHECKED)
+    set(hazard_option NO_HAZARD_CHECK)
+  endif()
+  amdoss_add_npu_kernel(consumer_hazard_kernel
+    CORE "${AMDOSS_TEST_HAZARD_CORE}"
+    PLACED "${AMDOSS_TEST_PLACED}"
+    RUNTIME "${AMDOSS_TEST_RUNTIME}"
+    OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/hazard"
+    ${hazard_option})
+  set_target_properties(consumer_hazard_kernel PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endif()
+
 add_executable(consumer_kernel_check "${CMAKE_CURRENT_SOURCE_DIR}/check.c")
 target_include_directories(consumer_kernel_check PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 add_dependencies(consumer_kernel_check consumer_npu_kernel consumer_gpu_kernel)

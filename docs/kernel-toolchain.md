@@ -301,8 +301,8 @@ check by default. `amdoss-aie2p-as --check` reports each hazard and exits
 nonzero, and `amdoss-aie2p-objdump --check` does the same on an existing ELF
 or raw image. The assembler names both ends of a hazard by source file and
 line, for example `kernel.s:15 (0x0020): read-after-write: reads x0 5 cycle(s)
-after it is written at kernel.s:10 (0x0014); needs 7`. `amdoss_add_npu_kernel` passes `--check` to the assembler, so
-a core program that would misread its own results fails the build; a program
+after it is written at kernel.s:10 (0x0014); needs 7`. `amdoss_add_npu_kernel` passes `--check` to the assembler,
+so a core program that would misread its own results fails the build; a program
 whose schedule the checker cannot see through can opt out with
 `NO_HAZARD_CHECK`.
 
@@ -310,17 +310,16 @@ The model comes from LLVM-AIE's scheduling tables. Each instruction's
 operands carry an itinerary cycle relative to issue and a bypass name; a
 reader trails its writer by the encoded cycle count plus one, one less when
 they share a bypass. A vector load is normally usable seven cycles later,
-`vmul.f` feeds `vadd.f` after six, and so on. Bundles after a branch stay no
-wider than the five delay slots, and a `call`'s return is at least six
-cycles later. The checker walks each straight-line path within a ten-cycle
+`vmul.f` feeds `vadd.f` after six, and so on. A branch takes effect after its five delay-slot bundles, and a `call`'s
+return is at least six cycles after the call. The checker walks each straight-line path within a ten-cycle
 window and intersects the read and written register sets of instructions
 that share a unit.
 
 The checker sees the code, not the intent, so it reports the loads that
 software-pipelined loops deliberately read one iteration late; the vendor
-SwiGLU core is one example. It cannot prove a program wrong, only flag the
-pairs whose spacing is too short for the recovered timing, so a clean report
-means every dependent pair in the window is spaced as the tables require.
+SwiGLU core is one example. A clean report covers register dependences
+on the paths it can follow within the window. It does not cover memory
+dependences, zero-overhead loops, or indirect branch targets.
 The seven-bundle gap in `tests/aie2p/bf16_square_add.s` is exactly what the
 checker asks for; the NPU runs a version with that spacing correctly and
 gets 1023 of 1024 outputs wrong when one bundle of separation is removed,
