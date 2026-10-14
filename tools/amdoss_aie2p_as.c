@@ -31,26 +31,49 @@ static char *read_text(const char *path) {
     return buf;
 }
 
+/* Several inputs assemble as one program in order, so a generated .equ file
+ * can precede the core source. Each gets a trailing newline. */
+enum { MAX_INPUTS = 16 };
+
 int main(int argc, char **argv) {
-    const char *out = NULL, *in = NULL;
+    const char *out = NULL, *in[MAX_INPUTS];
+    size_t n_in = 0;
     int raw = 0;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--raw")) raw = 1;
         else if (strcmp(argv[i], "-o") == 0) { fprintf(stderr, "%s: -o needs an argument\n", argv[0]); return 2; }
         else if (*argv[i] == '-' && argv[i][1]) { fprintf(stderr, "%s: unknown option %s\n", argv[0], argv[i]); return 2; }
-        else if (in) { fprintf(stderr, "%s: unexpected argument %s\n", argv[0], argv[i]); return 2; }
-        else in = argv[i];
+        else if (n_in == MAX_INPUTS) { fprintf(stderr, "%s: more than %d inputs\n", argv[0], MAX_INPUTS); return 2; }
+        else in[n_in++] = argv[i];
     }
-    if (!in || !out) {
-        fprintf(stderr, "usage: %s [--raw] -o output input.s\n", argv[0]);
+    if (!n_in || !out) {
+        fprintf(stderr, "usage: %s [--raw] -o output input.s...\n", argv[0]);
         return 2;
     }
-    char *src = read_text(in);
-    if (!src) {
-        int err = errno;
-        fprintf(stderr, "%s: %s\n", err == ENOMEM ? argv[0] : in, strerror(err ? err : EIO));
-        return 1;
+    char *src = NULL;
+    size_t src_size = 0;
+    unsigned lines[MAX_INPUTS];
+    for (size_t k = 0; k < n_in; ++k) {
+        char *part = read_text(in[k]);
+        if (!part) {
+            int err = errno;
+            fprintf(stderr, "%s: %s\n", err == ENOMEM ? argv[0] : in[k], strerror(err ? err : EIO));
+            free(src);
+            return 1;
+        }
+        size_t len = strlen(part);
+        lines[k] = 1;
+        for (size_t c = 0; c < len; ++c) lines[k] += part[c] == '\n';
+        if (len && part[len - 1] == '\n') --lines[k];
+        char *grown = realloc(src, src_size + len + 2);
+        if (!grown) { fprintf(stderr, "%s: %s\n", argv[0], strerror(ENOMEM)); free(part); free(src); return 1; }
+        src = grown;
+        memcpy(src + src_size, part, len);
+        src_size += len;
+        if (!len || part[len - 1] != '\n') src[src_size++] = '\n';
+        src[src_size] = 0;
+        free(part);
     }
     uint8_t *code = NULL, *file = NULL;
     size_t code_size = 0, file_size = 0;
@@ -59,7 +82,9 @@ int main(int argc, char **argv) {
     free(src);
     if (rc) {
         const char *why = amdoss_aie2p_last_error();
-        fprintf(stderr, "%s:%u: %s\n", in, line, why[0] ? why : rc < 0 ? strerror(-rc) : "assembly failed");
+        size_t k = 0;
+        while (k + 1 < n_in && line > lines[k]) line -= lines[k++];
+        fprintf(stderr, "%s:%u: %s\n", in[k], line, why[0] ? why : rc < 0 ? strerror(-rc) : "assembly failed");
         return 1;
     }
     if (raw) {

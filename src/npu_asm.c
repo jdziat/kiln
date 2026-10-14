@@ -365,7 +365,22 @@ static int place_label(struct program *p, const char *name, size_t offset, int f
     return 0;
 }
 
-/* Replace "#label" with "#0x..." using the current layout. On a layout pass
+/* Define an .equ constant. Its value never moves between passes. */
+static int place_symbol(struct program *p, const char *name, size_t value, int final) {
+    struct label *l = (struct label *)find_label(p, name);
+    if (!l) {
+        if (final) return fail(-EINVAL, "label appeared in the final pass: %s", name);
+        p->moved = 1; /* earlier uses in this pass read it as 0 */
+        int rc = add_label(p, name, value);
+        if (!rc) p->labels[p->nlabels - 1].pass = p->seen_pass;
+        return rc;
+    }
+    if (l->pass == p->seen_pass || l->offset != value) return fail(-EEXIST, "duplicate symbol: %s", name);
+    l->pass = p->seen_pass;
+    return 0;
+}
+
+/* Replace "#label" or "#label+N" / "#label-N" with "#0x..." using the current layout. On a layout pass
  * a forward label not yet seen reads as #0; later passes correct it. */
 static int substitute_labels(const struct program *p, const char *in, char *out, size_t cap, int final) {
     size_t n = 0;
@@ -382,7 +397,23 @@ static int substitute_labels(const struct program *p, const char *in, char *out,
             const struct label *l = find_label(p, name);
             if (n >= cap) return fail(-E2BIG, "line too long", NULL);
             if (!l && final) return fail(-ENOENT, "undefined label: %s", name);
-            int w = snprintf(out + n, cap - n, "#0x%zx", l ? l->offset : 0);
+            long long value = l ? (long long)l->offset : 0;
+            if (*in == '+' || *in == '-') {
+                char *end;
+                errno = 0;
+                long long delta = strtoll(in + 1, &end, 0);
+                /* The offset must end the operand: "+08" stops strtoll after
+                 * the octal 0 and would splice the 8 onto the value. */
+                if (end == in + 1 || errno || delta < 0 || delta > 0xffffffffLL ||
+                    isalnum((unsigned char)*end) || *end == '_' || *end == '.' || *end == '$')
+                    return fail(-EINVAL, "bad symbol offset after %s", name);
+                /* An undefined symbol reads as 0 during layout like a plain
+                 * one, so the offset must not push it out of range early. */
+                if (l) value += *in == '+' ? delta : -delta;
+                in = end;
+            }
+            int w = value < 0 ? snprintf(out + n, cap - n, "#-0x%llx", -value)
+                              : snprintf(out + n, cap - n, "#0x%llx", value);
             if (w < 0 || (size_t)w >= cap - n) return fail(-E2BIG, "line too long", NULL);
             n += (size_t)w;
             continue;
@@ -443,6 +474,23 @@ static int assemble_pass(struct program *p, const char *source, int final, unsig
         char *end = s + strlen(s);
         while (end > s && isspace((unsigned char)end[-1])) *--end = 0;
         if (!*s) continue;
+        if (*s == '.' && (!strncmp(s, ".equ", 4) || !strncmp(s, ".set", 4)) && isspace((unsigned char)s[4])) {
+            /* .equ NAME, VALUE: a constant usable wherever a label is. */
+            char *name = s + 4, *comma = strchr(name, ',');
+            if (!comma) return fail(-EINVAL, "bad .equ: %s", s);
+            *comma = 0;
+            while (isspace((unsigned char)*name)) ++name;
+            char *ne = name + strlen(name);
+            while (ne > name && isspace((unsigned char)ne[-1])) *--ne = 0;
+            char *num, *v = comma + 1;
+            while (isspace((unsigned char)*v)) ++v;
+            errno = 0;
+            long long value = strtoll(v, &num, 0);
+            while (isspace((unsigned char)*num)) ++num;
+            if (!*v || *num || errno || value < 0) return fail(-EINVAL, "bad .equ value: %s", v);
+            if ((rc = place_symbol(p, name, (size_t)value, final))) return rc;
+            continue;
+        }
         if (*s == '.') {
             unsigned long shift;
             char *num;

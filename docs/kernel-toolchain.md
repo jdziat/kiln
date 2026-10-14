@@ -268,14 +268,41 @@ repository. Each stage is a library call with a matching CLI:
 | Runtime sequence | `amdoss-npu-insts` | `npu_insts.mlir` (the `aiex.npu.*` ops) | `insts.bin` |
 
 ```sh
-amdoss-aie2p-as -o core.elf kernel.s
 amdoss-npu-irgen placed.mlir input_physical.mlir
+amdoss-npu-irgen --symbols placed.mlir symbols.s
+amdoss-aie2p-as -o core.elf symbols.s kernel.s
 amdoss-npu-cdo --elfs elfs.cdo --core 0,2=core.elf \
     --init init.cdo --enable enable.cdo input_physical.mlir
 amdoss-npu-pdi -o kernel.pdi elfs.cdo init.cdo enable.cdo
 amdoss-npu-runtime input_physical.mlir npu_insts.mlir
 amdoss-npu-insts -o insts.bin npu_insts.mlir
 ```
+
+### Naming FIFO buffers and locks from core code
+
+A core program has to know where the generator put each FIFO buffer and
+which lock guards it. `amdoss-npu-irgen --symbols` writes those placements as
+assembler constants, one group per FIFO end on a compute tile, in the
+core's own view (data memory at `0x70000`, its own locks from 48):
+
+```asm
+.equ in_fwd_buff_0, 0x78000    // ping buffer
+.equ in_fwd_buff_1, 0x7c000    // pong buffer
+.equ in_fwd_prod_lock, 0x30
+.equ in_fwd_cons_lock, 0x31
+.equ in_fwd_depth, 2
+.equ in_fwd_bytes, 128
+```
+
+A consumer acquires `<fifo>_cons_lock` before reading a buffer and releases
+`<fifo>_prod_lock` after; a producer acquires `prod_lock` and releases
+`cons_lock`. The symbols come from the same lowering as the physical IR, so
+they cannot drift from it, and a FIFO name that is not a valid assembler
+symbol is refused. `amdoss-aie2p-as` assembles several files as one program,
+so the generated file goes first. It accepts `.equ NAME, VALUE` (or `.set`),
+uses a constant anywhere a label fits, and allows an offset such as
+`#out_buff_0+0x40`. `amdoss_add_npu_kernel(... PLACED ...)` generates and
+prepends the symbols file on its own.
 
 `amdoss-npu-dump image.pdi` prints every configuration command in a PDI
 or CDO as a tile, register and value (`-v` adds DMA payloads), so two

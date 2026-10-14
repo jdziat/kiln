@@ -14,6 +14,14 @@ extern "C" {
  * out_size excludes the terminator. On failure outputs are NULL/zero. */
 int amdoss_npu_irgen(const char *text, size_t size, char **out, size_t *out_size,
                      char *diagnostic, size_t diagnostic_size);
+/* Lower the same placed design, but return AIE2P assembler .equ lines naming
+ * what a hand-written core program needs: for each FIFO end on a compute tile,
+ * <fifo>_buff_<n> (core-local buffer addresses), <fifo>_prod_lock and
+ * <fifo>_cons_lock (core lock ids), <fifo>_depth and <fifo>_bytes. A consumer
+ * acquires cons_lock and releases prod_lock; a producer does the reverse. The
+ * values match the physical IR amdoss_npu_irgen() emits for the same input. */
+int amdoss_npu_irgen_symbols(const char *text, size_t size, char **out, size_t *out_size,
+                             char *diagnostic, size_t diagnostic_size);
 #ifdef __cplusplus
 }
 #endif

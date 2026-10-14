@@ -4,7 +4,9 @@
 // hardware run proves the PDI was built from *this* source by amdoss'
 // own assembler/CDO/PDI toolchain rather than copied from the vendor
 // vector-add fixture. The rest is identical to vector_scalar_add.s.
-// assembly so amdoss can rebuild the kernel without LLVM-AIE.
+// Buffer addresses and lock ids are the names amdoss-npu-irgen --symbols
+// derives from the placed design (in_fwd_*, out_*); amdoss_add_npu_kernel
+// assembles that generated file ahead of this one.
 __start:
 	jl #_main_init
 	movxm sp, #0x70000
@@ -14,26 +16,26 @@ __start:
 	nop
 	nopa ; nopb ; nopm ; nopv
 main:
-	mova r1, #-0x1; nopb ; nops ; movxm p1, #0x78000; nopv
-	mova r0, #0x1; nopb ; movxm p0, #0x70400
+	mova r1, #-0x1; nopb ; nops ; movxm p1, #in_fwd_buff_0; nopv
+	mova r0, #0x1; nopb ; movxm p0, #out_buff_0
 	mova r4, #-0x2; movx r3, #0x0; mov r2, #0x2
 	mova r6, #0x0; movxm r5, #0x7fffffff
 .LBB0_1:
-	acq #0x31, r1
+	acq #in_fwd_cons_lock, r1
 	nop
 	nop
 	nop
-	acq #0x32, r1
+	acq #out_prod_lock, r1
 	nop
 	nop
-	movxm p2, #0x78000
+	movxm p2, #in_fwd_buff_0
 	lda r7, [p2], #4
 	lda r16, [p2], #4
 	lda r17, [p2], #4
 	lda r18, [p2], #4
 	lda r19, [p2], #4
 	lda r20, [p2], #4
-	lda r21, [p2], #4; movxm p3, #0x70400
+	lda r21, [p2], #4; movxm p3, #out_buff_0
 	lda r22, [p2], #4; add r7, r7, #0x3
 	lda r7, [p2], #4; st r7, [p3], #4; add r16, r16, #0x3
 	lda r16, [p2], #4; st r16, [p3], #4; add r17, r17, #0x3
@@ -70,29 +72,29 @@ main:
 	nop
 	nop
 	nop
-	rel #0x30, r0
+	rel #in_fwd_prod_lock, r0
 	nop
 	nop
 	nop
-	rel #0x33, r0
+	rel #out_cons_lock, r0
 	nop
 	nop
 	nop
-	acq #0x31, r1
+	acq #in_fwd_cons_lock, r1
 	nop
 	nop
 	nop
-	acq #0x32, r1
+	acq #out_prod_lock, r1
 	nop
 	nop
-	movxm p2, #0x7c000
+	movxm p2, #in_fwd_buff_1
 	lda r7, [p2], #4
 	lda r16, [p2], #4
 	lda r17, [p2], #4
 	lda r18, [p2], #4
 	lda r19, [p2], #4
 	lda r20, [p2], #4; add r3, r3, #0x2
-	lda r21, [p2], #4; movxm p3, #0x74000
+	lda r21, [p2], #4; movxm p3, #out_buff_1
 	lda r22, [p2], #4; add r7, r7, #0x3
 	lda r7, [p2], #4; st r7, [p3], #4; add r16, r16, #0x3
 	lda r16, [p2], #4; st r16, [p3], #4; add r17, r17, #0x3
@@ -129,19 +131,19 @@ main:
 	add r6, r6, r7
 	xor r7, r3, r4
 	xor r16, r6, r5
-	rel #0x30, r0
+	rel #in_fwd_prod_lock, r0
 	or r7, r7, r16
 	jnz r7, #.LBB0_1
 	nop
-	rel #0x33, r0
+	rel #out_cons_lock, r0
 	nop
 	nop
 	nop
-	acq #0x31, r1
+	acq #in_fwd_cons_lock, r1
 	nop
 	nop
 	nop
-	acq #0x32, r1
+	acq #out_prod_lock, r1
 	nop
 	nop
 	nop
@@ -188,11 +190,11 @@ main:
 	nop
 	nop
 	nop
-	rel #0x30, r0
+	rel #in_fwd_prod_lock, r0
 	nop
 	ret lr
 	nop
-	rel #0x33, r0
+	rel #out_cons_lock, r0
 	nop
 	nop
 	nop

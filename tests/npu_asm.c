@@ -157,6 +157,39 @@ static int check_labels(void) {
     rc = amdoss_aie2p_assemble("a:\n  nop\na:\n  nop\n", &e, &es, &line);
     if (rc != -EEXIST || e) { fprintf(stderr, "FAIL duplicate label: rc=%d\n", rc); fail = 1; }
     free(e);
+
+    /* .equ constants work as immediates, with +/- offsets, even when used
+     * before their definition; redefinition to another value is refused. */
+    e = g = NULL;
+    rc = amdoss_aie2p_assemble("  movxm p0, #buf+0x10\n  acq #lk, r1\n.equ buf, 0x70400\n.equ lk, 0x31\n",
+                               &e, &es, &line);
+    if (!rc) rc = amdoss_aie2p_assemble("  movxm p0, #0x70410\n  acq #0x31, r1\n", &g, &gs, &line);
+    if (rc || es != gs || memcmp(e, g, es)) {
+        fprintf(stderr, "FAIL .equ: rc=%d %s\n", rc, amdoss_aie2p_last_error()); fail = 1;
+    }
+    free(e); free(g);
+    e = NULL;
+    rc = amdoss_aie2p_assemble(".equ x, 1\n.equ x, 2\n  nop\n", &e, &es, &line);
+    if (rc != -EEXIST || e) { fprintf(stderr, "FAIL .equ redefinition: rc=%d\n", rc); fail = 1; }
+    free(e);
+    e = NULL;
+    rc = amdoss_aie2p_assemble(".equ x, nope\n  nop\n", &e, &es, &line);
+    if (rc != -EINVAL || e || line != 1) { fprintf(stderr, "FAIL bad .equ: rc=%d\n", rc); fail = 1; }
+    free(e);
+    /* A forward "#sym-N" reads as 0 during layout, not -N, so a valid
+     * final value is not refused as out of range. */
+    e = g = NULL;
+    rc = amdoss_aie2p_assemble("  acq #lk-1, r1\n.equ lk, 0x31\n", &e, &es, &line);
+    if (!rc) rc = amdoss_aie2p_assemble("  acq #0x30, r1\n", &g, &gs, &line);
+    if (rc || es != gs || memcmp(e, g, es)) {
+        fprintf(stderr, "FAIL forward offset: rc=%d %s\n", rc, amdoss_aie2p_last_error()); fail = 1;
+    }
+    free(e); free(g);
+    /* "+08" is not octal; it must be refused, not read as +0 then "8". */
+    e = NULL;
+    rc = amdoss_aie2p_assemble(".equ b, 0x78000\n  movxm p0, #b+08\n", &e, &es, &line);
+    if (rc != -EINVAL || e || line != 2) { fprintf(stderr, "FAIL spliced offset: rc=%d\n", rc); fail = 1; }
+    free(e);
     return fail;
 }
 

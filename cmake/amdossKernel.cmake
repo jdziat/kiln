@@ -103,15 +103,25 @@ function(amdoss_add_npu_kernel name)
   endif()
 
   file(MAKE_DIRECTORY "${dir}")
+  set(core_inputs "${core}")
   if(ARG_PLACED)
     _amdoss_tool(AMDOSS_NPU_IRGEN amdoss-npu-irgen irgen_depends)
     get_filename_component(placed "${ARG_PLACED}" ABSOLUTE)
     set(ir "${dir}/input_physical.mlir")
+    set(symbols "${dir}/symbols.s")
     add_custom_command(OUTPUT "${ir}"
       COMMAND "${AMDOSS_NPU_IRGEN}" "${placed}" "${ir}"
       DEPENDS "${placed}" ${irgen_depends}
       COMMENT "Generating NPU physical design ${name}"
       VERBATIM)
+    # The core program sees FIFO buffers and locks by name: <fifo>_buff_<n>,
+    # <fifo>_prod_lock, <fifo>_cons_lock, <fifo>_depth and <fifo>_bytes.
+    add_custom_command(OUTPUT "${symbols}"
+      COMMAND "${AMDOSS_NPU_IRGEN}" --symbols "${placed}" "${symbols}"
+      DEPENDS "${placed}" ${irgen_depends}
+      COMMENT "Generating NPU core symbols ${name}"
+      VERBATIM)
+    set(core_inputs "${symbols}" "${core}")
   else()
     get_filename_component(ir "${ARG_IR}" ABSOLUTE)
   endif()
@@ -132,8 +142,8 @@ function(amdoss_add_npu_kernel name)
   set(pdi "${dir}/image.pdi")
   set(insts "${dir}/insts.bin")
   add_custom_command(OUTPUT "${elf}"
-    COMMAND "${AMDOSS_AIE2P_AS}" -o "${elf}" "${core}"
-    DEPENDS "${core}" ${ARG_DEPENDS}
+    COMMAND "${AMDOSS_AIE2P_AS}" -o "${elf}" ${core_inputs}
+    DEPENDS ${core_inputs} ${ARG_DEPENDS}
     COMMENT "Assembling NPU core ${name}"
     VERBATIM)
   add_custom_command(OUTPUT ${cdos}

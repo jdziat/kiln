@@ -67,9 +67,53 @@ static int check_case(const char *root, const char *name) {
     return 0;
 }
 
+/* The core symbols must name the buffers and locks the physical IR places on
+ * the compute tile, in the core's view: data memory at 0x70000 and local
+ * locks from 48. */
+static int check_symbols(const char *root) {
+    char path[512], error[256] = {0};
+    size_t placed_size = 0, size = 0, ir_size = 0;
+    snprintf(path, sizeof path, "%s/npu_irgen/vector_scalar_add_asm/placed.mlir", root);
+    char *placed = read_file(path, &placed_size), *out = NULL, *ir = NULL;
+    CHECK(placed);
+    int rc = amdoss_npu_irgen_symbols(placed, placed_size, &out, &size, error, sizeof error);
+    if (rc) fprintf(stderr, "symbols: %s\n", error);
+    CHECK(!rc && out && strlen(out) == size);
+    CHECK(!amdoss_npu_irgen(placed, placed_size, &ir, &ir_size, error, sizeof error));
+    static const char *const pairs[][2] = {
+        {".equ in_fwd_buff_0, 0x78000\n", "address = 32768 : i32, mem_bank = 2 : i32, sym_name = \"e3_buff_0_in_fwd\""},
+        {".equ in_fwd_buff_1, 0x7c000\n", "address = 49152 : i32, mem_bank = 3 : i32, sym_name = \"e3_buff_1_in_fwd\""},
+        {".equ in_fwd_prod_lock, 0x30\n", "aie.lock(%tile_0_2, 0) {init = 2 : i32, sym_name = \"e3_prod_lock_0_in_fwd\""},
+        {".equ in_fwd_cons_lock, 0x31\n", "aie.lock(%tile_0_2, 1) {init = 0 : i32, sym_name = \"e3_cons_lock_0_in_fwd\""},
+        {".equ out_buff_0, 0x70400\n", "address = 1024 : i32, mem_bank = 0 : i32, sym_name = \"e4_buff_0_out\""},
+        {".equ out_prod_lock, 0x32\n", "aie.lock(%tile_0_2, 2) {init = 2 : i32, sym_name = \"e4_prod_lock_0_out\""},
+        {".equ out_bytes, 128\n", "memref<32xi32>"},
+    };
+    for (size_t i = 0; i < sizeof pairs / sizeof pairs[0]; ++i) {
+        if (!strstr(out, pairs[i][0]) || !strstr(ir, pairs[i][1]))
+            fprintf(stderr, "symbols: %s does not match the physical IR\n%s", pairs[i][0], out);
+        CHECK(strstr(out, pairs[i][0]) && strstr(ir, pairs[i][1]));
+    }
+    /* Shim and memtile ends are not visible to the core program. */
+    CHECK(!strstr(out, "in_buff") && !strstr(out, "out_fwd"));
+    free(out);
+    free(ir);
+    /* FIFO names that cannot be assembler symbols are refused. */
+    static const char dashed[] =
+        "module { aie.device(npu2_1col) { %t = aie.tile(0, 2) %s = aie.tile(0, 0)\n"
+        "aie.objectfifo @a-b(%s, {%t}, 2 : i32) : !aie.objectfifo<memref<64xi32>>\n"
+        "%c = aie.core(%t) { aie.end } aie.runtime_sequence(%a: memref<64xi32>) { } } }";
+    out = NULL;
+    CHECK(amdoss_npu_irgen_symbols(dashed, sizeof dashed - 1, &out, &size, error, sizeof error) == -EINVAL);
+    CHECK(!out && strstr(error, "a-b"));
+    free(placed);
+    return 0;
+}
+
 int main(void) {
     const char *root = getenv("AMDOSS_TEST_FIXTURES_DIR");
     if (!root) root = "tests/fixtures";
+    if (check_symbols(root)) return 1;
     const char *cases[] = {"big", "ctl", "depth3", "direct", "linked", "lk_eq",
                            "lk_out_big", "lk_out_small", "lk_up", "mt", "twocol", "vadd", "vector_scalar_add_asm"};
     int failed = 0;
