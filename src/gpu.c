@@ -117,11 +117,37 @@ static int drm_driver_is_amdgpu(int fd, int *major, int *minor) {
     return !strcmp(name, "amdgpu") && version.version_major == 3 ? 0 : -ENODEV;
 }
 
+/* EF_AMDGPU_MACH_AMDGCN_* machine ids, the low byte of e_flags. The
+ * values were read back from llvm-mc/llvm-readobj objects for each
+ * target, so the loader names the parts the GFX11 encoder serves. */
+#define EF_AMDGPU_MACH_AMDGCN_GFX1100 0x41u
+#define EF_AMDGPU_MACH_AMDGCN_GFX1150 0x43u
+#define EF_AMDGPU_MACH_AMDGCN_GFX1103 0x44u
+#define EF_AMDGPU_MACH_AMDGCN_GFX1101 0x46u
+#define EF_AMDGPU_MACH_AMDGCN_GFX1102 0x47u
+#define EF_AMDGPU_MACH_AMDGCN_GFX1151 0x4au
+
 /* Non-zero when the ELF AMDGPU machine id names a GFX11 variant that this
  * driver's PM4 encoder supports. Kept separate from the loader so it can be
- * checked without a device. */
+ * checked without a device.
+ *
+ * The ids are the ELF EF_AMDGPU_MACH_AMDGCN_* values, which are the low byte
+ * of the code object's e_flags. A range test is wrong here: the ids in
+ * 0x41..0x47 are a mixture of GFX11 and RDNA2 parts (0x42 is GFX1013 and 0x45
+ * is GFX1036, whose shaders this GFX11 preamble cannot dispatch), and the
+ * GFX11.5 parts 0x43 and 0x4a sit outside it. Each supported id is named. */
 static int amdoss_gpu_code_object_target_supported(uint32_t mach) {
-    return (mach >= 0x41 && mach <= 0x47) || mach == 0x4a;
+    switch (mach) {
+    case EF_AMDGPU_MACH_AMDGCN_GFX1100:  /* 0x41 */
+    case EF_AMDGPU_MACH_AMDGCN_GFX1150:  /* 0x43, GFX11.5 */
+    case EF_AMDGPU_MACH_AMDGCN_GFX1103:  /* 0x44 */
+    case EF_AMDGPU_MACH_AMDGCN_GFX1101:  /* 0x46 */
+    case EF_AMDGPU_MACH_AMDGCN_GFX1102:  /* 0x47 */
+    case EF_AMDGPU_MACH_AMDGCN_GFX1151:  /* 0x4a, GFX11.5 */
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 /* The render-node's sysfs device is the authoritative PCI identity. */

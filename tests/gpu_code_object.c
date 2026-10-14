@@ -30,11 +30,28 @@ static size_t fill_image(unsigned char *image, uint32_t mach, int machine_ok) {
 }
 
 int main(void) {
-    /* Supported GFX11 ids. */
-    CHECK(amdoss_gpu_code_object_target_supported(0x41));
-    CHECK(amdoss_gpu_code_object_target_supported(0x47));
-    CHECK(amdoss_gpu_code_object_target_supported(0x4a));
-    /* Other AMDGPU targets, including GFX9 and GFX12. */
+    /* Every GFX11-family machine id the encoder serves, as measured from
+     * llvm-mc objects: gfx1100, gfx1150 (GFX11.5), gfx1103, gfx1101, gfx1102
+     * and gfx1151 (GFX11.5, the part this repo targets). */
+    CHECK(amdoss_gpu_code_object_target_supported(0x41)); /* gfx1100 */
+    CHECK(amdoss_gpu_code_object_target_supported(0x43)); /* gfx1150 */
+    CHECK(amdoss_gpu_code_object_target_supported(0x44)); /* gfx1103 */
+    CHECK(amdoss_gpu_code_object_target_supported(0x46)); /* gfx1101 */
+    CHECK(amdoss_gpu_code_object_target_supported(0x47)); /* gfx1102 */
+    CHECK(amdoss_gpu_code_object_target_supported(0x4a)); /* gfx1151 */
+
+    /* Ids that sit inside 0x41..0x47 but are RDNA2 parts, so a range test
+     * wrongly accepted them: gfx1013 and gfx1036. The GFX11 preamble cannot
+     * dispatch their shaders. */
+    CHECK(!amdoss_gpu_code_object_target_supported(0x42)); /* gfx1013 */
+    CHECK(!amdoss_gpu_code_object_target_supported(0x45)); /* gfx1036 */
+
+    /* Other AMDGPU targets: gfx900, gfx906, gfx1010, gfx1030, gfx1200. */
+    CHECK(!amdoss_gpu_code_object_target_supported(0x2c));
+    CHECK(!amdoss_gpu_code_object_target_supported(0x2d));
+    CHECK(!amdoss_gpu_code_object_target_supported(0x33));
+    CHECK(!amdoss_gpu_code_object_target_supported(0x3c));
+    CHECK(!amdoss_gpu_code_object_target_supported(0x48));
     CHECK(!amdoss_gpu_code_object_target_supported(0x30));
     CHECK(!amdoss_gpu_code_object_target_supported(0x50));
 
