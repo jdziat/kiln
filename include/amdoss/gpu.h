@@ -92,6 +92,17 @@ struct amdoss_gpu_sensor {
     uint32_t sensor;   /* AMDGPU_INFO_SENSOR_* */
     uint32_t value;
 };
+/*
+ * Ask the driver whether a usermode queue (a persistent queue) can be created
+ * for an AMDGPU_HW_IP_* type. Sets *out_supported to 1 only when the driver's
+ * userq_ip_mask advertises that IP. A persistent queue cannot be requested
+ * through KFD: kfd_ioctl_create_queue_args has no flags field, so the only
+ * persistence mechanism is DRM_AMDGPU_USERQ, and this is the interface that
+ * reports whether the running kernel can serve it for a given engine.
+ */
+int amdoss_gpu_user_queue_supported(amdoss_gpu *gpu, uint32_t ip_type,
+                                    int *out_supported);
+
 int amdoss_gpu_sensor(amdoss_gpu *gpu, uint32_t sensor,
                       struct amdoss_gpu_sensor *out_sensor);
 

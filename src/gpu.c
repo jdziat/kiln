@@ -327,6 +327,27 @@ int amdoss_gpu_ip_info(amdoss_gpu *gpu, uint32_t ip_type, uint32_t instance,
     return 0;
 }
 
+int amdoss_gpu_user_queue_supported(amdoss_gpu *gpu, uint32_t ip_type,
+                                    int *out_supported) {
+    if (!out_supported || check_gpu(gpu)) return -EINVAL;
+    if (ip_type >= 32) return -EINVAL;
+    struct drm_amdgpu_info_device dev;
+    memset(&dev, 0, sizeof(dev));
+    struct drm_amdgpu_info request;
+    memset(&request, 0, sizeof(request));
+    request.return_pointer = (uint64_t)(uintptr_t)&dev;
+    request.return_size = sizeof(dev);
+    request.query = AMDGPU_INFO_DEV_INFO;
+    int r = drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_INFO, &request);
+    if (r) return r;
+    /* userq_ip_mask is the driver's own answer: bit N is set when IP type N can
+     * be served by a usermode queue. KFD queues are never persistent (its
+     * create-queue ABI has no flags field at all), so a persistent queue has to
+     * come from DRM_AMDGPU_USERQ, and this mask is what says whether it can. */
+    *out_supported = (dev.userq_ip_mask & (1u << ip_type)) ? 1 : 0;
+    return 0;
+}
+
 int amdoss_gpu_sensor(amdoss_gpu *gpu, uint32_t sensor,
                       struct amdoss_gpu_sensor *out) {
     if (!out || check_gpu(gpu)) return -EINVAL;
