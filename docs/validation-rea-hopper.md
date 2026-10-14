@@ -399,6 +399,8 @@ live amdxdna srcversion/version: 6F5B77B55CC24D3356DA6B5 / 0.1
 ### Phase 0 — prove the build
 
 *Command:* `bash build-replacement/check-phase0.sh` (owned by t-y5fpyg).
+*Verdict (amended 2026-10-14 by t-v0td4b):* **holds as of the later run.** The modules now exist under `/home/jdziat/code/amd-npu-oss/build-gpu/ot` (`amdgpu.ko`, `amdxcp.ko`), vermagic `7.0.0-38-generic SMP preempt mod_unload modversions`, with 1129/1129 symbol CRCs matching the running kernel; see `docs/validation-evidence/t-v0td4b-integration-acceptance.md`. The paragraph below is the original verdict, written before the build landed.
+
 *Verdict:* **not yet determinable, because the modules do not exist.** At the
 time of this validation `build-replacement/` contains only a pristine
 `linux-7.0.14` source tree and no `amdgpu.ko`/`amdxcp.ko`
@@ -491,7 +493,7 @@ Places where what is implemented today does not match `PLAN-driver.md`:
 2. **The GPU is entirely the stock driver (Phase 3).** `0000:c5:00.0` is bound
    to `amdgpu` with srcversion `9BDBC866F55BF296F1B7FA2`; nothing project-owned
    holds it, so Phase 3's acceptance items 1–4 are all unmet.
-3. **No Phase-0 module exists to validate.** `build-replacement/` holds no
+3. **[amended 2026-10-14 by t-v0td4b: now false, the modules exist and are validated, see `t-v0td4b-integration-acceptance.md`.] No Phase-0 module exists to validate.** `build-replacement/` holds no
    `amdgpu.ko`/`amdxcp.ko`; the plan's Phase-0 acceptance command has produced
    nothing yet, so the plan's "the GPU half is a source problem" step is not
    discharged.
