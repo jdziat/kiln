@@ -5,13 +5,16 @@ LLM-capable GPU/NPU driver) is not finished.
 
 ## Where things stand
 
-- HEAD is `e563954`; the repairs below are tracked on the working branch.
-  Stray-file disposition: `PLAN.md.yours` (a superseded earlier draft) and
-  `.furrow/` (an empty scratch directory) are DELETED, and `PLAN.md` is the
-  single plan document with `PLAN-review.md` kept as its review record.
+- HEAD is `6471441`; the repairs below are tracked on the working branch.
+  Stray-file disposition, as `git status --porcelain` shows it: `PLAN.md` and
+  `PLAN-review.md` are the plan document and its review record, and both are
+  tracked. `PLAN.md.yours` is also TRACKED now - it is a superseded draft of the
+  person's own file, so it is left in place pending their word rather than
+  deleted. `.furrow/` (harness-generated `family-id`/`workspace-id`) is not
+  present; if the harness recreates it, leave it untracked.
 - `cmake -S . -B build && cmake --build build -j8 && ctest --test-dir build -j4`
-  passes 92 of 92 tests, including real NPU runs on `/dev/accel/accel0` and GPU
-  runs on `/dev/dri/card0`.
+  passes 95 of 95 tests at the HEAD above, including real NPU runs on
+  `/dev/accel/accel0` and GPU runs on `/dev/dri/card0`; no test skipped.
 - Every NPU hardware test image is now built from in-repo sources. The last four
   embedded vendor byte arrays (GEMM, Passthrough, RMSNorm, Softmax) were
   converted; the design sources live under `tests/npu_designs/<design>/`, and
@@ -65,8 +68,8 @@ Findings fixed in this stretch:
 
 ## Remaining work toward the goal
 
-- Finish the clean `nitpick review` for the two commits above (running; the
-  findings it has raised so far are all fixed).
+- Finish the clean `nitpick review` for the commits through `6471441` (the
+  reviewer endpoint answers again; the findings it raised earlier are fixed).
 - RESOLVED: SwiGLU hang artifact loss. The design registry keyed both `swiglu`
   and `swiglu_hang` to the one 8192 design, so the published
   `npu_swiglu_hang.pdi`/`.insts.bin` were byte-identical to the healthy image
@@ -99,25 +102,40 @@ Findings fixed in this stretch:
 - NPU: the named instruction-stream coverage gap is closed. The 11264-wide
   SwiGLU stream now has a reference - the restored vendor stream, which the
   in-tree design regenerates byte for byte, checked by
-  `npu-design-npu_swiglu_hang-insts.bin`. Multi-core LLM-oriented designs remain
-  open: `tests/npu_designs/` already carries 32-core LLM designs
-  (`llm_matmul_bf16`, `attn_qk_bf16`, `attn_pv_bf16`, `whole_array_bf16_rect`,
-  `gemm_4096_i8`), and what is still missing is a hardware run for each plus any
-  further LLM-layer design. Recorded as open, not silently dropped.
-- REA-driven recovery: tried, and OUT OF SCOPE here on evidence. `rea` v6.4.0
-  is installed and was pointed at the shipped artifacts. It refuses both
-  artifact classes this repository ships:
-  `rea analyze tests/fixtures/aie2p/swiglu_8x/core_0_2.elf` fails with
-  `unsupported ELF architecture`, and `rea analyze
-  tests/fixtures/aie2p/enc_corpus.tsv` fails with `unsupported binary format`.
-  Its target surface is native app analysis (Mach-O, LLDB, JEB, Electron/JS
-  bundles), not AIE2P objects. Routing it at the C sources is explicitly out of
-  scope per its own guidance. What occupies the recovery role instead, and
-  already covers the shipped encodings: the in-repo import chain
-  (`tools/npu/import_design.py`) plus the byte-for-byte `npu-design-*` guards,
-  which reproduce every vendor PDI, every core ELF listing in
-  `tests/npu_designs/*/core_0.s` and (as of the SwiGLU hang repair above) the
-  one stream that had no reference, from in-repo sources alone.
+  `npu-design-npu_swiglu_hang-insts.bin`. Multi-core LLM-oriented designs are
+  now CLOSED: each of the 32-core LLM-layer designs has a hardware run on
+  `/dev/accel/accel0` in this tree - `npu-llm-matmul-bf16` ("512x512x512 LLM bf16
+  matmul on 8 NPU columns matched the bf16 accumulation model bit for bit"),
+  `npu-gemm-4096`, `npu-whole-array-bf16-rect`, `npu-attention-chain` and
+  `npu-attention-full`. `ctest -R 'npu-attention|npu-llm|npu-whole-array-bf16-rect|npu-gemm-4096'`
+  passes 5 of 5. Whether a further LLM-layer design is worth adding is a scope
+  question, not a known gap.
+- REA-driven recovery: SETTLED - the answer is the in-repo chain, not the
+  toolkit. This is a decision with evidence, not an open item.
+  Evidence, all from `rea` v6.4.0 as configured on this machine:
+  (a) `rea capabilities` lists 18 operations whose target surface is native-app
+  analysis (Mach-O, LLDB, JEB, Electron/JS bundles) and reports
+  `analysis_provider_binding: null` with exactly three provider candidates -
+  `ghidra` (Ghidra), `hopper` (Hopper Disassembler), `ida` (IDA Pro MCP
+  adapter). None is architecture-specific and none understands AIE2P.
+  (b) `rea list-architectures tests/fixtures/aie2p/swiglu_8x/core_0_2.elf`
+  fails `code: target_unavailable`, `reason: unsupported ELF architecture`;
+  `rea analyze` on the same ELF says the same, and on
+  `tests/fixtures/aie2p/enc_corpus.tsv` says `unsupported binary format`.
+  So the blocker is architecture/provider support, not installation: `rea doctor`
+  is healthy, but its only native engines are Ghidra (`missing_analysis_engine`,
+  `GHIDRA_INSTALL_DIR` unset) and IDA (not registered), and neither would learn
+  AIE2P by being installed. No AIE2P-capable provider is available to bring in.
+  What occupies the recovery role instead, and already covers the shipped
+  encodings: the in-repo import chain (`tools/npu/import_design.py`) plus the
+  byte-for-byte `npu-design-*` guards, which reproduce every vendor PDI, every
+  core ELF listing in `tests/npu_designs/*/core_0.s` and (as of the SwiGLU hang
+  repair above) the one stream that had no reference, from in-repo sources
+  alone. Limits, stated plainly: this chain recovers the encodings this repo
+  already ships as fixtures; it is not a general AIE2P disassembler, and an
+  artifact with no in-repo reference (a new vendor blob) would still need an
+  external AIE2P tool. The toolkit would be the right reach if one were ever
+  available and pointed at AIE2P.
 
 ## Useful commands
 
@@ -129,10 +147,22 @@ ctest --test-dir build -R 'npu-design-|npu-run-cli' -V
 ```
 
 
-## Review findings still open
+## Review findings from the last round, and their disposition
 
-The local `nitpick review` of `505d86d..HEAD` reports no warning, three info
-items; two of them are real and are recorded here as work, not dropped:
+The local `nitpick review` of `505d86d..HEAD` reported no warning and three info
+items; two were real and are recorded here as work, not dropped. Both are fixed:
+
+Both of the fixture findings below are FIXED as of `6471441`; the rule now
+holds across the whole NPU suite, not just the five files named here. Exit 77
+means "no usable accelerator" and nothing else: in the twelve tests that loaded
+fixtures before opening the accelerator the two checks were reordered so the
+open failure is what skips, and once the accelerator is open a missing, empty or
+misaligned `.pdi`/`.insts.bin` fails with exit 1 and a `FAIL:` diagnostic.
+`cmake/npuFixtureFailGuard.cmake` registers `npu-fixture-missing-fails` and
+`npu-fixture-missing-fails-swiglu`, which assert the direction that applies to
+the machine (fail with an accelerator, skip without one).
+
+<details><summary>original findings (closed)</summary>
 
 - `tests/npu_gemm.c`, `npu_passthrough.c`, `npu_rmsnorm.c`,
   `npu_layer_chain.c`, `npu_softmax.c`: a generated fixture that is present but
@@ -140,6 +170,8 @@ items; two of them are real and are recorded here as work, not dropped:
   end-to-end coverage can vanish silently. Only a missing file should skip; a
   malformed one should fail with 1.
 - The same three tests let a missing `.pdi` skip on a machine with a working NPU.
+
+</details>
 
 The DMA_ONLY finding is fixed: an empty `AMDOSS_DESIGN_CORES` now needs a
 `# DMA-only design` marker in the design's `cores.cmake` to configure
