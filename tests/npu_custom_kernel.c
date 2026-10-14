@@ -10,7 +10,12 @@
  * the function the core computes, so each image is checked against its own
  * arithmetic and no vendor image can pass:
  *   add3:       tests/aie2p/vector_scalar_add3.s, input + 3 (vendor adds 1)
- *   square7:    tests/aie2p/square_plus7.s, written from scratch, input^2 + 7 */
+ *   square7:    tests/aie2p/square_plus7.s, written from scratch, input^2 + 7
+ *
+ * With KERNEL_BF16 defined each 32-bit word holds two bf16 lanes and
+ * KERNEL_EXPECT is a float expression of x. The core rounds its fp32
+ * result to bf16 to nearest even, as the reference does, so outputs must
+ * match exactly. */
 #include "amdoss/npu.h"
 #include KERNEL_HEADER
 
@@ -28,10 +33,62 @@
 #define TEXT2(x) #x
 #define TEXT(x) TEXT2(x)
 
+#ifdef KERNEL_BF16
+static float bf16_to_float(uint16_t h)
+{
+  uint32_t bits = (uint32_t)h << 16;
+  float f;
+  memcpy(&f, &bits, sizeof f);
+  return f;
+}
+
+/* Round to nearest even; the inputs and references stay finite. */
+static uint16_t float_to_bf16(float f)
+{
+  uint32_t bits;
+  memcpy(&bits, &f, sizeof bits);
+  return (uint16_t)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+static uint16_t expect_lane(uint16_t lane)
+{
+  float x = bf16_to_float(lane);
+  return float_to_bf16(KERNEL_EXPECT);
+}
+
+/* Small multiples of 1/8 are exact in bf16 and keep x*x + x exact in fp32. */
+static uint32_t make_input(unsigned i)
+{
+  uint16_t lo = float_to_bf16((float)((int)((i * 37u) % 61u) - 30) / 8.0f);
+  uint16_t hi = float_to_bf16((float)((int)((i * 11u) % 53u) - 26) / 4.0f);
+  return (uint32_t)lo | (uint32_t)hi << 16;
+}
+
+static uint32_t expect(uint32_t word)
+{
+  return (uint32_t)expect_lane((uint16_t)word) | (uint32_t)expect_lane((uint16_t)(word >> 16)) << 16;
+}
+
+static int output_matches(uint32_t got, uint32_t want)
+{
+  return got == want;
+}
+#else
+static uint32_t make_input(unsigned i)
+{
+  return (uint32_t)((int32_t)((i * 37u) % 2001u) - 1000);
+}
+
 static uint32_t expect(uint32_t x)
 {
   return KERNEL_EXPECT;
 }
+
+static int output_matches(uint32_t got, uint32_t want)
+{
+  return got == want;
+}
+#endif
 
 #define CHECK(x) do { \
   if (!(x)) { \
@@ -92,7 +149,7 @@ int main(void)
   uint32_t *in = amdoss_npu_buffer_map(input);
   uint32_t *out = amdoss_npu_buffer_map(output);
   for (unsigned i = 0; i < COUNT; ++i) {
-    in[i] = (uint32_t)((int32_t)((i * 37u) % 2001u) - 1000);
+    in[i] = make_input(i);
     reference[i] = expect(in[i]);
   }
   memset(out, 0xcd, COUNT * sizeof(uint32_t));
@@ -141,9 +198,9 @@ int main(void)
 
   unsigned wrong = 0;
   for (unsigned i = 0; i < COUNT; ++i) {
-    if (out[i] != reference[i] && wrong++ < 8)
-      fprintf(stderr, "output[%u] = %d, expected %d\n",
-              i, (int32_t)out[i], (int32_t)reference[i]);
+    if (!output_matches(out[i], reference[i]) && wrong++ < 8)
+      fprintf(stderr, "output[%u] = 0x%08x, expected 0x%08x (input 0x%08x)\n",
+              i, out[i], reference[i], in[i]);
   }
   if (wrong) {
     fprintf(stderr, "%u of %u outputs wrong\n", wrong, COUNT);

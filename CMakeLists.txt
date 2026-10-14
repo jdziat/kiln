@@ -67,6 +67,9 @@ target_compile_options(amdoss_kfd PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-aie2p-as tools/amdoss_aie2p_as.c)
 target_link_libraries(amdoss-aie2p-as PRIVATE amdoss_npu)
 target_compile_options(amdoss-aie2p-as PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-aie2p-objdump tools/amdoss_aie2p_objdump.c)
+target_link_libraries(amdoss-aie2p-objdump PRIVATE amdoss_npu)
+target_compile_options(amdoss-aie2p-objdump PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-npu-pdi tools/amdoss_npu_pdi.c)
 target_link_libraries(amdoss-npu-pdi PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-pdi PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -161,6 +164,18 @@ add_test(NAME npu-aie2p-as-cli
                  -DOUT=${CMAKE_CURRENT_BINARY_DIR}/vector_scalar_add.bin
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/cli.cmake)
 
+# The objdump CLI disassembles a raw program and a vendor ELF; each listing
+# must reassemble to the same bytes.
+add_test(NAME npu-aie2p-objdump-cli
+         COMMAND ${CMAKE_COMMAND}
+                 -DOBJDUMP=$<TARGET_FILE:amdoss-aie2p-objdump>
+                 -DAS=$<TARGET_FILE:amdoss-aie2p-as>
+                 -DRAW=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/aie2p/vector_scalar_add_text.bin
+                 -DELF=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/aie2p/swiglu_8x/core_0_2.elf
+                 -DGOLDEN=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/aie2p/swiglu_8x/core_0_2.s
+                 -DOUT=${CMAKE_CURRENT_BINARY_DIR}/npu-aie2p-objdump-cli
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/objdump.cmake)
+
 # Compile the instruction streams of vendor-placed LLM designs with the in-repo
 # runtime compiler; hardware tests read them from the generated fixture dir.
 set(amdoss_generated_insts)
@@ -184,11 +199,32 @@ target_link_libraries(amdoss-npu-smoke PRIVATE amdoss_npu)
 # Build NPU images from custom core assembly with the in-repo toolchain at
 # build time and embed them, so the custom-kernel tests run what this build
 # produced. Each checks its own arithmetic, which no vendor image computes.
+# Extra arguments after expect are CORES entries (<col,row>=<file in
+# tests/aie2p>) for a multi-core design; the design is then
+# tests/fixtures/npu_irgen/<core>/placed.mlir. A leading BF16 argument
+# treats each word as two bf16 lanes and expect as a float expression of x.
 function(amdoss_custom_kernel_test test name core expect)
   set(dir ${CMAKE_CURRENT_BINARY_DIR}/custom-kernel-${name})
+  set(design vector_scalar_add_asm)
+  set(programs CORE ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/${core})
+  set(lanes)
+  set(cores ${ARGN})
+  if(cores AND "${ARGV4}" STREQUAL "BF16")
+    set(lanes KERNEL_BF16)
+    list(REMOVE_AT cores 0)
+  endif()
+  if(cores)
+    set(design ${core})
+    set(programs CORES)
+    foreach(spec IN LISTS cores)
+      string(REGEX REPLACE "=.*" "" tile "${spec}")
+      string(REGEX REPLACE "^[^=]*=" "" file "${spec}")
+      list(APPEND programs "${tile}=${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/${file}")
+    endforeach()
+  endif()
   amdoss_add_npu_kernel(amdoss-custom-${name}
-    CORE ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/${core}
-    PLACED ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/npu_irgen/vector_scalar_add_asm/placed.mlir
+    ${programs}
+    PLACED ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/npu_irgen/${design}/placed.mlir
     OUTPUT_DIR ${dir}
     HEADER ${dir}/kernel.h
     SYMBOL amdoss_test_${name}
@@ -197,7 +233,7 @@ function(amdoss_custom_kernel_test test name core expect)
   add_dependencies(amdoss-npu-custom-${name}-test amdoss-custom-${name})
   target_compile_definitions(amdoss-npu-custom-${name}-test PRIVATE
     "KERNEL_HEADER=\"${dir}/kernel.h\"" KERNEL_SYMBOL=amdoss_test_${name}
-    "KERNEL_EXPECT=${expect}" "KERNEL_SOURCE=\"${core}\"")
+    "KERNEL_EXPECT=${expect}" "KERNEL_SOURCE=\"${core}\"" ${lanes})
   target_link_libraries(amdoss-npu-custom-${name}-test PRIVATE amdoss_npu)
   target_compile_options(amdoss-npu-custom-${name}-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME ${test} COMMAND amdoss-npu-custom-${name}-test)
@@ -205,6 +241,28 @@ function(amdoss_custom_kernel_test test name core expect)
 endfunction()
 amdoss_custom_kernel_test(npu-custom-kernel add3 vector_scalar_add3.s "x + 3u")
 amdoss_custom_kernel_test(npu-custom-square square7 square_plus7.s "x * x + 7u")
+amdoss_custom_kernel_test(npu-custom-bf16 bf16sqadd bf16_square_add.s "x * x + x" BF16)
+
+# A from-scratch bf16 matrix-vector core (y = W * x, 256x64) with its own
+# three-buffer host harness.
+set(amdoss_matvec_dir ${CMAKE_CURRENT_BINARY_DIR}/custom-kernel-matvec-bf16)
+amdoss_add_npu_kernel(amdoss-custom-matvec-bf16
+  CORE ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/matvec_bf16.s
+  PLACED ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/npu_irgen/matvec_bf16/placed.mlir
+  OUTPUT_DIR ${amdoss_matvec_dir}
+  HEADER ${amdoss_matvec_dir}/kernel.h
+  SYMBOL amdoss_test_matvec_bf16
+  DEPENDS amdoss-aie2p-as amdoss-npu-irgen amdoss-npu-runtime amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts)
+add_executable(amdoss-npu-matvec-bf16-test tests/npu_matvec_bf16.c ${amdoss_matvec_dir}/kernel.h)
+add_dependencies(amdoss-npu-matvec-bf16-test amdoss-custom-matvec-bf16)
+target_compile_definitions(amdoss-npu-matvec-bf16-test PRIVATE
+  "KERNEL_HEADER=\"${amdoss_matvec_dir}/kernel.h\"" KERNEL_SYMBOL=amdoss_test_matvec_bf16)
+target_link_libraries(amdoss-npu-matvec-bf16-test PRIVATE amdoss_npu)
+target_compile_options(amdoss-npu-matvec-bf16-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME npu-matvec-bf16 COMMAND amdoss-npu-matvec-bf16-test)
+set_tests_properties(npu-matvec-bf16 PROPERTIES SKIP_RETURN_CODE 77)
+amdoss_custom_kernel_test(npu-custom-pipeline pipeline2 pipeline2_asm "2u * (x * x + 7u) + 3u"
+  0,2=pipeline_stage1.s 0,3=pipeline_stage2.s)
 add_executable(amdoss-npu-passthrough-test tests/npu_passthrough.c)
 target_link_libraries(amdoss-npu-passthrough-test PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-passthrough-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -451,7 +509,7 @@ endif()
 # NPU hardware tests share the driver's device-global hardware-context table.
 # Serialize them so npu-parallel's context-count checks see only its contexts.
 set_tests_properties(npu-smoke npu-passthrough npu-gemm npu-rmsnorm npu-softmax
-                     npu-chained npu-custom-kernel npu-custom-square npu-whole-array
+                     npu-chained npu-custom-kernel npu-custom-square npu-custom-bf16 npu-matvec-bf16 npu-custom-pipeline npu-whole-array
                      npu-whole-array-bf16 npu-whole-array-bf16-rect npu-gemm-4096
                      npu-llm-matmul-bf16 npu-swiglu npu-rope npu-pipeline
                      npu-parallel npu-cmd-chain npu-layer-chain npu-attention-chain
@@ -488,7 +546,7 @@ install(TARGETS amdoss_npu amdoss_gpu amdoss_kfd EXPORT amdossTargets ARCHIVE DE
 # The kernel toolchain: install the assemblers and packers plus the CMake
 # module that drives them, so an out-of-tree project can build its own GPU and
 # NPU kernels with nothing but find_package(amdoss).
-install(TARGETS amdoss-npu-runtime amdoss-as amdoss-aie2p-as amdoss-npu-irgen amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts
+install(TARGETS amdoss-npu-runtime amdoss-as amdoss-aie2p-as amdoss-aie2p-objdump amdoss-npu-irgen amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts
                 amdoss-npu-dump
         EXPORT amdossTargets RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES cmake/amdossKernel.cmake cmake/amdossEmbedKernel.cmake

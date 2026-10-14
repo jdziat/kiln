@@ -278,6 +278,20 @@ amdoss-npu-runtime input_physical.mlir npu_insts.mlir
 amdoss-npu-insts -o insts.bin npu_insts.mlir
 ```
 
+`amdoss-aie2p-objdump core.elf` (or `--raw program.bin`) turns a core program back
+into assembly, one bundle per line with its address and bytes in a comment.
+The listing starts with `.return_align 0` so `amdoss-aie2p-as` puts every
+bundle back at its original address, and it reassembles to the same bytes.
+The decoder (`amdoss_aie2p_decode`, `amdoss_aie2p_disassemble`) is driven by
+the assembler's tables and only accepts a spelling that encodes back to the
+exact input bits. Immediates print the way llvm-objdump prints them: signed
+or unsigned per the operand's LLVM-AIE decoder, load/store offsets in
+decimal, and the tied accumulator of `mac`/`msc` as its destination. Over
+the 980 distinct AIE2P core ELFs in the local MLIR-AIE example builds
+(685,206 bundles) every bundle prints the same instruction text as
+`llvm-objdump --triple=aie2p`; `npu-aie2p-objdump-cli` keeps a golden listing of
+one vendor SwiGLU core.
+
 ### Naming FIFO buffers and locks from core code
 
 A core program has to know where the generator put each FIFO buffer and
@@ -303,6 +317,41 @@ so the generated file goes first. It accepts `.equ NAME, VALUE` (or `.set`),
 uses a constant anywhere a label fits, and allows an offset such as
 `#out_buff_0+0x40`. `amdoss_add_npu_kernel(... PLACED ...)` generates and
 prepends the symbols file on its own.
+
+### Passing data between neighbouring cores
+
+A FIFO between two compute tiles that share a memory module uses no DMA,
+stream route or extra locks. An AIE2 core reaches four data memories: its
+own, its west neighbour's, and those of the compute tiles directly north
+and south. Following MLIR-AIE (`isSharedMemory`, `isLegalMemAffinity`),
+the generator puts the buffer ring and its two locks in the producer's
+memory when the consumer can reach it, and in the consumer's memory when
+only the producer can reach that (a core feeding its west neighbour).
+Each core reaches the shared memory through its own view of it:
+
+| Memory module | Data base | Lock ids |
+| --- | --- | --- |
+| South neighbour | `0x40000` | 0–15 |
+| West neighbour | `0x50000` | 16–31 |
+| North neighbour | `0x60000` | 32–47 |
+| Own tile | `0x70000` | 48–63 |
+
+These bases and offsets are MLIR-AIE's `AIE2TargetModel` memory map and
+`getLockLocalBaseIndex`. The two ends of one FIFO see the same buffer at
+different addresses, so a multi-core design needs one symbols file per
+core: `amdoss-npu-irgen --symbols --tile col,row` writes only that tile's
+FIFO ends, in its own view. `amdoss_add_npu_kernel(... CORES ...)`
+assembles each core with its own `symbols_<col>_<row>.s`. In
+`tests/fixtures/npu_irgen/pipeline2_asm`, stage 1 on (0,2) owns `mid`, so
+it names `mid_buff_0` as `0x70400` and lock 2 as `0x32`; stage 2 on (0,3)
+names the same buffer `0x40400` and the same lock `0x2` through its south
+view. The `neighbors` fixture covers all four directions, and its CDOs
+match the vendor lowering byte for byte.
+
+The `npu-custom-pipeline` test runs that design on the NPU:
+`tests/aie2p/pipeline_stage1.s` computes `x * x + 7` into `mid`, and
+`pipeline_stage2.s` reads `mid` and writes `2 * y + 3`. The test checks
+all 1,024 outputs.
 
 ### Calls and return addresses
 
@@ -350,6 +399,24 @@ each scalar `+1` changed to `+3`. No vendor image computes `+3`, so a pass
 shows the in-repo tools built what ran; the unmodified source rebuilds the
 vendor PDI byte for byte and fails the `+3` check.
 
+`npu-custom-bf16` runs `tests/aie2p/bf16_square_add.s`, a bf16 vector kernel
+written from scratch: 32 lanes per instruction, `vmul.f` with configuration
+`0x33c` (bf16 times bf16 into fp32), `vconv.fp32.bf16` to widen the input
+into a second accumulator, `vadd.f` with configuration `0x3c` (fp32 add), and
+`vst.conv.bf16.fp32` to round back to bf16 on the store. The configuration
+words are the ones LLVM-AIE emits for `aie::mul` and `aie::add` on these types.
+The core sets `crrnd` to 12 first (`mov crrnd, #0xc`, which is what
+`aie::set_rounding(conv_even)` compiles to), because the reset rounding mode is
+floor and would truncate every narrowed result. The test treats each word as
+two bf16 lanes and requires `x * x + x` exactly on all 2,048 lanes.
+
+`npu-matvec-bf16` runs `tests/aie2p/matvec_bf16.s`, a from-scratch bf16
+matrix-vector product (`y = W * x`, W 256x64) and the core of LLM decoding.
+The host streams W in eight 32-row chunks, column-major within a chunk, so
+each 64-byte `vlda` loads one column; the core broadcasts `x[k]` to 32 lanes
+with `vbcst.16` and accumulates with `vmac.f` (configuration `0x33c`). The 256
+outputs must equal a CPU fp32-accumulate reference bit for bit.
+
 `amdoss-npu-irgen` replaces MLIR-AIE's object-FIFO, BD, lock, bank-aware
 buffer, control-overlay and pathfinder passes for placed assembly-core designs.
 It accepts static single-consumer FIFOs and one-to-one zero-offset memtile
@@ -391,6 +458,7 @@ amdoss_add_gpu_kernel(my_gpu_kernel SOURCE kernel.s)
 
 amdoss_add_npu_kernel(my_npu_kernel
   CORE core.s                 # AIE2P assembly for the compute tile
+  # or CORES 0,2=stage1.s 0,3=stage2.s, one program per compute tile
   PLACED placed.mlir          # or IR input_physical.mlir
   RUNTIME npu_insts.mlir      # optional; compiled from PLACED, else IR
   TILE 0,2                    # optional; column,row of the core
