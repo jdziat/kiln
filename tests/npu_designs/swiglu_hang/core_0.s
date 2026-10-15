@@ -1,4 +1,4 @@
-// Core program from swiglu_11264.mlir.prj, listed by amdoss-aie2p-objdump.
+// Core program from swiglu_8192.mlir.prj, listed by amdoss-aie2p-objdump.
 // amdoss-aie2p-as reassembles it to the vendor bytes.
 .return_align 0
 	jl #0x4c0	// 0000: 04 01 00 60 02 00
