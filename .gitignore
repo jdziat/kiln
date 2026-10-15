@@ -10,3 +10,5 @@ PLAN.md.yours.yours
 /Testing/
 /dist/
 /.build/
+/build-drv-gpu*.log
+/docs/**/*.log
