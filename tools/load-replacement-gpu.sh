@@ -31,16 +31,30 @@ rollback() {
 	timeout 60 modprobe amdgpu 2>&1 | sed 's/^/  /'
 	sleep 2
 	local who; who="$(readlink "/sys/bus/pci/devices/$GPU_PCI/driver" 2>/dev/null || true)"
-	say "  after rollback: $GPU_PCI driver = ${who:-<none>}"
-	say "  after rollback: amdgpu srcversion = $(cat /sys/module/amdgpu/srcversion 2>/dev/null || echo '<not loaded>')"
-	if [ "$(cat /sys/module/amdgpu/srcversion 2>/dev/null)" = "$(modinfo -F srcversion amdgpu 2>/dev/null)" ]; then
-		say "  OK: vendor module restored"
-	else
-		say "  WARN: vendor module identity not confirmed"
+	local st;  st="$(awk '$1=="amdgpu"{print $5}' /proc/modules)"
+	say "  after rollback: $GPU_PCI driver       = ${who:-<none>}"
+	say "  after rollback: amdgpu module state   = ${st:-<not loaded>}"
+	say "  after rollback: amdgpu srcversion     = $(cat /sys/module/amdgpu/srcversion 2>/dev/null || echo '<not loaded>')"
+	# Only claim success on observable facts: the vendor module is Live under its
+	# own name, and the GPU is actually bound to it. A module in a load/unload
+	# state has never run its init, so its identity proves nothing.
+	if [ "$st" != "Live" ]; then
+		say "  NOT RESTORED: amdgpu is '${st:-<not loaded>}', not Live."
+		say "                (a module in Unloading/Loading cannot be reloaded this boot;"
+		say "                 the GPU stays unbound until a reboot)"
+		return 1
 	fi
+	case "$who" in
+		*amdgpu) say "  OK: vendor module Live and $GPU_PCI bound to it";;
+		*)       say "  NOT RESTORED: amdgpu is Live but $GPU_PCI is bound to '${who:-<none>}'"
+		         return 1;;
+	esac
+	return 0
 }
 
-if [ "${1:-}" = "--rollback" ]; then rollback; exit 0; fi
+if [ "${1:-}" = "--rollback" ]; then
+	if rollback; then exit 0; else exit 1; fi
+fi
 
 hr; say "preflight"
 [ "$KVER" = "$WANT_KVER" ] || bad "running kernel is $KVER, expected $WANT_KVER"
