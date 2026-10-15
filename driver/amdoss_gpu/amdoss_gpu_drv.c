@@ -54,9 +54,13 @@ void amdoss_gpu_wreg_ip(struct amdoss_gpu_device *adev, u32 ip_base_dwords,
 
 u32 amdoss_gpu_rreg_nbio(struct amdoss_gpu_device *adev, u32 reg_dwords)
 {
-	u32 base = adev->ip.nbio_base ? adev->ip.nbio_base
-				      : AMDOSS_NBIO_DEFAULT_BASE_DWORDS;
-	return amdoss_gpu_rreg_ip(adev, base, reg_dwords);
+	/*
+	 * The NBIO registers addressed through this helper (MEMSIZE at the
+	 * pre-discovery read below, i.e. before the discovery table is
+	 * parsed) are base-index-2 registers, so segment 2 is the base.
+	 */
+	return amdoss_gpu_rreg_ip(adev, amdoss_gpu_nbio_seg2_base(&adev->ip),
+				  reg_dwords);
 }
 
 /*

@@ -79,6 +79,14 @@ enum amdoss_gpu_bar {
  */
 #define AMDOSS_NBIO_DEFAULT_BASE_DWORDS	0
 
+/*
+ * The MEMSIZE and BIF_FB_EN registers live on base-index 2 (segment 2) of
+ * NBIO/NBIF, not index 0.  On this family the discovery table reports
+ * NBIF base_address[2] = 0xD20; that value is also the documented fallback
+ * used for the pre-discovery memsize read, before the table has been parsed.
+ */
+#define AMDOSS_NBIO_SEG2_DEFAULT_BASE_DWORDS	0xD20
+
 /* Register dword offsets relative to their IP base. */
 #define AMDOSS_REG_RCC_CONFIG_MEMSIZE		0x00c3 /* NBIO, base idx 2    */
 #define AMDOSS_REG_BIF_FB_EN			0x0100 /* NBIO, base idx 2    */
@@ -124,7 +132,8 @@ struct amdoss_gpu_ip_entry {
  * @ip: decoded IP entries (bounded by AMDOSS_GPU_MAX_IP)
  * @gc_base: GC register base in dwords (0 if absent)
  * @mmhub_base: MMHUB register base in dwords (0 if absent)
- * @nbio_base: NBIO/NBIF register base in dwords (0 if absent)
+ * @nbio_base: NBIO/NBIF register base idx 0 in dwords (0 if absent)
+ * @nbio_base2: NBIO/NBIF register base idx 2 in dwords (segment 2)
  * @num_umc: number of UMC instances (VRAM channels)
  */
 #define AMDOSS_GPU_MAX_IP	128
@@ -136,8 +145,20 @@ struct amdoss_gpu_ip_info {
 	u32	gc_base;
 	u32	mmhub_base;
 	u32	nbio_base;
+	u32	nbio_base2;
 	u32	num_umc;
 };
+
+/*
+ * amdoss_gpu_nbio_seg2_base - NBIO/NBIF base for the registers that live on
+ * base-index 2 (MEMSIZE, BIF_FB_EN).  Falls back to the documented default
+ * until the discovery table has supplied NBIF base_address[2].
+ */
+static inline u32 amdoss_gpu_nbio_seg2_base(const struct amdoss_gpu_ip_info *ip)
+{
+	return ip->nbio_base2 ? ip->nbio_base2
+			      : AMDOSS_NBIO_SEG2_DEFAULT_BASE_DWORDS;
+}
 
 /**
  * struct amdoss_gpu_gmc - GMC (graphics memory controller) state.
