@@ -414,6 +414,16 @@ int amdoss_gpu_kfd_queue_create(struct amdoss_gpu_kfd *kfd,
 int amdoss_gpu_kfd_queue_destroy(struct amdoss_gpu_kfd *kfd, u32 slot);
 /* Compute-scratch layout: base aligned up to the wave size, size per CU. */
 int amdoss_gpu_kfd_scratch_layout(u64 base, u32 num_cu, u64 *out_base, u64 *out_size);
+
+/* Kernel-only node registration/teardown, implemented inside the
+ * AMDOSS_GPU_KERNEL_BUILD blocks of amdoss_gpu_drm.c and amdoss_gpu_kfd.c and
+ * called only from the PCI probe/remove path. */
+#ifdef AMDOSS_GPU_KERNEL_BUILD
+int amdoss_gpu_drm_register(struct amdoss_gpu_device *adev);
+void amdoss_gpu_drm_unregister(struct amdoss_gpu_device *adev);
+int amdoss_gpu_kfd_register(struct amdoss_gpu_device *adev);
+void amdoss_gpu_kfd_unregister(struct amdoss_gpu_device *adev);
+#endif
 int amdoss_gpu_kfd_init(struct amdoss_gpu_device *adev);
 void amdoss_gpu_kfd_fini(struct amdoss_gpu_device *adev);
 

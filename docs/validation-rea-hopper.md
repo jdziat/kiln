@@ -500,7 +500,7 @@ Places where what is implemented today does not match `PLAN-driver.md`:
 2. **The GPU is entirely the stock driver (Phase 3).** `0000:c5:00.0` is bound
    to `amdgpu` with srcversion `9BDBC866F55BF296F1B7FA2`; nothing project-owned
    holds it, so Phase 3's acceptance items 1–4 are all unmet.
-3. **No Phase-0 module exists to validate.** `build-replacement/` holds no
+3. **[amended 2026-10-14 by t-v0td4b: now false, the modules exist and are validated, see `t-v0td4b-integration-acceptance.md`.] No Phase-0 module exists to validate.** `build-replacement/` holds no
    `amdgpu.ko`/`amdxcp.ko`; the plan's Phase-0 acceptance command has produced
    nothing yet, so the plan's "the GPU half is a source problem" step is not
    discharged.
