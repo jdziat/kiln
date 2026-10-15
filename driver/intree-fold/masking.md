@@ -139,6 +139,12 @@ would otherwise block, so use a `zz-`prefixed filename to be read last.
   module already loaded or bound to a device; the device keeps its driver until
   the module is removed or the machine reboots.
 
+One more thing, measured 2026-10-15: a plain `blacklist` does **not** stop an
+explicit `modprobe amdgpu` - it still resolves to the stock module. Only
+`install amdgpu /bin/false` would stop that, and this file deliberately does not
+use it, so the `rmmod amdoss_gpu` + `modprobe amdgpu` rollback survives. See the
+exercised section below.
+
 That asymmetry is exactly what the fold wants while the stock modules are still
 installed: masking keeps the distro module from being auto-loaded, and the fold's
 module loads by **explicit path**, so masking cannot accidentally block it.
@@ -178,6 +184,181 @@ sudo insmod /path/to/amdxdna.ko
 and unload it again with `sudo rmmod amdxdna`. This bypasses `modprobe`,
 blacklists and `depmod` entirely, touches no distro file, and is trivially
 reversible. It is the recommended interim method.
+
+---
+
+## Exercised: masking on this host, 2026-10-15 (UTC)
+
+**Status: exercised and recorded; boot behaviour UNPROVEN.** Section 2 above used
+to be a documented human step that no instrument had ever exercised. It has now
+been run on this host (`7.0.0-38-generic`), the observations are quoted verbatim
+below, and the whole set is re-derived from the live system by
+`bash tools/check-masking.sh` (exit 0 = doc and system agree). The file itself is
+left in place; the decision and its evidence are at the end of this section.
+
+### What was run, and what was observed
+
+**1. The file, written exactly as section 2 specifies.**
+
+```
+$ sudo install -m 644 -o root -g root zz-amd-intree-fold.conf /etc/modprobe.d/zz-amd-intree-fold.conf
+$ stat -c '%U:%G %a' /etc/modprobe.d/zz-amd-intree-fold.conf
+root:root 644
+$ cat /etc/modprobe.d/zz-amd-intree-fold.conf
+# /etc/modprobe.d/zz-amd-intree-fold.conf
+# In-tree fold: mask the distro modules so they cannot be autoloaded by alias.
+# zz- prefix so this file is read last among /etc/modprobe.d/*.conf.
+# Removable with a single rm (see driver/intree-fold/masking.md).
+blacklist amdxdna
+blacklist amdgpu
+```
+
+**2. The kernel module loader really reads it.** `modprobe --showconfig` dumps
+the configuration the loader itself built from its whole search path:
+
+```
+$ modprobe --showconfig | grep -E '^blacklist (amdgpu|amdxdna)$'
+blacklist amdxdna
+blacklist amdgpu
+```
+
+Before the file was written that same command printed nothing (`grep` exit 1),
+and the file's own line in the dump is line 347 of 56691 - the `zz-` prefix puts
+it after every other blacklist, which is the whole point of the prefix.
+
+**3. Alias-autoload is suppressed.** Dry-run of the display function's own PCI
+alias (`0000:c5:00.0`, class `0380`, so alias `pci:v00001002d*sv*sd*bc03sc00i00*`)
+**before** the file:
+
+```
+$ modprobe -n -v 'pci:v00001002d*sv*sd*bc03sc00i00*'
+insmod /lib/modules/7.0.0-38-generic/kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko.zst audio=1 deep_color=1 dpm=1 ppfeaturemask=0xffffffff ppfeaturemask=0xffffffff dpm=1
+```
+
+and **after** it:
+
+```
+$ modprobe -n -v 'pci:v00001002d*sv*sd*bc03sc00i00*'
+$
+```
+
+An empty answer is the loader saying it would load nothing for that alias. The
+same holds for `amdxdna`'s alias `pci:v00001022d*sv*sd*bc11sc80i*`.
+
+**4. The positive control, with a harmless module.** Because the display and NPU
+modules were both already loaded, the alias result above is also checked on
+`dummy`, an unused module, under a throwaway `zz-` file of its own:
+
+```
+$ printf 'blacklist dummy\n' > /tmp/stage-blacklist.conf
+$ sudo cp /tmp/stage-blacklist.conf /etc/modprobe.d/zz-93-dummy-probe.conf
+$ modprobe --showconfig | grep -n 'blacklist dummy'
+346:blacklist dummy
+$ modprobe -n -v 'rtnl_link_dummy'          # the alias path
+$ modprobe -n -v dummy                      # the explicit name
+insmod /lib/modules/7.0.0-38-generic/kernel/drivers/net/dummy.ko.zst numdummies=0
+$ sudo rm -f /etc/modprobe.d/zz-93-dummy-probe.conf
+$ modprobe -n -v 'rtnl_link_dummy'          # alias is back the moment the file is gone
+insmod /lib/modules/7.0.0-38-generic/kernel/drivers/net/dummy.ko.zst numdummies=0
+```
+
+The alias went silent, the explicit name did not, and removing the file brought
+the alias back. That is a controlled A/B for the mechanism, on a module nothing
+else on this host needs.
+
+**5. The `install` variant, same control.**
+
+```
+$ printf 'install dummy /bin/false\n' > /tmp/stage-install.conf
+$ sudo cp /tmp/stage-install.conf /etc/modprobe.d/zz-93-dummy-install.conf
+$ modprobe -n -v dummy
+install /bin/false numdummies=0
+$ modprobe -n -v 'rtnl_link_dummy'
+install /bin/false numdummies=0
+$ sudo rm -f /etc/modprobe.d/zz-93-dummy-install.conf
+```
+
+(Note the trailing `numdummies=0`: the `install` line replaces the module to be
+run, and the module's own parameters from `options` are still appended. What
+matters is that the kernel module is nowhere in the answer any more.)
+
+### What masking does **not** do - measured, not assumed
+
+* **`insmod <path>` is unaffected.** Run while the mask was in place:
+  `sudo insmod /lib/modules/7.0.0-38-generic/kernel/drivers/net/dummy.ko.zst`
+  returned 0, `lsmod` then showed `dummy 16384 0`, and `sudo rmmod dummy`
+  returned 0. Explicit-path loading is how this run loads its own modules
+  (PLAN-driver.md safety gate 2), and masking cannot block it.
+* **An explicit `modprobe <name>` still loads the module.** Measured on the real
+  target, mask present:
+  `modprobe -n -v amdgpu` still answers
+  `insmod /lib/modules/7.0.0-38-generic/kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko.zst ...`.
+  A plain `blacklist` blocks the *alias and autoload* path only. The one thing
+  that stops an explicit name is a different directive,
+  `install <module> /bin/false`, which overrides name resolution entirely (item 5
+  above). This file deliberately does **not** use it - see the rollback note.
+* **It does not unload anything.** `amdgpu` was already loaded (refcnt `-1`) and
+  stayed loaded; a blacklist from `/etc/modprobe.d` is read when autoload is
+  requested, not when it is written.
+* **`depmod` cannot undo it and does not need to.** `depmod` reads
+  `/lib/modules`; the blacklist lives in `/etc/modprobe.d`, which is read by the
+  loader at request time.
+
+### The rollback this run depends on stays intact
+
+The live bind reading's rollback is `rmmod amdoss_gpu` followed by
+`modprobe amdgpu`. Because this file uses `blacklist` and **not**
+`install amdgpu /bin/false`, that `modprobe amdgpu` still resolves to the stock module,
+as measured above. The file is also not a precondition for anything else in this
+run, and nothing under `/lib/modules` was touched.
+
+### The undo: one command
+
+```
+sudo rm /etc/modprobe.d/zz-amd-intree-fold.conf
+```
+
+Our file is the only file anywhere in the modprobe.d search path
+(`/etc/modprobe.d`, `/lib/modprobe.d`, `/usr/lib/modprobe.d`) that blacklists
+`amdgpu`, so that single `rm` fully unmasks it - measured by
+`bash tools/check-masking.sh`, which also moves the file aside and shows the
+alias resolving again, then restores it. `/etc/modprobe.d/amdgpu.conf` and
+`amdxdna.conf` hold `options` lines and were not edited.
+
+### Decision: the file is left in place
+
+**Left in place.** Reasons, in order of weight:
+
+1. The run's method is explicit-path `insmod` of its own modules
+   (PLAN-driver.md safety gate 2), and item 4/5 above show masking does not
+   interfere with that, while it does stop the stock driver being autoloaded by
+   alias - which is exactly what the in-tree fold needs.
+2. It costs nothing to undo and cannot gate anything else: one `rm` (above), no
+   `/lib/modules` change, and `modprobe <name>` remains an available route back
+   to the stock driver, so if a person reboots into a machine with no working
+   driver they still have a one-line way back at a shell.
+3. The cost of leaving it is bounded and known: at the next boot the stock GPU
+   driver does **not** come back automatically. That is the intended effect of a
+   mask, it is stated here so nobody is surprised by it, and the undo is one
+   command. On this host the box is reached over SSH (`pts` sessions), ships no
+   `/dev/dri`, and runs `graphical.target` without a local display, so a masked
+   stock GPU driver removes no working display path.
+
+Had the host depended on the stock GPU driver for its console, the balance would
+have gone the other way.
+
+### Boot-time masking remains UNPROVEN
+
+Everything observed above is loader-read behaviour in a **running** system. None
+of it proves what happens at boot: that is the person-gated Phase 4 boot in
+`docs/driver-status/gated-steps.md`, and only that boot can prove it. Until it is
+run and reported, the claim "the stock modules do not autoload during boot" stays
+unproven here.
+
+Related: this document was exercised on the same machine whose in-tree fold
+definition `bash tools/check-phase4.sh` still reports as `BRANCH A PROVEN`.
+
+Re-derive all of this at any time with `bash tools/check-masking.sh`.
 
 ---
 
