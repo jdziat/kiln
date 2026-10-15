@@ -25,6 +25,7 @@
 #define BIT(n) (1ULL << (n))
 #define GENMASK(h, l) (((~0ULL) << (l)) & (~0ULL >> (63 - (h))))
 #define PAGE_SIZE 4096UL
+#define PAGE_SHIFT 12
 #define lower_32_bits(x) ((u32)(x))
 #define upper_32_bits(x) ((u32)((u64)(x) >> 32))
 #define ALIGN(x, a) (((x) + (a) - 1) & ~((a) - 1))

@@ -35,6 +35,18 @@ struct amdoss_gpu_device;
 
 /* Register the node with the /dev/kfd identity.  Called once from
  * amdoss_gpu_init(), before the PCI driver is registered. */
+/* The AMDKFD_IOC_* dispatch; the probe-path misc /dev/kfd in
+ * amdoss_gpu_nodes.c installs this as its fops. */
+extern const struct file_operations amdoss_gpu_kfd_chrdev_fops;
+
+/* The dispatch and client lifecycle the misc /dev/kfd in amdoss_gpu_nodes.c
+ * installs, so the one live node answers the real AMDKFD_IOC_* family. */
+struct file;
+long amdoss_gpu_kfd_unlocked_ioctl(struct file *file, unsigned int cmd,
+				   unsigned long arg);
+int amdoss_gpu_kfd_open(struct inode *inode, struct file *file);
+int amdoss_gpu_kfd_release(struct inode *inode, struct file *file);
+
 int amdoss_gpu_kfd_chrdev_init(void);
 
 /* Tear the node down and forget the bound device.  Called once from

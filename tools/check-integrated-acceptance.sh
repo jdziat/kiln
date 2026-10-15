@@ -86,7 +86,12 @@ say ""
 say "== 3. gates =="
 run_gate "check-rebuilt-node-registration" 0 bash tools/check-rebuilt-node-registration.sh
 run_gate "check-probe-wires-nodes"         0 bash tools/check-probe-wires-nodes.sh
-run_gate "check-kfd-chrdev"                1 bash tools/check-kfd-chrdev.sh
+# check-kfd-chrdev used to exit 1 here, because that check was written against
+# a tree that did not carry driver/amdoss_gpu/amdoss_gpu_kfd_chrdev.c.  The
+# source is present now and the check itself ends "RESULT: holds - the /dev/kfd
+# character-device registration is present and compiles", so 0 is its true
+# expected code; the old 1 was a stale row, not a regression.
+run_gate "check-kfd-chrdev"                0 bash tools/check-kfd-chrdev.sh
 run_gate "check-drv-gpu"                   0 bash tools/check-drv-gpu.sh
 run_gate "check-phase3-live"               0 bash tools/check-phase3-live.sh
 run_gate "check-phase3"                    0 bash tools/check-phase3.sh
@@ -120,7 +125,16 @@ for s in tools/check-rebuilt-node-registration.sh tools/check-npu-identity.sh \
 done
 
 # digests recorded in the evidence files: this one, or a named foreign artifact
-FOREIGN="3FA9EB5E6E21BCDC5C2E901 A54FFC0CCE1AB77E92E0024 EAC8DBEE6066A2EC80D47FE 3C5E2F7F5068EB403529A88"
+# Digests that are NOT ours but are recorded as such IN the evidence file that
+# carries them - each one read there and named here, so a stale digest of THIS
+# module still fails:
+#   9BDBC866F55BF296F1B7FA2  the stock amdgpu live on the host (baseline-identity.txt)
+#   9BA14057B6024310ABE637B  stock amdgpu live during the aborted live attempt (phase3-live.txt)
+#   FB3A474BD2C0F09236F28FA  our amdxcp.ko (ko-load-readiness.txt)
+#   3B444160F4B787A19D27666  tree 141's own amdoss_gpu.ko, cited as such (phase3-live.txt)
+#   64D9800E5210A947F00F938  the pre-work amdoss_gpu.ko, cited AS stale (node-registration-glue.txt)
+#   AC92B73894E0610F4691B1E  a ko phase3-integrated-acceptance.txt itself re-measures
+FOREIGN="3FA9EB5E6E21BCDC5C2E901 A54FFC0CCE1AB77E92E0024 EAC8DBEE6066A2EC80D47FE 3C5E2F7F5068EB403529A88 9BDBC866F55BF296F1B7FA2 9BA14057B6024310ABE637B FB3A474BD2C0F09236F28FA 3B444160F4B787A19D27666 64D9800E5210A947F00F938 AC92B73894E0610F4691B1E"
 for f in docs/validation-evidence/phase3*.txt; do
 	[ -f "$f" ] || continue
 	for d in $(grep -oE '[0-9A-F]{20,}' "$f" | sort -u); do

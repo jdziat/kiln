@@ -24,6 +24,7 @@
 /* Kernel-only opaque handle (amdoss_gpu_nodes.c); never dereferenced here, so
  * the shim build needs only the forward declaration. */
 struct drm_device;
+struct vm_area_struct;
 
 #define AMDOSS_GPU_VENDOR_ID		0x1002
 #define AMDOSS_GPU_DEVICE_ID_1586	0x1586
@@ -330,6 +331,46 @@ struct amdoss_gpu_kfd {
  * @revision: PCI revision id
  * @is_apu: true when the device is an APU (integrated GPU)
  */
+/* ---------------------------------------------------------------------------
+ * Shared GPU memory registry (amdoss_gpu_mem.c).
+ *
+ * One table, consulted by both surfaces: the KFD node (which hands userspace a
+ * handle and an mmap_offset) and the DRM render node (whose .mmap resolves that
+ * mmap_offset).  Keeping it here means a KFD allocation is mappable through the
+ * render node it was not even issued on, which is exactly the cycle the
+ * userspace harness performs.
+ *
+ * The mmap_offset encoding is the one the KFD node already used for doorbells:
+ *   bits 63:62  object type (0 = memory allocation, 3 = doorbell)
+ *   bits 61:46  gpu_id
+ *   bits 45:0   byte offset of the object
+ * ------------------------------------------------------------------------ */
+#define AMDOSS_GPU_MEM_MAX_OBJECTS	64
+
+/* The mmap_offset type field (bits 63:62).  Type 0 is a memory allocation, and
+ * is the value this registry hands out; type 3 is a KFD doorbell, a different
+ * object class the same node publishes. */
+#define AMDOSS_GPU_MMAP_TYPE_SHIFT	62
+#define AMDOSS_GPU_MMAP_TYPE_MASK	(3ULL << AMDOSS_GPU_MMAP_TYPE_SHIFT)
+#define AMDOSS_GPU_MMAP_TYPE_MEMORY	0ULL
+#define AMDOSS_GPU_MMAP_OFFSET_MASK	((1ULL << 46) - 1)
+#define AMDOSS_GPU_MMAP_FLAG_SYSTEM	0x1
+#define AMDOSS_GPU_MMAP_FLAG_VRAM	0x2
+
+/* One live allocation.  @gpu_addr is the GPU-visible address the KFD ioctl
+ * reports; @size is rounded up to a page; @flags carries the SYSTEM/VRAM
+ * choice the caller asked for. */
+struct amdoss_gpu_mem_object {
+	u64	size;
+	u64	gpu_addr;	/* GPU-visible address reported to the caller */
+	u64	mmap_offset;	/* page-aligned token the render node mmaps */
+	u64	phys;		/* kernel-only: backing allocation's device addr */
+	void	*backing;	/* kernel-only: what must be freed */
+	u32	flags;
+	u32	handle;
+	u32	slot;
+};
+
 struct amdoss_gpu_device {
 	struct pci_dev		*pdev;
 	void __iomem		*rmmio;
@@ -354,6 +395,12 @@ struct amdoss_gpu_device {
 	/* Kernel-only: the registered DRM device behind /dev/dri/renderD128,
 	 * NULL until amdoss_gpu_nodes_register() succeeds. */
 	struct drm_device	*drm_dev;
+
+	/* The shared allocation registry (amdoss_gpu_mem.c).  Both the KFD node
+	 * and the render node reach it, which is what lets an allocation made on
+	 * /dev/kfd be mapped on the render node's fd. */
+	struct amdoss_gpu_mem_object	*mem_objects[AMDOSS_GPU_MEM_MAX_OBJECTS];
+	u32			mem_next_handle;
 };
 
 /* ---- register access (defined in amdoss_gpu_drv.c) ---- */
@@ -436,16 +483,19 @@ int amdoss_gpu_kfd_queue_destroy(struct amdoss_gpu_kfd *kfd, u32 slot);
 /* Compute-scratch layout: base aligned up to the wave size, size per CU. */
 int amdoss_gpu_kfd_scratch_layout(u64 base, u32 num_cu, u64 *out_base, u64 *out_size);
 
-/* Kernel-only node registration/teardown, implemented inside the
- * AMDOSS_GPU_KERNEL_BUILD blocks of amdoss_gpu_drm.c and amdoss_gpu_kfd.c and
- * called only from the PCI probe/remove path. */
-#ifdef AMDOSS_GPU_KERNEL_BUILD
-int amdoss_gpu_drm_register(struct amdoss_gpu_device *adev);
-void amdoss_gpu_drm_unregister(struct amdoss_gpu_device *adev);
-int amdoss_gpu_kfd_register(struct amdoss_gpu_device *adev);
-void amdoss_gpu_kfd_unregister(struct amdoss_gpu_device *adev);
-#endif
+/* Kernel-only node bring-up on the PCI probe/remove path: the DRM
+ * render node and /dev/kfd are published by amdoss_gpu_nodes.c. */
 int amdoss_gpu_kfd_init(struct amdoss_gpu_device *adev);
 void amdoss_gpu_kfd_fini(struct amdoss_gpu_device *adev);
 
 #endif /* __AMDOSS_GPU_H__ */
+
+
+int  amdoss_gpu_mem_create(struct amdoss_gpu_device *adev, u64 size, u32 flags,
+			   u64 gpu_addr, u32 *handle_out, u64 *mmap_offset_out);
+int  amdoss_gpu_mem_destroy(struct amdoss_gpu_device *adev, u32 handle);
+int  amdoss_gpu_mem_lookup(struct amdoss_gpu_device *adev, u64 mmap_offset,
+			   u64 *gpu_addr_out, u64 *size_out, u32 *handle_out);
+int  amdoss_gpu_mem_map_vma(struct amdoss_gpu_device *adev,
+			    struct vm_area_struct *vma);
+void amdoss_gpu_mem_reset(struct amdoss_gpu_device *adev);

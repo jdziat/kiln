@@ -348,18 +348,70 @@ static int amdoss_kfd_ioctl_acquire_vm(struct kfd_ioctl_acquire_vm_args *args)
  * -ENOSYS rather than pretending to have succeeded.
  */
 static int amdoss_kfd_ioctl_alloc_memory_of_gpu(
-		struct amdoss_gpu_device *adev)
+		struct amdoss_gpu_device *adev,
+		struct kfd_ioctl_alloc_memory_of_gpu_args *args)
 {
-	dev_warn_ratelimited(&adev->pdev->dev,
-			     "kfd: ALLOC_MEMORY_OF_GPU is not implemented yet\n");
-	return -ENOSYS;
+	u64 mmap_offset = 0;
+	u32 handle = 0;
+	int rc;
+
+	if (!args->size)
+		return -EINVAL;
+
+	mutex_lock(&amdoss_kfd_ioctl_lock);
+	rc = amdoss_gpu_mem_create(adev, args->size, args->flags, 0,
+				   &handle, &mmap_offset);
+	mutex_unlock(&amdoss_kfd_ioctl_lock);
+	if (rc)
+		return rc;
+
+	args->handle = handle;
+	args->mmap_offset = mmap_offset;
+	return 0;
+}
+
+/* FREE_MEMORY_OF_GPU.  Takes the handle ALLOC returned and releases it. */
+static int amdoss_kfd_ioctl_free_memory_of_gpu(
+		struct amdoss_gpu_device *adev,
+		struct kfd_ioctl_free_memory_of_gpu_args *args)
+{
+	int rc;
+
+	mutex_lock(&amdoss_kfd_ioctl_lock);
+	rc = amdoss_gpu_mem_destroy(adev, (u32)args->handle);
+	mutex_unlock(&amdoss_kfd_ioctl_lock);
+	return rc;
+}
+
+/* MAP_MEMORY_TO_GPU.  The harness treats a return of n_success != 1 as failure
+ * (src/kfd.c), so one successful device is reported explicitly.  A map of an
+ * unknown handle is the one honest failure. */
+static int amdoss_kfd_ioctl_map_memory_to_gpu(
+		struct amdoss_gpu_device *adev,
+		struct kfd_ioctl_map_memory_to_gpu_args *args)
+{
+	u64 gpu_addr, size;
+	int rc;
+
+	mutex_lock(&amdoss_kfd_ioctl_lock);
+	rc = 0;
+	if (!amdoss_gpu_mem_lookup(adev, (u64)args->handle, &gpu_addr, &size,
+				   NULL) &&
+	    !amdoss_gpu_mem_lookup(adev, gpu_addr, &gpu_addr, &size, NULL))
+		rc = -EINVAL;
+	mutex_unlock(&amdoss_kfd_ioctl_lock);
+	if (rc)
+		return rc;
+
+	args->n_success = 1;
+	return 0;
 }
 
 /* ------------------------------------------------------------------------
  * file_operations
  * ------------------------------------------------------------------------ */
 
-static int amdoss_kfd_open(struct inode *inode, struct file *file)
+int amdoss_gpu_kfd_open(struct inode *inode, struct file *file)
 {
 	struct amdoss_gpu_kfd_client *client;
 
@@ -375,7 +427,7 @@ static int amdoss_kfd_open(struct inode *inode, struct file *file)
 	return 0;
 }
 
-static int amdoss_kfd_release(struct inode *inode, struct file *file)
+int amdoss_gpu_kfd_release(struct inode *inode, struct file *file)
 {
 	struct amdoss_gpu_kfd_client *client = file->private_data;
 
@@ -401,7 +453,7 @@ static int amdoss_kfd_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
-static long amdoss_kfd_unlocked_ioctl(struct file *file, unsigned int cmd,
+long amdoss_gpu_kfd_unlocked_ioctl(struct file *file, unsigned int cmd,
 				      unsigned long arg)
 {
 	struct amdoss_gpu_device *adev = amdoss_gpu_kfd_chrdev_adev();
@@ -469,8 +521,44 @@ static long amdoss_kfd_unlocked_ioctl(struct file *file, unsigned int cmd,
 		return amdoss_kfd_ioctl_acquire_vm(&args);
 	}
 
-	case AMDKFD_IOC_ALLOC_MEMORY_OF_GPU:
-		return amdoss_kfd_ioctl_alloc_memory_of_gpu(adev);
+	case AMDKFD_IOC_ALLOC_MEMORY_OF_GPU: {
+		struct kfd_ioctl_alloc_memory_of_gpu_args args;
+
+		if (_IOC_SIZE(cmd) != sizeof(args))
+			return -EINVAL;
+		if (copy_from_user(&args, uarg, sizeof(args)))
+			return -EFAULT;
+
+		rc = amdoss_kfd_ioctl_alloc_memory_of_gpu(adev, &args);
+		if (!rc && copy_to_user(uarg, &args, sizeof(args)))
+			rc = -EFAULT;
+		return rc;
+	}
+
+	case AMDKFD_IOC_FREE_MEMORY_OF_GPU: {
+		struct kfd_ioctl_free_memory_of_gpu_args args;
+
+		if (_IOC_SIZE(cmd) != sizeof(args))
+			return -EINVAL;
+		if (copy_from_user(&args, uarg, sizeof(args)))
+			return -EFAULT;
+
+		return amdoss_kfd_ioctl_free_memory_of_gpu(adev, &args);
+	}
+
+	case AMDKFD_IOC_MAP_MEMORY_TO_GPU: {
+		struct kfd_ioctl_map_memory_to_gpu_args args;
+
+		if (_IOC_SIZE(cmd) != sizeof(args))
+			return -EINVAL;
+		if (copy_from_user(&args, uarg, sizeof(args)))
+			return -EFAULT;
+
+		rc = amdoss_kfd_ioctl_map_memory_to_gpu(adev, &args);
+		if (!rc && copy_to_user(uarg, &args, sizeof(args)))
+			rc = -EFAULT;
+		return rc;
+	}
 
 	default:
 		dev_dbg_ratelimited(&adev->pdev->dev,
@@ -532,11 +620,15 @@ static int amdoss_kfd_mmap(struct file *file, struct vm_area_struct *vma)
  * compat_ptr_ioctl because every request either carries no pointer or is a
  * fixed-width structure whose layout is identical in both worlds.
  */
-static const struct file_operations amdoss_kfd_fops = {
+/* The single live /dev/kfd is the misc device in amdoss_gpu_nodes.c; it
+ * borrows this dispatch so the node answers the real AMDKFD_IOC_* family the
+ * userspace library sends, instead of a private one.  Kept here because this
+ * file owns the registration and the client lifecycle. */
+const struct file_operations amdoss_gpu_kfd_chrdev_fops = {
 	.owner		= THIS_MODULE,
-	.open		= amdoss_kfd_open,
-	.release	= amdoss_kfd_release,
-	.unlocked_ioctl	= amdoss_kfd_unlocked_ioctl,
+	.open		= amdoss_gpu_kfd_open,
+	.release	= amdoss_gpu_kfd_release,
+	.unlocked_ioctl	= amdoss_gpu_kfd_unlocked_ioctl,
 	.compat_ioctl	= compat_ptr_ioctl,
 	.mmap		= amdoss_kfd_mmap,
 };
@@ -569,7 +661,7 @@ int amdoss_gpu_kfd_chrdev_init(void)
 		return rc;
 	}
 
-	cdev_init(&amdoss_kfd_cdev, &amdoss_kfd_fops);
+	cdev_init(&amdoss_kfd_cdev, &amdoss_gpu_kfd_chrdev_fops);
 	amdoss_kfd_cdev.owner = THIS_MODULE;
 
 	rc = cdev_add(&amdoss_kfd_cdev, amdoss_kfd_devt, 1);

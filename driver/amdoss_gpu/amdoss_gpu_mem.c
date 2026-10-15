@@ -16,6 +16,7 @@
  */
 #include "amdoss_gpu.h"
 #include "linux/kernel.h"
+#include "linux/slab.h"
 #include "linux/errno.h"
 
 /**
@@ -103,3 +104,197 @@ int amdoss_gpu_gfx_ring_gpu_addr(struct amdoss_gpu_device *adev,
 	*out_gpu_addr = gpu_addr;
 	return 0;
 }
+
+/* ---------------------------------------------------------------------------
+ * The shared allocation registry.
+ *
+ * Bookkeeping is deliberately hardware-independent: handle assignment, the
+ * mmap_offset encoding and the lookup both surfaces perform are pure integer
+ * work, so the host logic build exercises them without a GPU.  The backing
+ * pages, which only a kernel build can obtain, sit behind the guard below.
+ * ------------------------------------------------------------------------ */
+
+/* A token in its own page-aligned space, with the type bits clear: the render
+ * node's mmap can therefore tell a memory token from a doorbell offset, and
+ * vm_pgoff is an index this table can resolve. */
+static u64 amdoss_gpu_mem_token(u32 slot)
+{
+	return (u64)(slot + 1) << PAGE_SHIFT;
+}
+
+int amdoss_gpu_mem_create(struct amdoss_gpu_device *adev, u64 size, u32 flags,
+			  u64 gpu_addr, u32 *handle_out, u64 *mmap_offset_out)
+{
+	struct amdoss_gpu_mem_object *obj;
+	u32 slot;
+
+	if (!adev || !handle_out || !mmap_offset_out || !size)
+		return -EINVAL;
+
+	for (slot = 0; slot < AMDOSS_GPU_MEM_MAX_OBJECTS; slot++)
+		if (!adev->mem_objects[slot])
+			break;
+	if (slot == AMDOSS_GPU_MEM_MAX_OBJECTS)
+		return -ENOMEM;
+
+	obj = kzalloc(sizeof(*obj), GFP_KERNEL);
+	if (!obj)
+		return -ENOMEM;
+
+	obj->size = (size + PAGE_SIZE - 1) & ~((u64)PAGE_SIZE - 1);
+	obj->flags = flags;
+	obj->handle = ++adev->mem_next_handle;
+	obj->slot = slot;
+	obj->mmap_offset = amdoss_gpu_mem_token(slot);
+	obj->gpu_addr = gpu_addr ? gpu_addr : obj->mmap_offset;
+
+#ifdef AMDOSS_GPU_KERNEL_BUILD
+	/* Real, mappable backing: the render node remaps exactly this. */
+	{
+		dma_addr_t dma = 0;
+
+		obj->backing = dma_alloc_coherent(&adev->pdev->dev, obj->size,
+						  &dma, GFP_KERNEL);
+		if (!obj->backing) {
+			kfree(obj);
+			return -ENOMEM;
+		}
+		obj->phys = (u64)dma;
+	}
+#endif
+	adev->mem_objects[slot] = obj;
+
+	*handle_out = obj->handle;
+	*mmap_offset_out = obj->mmap_offset;
+
+	return 0;
+}
+
+int amdoss_gpu_mem_destroy(struct amdoss_gpu_device *adev, u32 handle)
+{
+	u32 i;
+
+	if (!adev || !handle)
+		return -EINVAL;
+
+	for (i = 0; i < AMDOSS_GPU_MEM_MAX_OBJECTS; i++) {
+		struct amdoss_gpu_mem_object *obj = adev->mem_objects[i];
+
+		if (obj && obj->handle == handle) {
+#ifdef AMDOSS_GPU_KERNEL_BUILD
+			if (obj->backing)
+				dma_free_coherent(&adev->pdev->dev, obj->size,
+						  obj->backing, obj->phys);
+#endif
+			adev->mem_objects[i] = NULL;
+			kfree(obj);
+			return 0;
+		}
+	}
+
+	return -EINVAL;
+}
+
+int amdoss_gpu_mem_lookup(struct amdoss_gpu_device *adev, u64 mmap_offset,
+			  u64 *gpu_addr_out, u64 *size_out, u32 *handle_out)
+{
+	u32 i;
+
+	if (!adev || !gpu_addr_out || !size_out)
+		return -EINVAL;
+
+	/* A doorbell offset (type 3) is not a memory object. */
+	if ((mmap_offset & AMDOSS_GPU_MMAP_TYPE_MASK) != AMDOSS_GPU_MMAP_TYPE_MEMORY)
+		return -EINVAL;
+
+	for (i = 0; i < AMDOSS_GPU_MEM_MAX_OBJECTS; i++) {
+		struct amdoss_gpu_mem_object *obj = adev->mem_objects[i];
+
+		if (obj && obj->mmap_offset == mmap_offset) {
+			*gpu_addr_out = obj->gpu_addr;
+			*size_out = obj->size;
+			if (handle_out)
+				*handle_out = obj->handle;
+			return 0;
+		}
+	}
+
+	return -EINVAL;
+}
+
+void amdoss_gpu_mem_reset(struct amdoss_gpu_device *adev)
+{
+	u32 i;
+
+	if (!adev)
+		return;
+
+	for (i = 0; i < AMDOSS_GPU_MEM_MAX_OBJECTS; i++) {
+		struct amdoss_gpu_mem_object *obj = adev->mem_objects[i];
+
+		if (!obj)
+			continue;
+#ifdef AMDOSS_GPU_KERNEL_BUILD
+		if (obj->backing)
+			dma_free_coherent(&adev->pdev->dev, obj->size,
+					  obj->backing, obj->phys);
+#endif
+		kfree(obj);
+		adev->mem_objects[i] = NULL;
+	}
+
+	adev->mem_next_handle = 0;
+}
+
+#ifdef AMDOSS_GPU_KERNEL_BUILD
+#include "linux/version.h"
+
+/* Map a registry object into a userspace VMA.  This is the render node's side
+ * of the contract: the harness issues ALLOC on /dev/kfd, gets a gpu_addr back
+ * as mmap_offset, and mmaps that value on the render fd. */
+int amdoss_gpu_mem_map_vma(struct amdoss_gpu_device *adev,
+			   struct vm_area_struct *vma)
+{
+	u64 gpu_addr, size, phys = 0;
+	unsigned long len = vma->vm_end - vma->vm_start;
+	u32 h = 0, i;
+
+	if (!adev || !vma)
+		return -EINVAL;
+
+	if (amdoss_gpu_mem_lookup(adev, (u64)vma->vm_pgoff << PAGE_SHIFT,
+				  &gpu_addr, &size, NULL))
+		return -EINVAL;
+
+	if (len > size)
+		return -EINVAL;
+
+	if (amdoss_gpu_mem_lookup(adev, (u64)vma->vm_pgoff << PAGE_SHIFT,
+				  &gpu_addr, &size, &h) || !h)
+		return -EINVAL;
+
+	/* The aperture is mapped uncached, as GPU memory must be. */
+	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+	/* Kernel 6.3 made vm_flags read-only outside mm; the accessor is the
+	 * only way to add flags from a driver. */
+	vm_flags_set(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
+#else
+	vma->vm_flags |= VM_IO | VM_DONTEXPAND | VM_DONTDUMP;
+#endif
+
+	for (i = 0; i < AMDOSS_GPU_MEM_MAX_OBJECTS; i++) {
+		struct amdoss_gpu_mem_object *o = adev->mem_objects[i];
+
+		if (o && o->handle == h) {
+			phys = o->phys;
+			break;
+		}
+	}
+	if (!phys)
+		return -EINVAL;
+
+	return remap_pfn_range(vma, vma->vm_start, phys >> PAGE_SHIFT, len,
+			       vma->vm_page_prot);
+}
+#endif /* AMDOSS_GPU_KERNEL_BUILD */

@@ -18,6 +18,7 @@
  */
 #include "amdoss_gpu.h"
 #include "amdoss_gpu_drm.h"
+#include "amdoss_gpu_kfd_chrdev.h"
 
 #include <linux/module.h>
 #include <linux/errno.h>
@@ -33,20 +34,11 @@
 /* amdoss_gpu_drm_validate_version() lives in the hardware-independent unit and
  * is what tests/drv-gpu-drm.c pins; the ioctl path only unpacks the argument
  * and hands it over, so the ABI check has one home. */
-static int amdoss_gpu_kfd_open(struct inode *inode, struct file *filp)
-{
-	return 0;
-}
-
-static int amdoss_gpu_kfd_release(struct inode *inode, struct file *filp)
-{
-	return 0;
-}
 
 /* The one ioctl this node must answer for PLAN-driver.md Phase 3 acceptance
  * ("gpu-kfd-scratch" and the version query): DRM_IOCTL_VERSION. */
-static long amdoss_gpu_kfd_ioctl(struct file *filp, unsigned int cmd,
-				 unsigned long arg)
+static long amdoss_gpu_kfd_nodes_ioctl(struct file *filp, unsigned int cmd,
+				       unsigned long arg)
 {
 	if (cmd == DRM_IOCTL_VERSION) {
 		struct drm_version ver;
@@ -62,13 +54,22 @@ static long amdoss_gpu_kfd_ioctl(struct file *filp, unsigned int cmd,
 						       sizeof(ver));
 	}
 
-	return -ENOTTY;
+	/* Everything else on /dev/kfd is the AMDKFD_IOC_* family, whose dispatch
+	 * and per-open client lifecycle live in amdoss_gpu_kfd_chrdev.c. */
+	return amdoss_gpu_kfd_unlocked_ioctl(filp, cmd, arg);
 }
 
+/* /dev/kfd is ONE node: this misc device, published on bind.  It installs the
+ * AMDKFD_IOC_* file_operations owned by amdoss_gpu_kfd_chrdev.c - the family
+ * the userspace library actually sends (GET_VERSION, GET_PROCESS_APERTURES,
+ * ACQUIRE_VM, ALLOC/FREE/MAP MEMORY, CREATE/DESTROY_QUEUE) - rather than a
+ * private one, so ALLOC_MEMORY_OF_GPU's handle/mmap_offset really come from the
+ * node the library opened.  The chrdev unit's own cdev registration is not used
+ * (see amdoss_gpu_kfd_chrdev.c); only its dispatch and client lifecycle are. */
 static const struct file_operations amdoss_gpu_kfd_fops = {
 	.owner		= THIS_MODULE,
-	.unlocked_ioctl	= amdoss_gpu_kfd_ioctl,
-	.compat_ioctl	= drm_compat_ioctl,
+	.unlocked_ioctl	= amdoss_gpu_kfd_nodes_ioctl,
+	.compat_ioctl	= compat_ptr_ioctl,
 	.open		= amdoss_gpu_kfd_open,
 	.release	= amdoss_gpu_kfd_release,
 	.llseek		= noop_llseek,
@@ -257,6 +258,23 @@ static const struct drm_ioctl_desc amdoss_gpu_drm_ioctls[] = {
  * render minor, and DRIVER_GEM is required by the kernel's drm_dev_alloc()
  * check.  No modeset (this module owns no display) and no compute-accel
  * (that is the NPU's amdxdna). */
+/* The render node's mmap: the library takes the mmap_offset returned by
+ * AMDKFD_IOC_ALLOC_MEMORY_OF_GPU on /dev/kfd and maps it HERE, on the render
+ * fd.  amdoss_gpu_mem_map_vma() resolves the page-aligned token against the
+ * memory registry and maps the backing pages; this fop only recovers the
+ * device behind the open file and hands the vma over. */
+static int amdoss_gpu_drm_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct drm_file *priv = file->private_data;
+	struct drm_device *dev = priv ? priv->minor->dev : NULL;
+	struct amdoss_gpu_device *adev = dev ? dev->dev_private : NULL;
+
+	if (!adev)
+		return -ENODEV;
+
+	return amdoss_gpu_mem_map_vma(adev, vma);
+}
+
 static const struct file_operations amdoss_gpu_drm_fops = {
 	.owner		= THIS_MODULE,
 	.open		= drm_open,
@@ -265,6 +283,7 @@ static const struct file_operations amdoss_gpu_drm_fops = {
 	.compat_ioctl	= drm_compat_ioctl,
 	.poll		= drm_poll,
 	.read		= drm_read,
+	.mmap		= amdoss_gpu_drm_mmap,
 	.llseek		= noop_llseek,
 };
 
@@ -298,6 +317,10 @@ int amdoss_gpu_nodes_register(struct amdoss_gpu_device *adev)
 	ddev = drm_dev_alloc(&amdoss_gpu_drm_driver, &adev->pdev->dev);
 	if (IS_ERR(ddev))
 		return PTR_ERR(ddev);
+
+	/* The node's file_operations resolve their amdoss_gpu_device through
+	 * dev->dev_private (the version/AMDGPU_INFO ioctl and .mmap both do). */
+	ddev->dev_private = adev;
 
 	ret = drm_dev_register(ddev, 0);
 	if (ret) {
