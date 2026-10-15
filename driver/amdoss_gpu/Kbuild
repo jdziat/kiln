@@ -19,6 +19,7 @@ amdoss_gpu-y := \
 	amdoss_gpu_mem.o \
 	amdoss_gpu_gfx.o \
 	amdoss_gpu_drm.o \
-	amdoss_gpu_kfd.o
+	amdoss_gpu_kfd.o \
+	amdoss_gpu_nodes.o
 
 ccflags-y += -I$(src) -DAMDOSS_GPU_KERNEL_BUILD

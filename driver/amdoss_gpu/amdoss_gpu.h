@@ -21,6 +21,10 @@
 #include <linux/pci.h>
 #include <linux/types.h>
 
+/* Kernel-only opaque handle (amdoss_gpu_nodes.c); never dereferenced here, so
+ * the shim build needs only the forward declaration. */
+struct drm_device;
+
 #define AMDOSS_GPU_VENDOR_ID		0x1002
 #define AMDOSS_GPU_DEVICE_ID_1586	0x1586
 #define AMDOSS_GPU_DRV_NAME		"amdoss_gpu"
@@ -326,6 +330,9 @@ struct amdoss_gpu_device {
 	struct amdoss_gpu_kfd	kfd;
 	struct amdoss_gpu_drm	*drm;
 	u32			render_minor;
+	/* Kernel-only: the registered DRM device behind /dev/dri/renderD128,
+	 * NULL until amdoss_gpu_nodes_register() succeeds. */
+	struct drm_device	*drm_dev;
 };
 
 /* ---- register access (defined in amdoss_gpu_drv.c) ---- */
@@ -390,6 +397,13 @@ void amdoss_gpu_gfx_sw_fini(struct amdoss_gpu_device *adev);
 u32 amdoss_gpu_drm_render_minor(int index);
 int amdoss_gpu_drm_init(struct amdoss_gpu_device *adev);
 void amdoss_gpu_drm_fini(struct amdoss_gpu_device *adev);
+
+/* ---- node registration (defined in amdoss_gpu_nodes.c, kernel-only) ---- */
+/* Create the DRM render node (/dev/dri/renderD128) and /dev/kfd for @adev.
+ * Runs from probe; returns 0 or a negative errno and leaves no node behind on
+ * failure.  unregister() is its exact inverse and runs from remove. */
+int amdoss_gpu_nodes_register(struct amdoss_gpu_device *adev);
+void amdoss_gpu_nodes_unregister(struct amdoss_gpu_device *adev);
 
 /* ---- /dev/kfd (defined in amdoss_gpu_kfd.c) ---- */
 /* First free queue slot, 0..AMDOSS_GPU_KFD_MAX_QUEUES-1, or -ENOSPC. */
