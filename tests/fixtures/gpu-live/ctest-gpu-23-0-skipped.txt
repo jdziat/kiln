@@ -1,0 +1,51 @@
+Test project /home/jdziat/.codeaf/v3/projects/-home-jdziat-code-amd-npu-oss/3fa4ec70c8cf4ba4/trees/79/build
+      Start 50: drv-gpu-discovery
+ 1/23 Test #50: drv-gpu-discovery .......................   Passed    0.00 sec
+      Start 51: drv-gpu-address
+ 2/23 Test #51: drv-gpu-address .........................   Passed    0.00 sec
+      Start 52: drv-gpu-drm
+ 3/23 Test #52: drv-gpu-drm .............................   Passed    0.00 sec
+      Start 53: drv-gpu-kfd
+ 4/23 Test #53: drv-gpu-kfd .............................   Passed    0.00 sec
+      Start 77: gpu-smoke
+ 5/23 Test #77: gpu-smoke ...............................   Passed    0.00 sec
+      Start 78: gpu-kfd-queue
+ 6/23 Test #78: gpu-kfd-queue ...........................   Passed    0.00 sec
+      Start 80: gpu-dispatch
+ 7/23 Test #80: gpu-dispatch ............................   Passed    0.00 sec
+      Start 81: gpu-kfd-sdma
+ 8/23 Test #81: gpu-kfd-sdma ............................   Passed    0.00 sec
+      Start 82: gpu-user-queue
+ 9/23 Test #82: gpu-user-queue ..........................   Passed    0.00 sec
+      Start 83: gpu-fill
+10/23 Test #83: gpu-fill ................................   Passed    0.00 sec
+      Start 84: gpu-npu-dmabuf
+11/23 Test #84: gpu-npu-dmabuf ..........................   Passed    0.00 sec
+      Start 85: gpu-npu-pipeline
+12/23 Test #85: gpu-npu-pipeline ........................   Passed    0.00 sec
+      Start 86: gpu-kernel
+13/23 Test #86: gpu-kernel ..............................   Passed    0.00 sec
+      Start 87: gpu-multi-kernel
+14/23 Test #87: gpu-multi-kernel ........................   Passed    0.00 sec
+      Start 88: gpu-scratch-guard
+15/23 Test #88: gpu-scratch-guard .......................   Passed    0.00 sec
+      Start 89: gpu-kfd-dispatch
+16/23 Test #89: gpu-kfd-dispatch ........................   Passed    0.00 sec
+      Start 90: gpu-kfd-scratch
+17/23 Test #90: gpu-kfd-scratch .........................   Passed    0.00 sec
+      Start 91: gpu-local-kernel
+18/23 Test #91: gpu-local-kernel ........................   Passed    0.00 sec
+      Start 92: gpu-grid2d
+19/23 Test #92: gpu-grid2d ..............................   Passed    0.00 sec
+      Start 93: gpu-matvec
+20/23 Test #93: gpu-matvec ..............................   Passed    0.00 sec
+      Start 94: gpu-code-object-v4
+21/23 Test #94: gpu-code-object-v4 ......................   Passed    0.00 sec
+      Start 95: gpu-code-object-v5
+22/23 Test #95: gpu-code-object-v5 ......................   Passed    0.00 sec
+      Start 97: gpu-code-object-abi
+23/23 Test #97: gpu-code-object-abi .....................   Passed    0.00 sec
+
+100% tests passed, 0 tests failed out of 23
+
+Total Test time (real) =   0.05 sec
