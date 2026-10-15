@@ -19,8 +19,8 @@ LLM-capable GPU/NPU driver) is not finished.
   covered by `.gitignore`, so it no longer shows as dirty.
 - `cmake -S . -B build && cmake --build build -j8 && ctest --test-dir build -j4`
   passed 95 of 95 tests at `57e687e` **while a GPU was bound**; the figures in
-  this paragraph, and the "95 of 95 with zero skips" claims at §131 and §96, are
-  historical. Re-measured 2026-10-14 23:47 UTC on this node: **101 tests total,
+  this paragraph, and the "95 of 95 with zero skips" claims below (the
+  "review round 2" bullet and the `ctest -R gpu-` paragraph), are historical. Re-measured 2026-10-14 23:47 UTC on this node: **101 tests total,
   83 passed, 18 skipped (all `gpu-*`, exit 77 because no GPU is bound — the
   stock `amdgpu` is stuck in `Unloading` after a 22:15 kernel oops), 0 failed**
   (`bash tools/verify-baseline.sh` → 101/101 "passed" counting skips). The two
