@@ -17,6 +17,20 @@
 
 #include <linux/errno.h>
 
+/*
+ * Kernel-only half of /dev/kfd: the misc device and its ioctl dispatch.  The
+ * host library amdoss_gpu_logic builds this same file against the shim and
+ * never sees this block.
+ */
+#ifdef AMDOSS_GPU_KERNEL_BUILD
+#include <linux/device.h>
+#include <linux/fs.h>
+#include <linux/ioctl.h>
+#include <linux/miscdevice.h>
+#include <linux/pci.h>
+#include <linux/uaccess.h>
+#endif
+
 /* KFD_IOC_QUEUE_TYPE_* from include/amdoss/uapi/kfd_ioctl.h - the KFD UAPI this
  * project owns.  The values are repeated here because this file is also built
  * by Kbuild, where the userspace UAPI header is not on the module include path;
@@ -145,3 +159,258 @@ void amdoss_gpu_kfd_fini(struct amdoss_gpu_device *adev)
 
 	adev->kfd = (struct amdoss_gpu_kfd){ 0 };
 }
+
+/* ---- kernel-only /dev/kfd misc device ---- */
+#ifdef AMDOSS_GPU_KERNEL_BUILD
+
+#define AMDOSS_KFD_IOCTL_BASE		'K'
+
+/*
+ * The KFD UAPI this project owns lives in include/amdoss/uapi/kfd_ioctl.h,
+ * which is not on the module include path (it pulls in the userspace drm.h).
+ * The numbers and the argument layouts below are copied verbatim from that
+ * header; tests/drv-gpu-kfd.c includes the real header and pins them.
+ */
+struct amdoss_kfd_get_version_args {
+	__u32 major_version;	/* from KFD */
+	__u32 minor_version;	/* from KFD */
+};
+
+struct amdoss_kfd_create_queue_args {
+	__u64 ring_base_address;	/* to KFD */
+	__u64 write_pointer_address;	/* from KFD */
+	__u64 read_pointer_address;	/* from KFD */
+	__u64 doorbell_offset;		/* from KFD */
+	__u32 ring_size;		/* to KFD */
+	__u32 gpu_id;			/* to KFD */
+	__u32 queue_type;		/* to KFD */
+	__u32 queue_percentage;		/* to KFD */
+	__u32 queue_priority;		/* to KFD */
+	__u32 queue_id;			/* from KFD */
+	__u64 eop_buffer_address;	/* to KFD */
+	__u64 eop_buffer_size;		/* to KFD */
+	__u64 ctx_save_restore_address;	/* to KFD */
+	__u32 ctx_save_restore_size;	/* to KFD */
+	__u32 ctl_stack_size;		/* to KFD */
+};
+
+struct amdoss_kfd_destroy_queue_args {
+	__u32 queue_id;	/* to KFD */
+	__u32 pad;
+};
+
+struct amdoss_kfd_set_scratch_backing_va_args {
+	__u64 va_addr;	/* to KFD */
+	__u32 gpu_id;	/* to KFD */
+	__u32 pad;
+};
+
+#define AMDOSS_KFD_IOC_GET_VERSION \
+	_IOR(AMDOSS_KFD_IOCTL_BASE, 0x01, struct amdoss_kfd_get_version_args)
+#define AMDOSS_KFD_IOC_CREATE_QUEUE \
+	_IOWR(AMDOSS_KFD_IOCTL_BASE, 0x02, struct amdoss_kfd_create_queue_args)
+#define AMDOSS_KFD_IOC_DESTROY_QUEUE \
+	_IOWR(AMDOSS_KFD_IOCTL_BASE, 0x03, struct amdoss_kfd_destroy_queue_args)
+#define AMDOSS_KFD_IOC_SET_SCRATCH_BACKING_VA \
+	_IOWR(AMDOSS_KFD_IOCTL_BASE, 0x11, \
+	      struct amdoss_kfd_set_scratch_backing_va_args)
+
+/* KFD_IOCTL_MAJOR_VERSION and KFD_IOCTL_MINOR_VERSION of that same header. */
+#define AMDOSS_KFD_UAPI_MAJOR_VERSION	1
+#define AMDOSS_KFD_UAPI_MINOR_VERSION	14
+
+/*
+ * The numbers the dispatch below accepts, named so a checker can read them
+ * back out of amdoss_gpu.ko and compare them with include/amdoss/uapi/kfd_ioctl.h.
+ */
+const u32 amdoss_gpu_kfd_ioctl_numbers[4] = {
+	AMDOSS_KFD_IOC_GET_VERSION,
+	AMDOSS_KFD_IOC_CREATE_QUEUE,
+	AMDOSS_KFD_IOC_DESTROY_QUEUE,
+	AMDOSS_KFD_IOC_SET_SCRATCH_BACKING_VA,
+};
+
+/* The device this misc node serves; a single GPU instance. */
+static struct amdoss_gpu_device *amdoss_gpu_kfd_adev;
+
+static int amdoss_gpu_kfd_open(struct inode *inode, struct file *filp)
+{
+	struct amdoss_gpu_device *adev = amdoss_gpu_kfd_adev;
+
+	if (!adev)
+		return -ENODEV;
+
+	/* A new session starts from the shim's initial KFD state. */
+	amdoss_gpu_kfd_init(adev);
+	filp->private_data = adev;
+
+	return 0;
+}
+
+static int amdoss_gpu_kfd_release(struct inode *inode, struct file *filp)
+{
+	struct amdoss_gpu_device *adev = filp->private_data;
+
+	if (adev)
+		amdoss_gpu_kfd_fini(adev);
+	filp->private_data = NULL;
+
+	return 0;
+}
+
+static long amdoss_gpu_kfd_get_version(struct amdoss_gpu_device *adev,
+				       unsigned long arg)
+{
+	struct amdoss_kfd_get_version_args args;
+
+	args.major_version = AMDOSS_KFD_UAPI_MAJOR_VERSION;
+	args.minor_version = AMDOSS_KFD_UAPI_MINOR_VERSION;
+	if (copy_to_user((void __user *)arg, &args, sizeof(args)))
+		return -EFAULT;
+
+	return 0;
+}
+
+static long amdoss_gpu_kfd_create_queue(struct amdoss_gpu_device *adev,
+					unsigned long arg)
+{
+	struct amdoss_kfd_create_queue_args args;
+	struct amdoss_gpu_kfd_queue req;
+	u32 slot;
+	int rc;
+
+	if (copy_from_user(&args, (void __user *)arg, sizeof(args)))
+		return -EFAULT;
+
+	req = (struct amdoss_gpu_kfd_queue){ 0 };
+	req.type = args.queue_type;
+	req.ring_base = args.ring_base_address;
+	req.ring_size = args.ring_size;
+	req.doorbell_offset = (u32)args.doorbell_offset;
+	req.wptr_addr = args.write_pointer_address;
+	req.ctx_save_restore_area_addr = args.ctx_save_restore_address;
+	req.ctx_save_restore_area_size = args.ctx_save_restore_size;
+
+	rc = amdoss_gpu_kfd_queue_create(&adev->kfd, &req, &slot);
+	if (rc)
+		return rc;
+
+	args.queue_id = slot;
+	if (copy_to_user((void __user *)arg, &args, sizeof(args)))
+		return -EFAULT;
+
+	return 0;
+}
+
+static long amdoss_gpu_kfd_destroy_queue(struct amdoss_gpu_device *adev,
+					 unsigned long arg)
+{
+	struct amdoss_kfd_destroy_queue_args args;
+
+	if (copy_from_user(&args, (void __user *)arg, sizeof(args)))
+		return -EFAULT;
+
+	return amdoss_gpu_kfd_queue_destroy(&adev->kfd, args.queue_id);
+}
+
+static long amdoss_gpu_kfd_set_scratch(struct amdoss_gpu_device *adev,
+				       unsigned long arg)
+{
+	struct amdoss_kfd_set_scratch_backing_va_args args;
+	u64 base, size;
+	u32 num_cu;
+	int rc;
+
+	if (copy_from_user(&args, (void __user *)arg, sizeof(args)))
+		return -EFAULT;
+
+	/* The UAPI carries no CU count; the Phase 3a decode leaves num_se 0, so
+	 * a single-instance part contributes one CU's worth of scratch. */
+	num_cu = adev->gfx.num_se ? adev->gfx.num_se : 1;
+
+	rc = amdoss_gpu_kfd_scratch_layout(args.va_addr, num_cu, &base, &size);
+	if (rc)
+		return rc;
+
+	adev->kfd.scratch_base = base;
+	adev->kfd.scratch_size = size;
+
+	return 0;
+}
+
+static long amdoss_gpu_kfd_ioctl(struct file *filp, unsigned int cmd,
+				 unsigned long arg)
+{
+	struct amdoss_gpu_device *adev = filp->private_data;
+
+	if (!adev)
+		return -ENODEV;
+
+	switch (cmd) {
+	case AMDOSS_KFD_IOC_GET_VERSION:
+		return amdoss_gpu_kfd_get_version(adev, arg);
+	case AMDOSS_KFD_IOC_CREATE_QUEUE:
+		return amdoss_gpu_kfd_create_queue(adev, arg);
+	case AMDOSS_KFD_IOC_DESTROY_QUEUE:
+		return amdoss_gpu_kfd_destroy_queue(adev, arg);
+	case AMDOSS_KFD_IOC_SET_SCRATCH_BACKING_VA:
+		return amdoss_gpu_kfd_set_scratch(adev, arg);
+	default:
+		return -ENOTTY;
+	}
+}
+
+static const struct file_operations amdoss_gpu_kfd_fops = {
+	.owner		= THIS_MODULE,
+	.open		= amdoss_gpu_kfd_open,
+	.release	= amdoss_gpu_kfd_release,
+	.unlocked_ioctl	= amdoss_gpu_kfd_ioctl,
+};
+
+static struct miscdevice amdoss_gpu_kfd_miscdev;
+
+int amdoss_gpu_kfd_register(struct amdoss_gpu_device *adev)
+{
+	int ret;
+
+	if (!adev || !adev->pdev)
+		return -EINVAL;
+
+	ret = amdoss_gpu_kfd_init(adev);
+	if (ret)
+		return ret;
+
+	memset(&amdoss_gpu_kfd_miscdev, 0, sizeof(amdoss_gpu_kfd_miscdev));
+	amdoss_gpu_kfd_miscdev.minor = MISC_DYNAMIC_MINOR;
+	amdoss_gpu_kfd_miscdev.name = "kfd";
+	amdoss_gpu_kfd_miscdev.fops = &amdoss_gpu_kfd_fops;
+
+	ret = misc_register(&amdoss_gpu_kfd_miscdev);
+	if (ret) {
+		amdoss_gpu_kfd_fini(adev);
+		return ret;
+	}
+
+	amdoss_gpu_kfd_adev = adev;
+
+	dev_info(&adev->pdev->dev, "amdoss: KFD node registered: /dev/%s\n",
+		 amdoss_gpu_kfd_miscdev.name);
+
+	return 0;
+}
+
+void amdoss_gpu_kfd_unregister(struct amdoss_gpu_device *adev)
+{
+	if (!adev || !amdoss_gpu_kfd_adev)
+		return;
+
+	dev_info(&adev->pdev->dev, "amdoss: KFD node released: /dev/%s\n",
+		 amdoss_gpu_kfd_miscdev.name);
+
+	misc_deregister(&amdoss_gpu_kfd_miscdev);
+	amdoss_gpu_kfd_adev = NULL;
+
+	amdoss_gpu_kfd_fini(adev);
+}
+
+#endif /* AMDOSS_GPU_KERNEL_BUILD */

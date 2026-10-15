@@ -265,6 +265,26 @@ static int amdoss_gpu_probe(struct pci_dev *pdev, const struct pci_device_id *id
 	if (ret)
 		goto err_gmc_fini;
 
+#ifdef AMDOSS_GPU_KERNEL_BUILD
+	/* Publish the user-visible nodes only once the hardware is up: the DRM
+	 * render node first, /dev/kfd second.  Either failure unwinds what was
+	 * already published and falls through to the existing GMC path. */
+	ret = amdoss_gpu_drm_register(adev);
+	if (ret) {
+		dev_err(&pdev->dev, "amdoss: DRM node registration failed: %d\n",
+			ret);
+		goto err_gmc_fini;
+	}
+
+	ret = amdoss_gpu_kfd_register(adev);
+	if (ret) {
+		dev_err(&pdev->dev, "amdoss: KFD node registration failed: %d\n",
+			ret);
+		amdoss_gpu_drm_unregister(adev);
+		goto err_gmc_fini;
+	}
+#endif
+
 	return 0;
 
 err_gmc_fini:
@@ -290,6 +310,14 @@ static void amdoss_gpu_remove(struct pci_dev *pdev)
 
 	if (!adev)
 		return;
+
+#ifdef AMDOSS_GPU_KERNEL_BUILD
+	/* Node teardown first, while the device is still mapped, then the GMC
+	 * teardown in probe's reverse order. */
+	amdoss_gpu_kfd_unregister(adev);
+	amdoss_gpu_drm_unregister(adev);
+#endif
+
 	amdoss_gpu_gmc_hw_fini(adev);
 	amdoss_gpu_gmc_sw_fini(adev);
 	amdoss_gpu_bar_unmap(adev);
