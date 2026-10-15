@@ -44,26 +44,18 @@ fi
 echo "sources     : upstream stable v$(sed -n 's/^VERSION = //p;s/^PATCHLEVEL = //p;s/^SUBLEVEL = //p' "$SRC/Makefile" | paste -sd. -) at $SRC"
 
 # ---- 2. out-of-tree build ---------------------------------------------
-mkdir -p "$OT/drivers/gpu/drm/amd" "$SRC/inc1/inc2"
-ln -sfn "$SRC/drivers/gpu/drm/amd" "$OT/drivers/gpu/drm/amd"
-cat > "$OT/Makefile" <<'MK'
-obj-m := $(addsuffix /, $(shell cd $(srctree)/$(src) 2>/dev/null >/dev/null; echo drivers/gpu/drm/amd/amdgpu drivers/gpu/drm/amd/amdxcp))
-MK
-# Prefer the repo's own harness when it exists; it normalises the trace headers.
+# The managed harness in this repo owns the out-of-tree layout (shim includes,
+# the trace-header normalisation, the OT Makefile). Use it, so there is exactly
+# one build path to trust; rebuild only when the artifacts are absent or asked for.
 BUILD_LOG="$REPO/build/replacement/build.log"
-mkdir -p "$REPO/build/replacement"
 if [ -n "${REPLACEMENT_FORCE_BUILD:-}" ] || [ ! -f "$SRC/drivers/gpu/drm/amd/amdgpu/amdgpu.ko" ]; then
-	echo "note: run tools/build-replacement-gpu.sh for a managed build; doing the raw make here"
-	for t in amdgpu/amdgpu_trace.h display/amdgpu_dm/amdgpu_dm_trace.h; do
-		f="$SRC/drivers/gpu/drm/amd/$t"
-		grep -q '^#define TRACE_INCLUDE_PATH \.$' "$f" || \
-			sed -i 's|^#define TRACE_INCLUDE_PATH .*|#define TRACE_INCLUDE_PATH .|' "$f"
-	done
-	( cd "$OT" && make -C "$KDIR" M="$PWD" \
-		KCFLAGS="-I$SRC/inc1/inc2" modules -j"$(nproc)" ) >"$BUILD_LOG" 2>&1
+	[ -x "$REPO/tools/build-replacement-gpu.sh" ] \
+		|| { echo "FAIL: tools/build-replacement-gpu.sh missing or not executable"; exit 1; }
+	echo "build       : bash tools/build-replacement-gpu.sh  (managed out-of-tree build)"
+	REPLACEMENT_CLONE="$SRC" REPLACEMENT_OT="$OT" \
+		bash "$REPO/tools/build-replacement-gpu.sh" >"$BUILD_LOG" 2>&1
 	brc=$?
-	echo "build       : make -C $KDIR M=$OT KCFLAGS=-I$SRC/inc1/inc2 modules -j$(nproc)  -> rc=$brc"
-	[ "$brc" -eq 0 ] || { echo "FAIL: build failed; tail:"; tail -20 "$BUILD_LOG"; exit 1; }
+	[ "$brc" -eq 0 ] || { echo "FAIL: build failed (rc=$brc); tail:"; tail -20 "$BUILD_LOG"; exit 1; }
 fi
 
 # ---- 3. identity beside the shipped reference -------------------------
