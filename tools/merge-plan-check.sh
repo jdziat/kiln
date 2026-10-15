@@ -109,11 +109,18 @@ fi
 nbuild=$(git ls-files .build/ | wc -l)
 printf 'note  tracked .build/ files: %s (210 when the plan was measured)\n' "$nbuild"
 if [ "$nbuild" -gt 100 ]; then
-  ok "the .build/ tree is still tracked wholesale"
+  ok "the .build/ tree is still tracked wholesale (the plan's recommended untrack has not landed here)"
+elif [ "$nbuild" -eq 0 ]; then
+  ok "the .build/ tree is untracked (the plan's recommendation landed here)"
+  entry=$(find .build -mindepth 1 -print 2>/dev/null | head -1)
+  if [ -n "$entry" ] && git check-ignore -q "$entry"; then
+    ok "the .build/ ignore rule matches a real entry"
+  else
+    bad "the .build/ tree is untracked but no ignore rule matches it"
+  fi
 else
-  bad "tracked .build/ unexpectedly small: $nbuild"
+  bad "tracked .build/ is partial: $nbuild (an untrack landed only part-way)"
 fi
-want "tracked .build/ symlinks" 92 "$(git ls-files -s .build/ | awk '$1=="120000"' | wc -l)"
 if git ls-files --error-unmatch PLAN.md >/dev/null 2>&1; then ok "PLAN.md is tracked"; else bad "PLAN.md is not tracked"; fi
 if [ -e PLAN.md.yours ]; then bad "PLAN.md.yours is back"; else ok "PLAN.md.yours absent"; fi
 if git check-ignore -q PLAN.md.yours; then ok "PLAN.md.yours is ignored"; else bad "PLAN.md.yours is not ignored"; fi
