@@ -235,9 +235,9 @@ int amdoss_gpu_gmc_hw_init(struct amdoss_gpu_device *adev)
 	amdoss_gpu_wreg_ip(adev, adev->ip.mmhub_base,
 			   AMDOSS_REG_MMMC_VM_FB_LOCATION_TOP, top);
 
-	/* FB_READ_EN | FB_WRITE_EN */
-	amdoss_gpu_wreg_ip(adev, adev->ip.nbio_base, AMDOSS_REG_BIF_FB_EN,
-			   0x3);
+	/* FB_READ_EN | FB_WRITE_EN (BIF_FB_EN is base-index 2) */
+	amdoss_gpu_wreg_ip(adev, amdoss_gpu_nbio_seg2_base(&adev->ip),
+			   AMDOSS_REG_BIF_FB_EN, 0x3);
 
 	dev_info(&adev->pdev->dev,
 		 "amdoss GMC: framebuffer access enabled (base 0x%08x top 0x%08x)\n",
@@ -251,7 +251,8 @@ int amdoss_gpu_gmc_hw_init(struct amdoss_gpu_device *adev)
  */
 void amdoss_gpu_gmc_hw_fini(struct amdoss_gpu_device *adev)
 {
-	if (!adev->rmmio || !adev->ip.nbio_base)
+	if (!adev->rmmio || !amdoss_gpu_nbio_seg2_base(&adev->ip))
 		return;
-	amdoss_gpu_wreg_ip(adev, adev->ip.nbio_base, AMDOSS_REG_BIF_FB_EN, 0);
+	amdoss_gpu_wreg_ip(adev, amdoss_gpu_nbio_seg2_base(&adev->ip),
+			   AMDOSS_REG_BIF_FB_EN, 0);
 }

@@ -107,6 +107,14 @@ static void amdoss_ip_add(struct amdoss_gpu_ip_info *out, u16 hw_id, u8 inst,
 		break;
 	case AMDOSS_NBIF_HWID:
 		out->nbio_base = e->base_address[0];
+		/*
+		 * MEMSIZE and BIF_FB_EN live on base-index 2, so record
+		 * NBIF base_address[2] separately.  Leave it 0 when the
+		 * table does not carry that entry; the accessors then use
+		 * AMDOSS_NBIO_SEG2_DEFAULT_BASE_DWORDS.
+		 */
+		if (e->num_base_address > AMDOSS_NBIO_BASE_IDX)
+			out->nbio_base2 = e->base_address[AMDOSS_NBIO_BASE_IDX];
 		break;
 	case AMDOSS_UMC_HWID:
 		out->num_umc++;
@@ -228,7 +236,13 @@ int amdoss_gpu_ip_discovery_read(struct amdoss_gpu_device *adev,
 	u32 memsize;
 	int ret;
 
-	memsize = amdoss_gpu_rreg_ip(adev, adev->ip.nbio_base,
+	/*
+	 * RCC_CONFIG_MEMSIZE is a base-index-2 (segment 2) register; reading
+	 * it at index 0 lands on BAR5+0x30c, which reads 0 and turns the
+	 * whole probe into -ENODATA.
+	 */
+	memsize = amdoss_gpu_rreg_ip(adev,
+				     amdoss_gpu_nbio_seg2_base(&adev->ip),
 				     AMDOSS_REG_RCC_CONFIG_MEMSIZE);
 	if (!memsize || memsize == U32_MAX)
 		return -ENODATA;
