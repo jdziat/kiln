@@ -206,6 +206,34 @@ node agrees, and the full suite is green.
    queues remain unreachable on this driver (`userq_ip_mask=0x0`); that is a
    measured property of the driver, recorded in `PLAN-implementation.md`.
 
+### Doc integrity — corrected here, and one defect handed on
+
+Corrected in this commit: the "GPU bound, refcount 1" and "an X session is live on
+the GPU" rows (both false after the 22:15 wedge); the `REPORT-driver.md` row 2.4
+evidence grep, which named three of the four moved `aie2_*.c` files and omitted
+`aie2_hwctx.c`; the row 3.6 claim `100% passed … out of 23`, which contradicted
+the report's own §6 (5 run / 16 skip / 2 not-run) — measured split is 5 / 18 / 0;
+and the `PLAN.md` claims `ctest is 95 of 95 with no skips` (three places), which
+are true only on a bound GPU and are now stated as measured (101 / 83 / 18 / 0).
+
+Also corrected: every build srcversion this tree had recorded. The built module's
+srcversion drifts with each rebuild — `227E9DF0DD59E9D9F570B16` →
+`C3A8AEFA798EA43B9673501` → `4F5C8C3B57F8DA15B66C039` → this run's
+`7C39B0BF2FC38547B9EB678` — so no document should quote one as current. The one
+that matters is the shipped reference `9BDBC866F55BF296F1B7FA2`, which is fixed,
+and ours, which the acceptance command prints.
+
+**Defect handed on, not fixed:** `.build/amdoss-module/` is **tracked** (210
+files, 63 MB) even though it is a build tree, and its source entries are
+*absolute symlinks into the tree that last ran the harness* — the committed ones
+point at `3fa4ec70…/trees/66/…`, and a run in any other copy re-points them at
+itself. So every `.build` file changes on every run, in every copy, and the
+committed state is stale for everyone. It is left tracked because
+`tools/check-phase2.sh` rows 2.1–2.3 read `aie2_*.o` and `.cmd` out of it; the
+fix is to have the check build it on demand from `driver/amdxdna/*.c` and
+`.gitignore` the directory. I did not commit my run's `.build` changes: the
+branch diff carries only intended files.
+
 ## What this plan does not claim
 
 A driver that loads is not a driver that is feature-complete against an OEM
