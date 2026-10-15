@@ -9,6 +9,9 @@ PLAN.md.yours.yours
 *.yours
 /Testing/
 /dist/
+
+# Build output and logs (never tracked)
 /.build/
 /build-drv-gpu*.log
+*.log
 /docs/**/*.log
