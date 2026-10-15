@@ -202,7 +202,7 @@ static int declarations(struct runtime *r, struct parser *sequence) {
                     (t->col == r->tiles[i].col && t->row == r->tiles[i].row))
                     return fail(p, "duplicate tile");
             if (is(p, "{")) {
-                unsigned type;
+                unsigned type = 0;
                 if (take(p, "{") || take(p, "controller_id") || take(p, "=") ||
                     take(p, "#") || take(p, "aie.packet_info") || take(p, "<") ||
                     take(p, "pkt_type") || take(p, "=") || number(p, &type) ||
@@ -311,7 +311,7 @@ static int burst_encoding(struct parser *p, unsigned burst, unsigned *encoding) 
 static int emit_bd(struct runtime *r, const struct tile *tile, unsigned bd, unsigned arg,
                    uint64_t buffer_offset, uint64_t patch_offset, const struct shim_bd *b) {
     struct parser *p = &r->p;
-    unsigned encoding, id = r->nbd++;
+    unsigned encoding = 0, id = r->nbd++;
     if (burst_encoding(p, b->burst, &encoding)) return -EINVAL;
     if (buffer_offset > UINT32_MAX || patch_offset > INT32_MAX) return fail(p, "DMA offset out of range");
     uint32_t w[8] = {
@@ -376,7 +376,7 @@ static int int_list(struct parser *p, uint64_t *v, unsigned *count) {
     *count = 0;
     if (take(p, "[")) return -EINVAL;
     while (!is(p, "]")) {
-        unsigned n;
+        unsigned n = 0;
         if (*count == 4) return fail(p, "too many DMA dimensions");
         if (number(p, &n)) return -EINVAL;
         v[(*count)++] = n;
@@ -564,7 +564,7 @@ static int writebd(struct runtime *r) {
     if (v[WB_D2_SIZE]) return fail(p, "shim BDs have no d2_size field");
     if (v[WB_D0_ZA] || v[WB_D0_ZB] || v[WB_D1_ZA] || v[WB_D1_ZB] || v[WB_D2_ZA] || v[WB_D2_ZB])
         return fail(p, "zero padding is only available on memtiles");
-    unsigned encoding;
+    unsigned encoding = 0;
     if (burst_encoding(p, v[WB_BURST], &encoding)) return -EINVAL;
     for (unsigned i = 0; i < r->ntile; ++i) {
         struct tile *t = &r->tiles[i];
@@ -612,7 +612,7 @@ static int configure(struct runtime *r) {
     if (take(p, "{") || take(p, "aie.dma_bd") || take(p, "(") || find_argument(r, &arg) ||
         take(p, ":")) return -EINVAL;
     struct argument type = {0};
-    unsigned offset, length;
+    unsigned offset = 0, length = 0;
     if (memref(p, &type) || take(p, ",") || number(p, &offset) ||
         take(p, ",") || number(p, &length)) return -EINVAL;
     if (type.elements != r->args[arg].elements || strcmp(type.type, r->args[arg].type))
@@ -626,7 +626,7 @@ static int configure(struct runtime *r) {
         unsigned nd = 0;
         if (take(p, ",") || take(p, "[")) return -EINVAL;
         while (!is(p, "]")) {
-            unsigned size, stride;
+            unsigned size = 0, stride = 0;
             if (nd == 4) return fail(p, "too many DMA dimensions");
             if (take(p, "<") || take(p, "size") || take(p, "=") || number(p, &size) ||
                 take(p, ",") || take(p, "stride") || take(p, "=") || number(p, &stride) || take(p, ">")) return -EINVAL;

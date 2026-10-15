@@ -167,7 +167,7 @@ static int assigned_op(struct parser *p, struct npu_placed *d) {
     char name[NPU_PLACED_NAME];
     if (symbol(p, '%', name, sizeof name) || take(p, "=")) return -EINVAL;
     if (is(p, "aie.core")) {
-        unsigned t;
+        unsigned t = 0;
         if (take(p, "aie.core") || take(p, "(") || tile_ref(p, d, &t) ||
             take(p, ")") || take(p, "{") || take(p, "aie.end") || take(p, "}"))
             return -EINVAL;
