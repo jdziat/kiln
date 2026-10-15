@@ -24,6 +24,7 @@ typedef size_t __kernel_size_t;
 #endif
 
 #include "../../include/amdoss/uapi/drm.h"
+#include "../../include/amdoss/uapi/amdgpu_drm.h"
 
 #include "amdoss_shim.h"
 #include "amdoss_gpu.h"
@@ -119,6 +120,144 @@ int main(void)
 	amdoss_check(amdoss_gpu_drm_validate_version(AMDOSS_GPU_DRM_ABI_MAJOR, 0, 0,
 			     8) == -EINVAL,
 		     "a version request with the wrong argument size is EINVAL");
+
+
+	/* ---- the render-node DRM_IOCTL_* decoders ----
+	 *
+	 * Each command the suite drives is decoded by one named function and the
+	 * sizes those decoders check are the UAPI's own, so a layout change in
+	 * include/amdoss/uapi/ breaks this test rather than the node.
+	 */
+	amdoss_check(AMDOSS_GPU_DRM_IOC_SIZE_VERSION ==
+		     (u32)_IOC_SIZE(DRM_IOCTL_VERSION),
+		     "VERSION decoder size is _IOC_SIZE(DRM_IOCTL_VERSION)");
+	amdoss_check(AMDOSS_GPU_DRM_IOC_SIZE_GEM_CLOSE ==
+		     (u32)_IOC_SIZE(DRM_IOCTL_GEM_CLOSE),
+		     "GEM_CLOSE decoder size is _IOC_SIZE(DRM_IOCTL_GEM_CLOSE)");
+	amdoss_check(AMDOSS_GPU_DRM_IOC_SIZE_GEM_FLINK ==
+		     (u32)_IOC_SIZE(DRM_IOCTL_GEM_FLINK),
+		     "GEM_FLINK decoder size is _IOC_SIZE(DRM_IOCTL_GEM_FLINK)");
+	amdoss_check(AMDOSS_GPU_DRM_IOC_SIZE_GEM_OPEN ==
+		     (u32)_IOC_SIZE(DRM_IOCTL_GEM_OPEN),
+		     "GEM_OPEN decoder size is _IOC_SIZE(DRM_IOCTL_GEM_OPEN)");
+	amdoss_check(AMDOSS_GPU_DRM_IOC_SIZE_PRIME_HANDLE_TO_FD ==
+		     (u32)_IOC_SIZE(DRM_IOCTL_PRIME_HANDLE_TO_FD),
+		     "PRIME_HANDLE_TO_FD decoder size is the uapi size");
+	amdoss_check(AMDOSS_GPU_DRM_IOC_SIZE_PRIME_FD_TO_HANDLE ==
+		     (u32)_IOC_SIZE(DRM_IOCTL_PRIME_FD_TO_HANDLE),
+		     "PRIME_FD_TO_HANDLE decoder size is the uapi size");
+	amdoss_check(AMDOSS_GPU_DRM_IOC_SIZE_SYNCOBJ_DESTROY ==
+		     (u32)_IOC_SIZE(DRM_IOCTL_SYNCOBJ_DESTROY),
+		     "SYNCOBJ_DESTROY decoder size is the uapi size");
+	amdoss_check(AMDOSS_GPU_DRM_IOC_SIZE_SYNCOBJ_TIMELINE_WAIT ==
+		     (u32)_IOC_SIZE(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT),
+		     "SYNCOBJ_TIMELINE_WAIT decoder size is the uapi size");
+	amdoss_check(AMDOSS_GPU_DRM_IOC_SIZE_AMDGPU_INFO ==
+		     (u32)_IOC_SIZE(DRM_IOCTL_AMDGPU_INFO),
+		     "AMDGPU_INFO decoder size is _IOC_SIZE(DRM_IOCTL_AMDGPU_INFO)");
+	amdoss_check(AMDOSS_GPU_DRM_IOC_SIZE_AMDGPU_GEM_CREATE ==
+		     (u32)_IOC_SIZE(DRM_IOCTL_AMDGPU_GEM_CREATE),
+		     "AMDGPU_GEM_CREATE decoder size is the uapi size");
+	amdoss_check(AMDOSS_GPU_DRM_IOC_SIZE_AMDGPU_GEM_MMAP ==
+		     (u32)_IOC_SIZE(DRM_IOCTL_AMDGPU_GEM_MMAP),
+		     "AMDGPU_GEM_MMAP decoder size is the uapi size");
+	amdoss_check(AMDOSS_GPU_DRM_IOC_SIZE_AMDGPU_GEM_VA ==
+		     (u32)_IOC_SIZE(DRM_IOCTL_AMDGPU_GEM_VA),
+		     "AMDGPU_GEM_VA decoder size is the uapi size");
+	amdoss_check(AMDOSS_GPU_DRM_IOC_SIZE_AMDGPU_CTX ==
+		     (u32)_IOC_SIZE(DRM_IOCTL_AMDGPU_CTX),
+		     "AMDGPU_CTX decoder size is the uapi size");
+	amdoss_check(AMDOSS_GPU_DRM_IOC_SIZE_AMDGPU_CS ==
+		     (u32)_IOC_SIZE(DRM_IOCTL_AMDGPU_CS),
+		     "AMDGPU_CS decoder size is the uapi size");
+	amdoss_check(AMDOSS_GPU_DRM_IOC_SIZE_AMDGPU_WAIT_CS ==
+		     (u32)_IOC_SIZE(DRM_IOCTL_AMDGPU_WAIT_CS),
+		     "AMDGPU_WAIT_CS decoder size is the uapi size");
+	amdoss_check(AMDOSS_GPU_DRM_IOC_SIZE_AMDGPU_BO_LIST ==
+		     (u32)_IOC_SIZE(DRM_IOCTL_AMDGPU_BO_LIST),
+		     "AMDGPU_BO_LIST decoder size is the uapi size");
+	amdoss_check(AMDOSS_GPU_DRM_IOC_SIZE_AMDGPU_USERQ ==
+		     (u32)_IOC_SIZE(DRM_IOCTL_AMDGPU_USERQ),
+		     "AMDGPU_USERQ decoder size is the uapi size");
+
+	/* The table has one entry per render-node command, each with a handler,
+	 * and every name a decoder is reachable by. */
+	amdoss_check(amdoss_gpu_drm_decoder_count == AMDOSS_GPU_DRM_DECODER_COUNT,
+		     "the decoder table has one entry per render-node command");
+	amdoss_check(amdoss_gpu_drm_decoder_lookup("DRM_IOCTL_VERSION") != NULL,
+		     "DRM_IOCTL_VERSION is in the decoder table");
+	amdoss_check(amdoss_gpu_drm_decoder_lookup("DRM_IOCTL_AMDGPU_USERQ") != NULL,
+		     "DRM_IOCTL_AMDGPU_USERQ is in the decoder table");
+	amdoss_check(amdoss_gpu_drm_decoder_lookup("DRM_IOCTL_AMDGPU_INFO")->decode != NULL,
+		     "the AMDGPU_INFO entry carries a non-NULL handler");
+	amdoss_check(amdoss_gpu_drm_decoder_lookup("NOT_A_DRM_COMMAND") == NULL,
+		     "an unknown name has no decoder");
+	amdoss_check(amdoss_gpu_drm_decode(&adev, "NOT_A_DRM_COMMAND",
+		     AMDOSS_GPU_DRM_IOC_SIZE_VERSION) == -ENOTTY,
+		     "dispatching an unknown command name is ENOTTY");
+
+	/* Answerable from state: VERSION is the module's own ABI, and the
+	 * identity query is answered from the device the probe filled. */
+	amdoss_check(amdoss_gpu_drm_decode_version(&adev,
+		     AMDOSS_GPU_DRM_IOC_SIZE_VERSION) == 0,
+		     "VERSION is answered for this module's ABI");
+	amdoss_check(amdoss_gpu_drm_decode_amdgpu_info(&adev,
+		     AMDOSS_GPU_DRM_IOC_SIZE_AMDGPU_INFO) == 0,
+		     "AMDGPU_INFO is answerable from device state");
+	amdoss_check(amdoss_gpu_drm_decode_version(&adev, 8) == -EINVAL,
+		     "VERSION with a wrong argument size is EINVAL");
+
+	/* Nothing is fabricated: a command whose backing subsystem this module
+	 * does not implement is refused, and one needing absent device state
+	 * fails with ENODEV before that. */
+	amdoss_check(amdoss_gpu_drm_decode_gem_close(&adev,
+		     AMDOSS_GPU_DRM_IOC_SIZE_GEM_CLOSE) == -ENOSYS,
+		     "GEM_CLOSE is refused with ENOSYS, no handle table exists");
+	amdoss_check(amdoss_gpu_drm_decode_gem_flink(&adev, 8) == -ENOSYS,
+		     "GEM_FLINK is refused with ENOSYS");
+	amdoss_check(amdoss_gpu_drm_decode_gem_open(&adev, 8) == -EINVAL,
+		     "GEM_OPEN with a wrong argument size is EINVAL");
+	amdoss_check(amdoss_gpu_drm_decode_prime_handle_to_fd(&adev, 12) == -ENOSYS,
+		     "PRIME_HANDLE_TO_FD is refused with ENOSYS, no dma-buf export");
+	amdoss_check(amdoss_gpu_drm_decode_prime_fd_to_handle(&adev, 12) == -ENOSYS,
+		     "PRIME_FD_TO_HANDLE is refused with ENOSYS");
+	amdoss_check(amdoss_gpu_drm_decode_syncobj_destroy(&adev, 8) == -ENOSYS,
+		     "SYNCOBJ_DESTROY is refused with ENOSYS");
+	amdoss_check(amdoss_gpu_drm_decode_syncobj_timeline_wait(&adev, 48) == -ENOSYS,
+		     "SYNCOBJ_TIMELINE_WAIT is refused with ENOSYS");
+	amdoss_check(amdoss_gpu_drm_decode_amdgpu_gem_mmap(&adev, 8) == -ENOSYS,
+		     "AMDGPU_GEM_MMAP is refused with ENOSYS, no GEM object table");
+	amdoss_check(amdoss_gpu_drm_decode_amdgpu_bo_list(&adev, 24) == -ENOSYS,
+		     "AMDGPU_BO_LIST is refused with ENOSYS");
+	amdoss_check(amdoss_gpu_drm_decode_amdgpu_userq(&adev, 72) == -ENOSYS,
+		     "AMDGPU_USERQ is refused with ENOSYS, no userq manager");
+
+	/* A device with no GMC/GFX state cannot host those subsystems at all. */
+	memset(&adev, 0, sizeof(adev));
+	amdoss_check(amdoss_gpu_drm_decode_amdgpu_gem_create(&adev, 32) == -ENODEV,
+		     "AMDGPU_GEM_CREATE without GMC state is ENODEV");
+	amdoss_check(amdoss_gpu_drm_decode_amdgpu_gem_va(&adev, 64) == -ENODEV,
+		     "AMDGPU_GEM_VA without GMC state is ENODEV");
+	amdoss_check(amdoss_gpu_drm_decode_amdgpu_ctx(&adev, 16) == -ENODEV,
+		     "AMDGPU_CTX without GFX state is ENODEV");
+	amdoss_check(amdoss_gpu_drm_decode_amdgpu_cs(&adev, 24) == -ENODEV,
+		     "AMDGPU_CS without GFX state is ENODEV");
+	amdoss_check(amdoss_gpu_drm_decode_amdgpu_wait_cs(&adev, 32) == -ENODEV,
+		     "AMDGPU_WAIT_CS without GFX state is ENODEV");
+	amdoss_check(amdoss_gpu_drm_decode_amdgpu_ctx(&adev, 8) == -EINVAL,
+		     "AMDGPU_CTX with a wrong argument size is EINVAL before state");
+	adev.gmc.initialized = true;
+	adev.gfx.initialized = true;
+	amdoss_check(amdoss_gpu_drm_decode_amdgpu_gem_create(&adev, 32) == -ENOSYS,
+		     "AMDGPU_GEM_CREATE with GMC up is ENOSYS, no allocator");
+	amdoss_check(amdoss_gpu_drm_decode_amdgpu_ctx(&adev, 16) == -ENOSYS,
+		     "AMDGPU_CTX with GFX up is ENOSYS, no context manager");
+	amdoss_check(amdoss_gpu_drm_decode_amdgpu_cs(&adev, 24) == -ENOSYS,
+		     "AMDGPU_CS with GFX up is ENOSYS");
+	amdoss_check(amdoss_gpu_drm_decode_amdgpu_wait_cs(&adev, 32) == -ENOSYS,
+		     "AMDGPU_WAIT_CS with GFX up is ENOSYS");
+	amdoss_check(amdoss_gpu_drm_decode_amdgpu_gem_va(&adev, 64) == -ENOSYS,
+		     "AMDGPU_GEM_VA with GMC up is ENOSYS, no VA manager");
 
 	/* ---- fini clears the state and is idempotent ---- */
 	amdoss_gpu_drm_fini(&adev);

@@ -14,6 +14,7 @@
 #include <linux/string.h>
 #include <linux/io.h>
 #include <linux/errno.h>
+#include <linux/delay.h>
 
 #include "amdoss_gpu.h"
 
@@ -148,6 +149,14 @@ int amdoss_gpu_ip_discovery_parse(const u8 *bin, size_t len,
 	memset(out, 0, sizeof(*out));
 	bhdr = (const struct amdoss_binary_header *)bin;
 
+	/*
+	 * The binary header carries upstream BINARY_SIGNATURE.  A TMR that has
+	 * not been published yet reads back as all-zero or all-ones; those bytes
+	 * must be reported as "absent", not as a corrupt table.
+	 */
+	if (le32_to_cpu(bhdr->binary_signature) != AMDOSS_BINARY_SIGNATURE)
+		return -ENODATA;
+
 	ihdr_off = le16_to_cpu(bhdr->table_list[0].offset); /* IP_DISCOVERY = 0 */
 	if (ihdr_off == 0 || (size_t)ihdr_off + sizeof(*ihdr) > len)
 		return ihdr_off == 0 ? -ENODATA : -EINVAL;
@@ -234,6 +243,7 @@ int amdoss_gpu_ip_discovery_read(struct amdoss_gpu_device *adev,
 	u8 *buf;
 	u64 vram_size;
 	u32 memsize;
+	unsigned int waited_us;
 	int ret;
 
 	/*
@@ -255,10 +265,27 @@ int amdoss_gpu_ip_discovery_read(struct amdoss_gpu_device *adev,
 	if (!buf)
 		return -ENOMEM;
 
-	ret = amdoss_gpu_vram_read(adev, vram_size - AMDOSS_DISCOVERY_TMR_OFFSET,
-				   buf, AMDOSS_DISCOVERY_TMR_SIZE);
-	if (ret)
-		goto out;
+	/*
+	 * The PSP publishes the table asynchronously.  A single one-shot read of
+	 * the TMR region can see all-zero or all-ones bytes (no table yet),
+	 * which parses to -ENODATA or -EINVAL and loses the whole bring-up even
+	 * though the table appears moments later.  Upstream amdgpu_discovery
+	 * waits for the binary signature before parsing; do the same, bounded.
+	 */
+	for (waited_us = 0; ; waited_us += AMDOSS_DISCOVERY_POLL_MS * 1000) {
+		ret = amdoss_gpu_vram_read(adev,
+					   vram_size - AMDOSS_DISCOVERY_TMR_OFFSET,
+					   buf, AMDOSS_DISCOVERY_TMR_SIZE);
+		if (ret)
+			goto out;
+
+		if (le32_to_cpu(*(const __le32 *)buf) == AMDOSS_BINARY_SIGNATURE)
+			break;
+
+		if (waited_us >= AMDOSS_DISCOVERY_WAIT_US)
+			break;
+		msleep(AMDOSS_DISCOVERY_POLL_MS);
+	}
 
 	ret = amdoss_gpu_ip_discovery_parse(buf, AMDOSS_DISCOVERY_TMR_SIZE, out);
 out:

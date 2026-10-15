@@ -250,6 +250,200 @@ static void test_init_fini(void)
 	amdoss_check(rc == -EINVAL, "kfd_init: NULL adev -> -EINVAL");
 }
 
+
+/* Every AMDKFD_IOC_* command the dispatch decodes, joined against the UAPI
+ * header: the driver file repeats the numbers because Kbuild does not see this
+ * header, and this is where the two are pinned together. */
+static void test_ioctl_command_table(void)
+{
+	/* The eight the driver decodes, in table order, and the UAPI's own
+	 * encoding of each.  A command added to one side and not the other
+	 * fails here. */
+	static const struct {
+		u32 number;
+		unsigned long encoded;
+		const char *name;
+	} expected[AMDOSS_GPU_KFD_IOCTL_COUNT] = {
+		{ 0x01u, AMDKFD_IOC_GET_VERSION, "AMDKFD_IOC_GET_VERSION" },
+		{ 0x02u, AMDKFD_IOC_CREATE_QUEUE, "AMDKFD_IOC_CREATE_QUEUE" },
+		{ 0x03u, AMDKFD_IOC_DESTROY_QUEUE, "AMDKFD_IOC_DESTROY_QUEUE" },
+		{ 0x06u, AMDKFD_IOC_GET_PROCESS_APERTURES,
+		  "AMDKFD_IOC_GET_PROCESS_APERTURES" },
+		{ 0x15u, AMDKFD_IOC_ACQUIRE_VM, "AMDKFD_IOC_ACQUIRE_VM" },
+		{ 0x16u, AMDKFD_IOC_ALLOC_MEMORY_OF_GPU,
+		  "AMDKFD_IOC_ALLOC_MEMORY_OF_GPU" },
+		{ 0x17u, AMDKFD_IOC_FREE_MEMORY_OF_GPU,
+		  "AMDKFD_IOC_FREE_MEMORY_OF_GPU" },
+		{ 0x18u, AMDKFD_IOC_MAP_MEMORY_TO_GPU,
+		  "AMDKFD_IOC_MAP_MEMORY_TO_GPU" },
+	};
+	u32 i;
+
+	amdoss_check(AMDOSS_GPU_KFD_IOCTL_COUNT == 8,
+		     "ioctl table: the driver decodes 8 AMDKFD_IOC_* commands");
+
+	for (i = 0; i < AMDOSS_GPU_KFD_IOCTL_COUNT; i++) {
+		const struct amdoss_gpu_kfd_ioctl *e =
+			amdoss_gpu_kfd_ioctl_entry(i);
+
+		amdoss_check(e != NULL && e->number == expected[i].number,
+			     "ioctl table: entry number matches the table order");
+		amdoss_check(e != NULL && e->uapi_name &&
+			     strcmp(e->uapi_name, expected[i].name) == 0,
+			     "ioctl table: entry names the UAPI command");
+		/* The UAPI macro's _IOC nr is the number the table carries. */
+		amdoss_check((u32)(expected[i].encoded & 0xffu) ==
+			     expected[i].number,
+			     "ioctl table: _IOC nr agrees with the table number");
+		amdoss_check(amdoss_gpu_kfd_ioctl_implements(
+			     (u32)expected[i].encoded) == 0,
+			     "ioctl_implements: accepts the UAPI-encoded command");
+	}
+
+	/* Past the table there is no entry, and no command is decoded. */
+	amdoss_check(amdoss_gpu_kfd_ioctl_entry(AMDOSS_GPU_KFD_IOCTL_COUNT) == NULL,
+		     "ioctl table: index past the end -> NULL");
+
+	/* A command this driver does not decode answers -ENOTTY, and so does a
+	 * number that is not in the table at all. */
+	amdoss_check(amdoss_gpu_kfd_ioctl_implements(
+		     (u32)AMDKFD_IOC_SET_SCRATCH_BACKING_VA) == -ENOTTY,
+		     "ioctl_implements: an undecoded command -> -ENOTTY");
+	amdoss_check(amdoss_gpu_kfd_ioctl_implements(0x0000007fu) == -ENOTTY,
+		     "ioctl_implements: an unknown number -> -ENOTTY");
+}
+
+/* AMDKFD_IOC_GET_PROCESS_APERTURES: reports the node windows from GMC state,
+ * and refuses a device that never probed rather than inventing a window. */
+static void test_get_process_apertures(void)
+{
+	struct amdoss_gpu_device adev;
+
+	memset(&adev, 0, sizeof(adev));
+	amdoss_check(amdoss_gpu_kfd_get_process_apertures(&adev) == -ENODEV,
+		     "get_process_apertures: unprobed device -> -ENODEV");
+	amdoss_check(amdoss_gpu_kfd_get_process_apertures(NULL) == -EINVAL,
+		     "get_process_apertures: NULL adev -> -EINVAL");
+
+	adev.kfd.initialized = true;
+	adev.gmc.initialized = true;
+	adev.gmc.vram_start = 0x10000000ull;
+	adev.gmc.vram_end = 0x1fffffffull;
+	adev.gmc.gart_start = 0x20000000ull;
+	adev.gmc.gart_end = 0x2fffffffull;
+	amdoss_check(amdoss_gpu_kfd_get_process_apertures(&adev) == 0,
+		     "get_process_apertures: probed device -> 0");
+	amdoss_check(adev.kfd.num_apertures == 2,
+		     "get_process_apertures: reports the VRAM and GART windows");
+	amdoss_check(adev.kfd.apertures[0].base == adev.gmc.vram_start &&
+		     adev.kfd.apertures[0].limit == adev.gmc.vram_end,
+		     "get_process_apertures: node 0 is the VRAM range");
+	amdoss_check(adev.kfd.apertures[1].base == adev.gmc.gart_start &&
+		     adev.kfd.apertures[1].limit == adev.gmc.gart_end,
+		     "get_process_apertures: node 1 is the GART range");
+
+	/* No GART window -> just the one node, still 0. */
+	adev.gmc.gart_start = 0;
+	adev.gmc.gart_end = 0;
+	amdoss_check(amdoss_gpu_kfd_get_process_apertures(&adev) == 0 &&
+		     adev.kfd.num_apertures == 1,
+		     "get_process_apertures: no GART window -> one node");
+}
+
+/* AMDKFD_IOC_ACQUIRE_VM: node 0 is the one this device answers. */
+static void test_acquire_vm(void)
+{
+	struct amdoss_gpu_kfd kfd;
+
+	memset(&kfd, 0, sizeof(kfd));
+	amdoss_check(amdoss_gpu_kfd_acquire_vm(&kfd, 0) == 0,
+		     "acquire_vm: gpu_id 0 -> 0");
+	amdoss_check(kfd.vm_acquired && kfd.vm_gpu_id == 0,
+		     "acquire_vm: records the acquired node");
+	amdoss_check(amdoss_gpu_kfd_acquire_vm(&kfd, 0) == 0,
+		     "acquire_vm: repeat acquire is idempotent");
+	amdoss_check(amdoss_gpu_kfd_acquire_vm(&kfd, 3) == -EINVAL,
+		     "acquire_vm: a node this device is not -> -EINVAL");
+	amdoss_check(amdoss_gpu_kfd_acquire_vm(NULL, 0) == -EINVAL,
+		     "acquire_vm: NULL kfd -> -EINVAL");
+}
+
+/* AMDKFD_IOC_ALLOC/FREE/MAP_MEMORY_OF_GPU: a bump allocator keyed by handle,
+ * and every refusal a defined errno rather than a fabricated result. */
+static void test_gpu_memory(void)
+{
+	struct amdoss_gpu_kfd kfd;
+	struct amdoss_gpu_gmc gmc;
+	u64 va = 0;
+	u32 handle = 0;
+
+	memset(&kfd, 0, sizeof(kfd));
+	memset(&gmc, 0, sizeof(gmc));
+
+	/* Unprobed region: nothing to hand out. */
+	amdoss_check(amdoss_gpu_kfd_alloc_memory_of_gpu(&kfd, &gmc, 4096, &va,
+							&handle) == -ENODEV,
+		     "alloc_memory_of_gpu: unprobed region -> -ENODEV");
+
+	gmc.initialized = true;
+	gmc.gart_start = 0x20000000ull;
+	gmc.gart_end = 0x2000ffffull;	/* 64 KiB */
+
+	amdoss_check(amdoss_gpu_kfd_alloc_memory_of_gpu(&kfd, &gmc, 0, &va,
+							&handle) == -EINVAL,
+		     "alloc_memory_of_gpu: size 0 -> -EINVAL");
+	amdoss_check(amdoss_gpu_kfd_alloc_memory_of_gpu(&kfd, &gmc, 4095, &va,
+							&handle) == -EINVAL,
+		     "alloc_memory_of_gpu: unaligned size -> -EINVAL");
+	amdoss_check(amdoss_gpu_kfd_alloc_memory_of_gpu(&kfd, &gmc, 0x20000, &va,
+							&handle) == -ENOMEM,
+		     "alloc_memory_of_gpu: larger than the region -> -ENOMEM");
+
+	amdoss_check(amdoss_gpu_kfd_alloc_memory_of_gpu(&kfd, &gmc, 4096, &va,
+							&handle) == 0,
+		     "alloc_memory_of_gpu: first allocation -> 0");
+	amdoss_check(va == gmc.gart_start && handle != 0,
+		     "alloc_memory_of_gpu: hands out the region base and a handle");
+	amdoss_check(kfd.mem_bytes == 4096 && kfd.num_allocs == 1,
+		     "alloc_memory_of_gpu: records the allocation");
+
+	/* The next allocation lands after the first, with a distinct handle. */
+	{
+		u64 va2 = 0;
+		u32 handle2 = 0;
+
+		amdoss_check(amdoss_gpu_kfd_alloc_memory_of_gpu(&kfd, &gmc, 4096,
+								&va2, &handle2) == 0,
+			     "alloc_memory_of_gpu: second allocation -> 0");
+		amdoss_check(va2 == va + 4096 && handle2 != handle,
+			     "alloc_memory_of_gpu: bump allocates and renumbers");
+	}
+
+	/* MAP and FREE address the allocation by handle. */
+	amdoss_check(amdoss_gpu_kfd_map_memory_to_gpu(&kfd, handle) == 0,
+		     "map_memory_to_gpu: a live handle -> 0");
+	amdoss_check(kfd.mem_map_count == 1,
+		     "map_memory_to_gpu: counts the mapped allocation");
+	amdoss_check(amdoss_gpu_kfd_map_memory_to_gpu(&kfd, 0) == -EINVAL,
+		     "map_memory_to_gpu: handle 0 -> -EINVAL");
+	amdoss_check(amdoss_gpu_kfd_map_memory_to_gpu(&kfd, 0xdeadbeefu) == -ENOENT,
+		     "map_memory_to_gpu: a handle never handed out -> -ENOENT");
+
+	amdoss_check(amdoss_gpu_kfd_free_memory_of_gpu(&kfd, handle) == 0,
+		     "free_memory_of_gpu: a live handle -> 0");
+	amdoss_check(kfd.mem_bytes == 4096,
+		     "free_memory_of_gpu: returns the bytes allocated");
+	amdoss_check(amdoss_gpu_kfd_free_memory_of_gpu(&kfd, handle) == -ENOENT,
+		     "free_memory_of_gpu: a second free of the same handle -> -ENOENT");
+	amdoss_check(amdoss_gpu_kfd_free_memory_of_gpu(&kfd, 0) == -EINVAL,
+		     "free_memory_of_gpu: handle 0 -> -EINVAL");
+
+	/* SET_SCRATCH_BACKING_VA is decoded but not driven: it says so. */
+	amdoss_check(amdoss_gpu_kfd_set_scratch_backing_va(&kfd, 0x1000, 0) ==
+		     -EOPNOTSUPP,
+		     "set_scratch_backing_va: decoded but unimplemented -> -EOPNOTSUPP");
+}
+
 int main(void)
 {
 	/* The driver file repeats the queue-type numbering for the Kbuild build;
@@ -267,6 +461,10 @@ int main(void)
 	test_queue_destroy();
 	test_scratch_layout();
 	test_init_fini();
+	test_ioctl_command_table();
+	test_get_process_apertures();
+	test_acquire_vm();
+	test_gpu_memory();
 
 	return amdoss_summary();
 }

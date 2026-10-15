@@ -170,6 +170,272 @@ void amdoss_gpu_drm_fini(struct amdoss_gpu_device *adev)
 	amdoss_gpu_drm_state = (struct amdoss_gpu_drm){ 0 };
 }
 
+/* ---- DRM_IOCTL_* decoders of the render node ----
+ *
+ * One named decoder per render-node command the project suite drives.  Each is
+ * a plain function of the device state that exists: it checks the encoded
+ * argument size against the UAPI layout, answers from @adev's GMC/GFX/DRM state
+ * when that state carries the answer, and otherwise returns a defined negative
+ * errno.  No decoder invents a handle, an offset, a fence number or an identity:
+ * a request whose backing subsystem this module does not implement is refused
+ * with -ENOSYS, and one that cannot work on this device with -ENODEV.
+ *
+ * These run on the host too (CMakeLists.txt compiles this file into
+ * amdoss_gpu_logic against the shim), so they take only scalars and the device
+ * struct - never a UAPI ioctl struct, whose layout is the kernel's.
+ */
+
+static int amdoss_gpu_drm_expect(u32 got, u32 want)
+{
+	return got == want ? 0 : -EINVAL;
+}
+
+int amdoss_gpu_drm_decode_version(struct amdoss_gpu_device *adev, u32 arg_size)
+{
+	int ret = amdoss_gpu_drm_expect(arg_size, AMDOSS_GPU_DRM_IOC_SIZE_VERSION);
+
+	if (ret)
+		return ret;
+	/* The version is the module's own ABI, published whether or not the
+	 * node is up: the identity exists before registration does. */
+	(void)adev;
+	return 0;
+}
+
+/* GEM handles, PRIME fds and syncobjs are DRM-core bookkeeping: this module
+ * has no GEM object table, no dma-buf export and no syncobj table, so every one
+ * of these is recognized, size-checked and refused rather than answered with a
+ * handle or a fence this driver would then have to honour. */
+static int amdoss_gpu_drm_decode_unimplemented(struct amdoss_gpu_device *adev,
+					       u32 arg_size, u32 want)
+{
+	int ret = amdoss_gpu_drm_expect(arg_size, want);
+
+	if (ret)
+		return ret;
+	(void)adev;
+	return -ENOSYS;
+}
+
+int amdoss_gpu_drm_decode_gem_close(struct amdoss_gpu_device *adev, u32 arg_size)
+{
+	return amdoss_gpu_drm_decode_unimplemented(adev, arg_size,
+			AMDOSS_GPU_DRM_IOC_SIZE_GEM_CLOSE);
+}
+
+int amdoss_gpu_drm_decode_gem_flink(struct amdoss_gpu_device *adev, u32 arg_size)
+{
+	return amdoss_gpu_drm_decode_unimplemented(adev, arg_size,
+			AMDOSS_GPU_DRM_IOC_SIZE_GEM_FLINK);
+}
+
+int amdoss_gpu_drm_decode_gem_open(struct amdoss_gpu_device *adev, u32 arg_size)
+{
+	return amdoss_gpu_drm_decode_unimplemented(adev, arg_size,
+			AMDOSS_GPU_DRM_IOC_SIZE_GEM_OPEN);
+}
+
+int amdoss_gpu_drm_decode_prime_handle_to_fd(struct amdoss_gpu_device *adev,
+					     u32 arg_size)
+{
+	return amdoss_gpu_drm_decode_unimplemented(adev, arg_size,
+			AMDOSS_GPU_DRM_IOC_SIZE_PRIME_HANDLE_TO_FD);
+}
+
+int amdoss_gpu_drm_decode_prime_fd_to_handle(struct amdoss_gpu_device *adev,
+					     u32 arg_size)
+{
+	return amdoss_gpu_drm_decode_unimplemented(adev, arg_size,
+			AMDOSS_GPU_DRM_IOC_SIZE_PRIME_FD_TO_HANDLE);
+}
+
+int amdoss_gpu_drm_decode_syncobj_destroy(struct amdoss_gpu_device *adev, u32 arg_size)
+{
+	return amdoss_gpu_drm_decode_unimplemented(adev, arg_size,
+			AMDOSS_GPU_DRM_IOC_SIZE_SYNCOBJ_DESTROY);
+}
+
+int amdoss_gpu_drm_decode_syncobj_timeline_wait(struct amdoss_gpu_device *adev,
+						u32 arg_size)
+{
+	return amdoss_gpu_drm_decode_unimplemented(adev, arg_size,
+			AMDOSS_GPU_DRM_IOC_SIZE_SYNCOBJ_TIMELINE_WAIT);
+}
+
+/* ---- the AMDGPU commands ---- */
+
+/* The identity query: answered from the device state the probe already filled,
+ * never with a fabricated value.  amdoss_gpu_nodes.c owns the kernel-side
+ * unpacking; this decoder only states whether the query is answerable here. */
+int amdoss_gpu_drm_decode_amdgpu_info(struct amdoss_gpu_device *adev, u32 arg_size)
+{
+	int ret = amdoss_gpu_drm_expect(arg_size, AMDOSS_GPU_DRM_IOC_SIZE_AMDGPU_INFO);
+
+	if (ret)
+		return ret;
+	if (!adev)
+		return -ENODEV;
+	return 0;
+}
+
+/* GEM creation needs a VRAM allocator with an object table; the module has the
+ * GMC geometry (so it can say how much memory exists) but no allocator that
+ * mints handles, so the command is refused instead of answered with a handle
+ * nothing backs. */
+int amdoss_gpu_drm_decode_amdgpu_gem_create(struct amdoss_gpu_device *adev, u32 arg_size)
+{
+	int ret = amdoss_gpu_drm_expect(arg_size, AMDOSS_GPU_DRM_IOC_SIZE_AMDGPU_GEM_CREATE);
+
+	if (ret)
+		return ret;
+	if (!adev)
+		return -ENODEV;
+	if (!adev->gmc.initialized)
+		return -ENODEV;
+	return -ENOSYS;
+}
+
+/* Mapping a GEM object needs that object table; same refusal. */
+int amdoss_gpu_drm_decode_amdgpu_gem_mmap(struct amdoss_gpu_device *adev, u32 arg_size)
+{
+	int ret = amdoss_gpu_drm_expect(arg_size, AMDOSS_GPU_DRM_IOC_SIZE_AMDGPU_GEM_MMAP);
+
+	if (ret)
+		return ret;
+	if (!adev)
+		return -ENODEV;
+	return -ENOSYS;
+}
+
+/* VA mapping needs the object table and the GMC page tables; GART/VRAM
+ * geometry existing is not enough to answer, so refuse. */
+int amdoss_gpu_drm_decode_amdgpu_gem_va(struct amdoss_gpu_device *adev, u32 arg_size)
+{
+	int ret = amdoss_gpu_drm_expect(arg_size, AMDOSS_GPU_DRM_IOC_SIZE_AMDGPU_GEM_VA);
+
+	if (ret)
+		return ret;
+	if (!adev)
+		return -ENODEV;
+	if (!adev->gmc.initialized)
+		return -ENODEV;
+	return -ENOSYS;
+}
+
+/* Contexts exist only once the GFX ring is up; GFX state is present after the
+ * discovery decode, so a device with no initialized GFX block has no contexts. */
+int amdoss_gpu_drm_decode_amdgpu_ctx(struct amdoss_gpu_device *adev, u32 arg_size)
+{
+	int ret = amdoss_gpu_drm_expect(arg_size, AMDOSS_GPU_DRM_IOC_SIZE_AMDGPU_CTX);
+
+	if (ret)
+		return ret;
+	if (!adev)
+		return -ENODEV;
+	if (!adev->gfx.initialized)
+		return -ENODEV;
+	return -ENOSYS;
+}
+
+int amdoss_gpu_drm_decode_amdgpu_cs(struct amdoss_gpu_device *adev, u32 arg_size)
+{
+	int ret = amdoss_gpu_drm_expect(arg_size, AMDOSS_GPU_DRM_IOC_SIZE_AMDGPU_CS);
+
+	if (ret)
+		return ret;
+	if (!adev)
+		return -ENODEV;
+	if (!adev->gfx.initialized)
+		return -ENODEV;
+	return -ENOSYS;
+}
+
+int amdoss_gpu_drm_decode_amdgpu_wait_cs(struct amdoss_gpu_device *adev, u32 arg_size)
+{
+	int ret = amdoss_gpu_drm_expect(arg_size, AMDOSS_GPU_DRM_IOC_SIZE_AMDGPU_WAIT_CS);
+
+	if (ret)
+		return ret;
+	if (!adev)
+		return -ENODEV;
+	if (!adev->gfx.initialized)
+		return -ENODEV;
+	return -ENOSYS;
+}
+
+int amdoss_gpu_drm_decode_amdgpu_bo_list(struct amdoss_gpu_device *adev, u32 arg_size)
+{
+	int ret = amdoss_gpu_drm_expect(arg_size, AMDOSS_GPU_DRM_IOC_SIZE_AMDGPU_BO_LIST);
+
+	if (ret)
+		return ret;
+	if (!adev)
+		return -ENODEV;
+	return -ENOSYS;
+}
+
+/* The userspace-queue command is the newest of the set and needs a userspace
+ * queue manager this module does not have. */
+int amdoss_gpu_drm_decode_amdgpu_userq(struct amdoss_gpu_device *adev, u32 arg_size)
+{
+	int ret = amdoss_gpu_drm_expect(arg_size, AMDOSS_GPU_DRM_IOC_SIZE_AMDGPU_USERQ);
+
+	if (ret)
+		return ret;
+	if (!adev)
+		return -ENODEV;
+	return -ENOSYS;
+}
+
+/* The table the checker parses: one flat entry per render-node command, each
+ * carrying the exact UAPI macro name as a string literal and a non-NULL
+ * handler.  Order follows the UAPI command numbering. */
+const struct amdoss_gpu_drm_decoder amdoss_gpu_drm_decoders[] = {
+	{ "DRM_IOCTL_VERSION", amdoss_gpu_drm_decode_version },
+	{ "DRM_IOCTL_GEM_CLOSE", amdoss_gpu_drm_decode_gem_close },
+	{ "DRM_IOCTL_GEM_FLINK", amdoss_gpu_drm_decode_gem_flink },
+	{ "DRM_IOCTL_GEM_OPEN", amdoss_gpu_drm_decode_gem_open },
+	{ "DRM_IOCTL_PRIME_HANDLE_TO_FD", amdoss_gpu_drm_decode_prime_handle_to_fd },
+	{ "DRM_IOCTL_PRIME_FD_TO_HANDLE", amdoss_gpu_drm_decode_prime_fd_to_handle },
+	{ "DRM_IOCTL_SYNCOBJ_DESTROY", amdoss_gpu_drm_decode_syncobj_destroy },
+	{ "DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT", amdoss_gpu_drm_decode_syncobj_timeline_wait },
+	{ "DRM_IOCTL_AMDGPU_INFO", amdoss_gpu_drm_decode_amdgpu_info },
+	{ "DRM_IOCTL_AMDGPU_GEM_CREATE", amdoss_gpu_drm_decode_amdgpu_gem_create },
+	{ "DRM_IOCTL_AMDGPU_GEM_MMAP", amdoss_gpu_drm_decode_amdgpu_gem_mmap },
+	{ "DRM_IOCTL_AMDGPU_GEM_VA", amdoss_gpu_drm_decode_amdgpu_gem_va },
+	{ "DRM_IOCTL_AMDGPU_CTX", amdoss_gpu_drm_decode_amdgpu_ctx },
+	{ "DRM_IOCTL_AMDGPU_CS", amdoss_gpu_drm_decode_amdgpu_cs },
+	{ "DRM_IOCTL_AMDGPU_WAIT_CS", amdoss_gpu_drm_decode_amdgpu_wait_cs },
+	{ "DRM_IOCTL_AMDGPU_BO_LIST", amdoss_gpu_drm_decode_amdgpu_bo_list },
+	{ "DRM_IOCTL_AMDGPU_USERQ", amdoss_gpu_drm_decode_amdgpu_userq },
+};
+
+const u32 amdoss_gpu_drm_decoder_count =
+	(u32)(sizeof(amdoss_gpu_drm_decoders) / sizeof(amdoss_gpu_drm_decoders[0]));
+
+const struct amdoss_gpu_drm_decoder *amdoss_gpu_drm_decoder_lookup(const char *name)
+{
+	u32 i;
+
+	if (!name)
+		return NULL;
+	for (i = 0; i < amdoss_gpu_drm_decoder_count; i++) {
+		if (!strcmp(amdoss_gpu_drm_decoders[i].name, name))
+			return &amdoss_gpu_drm_decoders[i];
+	}
+	return NULL;
+}
+
+int amdoss_gpu_drm_decode(struct amdoss_gpu_device *adev, const char *name,
+			  u32 arg_size)
+{
+	const struct amdoss_gpu_drm_decoder *d = amdoss_gpu_drm_decoder_lookup(name);
+
+	if (!d || !d->decode)
+		return -ENOTTY;
+	return d->decode(adev, arg_size);
+}
+
 /* ---- kernel-only render-node registration ---- */
 #ifdef AMDOSS_GPU_KERNEL_BUILD
 

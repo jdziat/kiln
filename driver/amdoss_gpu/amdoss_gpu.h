@@ -53,9 +53,20 @@ enum amdoss_gpu_bar {
 	AMDOSS_GPU_BAR_MAX	= 6,
 };
 
-/* IP-discovery binary header signature ("IPDS" little-endian) and table ids. */
+/* IP-discovery signatures.  The PSP-published binary header carries upstream
+ * BINARY_SIGNATURE; the table header carries "IPDS".  A TMR the PSP has not
+ * published yet reads back all-zero or all-ones, so the binary signature is
+ * what separates "not ready yet" from "corrupt".
+ */
+#define AMDOSS_BINARY_SIGNATURE		0x28211407
 #define AMDOSS_IP_DISCOVERY_SIGNATURE	0x53445049
 #define AMDOSS_GC_TABLE_ID		0x4347
+
+/* How long to wait for the PSP to publish the discovery table (upstream allows
+ * up to two seconds for IFWI init) and how often to re-read the TMR.
+ */
+#define AMDOSS_DISCOVERY_WAIT_US	(2 * 1000 * 1000)
+#define AMDOSS_DISCOVERY_POLL_MS	10
 
 /* The discovery TMR sits this far below the top of VRAM. */
 #define AMDOSS_DISCOVERY_TMR_OFFSET	(64 * 1024)
@@ -270,6 +281,29 @@ struct amdoss_gpu_gfx {
  * process may create on this device. */
 #define AMDOSS_GPU_KFD_MAX_QUEUES	32
 
+/* GPU allocations ALLOC_MEMORY_OF_GPU hands out and MAP/FREE address by
+ * handle; upstream needs at least one live allocation per queue plus its
+ * kernarg and scratch rings. */
+#define AMDOSS_GPU_KFD_MAX_ALLOCS	64
+
+/* Aperture entries GET_PROCESS_APERTURES may report; matches the UAPI's own
+ * NUM_OF_SUPPORTED_GPUS so the args struct never overflows. */
+#define AMDOSS_GPU_KFD_MAX_APERTURES	7
+
+/**
+ * struct amdoss_gpu_kfd_alloc - one ALLOC_MEMORY_OF_GPU allocation.
+ * @handle: the handle the UAPI reports and MAP/FREE index with, 0 when free
+ * @gpu_va: its base in GPU (MC) address space
+ * @size: its size in bytes, page aligned
+ * @mapped: true once MAP_MEMORY_TO_GPU accepted it
+ */
+struct amdoss_gpu_kfd_alloc {
+	u32	handle;
+	u64	gpu_va;
+	u64	size;
+	bool	mapped;
+};
+
 /**
  * struct amdoss_gpu_kfd_queue - one KFD queue slot.
  * @slot: slot index in struct amdoss_gpu_kfd
@@ -302,6 +336,20 @@ struct amdoss_gpu_kfd_queue {
  * @event_mask: bits of KFD_IOC_EVENT_* currently signalled
  * @queue: queue slots
  * @initialized: true once sw_init has run
+ * @vm_acquired: true once AMDKFD_IOC_ACQUIRE_VM bound the process VM
+ * @vm_gpu_id: the gpu_id ACQUIRE_VM bound to, valid when @vm_acquired
+ * @apertures: the node apertures GET_PROCESS_APERTURES reports, one per node
+ * @num_apertures: how many of @apertures are filled in
+ * @mem_base: first GPU address handed out by ALLOC_MEMORY_OF_GPU
+ * @mem_next: next free GPU address in that same region
+ * @mem_bytes: bytes currently allocated out of @mem_base
+ * @next_handle: the next handle to hand out; handles start at 1, 0 is invalid
+ * @num_allocs: live entries of @allocs
+ * @mem_map_count: how many allocations MAP_MEMORY_TO_GPU has mapped
+ * @allocs: the live allocations MAP/FREE index by handle
+ * (the fields above are append-only extensions: every field of this struct
+ * that existed before them keeps its offset, so the kernel/host split stays
+ * one ABI);
  */
 struct amdoss_gpu_kfd {
 	u32	num_queues;
@@ -310,6 +358,22 @@ struct amdoss_gpu_kfd {
 	u64	event_mask;
 	struct amdoss_gpu_kfd_queue queue[AMDOSS_GPU_KFD_MAX_QUEUES];
 	bool	initialized;
+
+	/* ---- append-only, added with the 8-command dispatch ---- */
+	bool	vm_acquired;
+	u32	vm_gpu_id;
+	struct {
+		u64	base;
+		u64	limit;
+	} apertures[AMDOSS_GPU_KFD_MAX_APERTURES];
+	u32	num_apertures;
+	u64	mem_base;
+	u64	mem_next;
+	u64	mem_bytes;
+	u32	next_handle;
+	u32	num_allocs;
+	u32	mem_map_count;
+	struct amdoss_gpu_kfd_alloc allocs[AMDOSS_GPU_KFD_MAX_ALLOCS];
 };
 
 /**
@@ -483,8 +547,82 @@ int amdoss_gpu_kfd_queue_destroy(struct amdoss_gpu_kfd *kfd, u32 slot);
 /* Compute-scratch layout: base aligned up to the wave size, size per CU. */
 int amdoss_gpu_kfd_scratch_layout(u64 base, u32 num_cu, u64 *out_base, u64 *out_size);
 
-/* Kernel-only node bring-up on the PCI probe/remove path: the DRM
- * render node and /dev/kfd are published by amdoss_gpu_nodes.c. */
+/* ---- the AMDKFD_IOC_* command surface (pure, host-testable) -------------
+ *
+ * amdoss_gpu_kfd.c decodes and answers the eight AMDKFD_IOC_* commands the
+ * validation suite drives.  These helpers are the whole decision, with no
+ * kernel dependency, so tests/drv-gpu-kfd.c exercises them against the shim
+ * and tools/check-kfd-ioctls.sh joins them against the UAPI header.
+ *
+ * None of them fabricates a result: each answers 0 only when the state it
+ * reads says yes, and a defined negative errno (-ENOTTY for a command this
+ * driver does not implement, -EINVAL for a malformed one, -ENODEV/-ENOSPC/
+ * -ENOMEM for one the device state refuses) otherwise.
+ */
+
+/* Number of AMDKFD_IOC_* commands this driver decodes; the table and the
+ * kernel switch must both agree with it. */
+#define AMDOSS_GPU_KFD_IOCTL_COUNT	8
+
+/* The one entry per command the checkers read: the _IOC nr and the UAPI name.
+ * Valid for 0 <= i < AMDOSS_GPU_KFD_IOCTL_COUNT. */
+struct amdoss_gpu_kfd_ioctl {
+	u32		number;		/* the AMDKFD_IOC_* _IOC nr */
+	const char	*uapi_name;	/* the UAPI macro, for the checker */
+};
+const struct amdoss_gpu_kfd_ioctl *
+amdoss_gpu_kfd_ioctl_entry(u32 index);
+
+/* The export tests/drv-gpu-kfd.c and the checker join against the UAPI: the
+ * numbers this driver decodes, in the same order as the table above. */
+extern const struct amdoss_gpu_kfd_ioctl
+	amdoss_gpu_kfd_ioctl_table[AMDOSS_GPU_KFD_IOCTL_COUNT];
+extern const u32 amdoss_gpu_kfd_ioctl_numbers[AMDOSS_GPU_KFD_IOCTL_COUNT];
+
+/* Decode cmd against the eight commands above: 0 when some handler answers
+ * it, -ENOTTY when the driver does not decode it, -EINVAL when it does but
+ * carries no argument.  Pure: it reads @cmd alone. */
+int amdoss_gpu_kfd_ioctl_implements(u32 cmd);
+
+/* AMDKFD_IOC_GET_PROCESS_APERTURES: fill @kfd->apertures with the node
+ * windows this device exposes and set @kfd->num_apertures.  0, or -ENODEV
+ * when the device is not initialised (there is no aperture to report). */
+int amdoss_gpu_kfd_get_process_apertures(struct amdoss_gpu_device *adev);
+
+/* AMDKFD_IOC_ACQUIRE_VM: bind the process to @gpu_id once.  0, -EINVAL for a
+ * gpu_id no node answers. */
+int amdoss_gpu_kfd_acquire_vm(struct amdoss_gpu_kfd *kfd, u32 gpu_id);
+
+/* AMDKFD_IOC_ALLOC_MEMORY_OF_GPU: hand out @size bytes from the device's
+ * GPU-address region and report the address in @out_gpu_va.  0, -EINVAL for
+ * a zero/unaligned @size, -ENOMEM when the region cannot satisfy it. */
+int amdoss_gpu_kfd_alloc_memory_of_gpu(struct amdoss_gpu_kfd *kfd,
+				       const struct amdoss_gpu_gmc *gmc,
+				       u64 size, u64 *out_gpu_va,
+				       u32 *out_handle);
+
+/* AMDKFD_IOC_MAP_MEMORY_TO_GPU: map the allocation @handle names.  0,
+ * -EINVAL for handle 0, -ENOENT for a handle ALLOC never handed out. */
+int amdoss_gpu_kfd_map_memory_to_gpu(struct amdoss_gpu_kfd *kfd, u32 handle);
+
+/* AMDKFD_IOC_FREE_MEMORY_OF_GPU: return the allocation @handle names.  0,
+ * -EINVAL for handle 0, -ENOENT for a handle ALLOC never handed out. */
+int amdoss_gpu_kfd_free_memory_of_gpu(struct amdoss_gpu_kfd *kfd, u32 handle);
+
+/* AMDKFD_IOC_SET_SCRATCH_BACKING_VA: this driver decodes it but the suite
+ * does not drive it; -EOPNOTSUPP until a user really asks for it. */
+int amdoss_gpu_kfd_set_scratch_backing_va(struct amdoss_gpu_kfd *kfd,
+					  u64 va_addr, u32 gpu_id);
+
+/* Kernel-only node registration/teardown, implemented inside the
+ * AMDOSS_GPU_KERNEL_BUILD blocks of amdoss_gpu_drm.c and amdoss_gpu_kfd.c and
+ * called only from the PCI probe/remove path. */
+#ifdef AMDOSS_GPU_KERNEL_BUILD
+int amdoss_gpu_drm_register(struct amdoss_gpu_device *adev);
+void amdoss_gpu_drm_unregister(struct amdoss_gpu_device *adev);
+int amdoss_gpu_kfd_register(struct amdoss_gpu_device *adev);
+void amdoss_gpu_kfd_unregister(struct amdoss_gpu_device *adev);
+#endif
 int amdoss_gpu_kfd_init(struct amdoss_gpu_device *adev);
 void amdoss_gpu_kfd_fini(struct amdoss_gpu_device *adev);
 
