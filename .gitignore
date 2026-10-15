@@ -9,3 +9,4 @@ PLAN.md.yours.yours
 *.yours
 /Testing/
 /dist/
+/.build/
