@@ -265,8 +265,29 @@ static int amdoss_gpu_probe(struct pci_dev *pdev, const struct pci_device_id *id
 	if (ret)
 		goto err_gmc_fini;
 
+	ret = amdoss_gpu_drm_init(adev);
+	if (ret)
+		goto err_gmc_hw_fini;
+
+	ret = amdoss_gpu_kfd_init(adev);
+	if (ret)
+		goto err_drm_fini;
+
+	/* The DRM render node and /dev/kfd.  This is the step that makes the
+	 * replacement a loadable *driver* rather than a device-less PCI stub:
+	 * without it there is no /dev/dri/renderD128 and no /dev/kfd. */
+	ret = amdoss_gpu_nodes_register(adev);
+	if (ret)
+		goto err_kfd_fini;
+
 	return 0;
 
+err_kfd_fini:
+	amdoss_gpu_kfd_fini(adev);
+err_drm_fini:
+	amdoss_gpu_drm_fini(adev);
+err_gmc_hw_fini:
+	amdoss_gpu_gmc_hw_fini(adev);
 err_gmc_fini:
 	amdoss_gpu_gmc_sw_fini(adev);
 err_unmap:
@@ -290,6 +311,9 @@ static void amdoss_gpu_remove(struct pci_dev *pdev)
 
 	if (!adev)
 		return;
+	amdoss_gpu_nodes_unregister(adev);
+	amdoss_gpu_kfd_fini(adev);
+	amdoss_gpu_drm_fini(adev);
 	amdoss_gpu_gmc_hw_fini(adev);
 	amdoss_gpu_gmc_sw_fini(adev);
 	amdoss_gpu_bar_unmap(adev);
