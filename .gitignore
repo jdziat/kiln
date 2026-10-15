@@ -9,4 +9,7 @@ PLAN.md.yours.yours
 *.yours
 /Testing/
 /dist/
-/.build/
+
+# Build output / logs (never tracked)
+.build/
+*.log
