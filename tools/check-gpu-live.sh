@@ -73,7 +73,11 @@ MODE=""
 DO_ROLLBACK=0
 
 # These three, and only these three, are the live preconditions.
-NODE_RENDER="/dev/dri/renderD128"
+# The render node is discovered, never assumed: the patched amdgpu hands out
+# card1/renderD129 on this box, while a first-node driver gives card0/renderD128.
+# AMDOSS_NODE_RENDER overrides; the self-test fixtures keep the default because
+# their captured state is renderD128.
+NODE_RENDER="${AMDOSS_NODE_RENDER:-/dev/dri/renderD128}"
 NODE_KFD="/dev/kfd"
 EXPECT_TOTAL=23
 EXPECT_SKIPPED=0
@@ -88,6 +92,26 @@ MODULES_FILE="${AMDOSS_MODULES_FILE:-${DRY_ROOT}/proc/modules}"
 # Offline live-mode support for the self-test only: a captured ctest output to
 # parse instead of running the suite. Never set on the person's machine.
 FORCE_CAPTURE="${AMDOSS_FORCE_CAPTURE:-}"
+
+# Pick the render node the driver actually published under $1 (a root, real / or
+# an AMDOSS_DRY_ROOT). renderD129/card1 first, then renderD128/card0, then any
+# renderD<n> present at all. Leaves NODE_RENDER alone when nothing is found, so
+# the missing-node path still reports the precondition it could not meet.
+discover_render_node() {
+	local root="$1" n
+	for n in renderD129 renderD128; do
+		if [ -c "${root}/dev/dri/${n}" ] || [ -L "${root}/dev/dri/${n}" ]; then
+			NODE_RENDER="/dev/dri/${n}"; return 0
+		fi
+	done
+	for n in "${root}"/dev/dri/renderD*; do
+		[ -e "$n" ] || continue
+		n="${n#"${root}"}"
+		[ "$n" = "/dev/dri/renderD*" ] && continue
+		NODE_RENDER="$n"; return 0
+	done
+	return 1
+}
 
 hr() { printf '\n== %s ==\n' "$*"; }
 say() { printf '%s\n' "$*"; }
@@ -266,6 +290,7 @@ judge_preconditions() {
 }
 
 dry_mode() {
+	discover_render_node "$DRY_ROOT"
 	gather_state
 	hr "dry: preconditions for the live reading"
 	local unmet=0
@@ -368,6 +393,7 @@ rollback_assertions() {
 
 live_mode() {
 	local rc=0
+	discover_render_node "$DRY_ROOT"
 	if ! live_assert_preconditions; then
 		# With --rollback the person is past step 3: the nodes are supposed to be
 		# gone and the stock driver back, which is precisely what this asserts.
@@ -574,7 +600,7 @@ self_test() {
 		local lout lrc
 		lout="$(AMDOSS_DRY_ROOT="$lb" AMDOSS_FORCE_CAPTURE="$b0" bash "$0" --live 2>&1)"; lrc=$?
 		self_check "live-pass-branch" "live with a 23/0 capture prints PASS and exits 0 (rc=$lrc)" \
-			"$([ "$lrc" -eq 0 ] && printf '%s\n' "$lout" | grep -q '^PASS: /dev/dri/renderD128' ; echo $?)"
+			"$([ "$lrc" -eq 0 ] && printf '%s\n' "$lout" | grep -q '^PASS: /dev/dri/renderD[0-9]*' ; echo $?)"
 		lout="$(AMDOSS_DRY_ROOT="$lb" AMDOSS_FORCE_CAPTURE="$a" bash "$0" --live 2>&1)"; lrc=$?
 		self_check "live-fail-branch" "live with a 23/18 capture fails and exits nonzero (rc=$lrc)" "$([ "$lrc" -ne 0 ]; echo $?)"
 		lout="$(AMDOSS_DRY_ROOT="$rb" bash "$0" --live --rollback 2>&1)"; lrc=$?

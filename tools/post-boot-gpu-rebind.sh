@@ -58,8 +58,28 @@ MODKO="${MODKO:-driver/amdoss_gpu/amdoss_gpu.ko}"
 LOG="${LOG:-docs/validation-evidence/p3b/post-boot-live.log}"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-60}"
 
-NODE_RENDER=/dev/dri/renderD128
+# The render node the patched amdgpu publishes is card1 -> renderD129 on this
+# box, not the first-node card0/renderD128; discover it rather than assume the
+# name. AMDOSS_NODE_RENDER overrides. Refreshed after every wait iteration,
+# because a freshly bound driver may publish a different node than the one the
+# stock driver left behind.
+NODE_RENDER="${AMDOSS_NODE_RENDER:-}"
 NODE_KFD=/dev/kfd
+
+pick_render_node() {
+	local n
+	[ -n "${AMDOSS_NODE_RENDER:-}" ] && { NODE_RENDER="$AMDOSS_NODE_RENDER"; return 0; }
+	for n in /dev/dri/renderD129 /dev/dri/renderD128; do
+		[ -c "$n" ] && { NODE_RENDER="$n"; return 0; }
+	done
+	for n in /dev/dri/renderD*; do
+		[ -c "$n" ] || continue
+		NODE_RENDER="$n"; return 0
+	done
+	NODE_RENDER=/dev/dri/renderD128
+	return 1
+}
+pick_render_node
 SYSFS_DRV=/sys/bus/pci/drivers
 AMDGPU_DRV="$SYSFS_DRV/amdgpu"
 AMDOSS_DRV="$SYSFS_DRV/amdoss_gpu"
@@ -124,7 +144,7 @@ fail=0
 
 # -- 1. wait for the render node and kfd -----------------------------------
 hr
-say "1. wait for $NODE_RENDER and $NODE_KFD"
+say "1. wait for the render node (card*/renderD*) and $NODE_KFD"
 if [ "$DRY_RUN" -eq 1 ]; then
 	say "  (dry-run: would poll every 2 s up to ${WAIT_TIMEOUT}s for both nodes)"
 elif [ -c "$NODE_RENDER" ] && [ -c "$NODE_KFD" ]; then
@@ -132,9 +152,11 @@ elif [ -c "$NODE_RENDER" ] && [ -c "$NODE_KFD" ]; then
 else
 	waited=0
 	while [ "$waited" -lt "$WAIT_TIMEOUT" ]; do
+		pick_render_node || true
 		if [ -c "$NODE_RENDER" ] && [ -c "$NODE_KFD" ]; then break; fi
 		sleep 2; waited=$((waited + 2))
 	done
+	pick_render_node || true
 	if [ -c "$NODE_RENDER" ] && [ -c "$NODE_KFD" ]; then
 		say "  both nodes present after ${waited}s"
 	else
