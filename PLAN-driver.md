@@ -19,7 +19,7 @@ Ownership then grows subsystem by subsystem, each step held to the same suite.
 | fact | value | how it was read |
 |---|---|---|
 | GPU driver | `amdgpu`, a **module** (`amdgpu.ko.zst`), srcversion `9BDBC866F55BF296F1B7FA2` | `modinfo -n amdgpu`, `/sys/module/amdgpu/srcversion` |
-| GPU binding | `0000:c5:00.0`, class `0380` (display controller), refcount 1 | `/sys/bus/pci/drivers/amdgpu/` |
+| GPU binding | **none** — `0000:c5:00.0` has no driver; `/sys/bus/pci/drivers/amdgpu/` lists only `module`; the stock `amdgpu` is stuck in `Unloading` after a 22:15 kernel oops in `isp_genpd_remove_device` during `amdgpu_device_fini_hw` | `readlink /sys/bus/pci/devices/0000:c5:00.0/driver`, `awk '$1=="amdgpu"' /proc/modules` |
 | GPU dependencies | split into DLKM: `amdgpu` + `amdxcp`, plus 13 shared `drm_*`/`ttm`/`video` modules | `modinfo -F depends amdgpu` |
 | NPU driver | `amdxdna`, bound to `1022:17f0`; live srcversion `6F5B77B5…` | `lsmod`, `/sys/module/amdxdna/srcversion` |
 | NPU source | XRT 2.23.0, on disk, the same commit (`558f164`) the live module was built from | `/usr/src/xrt-amdxdna-2.23.0` |
@@ -27,15 +27,43 @@ Ownership then grows subsystem by subsystem, each step held to the same suite.
 | GPU source, AMD out-of-tree | `amdgpu` DKMS 6.16.13-2278356.24.04, **1024 `.c`**, builds `amdgpu`+`amdttm`+`amdkcl` as modules; its DKMS build dir is only `kernel-6.8.0-146` | `/usr/src/amdgpu-6.16.13-2278356.24.04`, `/var/lib/dkms/amdgpu/` |
 | NPU reference source | XRT 2.23.0, on disk, the same commit (`558f164`) the live module was built from | `/usr/src/xrt-amdxdna-2.23.0` |
 | Build environment | out-of-tree module builds work; Secure Boot **off**; passwordless sudo; kernel source network-reachable | `mokutil --sb-state`, `build-replacement/build-module.sh` |
-| Display risk | an X session is live on the GPU (`card0`); `amdgpu` refcount 1 | `/tmp/.X11-unix`, `loginctl` |
+| Display risk | **none present** — no X or Wayland session, no `/dev/dri` at all (the GPU function is unbound); headless SSH only, so rebinding the GPU cannot take a console down | `who`, `loginctl list-sessions`, `ls /dev/dri` |
 
 Two consequences. Replacement-vs-scratch is still a real choice for the NPU,
 where the compiling source for the running kernel sits on disk and is already
 proven to load. For the GPU it is a real choice with a caveat that Phase 0
 answers: AMD's own out-of-tree `amdgpu` source is here and is written to build
 across kernels, but its DKMS build dirs target `6.8.0-146`, so building it for
-`7.0.0-38` is the open question, not an assumed win. And the GPU cannot be
-rebound without the display going with it — one PCI function, one driver.
+`7.0.0-38` is the open question, not an assumed win. On this node the GPU is already unbound, and the
+console is not on it (headless), so rebinding costs no display — but nothing can be
+bound until the wedge is cleared by a reboot (see
+`docs/driver-status/replacement-load-readiness.md`).
+
+## Execution status, 2026-10-14 23:33–00:10 UTC (measured)
+
+What is done, what is blocked, and by what — so nobody re-derives it:
+
+| thing | state | evidence |
+|---|---|---|
+| One command builds the replacement `.ko` for `7.0.0-38-generic` | **done** | `bash tools/check-loadable-replacement.sh` → exit 0, from an **empty** `build-replacement/` (fetch → extract → build → identity → link audit); transcript `docs/validation-evidence/replacement-build-from-scratch.txt` |
+| Identity is honest and distinct | **done** | built srcversion `7C39B0BF2FC38547B9EB678` ≠ shipped `9BDBC866F55BF296F1B7FA2`; vermagic `7.0.0-38-generic SMP preempt mod_unload modversions`; 311 PCI aliases identical to shipped (`diff` = 0) |
+| The module will load once the name is free | **proved as far as this boot allows** | 1129 symbols needed, **0 missing, 0 CRC mismatch** vs `/lib/modules/7.0.0-38-generic/build/Module.symvers`; and a throwaway out-of-tree module built the same way `insmod`-ed successfully (`hello_probe … Live`, rc 0), proving the loader works |
+| Binding `0000:c5:00.0` with our module | **BLOCKED, environmental** | the stock `amdgpu` is stuck in `Unloading` (22:15 oops), so `rmmod amdgpu` and `insmod` of ours both return `Device or resource busy`. `bash tools/load-replacement-gpu.sh --preflight` reports it; the swap is one command after a reboot |
+| One-command load + rollback | **done, unexercised** | `sudo bash tools/load-replacement-gpu.sh` / `--rollback`; `--preflight` changes nothing and is what runs today |
+| The library suite | **green modulo 18 GPU skips** | `bash tools/verify-baseline.sh` → 101/101 "passed", 0 failed (83 ran, 18 skipped, all `gpu-*` exit 77 because no GPU is bound). The brief's "green with no skips" needs a bound GPU and is **not** claimed |
+| Provenance names all four moved files | **done and asserted** | `driver/PROVENANCE.md` lines 52–55; `bash tools/check-provenance-queue-path.sh` → PASS (also checks the report's row 2.4) |
+| Hygiene: no `.yours`, ignore rules, SwiGLU fixture | **done and asserted** | `bash tools/check-hygiene.sh` → PASS |
+
+Not determinable on this node: whether the bound-and-running replacement passes
+`gpu-*` with zero skips, whether `dmesg` is clean on a real bind, and the source
+diff of our module against the shipped one at byte level (ours is upstream
+`v7.0.14` built with this toolchain; the shipped one is Ubuntu's build of the
+same release).
+
+Reporting note, not a fix: `.build/` (210 files, 63 MB) is **tracked** yet holds
+build outputs, including `amdoss.ko`. It is also load-bearing evidence for
+`tools/check-phase2.sh` rows 2.1–2.3, which read `aie2_*.o` and `.cmd` from it,
+so untracking it here would break that harness. Left as-is deliberately.
 
 ## Architecture, decided
 
