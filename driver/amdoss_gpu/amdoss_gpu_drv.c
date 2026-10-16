@@ -254,32 +254,20 @@ static int amdoss_gpu_probe(struct pci_dev *pdev, const struct pci_device_id *id
 		 adev->revision, adev->memsize_reg);
 
 	ret = amdoss_gpu_ip_discovery_read(adev, &adev->ip);
-	if (ret) {
-		/*
-		 * An unavailable IP-discovery table costs the register bases,
-		 * not the device.  This APU keeps the table in a PSP system-RAM
-		 * TMR rather than in the VRAM window read above, and nothing
-		 * the render node or /dev/kfd needs depends on it: carry on and
-		 * register them.  Only the GMC programming below requires the
-		 * decoded bases, so that alone is skipped.
-		 */
-		dev_warn(&pdev->dev,
-			 "amdoss: IP discovery read returned %d; registering the render node and /dev/kfd without register bases\n",
-			 ret);
-	} else {
-		dev_info(&pdev->dev,
-			 "amdoss: discovery v%u, %u dies, %u IPs, GC base 0x%x MMHUB base 0x%x\n",
-			 adev->ip.version, adev->ip.num_dies, adev->ip.num_ips,
-			 adev->ip.gc_base, adev->ip.mmhub_base);
+	if (ret)
+		goto err_unmap;
+	dev_info(&pdev->dev,
+		 "amdoss: discovery v%u, %u dies, %u IPs, GC base 0x%x MMHUB base 0x%x\n",
+		 adev->ip.version, adev->ip.num_dies, adev->ip.num_ips,
+		 adev->ip.gc_base, adev->ip.mmhub_base);
 
-		ret = amdoss_gpu_gmc_sw_init(adev);
-		if (ret)
-			goto err_unmap;
+	ret = amdoss_gpu_gmc_sw_init(adev);
+	if (ret)
+		goto err_unmap;
 
-		ret = amdoss_gpu_gmc_hw_init(adev);
-		if (ret)
-			goto err_gmc_fini;
-	}
+	ret = amdoss_gpu_gmc_hw_init(adev);
+	if (ret)
+		goto err_gmc_fini;
 
 	/* The DRM render node is published from probe, not at module load: a node
 	 * must exist only while a device is bound.  The publishing step
