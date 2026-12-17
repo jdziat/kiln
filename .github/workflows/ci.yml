@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc-release
+            cc: gcc
+            preset: release
+          - name: clang-release
+            cc: clang
+            preset: release
+          - name: gcc-shared
+            cc: gcc
+            preset: shared
+          - name: gcc-asan-ubsan
+            cc: gcc
+            preset: asan
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (${{ matrix.name }})
+        env:
+          CC: ${{ matrix.cc }}
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build (${{ matrix.name }})
+        run: cmake --build --preset ${{ matrix.preset }} -j$(nproc)
+
+      - name: Test offline suite (${{ matrix.name }})
+        run: |
+          if [ "${{ matrix.preset }}" = "release" ]; then
+            ctest --test-dir build --output-on-failure -j4
+          elif [ "${{ matrix.preset }}" = "shared" ]; then
+            ctest --test-dir build-shared --output-on-failure -j4
+          elif [ "${{ matrix.preset }}" = "asan" ]; then
+            ctest --test-dir build-asan --output-on-failure -j4
+          fi
+
+      - name: Verify Python bindings import and in-memory GFX11 assembly
+        if: matrix.preset == 'shared'
+        run: |
+          PYTHONPATH=python AMDOSS_LIB_DIR=$PWD/build-shared python3 -c "
+          import amdoss
+          co = amdoss.assemble_gpu('.target gfx1151\n.kernel k\n  .vgprs 8\n  .sgprs 8\n  .kernarg_size 8\n  s_endpgm\n.end_kernel\n')
+          assert co[:4] == b'\x7fELF' and len(co) > 256
+          print('Python in-memory GFX11 assemble OK:', len(co), 'bytes')
+          "

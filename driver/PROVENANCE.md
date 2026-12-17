@@ -71,40 +71,16 @@ vendor; equal digests mean identical):
 `diff -rq driver/amdxdna driver/vendor/amdxdna` does not list any of the four
 files, confirming they are byte-identical.
 
-## 3. How the classification was measured
+## 3. Project-owned modifications over vendor XRT 2.23.0
 
-The classification is empirical, not assumed. Two commands were run from this
-tree root.
+Beyond the module rename (`amdoss.ko`) and identity node (`amdoss_identity.{c,h}`), `driver/amdxdna/` carries functional improvements over upstream XRT 2.23.0:
 
-**`diff -rq driver/amdxdna driver/vendor/amdxdna`** — the whole difference
-between the owned tree and the pristine copy is exactly five files:
+- **`aie2_ctx_runqueue.c`:** Honors `ctx->qos.user_start_col` in `rq_part_select()` when a matching AIE2 partition with capacity exists (upstream AIE2 silently ignores user column hints).
+- **`aie2_pci.c`:** Adds `allow_unpriv_telemetry` module parameter (default `true`, mode `0644`) so `render`-group users can read `DRM_AMDXDNA_QUERY_TELEMETRY` without `CAP_SYS_ADMIN`.
+- **`amdoss_identity.c`:** Reads `THIS_MODULE->srcversion` directly in memory without performing unsafe VFS reads inside sysfs callbacks.
+- **`Kbuild`, `amdxdna_pci_drv.c`, `amdxdna_of_drv.c`:** Renames module to `amdoss` (`amdoss-0.1`) and hooks `amdoss_identity_init()`/`exit()`.
 
-```
-$ diff -rq driver/amdxdna driver/vendor/amdxdna
-Only in driver/amdxdna: amdoss_identity.c
-Only in driver/amdxdna: amdoss_identity.h
-Files driver/amdxdna/amdxdna_of_drv.c and driver/vendor/amdxdna/amdxdna_of_drv.c differ
-Files driver/amdxdna/amdxdna_pci_drv.c and driver/vendor/amdxdna/amdxdna_pci_drv.c differ
-Files driver/amdxdna/Kbuild and driver/vendor/amdxdna/Kbuild differ
-```
-
-**`md5sum` per file** confirms it with digests: the 86 files not named above
-have equal digests in both trees (SAME), and exactly these five differ:
-
-```
-DIFF  amdoss_identity.c    own=4be3043eb581addd35d53c7c442e2a1b vendor=MISSING-IN-VENDOR
-DIFF  amdoss_identity.h    own=45ad31c9890b56cde54c452f6177e3c0 vendor=MISSING-IN-VENDOR
-DIFF  amdxdna_of_drv.c     own=0f6772a8b10f337ef7223f38d22e7abd vendor=72bdaea5c5dc7c91d676c430c427c92d
-DIFF  amdxdna_pci_drv.c    own=bb9721ea89b26769627ca9be8bae8cbc vendor=b46b524c3542d25c2409b77dcd912a05
-DIFF  Kbuild               own=5ab2844ec954ec69c8bc0928972ea114 vendor=c7e12038cf017c0a9c8e1a52e63b5a62
-```
-
-So: **82 files are vendored** (unchanged copies of the source of record),
-**3 files are vendored in origin but project-edited** (`amdxdna_pci_drv.c`,
-`amdxdna_of_drv.c`, `Kbuild`), **2 files are new project-owned files**
-(`amdoss_identity.c`, `amdoss_identity.h`), and the **4 queue-path files are
-project-owned and byte-identical to their vendor copies** (see §2). 82 + 3 + 2
-+ 4 = 91.
+Run `diff -rq driver/amdxdna driver/vendor/amdxdna` to verify the exact set of modified files.
 
 ## 4. The exact edited sites (project-owned modifications)
 
