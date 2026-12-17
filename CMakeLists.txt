@@ -69,6 +69,14 @@ target_compile_options(amdoss_kfd PRIVATE -Wall -Wextra -Wpedantic -Werror)
 # is dropped to keep the two shared libraries out of a generate-time cycle.
 target_link_libraries(amdoss_gpu PRIVATE amdoss_kfd)
 
+add_library(amdoss_hetero src/hetero.c)
+add_library(amdoss::hetero ALIAS amdoss_hetero)
+set_target_properties(amdoss_hetero PROPERTIES EXPORT_NAME hetero)
+target_include_directories(amdoss_hetero PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_compile_features(amdoss_hetero PUBLIC c_std_11)
+target_compile_options(amdoss_hetero PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_link_libraries(amdoss_hetero PUBLIC amdoss_gpu amdoss_npu)
+
 add_executable(amdoss-aie2p-as tools/amdoss_aie2p_as.c)
 target_link_libraries(amdoss-aie2p-as PRIVATE amdoss_npu)
 target_compile_options(amdoss-aie2p-as PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -640,8 +648,16 @@ add_test(NAME gpu-grid2d COMMAND amdoss-gpu-grid2d-test ${CMAKE_CURRENT_BINARY_D
 add_executable(amdoss-gpu-async-test tests/gpu_async.c)
 target_link_libraries(amdoss-gpu-async-test PRIVATE amdoss_gpu amdoss_kfd)
 target_compile_options(amdoss-gpu-async-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-hetero-pipeline-test tests/hetero_pipeline.c)
+target_link_libraries(amdoss-hetero-pipeline-test PRIVATE amdoss_hetero)
+target_compile_options(amdoss-hetero-pipeline-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME gpu-matvec COMMAND amdoss-gpu-matvec-test ${CMAKE_CURRENT_BINARY_DIR}/matvec.co)
 add_test(NAME gpu-async COMMAND amdoss-gpu-async-test ${CMAKE_CURRENT_BINARY_DIR}/vadd.co)
+add_test(NAME hetero-pipeline COMMAND amdoss-hetero-pipeline-test ${CMAKE_CURRENT_BINARY_DIR}/vadd.co)
+set_tests_properties(hetero-pipeline PROPERTIES
+  ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES};AMDOSS_TEST_REQUIRE_GENERATED=1"
+  SKIP_RETURN_CODE 77
+  RESOURCE_LOCK amdoss-npu-device)
 set_tests_properties(gpu-kernel gpu-multi-kernel gpu-scratch-guard gpu-kfd-dispatch gpu-kfd-scratch
                      gpu-local-kernel gpu-grid2d gpu-matvec gpu-async PROPERTIES SKIP_RETURN_CODE 77)
 if(AMDOSS_HAVE_CLANG_KERNELS)
@@ -700,7 +716,7 @@ add_test(NAME npu-run-cli
 set_tests_properties(npu-run-cli PROPERTIES SKIP_RETURN_CODE 77
   RESOURCE_LOCK amdoss-npu-device)
 
-install(TARGETS amdoss_npu amdoss_gpu amdoss_kfd EXPORT amdossTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(TARGETS amdoss_npu amdoss_gpu amdoss_kfd amdoss_hetero EXPORT amdossTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 # The kernel toolchain: install the assemblers and packers plus the CMake
 # module that drives them, so an out-of-tree project can build its own GPU and
 # NPU kernels with nothing but find_package(amdoss).
