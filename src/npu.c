@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "amdoss/npu.h"
 #include "amdoss/uapi/amdxdna_accel.h"
 #include <dirent.h>

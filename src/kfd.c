@@ -3,7 +3,9 @@
  * Supports GFX9 (CDNA), GFX10, GFX11 (RDNA3/Strix Halo), and GFX12 (RDNA4)
  * across Linux 6.x and 7.x kernels, with zero-syscall async AQL dispatch,
  * barrier packets, user signals, and fixed SDMA ring management. */
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "amdoss/kfd.h"
 
 #include <amdoss/uapi/kfd_ioctl.h>
