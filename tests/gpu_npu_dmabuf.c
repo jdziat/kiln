@@ -23,16 +23,16 @@ int main(void) {
     if (rc) { amdoss_npu_close(npu); return rc == -ENODEV || rc == -ENOENT || rc == -EACCES ? 77 : 1; }
 
     amdoss_npu_buffer *npu_bo = NULL;
+    amdoss_gpu_buffer *gpu_bo = NULL;
+    int fd = -1;
     if ((rc = amdoss_npu_buffer_create(npu, WORDS * sizeof(uint32_t),
                                        AMDOSS_NPU_BUFFER_SHMEM, &npu_bo))) goto fail;
     void *npu_map = amdoss_npu_buffer_map(npu_bo);
     if (!npu_map) { rc = -EIO; goto fail; }
     memset(npu_map, 0x11, WORDS * sizeof(uint32_t));
 
-    int fd = -1;
     if ((rc = amdoss_npu_buffer_export_fd(npu_bo, &fd))) goto fail;
 
-    amdoss_gpu_buffer *gpu_bo = NULL;
     if ((rc = amdoss_gpu_buffer_import_dmabuf(gpu, fd, &gpu_bo))) goto fail;
     if (amdoss_gpu_buffer_size(gpu_bo) < WORDS * sizeof(uint32_t)) {
         fprintf(stderr, "imported buffer too small: %llu\n",

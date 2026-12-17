@@ -1448,9 +1448,14 @@ int amdoss_npu_cdo_generate(enum amdoss_npu_cdo_kind kind, const char *mlir,
     if (!out || !out_size || !mlir) return -EINVAL;
     if (kind != AMDOSS_NPU_CDO_INIT && kind != AMDOSS_NPU_CDO_ENABLE)
         return fail("unknown CDO kind %d", (int)kind);
+    if (size == SIZE_MAX) return -ENOMEM;
+    char *copy = malloc(size + 1);
+    if (!copy) return -ENOMEM;
+    if (size) memcpy(copy, mlir, size);
+    copy[size] = '\0';
     struct model *m = calloc(1, sizeof *m);
-    if (!m) return -ENOMEM;
-    int rc = parse_ir(m, mlir, size);
+    if (!m) { free(copy); return -ENOMEM; }
+    int rc = parse_ir(m, copy, size);
     if (!rc) {
         struct buf b = {0};
         rc = (kind == AMDOSS_NPU_CDO_INIT) ? emit_init(&b, m) : emit_enable(&b, m);
@@ -1458,6 +1463,7 @@ int amdoss_npu_cdo_generate(enum amdoss_npu_cdo_kind kind, const char *mlir,
         free(b.v);
     }
     free(m);
+    free(copy);
     return rc;
 }
 
