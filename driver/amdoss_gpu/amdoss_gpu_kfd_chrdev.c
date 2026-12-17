@@ -15,8 +15,7 @@
  *
  * The surface was recovered from the vendor stack, not invented:
  *
- *   /home/jdziat/code/xdna-driver/build-replacement/linux-7.0.14/
- *     drivers/gpu/drm/amd/amdkfd/kfd_chardev.c   (kfd_chardev_init/exit, kfd_fops)
+ *   linux/drivers/gpu/drm/amd/amdkfd/kfd_chardev.c (kfd_chardev_init/exit, kfd_fops)
  *
  * From there, exactly:
  *

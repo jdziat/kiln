@@ -185,7 +185,7 @@ need an LLVM install with llvm-mc for gfx1151. Set `AMDOSS_LLVM_MC` to pick
 the binary (default `llvm-mc-18`, then `llvm-mc-17`, then `llvm-mc`).
 
 ```sh
-cd /home/jdziat/code/amd-npu-oss
+cd /path/to/amd-gpu-npu-oss
 
 # 1. Compile the reference OpenCL kernels with clang and link them.
 mkdir -p /tmp/amdoss-kernel-asm

@@ -1,17 +1,27 @@
+# Build directories
 /build/
 /build-*/
-__pycache__/
-.furrow/
-
-# Scratch plan copies written by review/round-trip tooling (never commit these).
-PLAN.md.yours
-PLAN.md.yours.yours
-*.yours
+/.build/
 /Testing/
 /dist/
 
-# Build output and logs (never tracked)
-/.build/
-/build-drv-gpu*.log
+# Kernel module build outputs
+*.o
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+*.cmd
+.*.cmd
+*.symvers
+modules.order
+.tmp_versions/
+
+# Python / editor / tooling caches
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.cache/
+compile_commands.json
 *.log
-/docs/**/*.log

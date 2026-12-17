@@ -31,11 +31,10 @@ $ diff -rq /usr/src/xrt-amdxdna-2.23.0/driver/amdxdna driver/vendor/amdxdna
 $
 ```
 
-The commit `558f164` resolves in the reference checkout
-`/home/jdziat/code/xdna-driver`:
+The commit `558f164` resolves in the upstream `amd/xdna-driver` repository:
 
 ```
-$ git -C /home/jdziat/code/xdna-driver log --oneline -1 558f164
+$ git log --oneline -1 558f164
 558f164 moving to latest xrt (#1027)
 ```
 

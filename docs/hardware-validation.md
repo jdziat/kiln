@@ -47,7 +47,7 @@ Command executed from this repository:
 
 ```sh
 ./build/amdoss-npu-load-pdi \
-  /home/jdziat/code/mlir-aie/programming_examples/basic/passthrough_dmas/build/aie.mlir.prj/main.pdi
+  /path/to/mlir-aie/programming_examples/basic/passthrough_dmas/build/aie.mlir.prj/main.pdi
 ```
 
 Result (exit status 0):

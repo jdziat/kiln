@@ -1,4 +1,0 @@
-Fixture root for tools/check-gpu-live.sh --dry: the wedged state of 2026-10-15,
-copied from the live host as the real dry-mode input. No /dev/dri and no /dev/kfd,
-no driver symlink for 0000:c5:00.0, amdgpu initstate=going refcnt=-1,
-amdoss_gpu initstate=coming. Consumed as AMDOSS_DRY_ROOT by the self-test.

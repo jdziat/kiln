@@ -18,6 +18,7 @@ counted as a pass. Exit status is 0 only when every present design passes.
     tools/npu/test_import_design.py --build BUILD_DIR [--designs DIR] [--vendor-root DIR]
 """
 import argparse
+import os
 import pathlib
 import shutil
 import subprocess
@@ -64,7 +65,7 @@ def main():
     ap.add_argument("--designs", type=pathlib.Path,
                     default=HERE.parent.parent / "tests" / "npu_designs")
     ap.add_argument("--vendor-root", type=pathlib.Path,
-                    default=pathlib.Path("/home/jdziat/code/mlir-aie"))
+                    default=pathlib.Path(os.environ.get("MLIR_AIE_ROOT", "mlir-aie")))
     a = ap.parse_args()
 
     importer = HERE / "import_design.py"

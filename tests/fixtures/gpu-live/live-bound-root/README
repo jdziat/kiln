@@ -1,6 +1,0 @@
-Fixture root for tools/check-gpu-live.sh --live in its PASS branch, offline.
-/dev/dri/renderD128 and /dev/kfd are symlinks to the host's /dev/null: a symlink
-resolves to a character device, which is exactly what the live assertion tests
-for, and mknod is unavailable to a task. The driver symlink for 0000:c5:00.0
-names amdoss_gpu. Pair it with AMDOSS_FORCE_CAPTURE=.../ctest-gpu-23-0-skipped.txt
-for PASS and .../ctest-gpu-23-18-skipped.txt for FAIL. Consumed as AMDOSS_DRY_ROOT.

@@ -1,3 +1,0 @@
-Fixture root for tools/check-gpu-live.sh --live --rollback: the post-rollback
-world -- no /dev/dri/renderD128, no /dev/kfd, and 0000:c5:00.0 bound to the stock
-amdgpu. Consumed as AMDOSS_DRY_ROOT.
