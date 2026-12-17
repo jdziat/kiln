@@ -2,16 +2,17 @@
 #ifndef AMDOSS_KFD_H
 #define AMDOSS_KFD_H
 
-/* A minimal userspace compute driver over the AMD KFD (amdkfd) ABI. The DRM
- * render-node path in amdoss_gpu.c submits prebuilt PM4 through the kernel's
- * command submission ioctl, which cannot program per-VMID private/scratch
- * apertures. KFD owns those: it assigns the process a VMID, programs
- * SH_MEM_BASES, and provides a userspace AQL queue the kernel rings through the
- * MEC. AQL is what makes private (scratch) memory reachable from a dispatch.
+/* A minimal, low-latency userspace compute driver over the AMD KFD (amdkfd)
+ * ABI. The DRM render-node path in amdoss_gpu.c submits prebuilt PM4 through
+ * the kernel's command submission ioctl, which cannot program per-VMID
+ * private/scratch apertures and incurs per-submission ioctl overhead. KFD
+ * assigns the process a VMID, programs SH_MEM_BASES, and provides userspace
+ * AQL and SDMA queues ringed directly through BAR2 doorbells with zero
+ * syscalls per dispatch.
  *
  * The KFD process VM is the same address space as a DRM render node's VM, so
- * buffers allocated with amdoss_gpu_buffer_alloc or loaded as a code object are
- * directly addressable by an AQL dispatch once the queue is bound to that
+ * buffers allocated with amdoss_gpu_buffer_alloc or loaded as a code object
+ * are directly addressable by an AQL dispatch once the queue is bound to that
  * render fd (see amdoss_kfd_open). All functions return zero on success or a
  * negative errno value. */
 #include <stdint.h>
@@ -23,18 +24,23 @@ extern "C" {
 typedef struct amdoss_kfd amdoss_kfd;
 typedef struct amdoss_kfd_buffer amdoss_kfd_buffer;
 typedef struct amdoss_kfd_queue amdoss_kfd_queue;
+typedef struct amdoss_kfd_signal amdoss_kfd_signal;
 
 /* Open /dev/kfd and bind the calling process to the GPU whose DRM VM is owned
  * by drm_fd (an amdgpu render-node fd, e.g. amdoss_gpu_fd). This must be a
  * render node so the AQL queue and any amdoss_gpu buffers share one address
- * space. kfd_node may be NULL, which selects /dev/kfd. drm_fd is borrowed: it is not
- * duplicated or closed by amdoss_kfd, and the caller must keep it open (and
- * keep its amdoss_gpu open) until amdoss_kfd_close returns. */
+ * space. kfd_node may be NULL, which selects /dev/kfd. drm_fd is borrowed: it
+ * is not duplicated or closed by amdoss_kfd, and the caller must keep it open
+ * (and keep its amdoss_gpu open) until amdoss_kfd_close returns. */
 int amdoss_kfd_open(const char *kfd_node, int drm_fd, amdoss_kfd **out_kfd);
 void amdoss_kfd_close(amdoss_kfd *kfd);
 
 /* The GPU id KFD assigned this process's device, from GET_PROCESS_APERTURES. */
 uint32_t amdoss_kfd_gpu_id(const amdoss_kfd *kfd);
+/* GFX ISA target version from KFD topology (e.g. 110501 for gfx1151, 90402 for
+ * gfx942), or 0 when unavailable. */
+uint32_t amdoss_kfd_gfx_version(const amdoss_kfd *kfd);
+
 /* The four GPU apertures KFD reserved in the process's flat address space:
  * LDS and scratch are 4 GiB windows selected by SH_MEM_BASES, GPUVM is the
  * pointer aperture. These are the authoritative values; the amdoss_gpu VM must
@@ -55,6 +61,19 @@ uint64_t amdoss_kfd_buffer_address(const amdoss_kfd_buffer *buffer);
 uint64_t amdoss_kfd_buffer_size(const amdoss_kfd_buffer *buffer);
 void amdoss_kfd_buffer_free(amdoss_kfd_buffer *buffer);
 
+/* User-mode HSA/AQL completion signal backed by coherent GPU-visible memory.
+ * The command processor atomically decrements the signal value by 1 when an
+ * AQL packet carrying it retires. */
+int amdoss_kfd_signal_create(amdoss_kfd *kfd, int64_t initial_value,
+                             amdoss_kfd_signal **out);
+void amdoss_kfd_signal_destroy(amdoss_kfd_signal *signal);
+void amdoss_kfd_signal_store(amdoss_kfd_signal *signal, int64_t value);
+int64_t amdoss_kfd_signal_load(const amdoss_kfd_signal *signal);
+/* Wait until the signal's value equals expected_value (typically 0).
+ * timeout_ms == 0 checks once without waiting; UINT32_MAX waits indefinitely. */
+int amdoss_kfd_signal_wait(const amdoss_kfd_signal *signal,
+                           int64_t expected_value, uint32_t timeout_ms);
+
 /* A userspace AQL compute queue. ring_entries is the number of 64-byte AQL
  * packets (rounded up to a power of two, minimum 16, maximum 1 << 20; larger
  * values return -EINVAL). */
@@ -68,24 +87,20 @@ void amdoss_kfd_queue_destroy(amdoss_kfd_queue *queue);
 int amdoss_kfd_queue_create_type(amdoss_kfd *kfd, uint32_t queue_type,
                                  uint32_t ring_entries, amdoss_kfd_queue **out);
 
-/* One SDMA linear copy on an SDMA queue, then a fence. The call is synchronous
- * and returns once the engine has written the fence, so the destination can be
- * read on return. src/dst are GPU addresses (4-byte aligned), bytes is a
- * multiple of 4. Returns -EINVAL on a non-SDMA queue or bad arguments,
- * -ETIMEDOUT when the fence does not land within 10 seconds. */
+/* One SDMA linear copy on an SDMA queue, then a fence. Arbitrary lengths are
+ * chunked across 4 MiB hardware packets before a single completion fence.
+ * The call is synchronous and returns once the engine has written the fence.
+ * src/dst are GPU addresses (4-byte aligned), bytes is a multiple of 4.
+ * Returns -EINVAL on a non-SDMA queue or bad arguments, -ETIMEDOUT when the
+ * fence does not land within 10 seconds. */
 int amdoss_kfd_sdma_copy(amdoss_kfd_queue *queue, uint64_t src, uint64_t dst,
                          uint32_t bytes);
 
 /* One AQL kernel dispatch. kernel_object is the GPU address of an AMDHSA
  * kernel descriptor (the .kd symbol); kernarg_address is the GPU address of the
- * packed kernarg segment. grid counts work-items, not workgroups. The call is
- * synchronous: it writes the packet, rings the doorbell, and waits for the
- * packet's completion signal to reach zero, which the CP does after the
- * kernel's stores are released, so output buffers can be read on return.
- * It returns -ETIMEDOUT if the signal does not fire within 10 seconds; the
- * queue is then unusable (later dispatches return -EIO) and must be destroyed.
- * private_segment_size is per
- * work-item, group_segment_size is the LDS bytes per workgroup. */
+ * packed kernarg segment. grid counts work-items, not workgroups.
+ * private_segment_size is per work-item, group_segment_size is the LDS bytes
+ * per workgroup. */
 struct amdoss_kfd_dispatch {
     uint64_t kernel_object;
     uint64_t kernarg_address;
@@ -94,7 +109,27 @@ struct amdoss_kfd_dispatch {
     uint32_t private_segment_size;
     uint32_t group_segment_size;
 };
+
+/* Synchronous AQL dispatch: writes the packet, rings the doorbell, and waits
+ * for the packet's completion signal to reach zero. Returns -ETIMEDOUT if the
+ * signal does not fire within 10 seconds; the queue is then unusable (later
+ * dispatches return -EIO) and must be destroyed. */
 int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatch *d);
+
+/* Asynchronous AQL dispatch with zero syscalls on the hot path: writes the
+ * 64-byte AQL packet into the queue ring and rings the doorbell immediately.
+ * If completion_signal is non-NULL, the caller must arm it (e.g. store 1)
+ * before submission and wait on it afterwards. If barrier is non-zero, the
+ * packet sets the AQL barrier bit so the command processor waits for all prior
+ * packets in this queue to finish before launching this kernel. */
+int amdoss_kfd_dispatch_async(amdoss_kfd_queue *queue,
+                              const struct amdoss_kfd_dispatch *d,
+                              amdoss_kfd_signal *completion_signal,
+                              int barrier);
+
+/* Submit an AQL barrier-and packet with an internal completion signal and wait
+ * until all previously enqueued packets on this AQL queue have retired. */
+int amdoss_kfd_queue_wait_idle(amdoss_kfd_queue *queue, uint32_t timeout_ms);
 
 #ifdef __cplusplus
 }

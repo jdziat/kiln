@@ -50,14 +50,28 @@ int main(void) {
     }
     if ((r = amdoss_gpu_buffer_unmap(buf))) goto fail;
 
-    /* Validation: a byte count that is not a dword multiple, an oversize fill,
-     * and a range past the buffer end are all refused. */
+    /* Multi-packet chunked fill (> 4 MiB hardware packet limit) in one IB. */
+    if ((r = amdoss_gpu_buffer_map(buf, &map))) goto fail;
+    ((uint32_t *)map)[(8u << 20) / 4] = 0xfeedfaceu;
+    if ((r = amdoss_gpu_buffer_unmap(buf))) goto fail;
+    if ((r = amdoss_gpu_fill(gpu, buf, 0, 8u << 20, 0x55aa33ccu))) goto fail;
+    if ((r = amdoss_gpu_buffer_map(buf, &map))) goto fail;
+    w = map;
+    if (w[0] != 0x55aa33ccu || w[(4u << 20) / 4 - 1] != 0x55aa33ccu ||
+        w[(4u << 20) / 4] != 0x55aa33ccu || w[(8u << 20) / 4 - 1] != 0x55aa33ccu ||
+        w[(8u << 20) / 4] != 0xfeedfaceu) {
+        fprintf(stderr, "chunked 8 MiB fill mismatch\n");
+        r = -EIO; goto fail;
+    }
+    if ((r = amdoss_gpu_buffer_unmap(buf))) goto fail;
+
+    /* Validation: unaligned counts, misaligned offsets, and out-of-range calls. */
     if (amdoss_gpu_fill(gpu, buf, 0, 7, 1) != -EINVAL) { r = -EINVAL; goto fail; }
-    if (amdoss_gpu_fill(gpu, buf, 0, 8u << 20, 1) != -E2BIG) { r = -EINVAL; goto fail; }
+    if (amdoss_gpu_fill(gpu, buf, 0, (8u << 20) + 8, 1) != -EINVAL) { r = -EINVAL; goto fail; }
     if (amdoss_gpu_fill(gpu, buf, bytes - 3, 8, 1) != -EINVAL) { r = -EINVAL; goto fail; }
     if (amdoss_gpu_fill(gpu, NULL, 0, 4, 1) != -EINVAL) { r = -EINVAL; goto fail; }
 
-    printf("PASS: filled %u dwords with SDMA 6.0 constant fill\n", DWORDS);
+    printf("PASS: filled %u dwords + chunked 8 MiB with SDMA 6.0 constant fill\n", DWORDS);
     amdoss_gpu_buffer_free(buf); amdoss_gpu_close(gpu);
     return 0;
 fail:

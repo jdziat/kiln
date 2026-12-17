@@ -1,13 +1,17 @@
 /* SPDX-License-Identifier: MIT */
-/* Minimal KFD userspace compute driver. See include/amdoss/kfd.h for why the
- * AQL path exists next to the PM4 render-node path in gpu.c. */
+/* Low-latency userspace compute driver over the AMD KFD (amdkfd) ABI.
+ * Supports GFX9 (CDNA), GFX10, GFX11 (RDNA3/Strix Halo), and GFX12 (RDNA4)
+ * across Linux 6.x and 7.x kernels, with zero-syscall async AQL dispatch,
+ * barrier packets, user signals, and fixed SDMA ring management. */
+#define _POSIX_C_SOURCE 200809L
 #include "amdoss/kfd.h"
 
+#include <amdoss/uapi/kfd_ioctl.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <amdoss/uapi/kfd_ioctl.h>
-#include <stdint.h>
+#include <sched.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,15 +26,30 @@
 #define AMDOSS_KFD_MMAP_TYPE_SHIFT 62
 #define AMDOSS_KFD_MMAP_TYPE_DOORBELL (0x3ULL << AMDOSS_KFD_MMAP_TYPE_SHIFT)
 #define AMDOSS_KFD_MMAP_GPU_ID_SHIFT 46
-#define AMDOSS_KFD_MMAP_GPU_ID(id) ((((uint64_t)(id)) << AMDOSS_KFD_MMAP_GPU_ID_SHIFT))
+#define AMDOSS_KFD_MMAP_GPU_ID(id) (((uint64_t)(id)) << AMDOSS_KFD_MMAP_GPU_ID_SHIFT)
+
+#define KFD_VA_ALIGN 0x10000ULL /* 64 KiB VA allocation alignment */
+#define KFD_DOORBELL_PAGE_BYTES 8192u
+#define KFD_DISPATCH_TIMEOUT_SEC 10u
+#define KFD_SDMA_MAX_COPY_BYTES 0x400000u /* 4 MiB per SDMA 6.0 COPY_LINEAR */
+#define KFD_SDMA_FENCE_OFFSET 64u         /* separate cache line from wptr/rptr */
+
+/* Free-list range for coalescing GPUVM virtual address reclamation. */
+struct kfd_va_range {
+  uint64_t base;
+  uint64_t size;
+  struct kfd_va_range *next;
+};
 
 struct amdoss_kfd {
   int fd;
-  int drm_fd;         /* borrowed; the render node that owns the VM */
+  int drm_fd; /* borrowed; the render node that owns the VM */
   uint32_t gpu_id;
+  uint32_t gfx_version;
   struct amdoss_kfd_aperture aperture;
-  uint64_t next_va;
+  struct kfd_va_range *va_free;
   uint32_t cwsr_size;
+  uint32_t ctl_stack_size;
   uint32_t debug_memory_size;
   uint32_t compute_units;
   uint32_t scratch_slots_per_cu;
@@ -38,6 +57,7 @@ struct amdoss_kfd {
   void *doorbells;
   struct amdoss_kfd_buffer *buffers;
   struct amdoss_kfd_queue *queues;
+  struct amdoss_kfd_signal *signals;
 };
 
 struct amdoss_kfd_buffer {
@@ -45,6 +65,7 @@ struct amdoss_kfd_buffer {
   struct amdoss_kfd_buffer *next;
   uint64_t handle;
   uint64_t size;
+  uint64_t va_alloc_size;
   uint64_t address;
   uint64_t mmap_offset;
   uint64_t mapping_size;
@@ -60,6 +81,13 @@ struct kfd_signal {
 };
 _Static_assert(sizeof(struct kfd_signal) == 64, "AMD signal size");
 _Static_assert(offsetof(struct kfd_signal, value) == 8, "AMD signal value");
+
+struct amdoss_kfd_signal {
+  amdoss_kfd *kfd;
+  struct amdoss_kfd_signal *next;
+  struct amdoss_kfd_buffer *bo;
+  struct kfd_signal *hdr;
+};
 
 /* amd_queue_t from ROCR's amd_hsa_queue.h. The MEC finds this structure by
  * subtracting read_dispatch_id_field_base_byte_offset from the read pointer,
@@ -98,9 +126,9 @@ _Static_assert(offsetof(struct kfd_amd_queue, read_dispatch_id) == 128, "amd_que
 _Static_assert(offsetof(struct kfd_amd_queue, compute_tmpring_size) == 140, "amd_queue_t tmpring");
 _Static_assert(offsetof(struct kfd_amd_queue, queue_properties) == 180, "amd_queue_t properties");
 
-/* One AQL queue plus its control structures. The ring BO is allocated at twice
- * the CPU-usable size because of the GFX9+ AQL wraparound workaround in
- * amdgpu_amdkfd_gpuvm.c; only the first half is mapped and usable. */
+/* One AQL or SDMA queue plus its control structures. For AQL, the ring BO is
+ * allocated at twice the CPU-usable size because of the GFX9+ AQL wraparound
+ * workaround in amdgpu_amdkfd_gpuvm.c; only the first half is mapped. */
 struct amdoss_kfd_queue {
   amdoss_kfd *kfd;
   struct amdoss_kfd_queue *next;
@@ -114,27 +142,37 @@ struct amdoss_kfd_queue {
   struct amdoss_kfd_buffer *cwsr;
   struct amdoss_kfd_buffer *scratch;
   uint32_t scratch_per_thread;
-  int timed_out;                 /* a dispatch never signalled; its slot may still be live */
-  uint64_t retired_dispatches;   /* dispatch ids known complete; the CP never writes the read pointer back */
-  volatile uint64_t *doorbell;   /* within kfd->doorbells */
-  uint64_t doorbell_offset;      /* raw args.doorbell_offset from CREATE_QUEUE */
+  int timed_out;
+  uint64_t retired_dispatches;
+  volatile uint64_t *doorbell;
+  uint64_t doorbell_offset;
   struct kfd_amd_queue *amd_queue;
   struct amdoss_kfd_buffer *signal;
   volatile int64_t *signal_ptr;
-  uint32_t *packets;             /* the CPU-usable ring half */
-  uint32_t queue_type;           /* KFD_IOC_QUEUE_TYPE_* */
-  volatile uint32_t *wptr_mem;   /* SDMA: engine polls this for wptr<<2 */
+  uint32_t *packets;
+  uint32_t queue_type;
+  volatile uint32_t *wptr_mem;   /* SDMA: offset 0 in control BO */
+  volatile uint32_t *fence_mem;  /* SDMA: offset 64 in control BO */
   uint32_t wptr_dwords;          /* SDMA: producer index, in dwords */
   uint32_t ring_dwords;          /* SDMA: ring capacity, in dwords */
   uint64_t sdma_seq;             /* SDMA: completion fence values issued */
 };
 
-#define KFD_DOORBELL_PAGE_BYTES 8192u /* GFX9+: 1024 eight-byte doorbells */
-#define KFD_DISPATCH_TIMEOUT_SEC 10
+static uint64_t align_up_u64(uint64_t v, uint64_t a) {
+  return (v + a - 1ULL) & ~(a - 1ULL);
+}
+
+static uint64_t monotonic_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 
 static int call_ioctl(int fd, unsigned long request, void *arg) {
   int rc;
-  do { rc = ioctl(fd, request, arg); } while (rc < 0 && errno == EINTR);
+  do {
+    rc = ioctl(fd, request, arg);
+  } while (rc < 0 && errno == EINTR);
   return rc < 0 ? -errno : 0;
 }
 
@@ -142,8 +180,84 @@ static int check_kfd(const amdoss_kfd *kfd) {
   return kfd && kfd->fd >= 0 ? 0 : -EINVAL;
 }
 
-/* KFD's gpu_id is a topology hash, not the node directory index, so resolve
- * the node by reading each node's gpu_id file. */
+/* ---- Coalescing GPUVM VA free-list allocator --------------------------- */
+
+static int kfd_va_init(amdoss_kfd *kfd) {
+  uint64_t base = align_up_u64(kfd->aperture.gpuvm_base, KFD_VA_ALIGN);
+  if (base >= kfd->aperture.gpuvm_limit) return -ENOSPC;
+  struct kfd_va_range *node = calloc(1, sizeof(*node));
+  if (!node) return -ENOMEM;
+  node->base = base;
+  node->size = (kfd->aperture.gpuvm_limit - base + 1ULL) & ~(KFD_VA_ALIGN - 1ULL);
+  kfd->va_free = node;
+  return 0;
+}
+
+static void kfd_va_fini(amdoss_kfd *kfd) {
+  struct kfd_va_range *cur = kfd->va_free;
+  while (cur) {
+    struct kfd_va_range *next = cur->next;
+    free(cur);
+    cur = next;
+  }
+  kfd->va_free = NULL;
+}
+
+static int kfd_va_alloc(amdoss_kfd *kfd, uint64_t size, uint64_t *out_va,
+                        uint64_t *out_alloc_size) {
+  if (!size || size > UINT64_MAX - KFD_VA_ALIGN) return -EINVAL;
+  uint64_t aligned = align_up_u64(size, KFD_VA_ALIGN);
+  struct kfd_va_range **link = &kfd->va_free;
+  while (*link) {
+    struct kfd_va_range *node = *link;
+    if (node->size >= aligned) {
+      *out_va = node->base;
+      *out_alloc_size = aligned;
+      node->base += aligned;
+      node->size -= aligned;
+      if (node->size == 0) {
+        *link = node->next;
+        free(node);
+      }
+      return 0;
+    }
+    link = &node->next;
+  }
+  return -ENOSPC;
+}
+
+static void kfd_va_free(amdoss_kfd *kfd, uint64_t base, uint64_t size) {
+  if (!kfd || !size) return;
+  struct kfd_va_range *prev = NULL, *cur = kfd->va_free;
+  while (cur && cur->base < base) {
+    prev = cur;
+    cur = cur->next;
+  }
+  if (prev && prev->base + prev->size == base) {
+    prev->size += size;
+    if (cur && prev->base + prev->size == cur->base) {
+      prev->size += cur->size;
+      prev->next = cur->next;
+      free(cur);
+    }
+    return;
+  }
+  if (cur && base + size == cur->base) {
+    cur->base = base;
+    cur->size += size;
+    return;
+  }
+  struct kfd_va_range *node = calloc(1, sizeof(*node));
+  if (!node) return;
+  node->base = base;
+  node->size = size;
+  node->next = cur;
+  if (prev) prev->next = node;
+  else kfd->va_free = node;
+}
+
+/* ---- Topology queries -------------------------------------------------- */
+
 static FILE *kfd_topology_properties(uint32_t gpu_id) {
   for (unsigned i = 0; i < 64; ++i) {
     char path[128];
@@ -166,9 +280,11 @@ static uint32_t kfd_topology_read_u32(uint32_t gpu_id, const char *key, uint32_t
   char line[256];
   uint32_t value = fallback;
   while (fgets(line, sizeof(line), file)) {
-    char name[128]; unsigned long v = 0;
+    char name[128];
+    unsigned long v = 0;
     if (sscanf(line, "%127s %lu", name, &v) == 2 && !strcmp(name, key)) {
-      value = (uint32_t)v; break;
+      value = (uint32_t)v;
+      break;
     }
   }
   fclose(file);
@@ -183,6 +299,41 @@ static int kfd_render_minor(int drm_fd, uint32_t *out_minor) {
   return 0;
 }
 
+/* Compute CWSR sizes when the kernel topology does not publish cwsr_size
+ * (Linux <= 6.17). Mirrors upstream kfd_queue_ctx_save_restore_size() and
+ * ROCR's AqlQueue CWSR sizing across GFX9/GFX10/GFX11/GFX12. */
+static void kfd_derive_cwsr_sizes(amdoss_kfd *kfd, uint32_t gfx_version,
+                                  uint32_t cu_num, uint32_t lds_kb,
+                                  uint32_t num_xcc, uint64_t waves) {
+  uint32_t cntl_bytes_per_wave = (gfx_version >= 100100u) ? 12u : 8u;
+  /* 48 bytes covers sizeof(HsaUserContextSaveAreaHeader) + 8-byte guard. */
+  uint64_t ctl_stack = align_up_u64(waves * cntl_bytes_per_wave + 48ULL, 4096ULL);
+  if (ctl_stack < 16384ULL) ctl_stack = 16384ULL;
+  uint64_t ctl_total = ctl_stack * num_xcc;
+  if (ctl_total <= UINT32_MAX) kfd->ctl_stack_size = (uint32_t)ctl_total;
+
+  if (kfd->cwsr_size) return;
+
+  uint32_t gfx_major = gfx_version / 10000u;
+  uint64_t vgpr_per_cu;
+  if (gfx_major == 9u) {
+    /* CDNA2/3 (gfx90a/gfx942/gfx950) double-VGPR (AccVGPR + ArchVGPR) = 512 KiB */
+    vgpr_per_cu = 0x80000ULL;
+  } else if (gfx_major == 10u) {
+    vgpr_per_cu = 0x40000ULL;
+  } else {
+    /* GFX11 / GFX12: 384 KiB VGPR save area per CU */
+    vgpr_per_cu = 0x60000ULL;
+  }
+  uint64_t sgpr_per_cu = 0x4000ULL;
+  uint64_t lds_per_cu = (uint64_t)(lds_kb ? lds_kb : 64u) * 1024ULL;
+  uint64_t hwreg_per_cu = 0x1000ULL;
+  uint64_t wg_data = align_up_u64((uint64_t)cu_num * (vgpr_per_cu + sgpr_per_cu +
+                                  lds_per_cu + hwreg_per_cu), 4096ULL);
+  uint64_t total = align_up_u64((ctl_stack + wg_data) * num_xcc, 4096ULL);
+  if (total <= UINT32_MAX) kfd->cwsr_size = (uint32_t)total;
+}
+
 int amdoss_kfd_open(const char *node, int drm_fd, amdoss_kfd **out) {
   if (!out) return -EINVAL;
   *out = NULL;
@@ -194,7 +345,11 @@ int amdoss_kfd_open(const char *node, int drm_fd, amdoss_kfd **out) {
   kfd->drm_fd = drm_fd;
 
   kfd->fd = open(node ? node : "/dev/kfd", O_RDWR | O_CLOEXEC);
-  if (kfd->fd < 0) { int rc = -errno; free(kfd); return rc; }
+  if (kfd->fd < 0) {
+    int rc = -errno;
+    free(kfd);
+    return rc;
+  }
 
   struct kfd_ioctl_get_version_args version = {0};
   int rc = call_ioctl(kfd->fd, AMDKFD_IOC_GET_VERSION, &version);
@@ -205,7 +360,10 @@ int amdoss_kfd_open(const char *node, int drm_fd, amdoss_kfd **out) {
   apertures.num_of_nodes = NUM_OF_SUPPORTED_GPUS;
   rc = call_ioctl(kfd->fd, AMDKFD_IOC_GET_PROCESS_APERTURES, &apertures);
   if (rc) goto fail;
-  if (apertures.num_of_nodes == 0) { rc = -ENODEV; goto fail; }
+  if (apertures.num_of_nodes == 0) {
+    rc = -ENODEV;
+    goto fail;
+  }
   uint32_t render_minor = 0;
   rc = kfd_render_minor(drm_fd, &render_minor);
   if (rc) goto fail;
@@ -218,7 +376,10 @@ int amdoss_kfd_open(const char *node, int drm_fd, amdoss_kfd **out) {
       break;
     }
   }
-  if (!selected) { rc = -ENODEV; goto fail; }
+  if (!selected) {
+    rc = -ENODEV;
+    goto fail;
+  }
   kfd->gpu_id = selected->gpu_id;
   kfd->aperture.lds_base = selected->lds_base;
   kfd->aperture.lds_limit = selected->lds_limit;
@@ -227,25 +388,24 @@ int amdoss_kfd_open(const char *node, int drm_fd, amdoss_kfd **out) {
   kfd->aperture.gpuvm_base = selected->gpuvm_base;
   kfd->aperture.gpuvm_limit = selected->gpuvm_limit;
 
-  /* Bind the process to the DRM VM: after this, KFD and the render node share
-   * one address space, so PM4/AQL and amdoss_gpu buffers agree on addresses. */
+  rc = kfd_va_init(kfd);
+  if (rc) goto fail;
+
+  /* Bind the process to the DRM VM so KFD and render-node buffers share one VA space. */
   struct kfd_ioctl_acquire_vm_args acquire = {
       .drm_fd = (uint32_t)drm_fd, .gpu_id = kfd->gpu_id};
   rc = call_ioctl(kfd->fd, AMDKFD_IOC_ACQUIRE_VM, &acquire);
   if (rc) goto fail;
 
   kfd->cwsr_size = kfd_topology_read_u32(kfd->gpu_id, "cwsr_size", 0);
-  /* debug_memory_size is derived, not published. kfd_queue.c
-   * (kfd_queue_ctx_save_restore_size) computes ALIGN(wave_num * 32, 64) with
-   * cu_num = simd_count / simd_per_cu / num_xcc and
-   * wave_num = gfx < 10.1 ? min(cu_num * 40, array_count /
-   * simd_arrays_per_engine * 512) : cu_num * 32. The queue's CWSR mapping must
-   * cover cwsr_size + debug_memory_size. */
+  kfd->ctl_stack_size = kfd_topology_read_u32(kfd->gpu_id, "ctl_stack_size", 16384u);
   uint32_t simd_count = kfd_topology_read_u32(kfd->gpu_id, "simd_count", 0);
   uint32_t simd_per_cu = kfd_topology_read_u32(kfd->gpu_id, "simd_per_cu", 0);
   uint32_t gfx_version = kfd_topology_read_u32(kfd->gpu_id, "gfx_target_version", 0);
+  uint32_t lds_kb = kfd_topology_read_u32(kfd->gpu_id, "lds_size_in_kb", 64);
   uint32_t num_xcc = kfd_topology_read_u32(kfd->gpu_id, "num_xcc", 1);
   if (!num_xcc) num_xcc = 1;
+  kfd->gfx_version = gfx_version;
   kfd->scratch_slots_per_cu = kfd_topology_read_u32(kfd->gpu_id, "max_slots_scratch_cu", 0);
   uint32_t arrays = kfd_topology_read_u32(kfd->gpu_id, "array_count", 0);
   uint32_t arrays_per_engine = kfd_topology_read_u32(kfd->gpu_id, "simd_arrays_per_engine", 0);
@@ -254,14 +414,18 @@ int amdoss_kfd_open(const char *node, int drm_fd, amdoss_kfd **out) {
     uint32_t cu_num = simd_count / simd_per_cu / num_xcc;
     kfd->compute_units = cu_num;
     uint64_t waves = (uint64_t)cu_num * 32u;
-    if (gfx_version < 100100) {
+    if (gfx_version < 100100u) {
       waves = (uint64_t)cu_num * 40u;
       uint64_t engine_waves = (uint64_t)kfd->shader_engines * 512u;
       if (arrays_per_engine && engine_waves < waves) waves = engine_waves;
     }
-    uint64_t debug_bytes = (waves * 32u + 63u) & ~63ULL;
-    if (debug_bytes > UINT32_MAX) { rc = -EOVERFLOW; goto fail; }
+    uint64_t debug_bytes = align_up_u64(waves * 32u * num_xcc, 64ULL);
+    if (debug_bytes > UINT32_MAX) {
+      rc = -EOVERFLOW;
+      goto fail;
+    }
     kfd->debug_memory_size = (uint32_t)debug_bytes;
+    kfd_derive_cwsr_sizes(kfd, gfx_version, cu_num, lds_kb, num_xcc, waves);
   }
 
   *out = kfd;
@@ -273,6 +437,7 @@ fail:
 }
 
 uint32_t amdoss_kfd_gpu_id(const amdoss_kfd *kfd) { return kfd ? kfd->gpu_id : 0; }
+uint32_t amdoss_kfd_gfx_version(const amdoss_kfd *kfd) { return kfd ? kfd->gfx_version : 0; }
 
 int amdoss_kfd_aperture(const amdoss_kfd *kfd, struct amdoss_kfd_aperture *out) {
   if (check_kfd(kfd) || !out) return -EINVAL;
@@ -280,24 +445,15 @@ int amdoss_kfd_aperture(const amdoss_kfd *kfd, struct amdoss_kfd_aperture *out) 
   return 0;
 }
 
-static int kfd_pick_va(amdoss_kfd *kfd, uint64_t size, uint64_t *out_va) {
-  if (!kfd->next_va) kfd->next_va = kfd->aperture.gpuvm_base;
-  uint64_t va = (kfd->next_va + 0xfffffULL) & ~0xfffffULL;
-  if (!size || va < kfd->next_va || va > kfd->aperture.gpuvm_limit ||
-      size - 1 > kfd->aperture.gpuvm_limit - va) return -ENOSPC;
-  *out_va = va;
-  kfd->next_va = va + size;
-  return 0;
-}
+/* ---- Buffer management ------------------------------------------------- */
 
 static int kfd_alloc_map(amdoss_kfd *kfd, uint64_t size, uint32_t extra_flags,
-                         uint64_t *out_va, uint64_t *out_handle, uint64_t *out_mmap) {
-  uint64_t va = 0;
-  int rc = kfd_pick_va(kfd, size, &va);
+                         uint64_t *out_va, uint64_t *out_va_size,
+                         uint64_t *out_handle, uint64_t *out_mmap) {
+  uint64_t va = 0, va_size = 0;
+  int rc = kfd_va_alloc(kfd, size, &va, &va_size);
   if (rc) return rc;
-  /* Bump allocation: on failure below, give the range back if it is still
-   * the most recent reservation so a failed map does not leak aperture. */
-  uint64_t saved_next_va = va;
+
   struct kfd_ioctl_alloc_memory_of_gpu_args args;
   memset(&args, 0, sizeof(args));
   args.va_addr = va;
@@ -307,10 +463,10 @@ static int kfd_alloc_map(amdoss_kfd *kfd, uint64_t size, uint32_t extra_flags,
                KFD_IOC_ALLOC_MEM_FLAGS_COHERENT | extra_flags;
   rc = call_ioctl(kfd->fd, AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &args);
   if (rc) {
-    if (kfd->next_va == va + size) kfd->next_va = saved_next_va;
+    kfd_va_free(kfd, va, va_size);
     return rc;
   }
-  /* GPU-mapped so the VM resolves queue/kernarg/scratch pointers. */
+
   uint32_t device = kfd->gpu_id;
   struct kfd_ioctl_map_memory_to_gpu_args map;
   memset(&map, 0, sizeof(map));
@@ -321,35 +477,42 @@ static int kfd_alloc_map(amdoss_kfd *kfd, uint64_t size, uint32_t extra_flags,
   if (rc || map.n_success != 1 || map.n_devices != 1) {
     struct kfd_ioctl_free_memory_of_gpu_args free_args = {.handle = args.handle};
     (void)call_ioctl(kfd->fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &free_args);
-    if (kfd->next_va == va + size) kfd->next_va = saved_next_va;
+    kfd_va_free(kfd, va, va_size);
     return rc ? rc : -EIO;
   }
   *out_va = args.va_addr;
+  *out_va_size = va_size;
   *out_handle = args.handle;
   if (out_mmap) *out_mmap = args.mmap_offset;
   return 0;
 }
 
 static int kfd_make_buffer(amdoss_kfd *kfd, uint64_t size, uint32_t extra_flags,
-                            uint64_t map_size, amdoss_kfd_buffer **out) {
+                           uint64_t map_size, amdoss_kfd_buffer **out) {
   amdoss_kfd_buffer *buffer = calloc(1, sizeof(*buffer));
   if (!buffer) return -ENOMEM;
-  uint64_t va = 0, handle = 0, mmap_offset = 0;
-  int rc = kfd_alloc_map(kfd, size, extra_flags, &va, &handle, &mmap_offset);
-  if (rc) { free(buffer); return rc; }
+  uint64_t va = 0, va_size = 0, handle = 0, mmap_offset = 0;
+  int rc = kfd_alloc_map(kfd, size, extra_flags, &va, &va_size, &handle, &mmap_offset);
+  if (rc) {
+    free(buffer);
+    return rc;
+  }
   buffer->kfd = kfd;
   buffer->handle = handle;
   buffer->size = size;
+  buffer->va_alloc_size = va_size;
   buffer->address = va;
   buffer->mmap_offset = mmap_offset;
   if (map_size) {
     void *mapping = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED,
                          kfd->drm_fd, (off_t)mmap_offset);
     if (mapping == MAP_FAILED) {
+      int err = -errno;
       struct kfd_ioctl_free_memory_of_gpu_args free_args = {.handle = handle};
       (void)call_ioctl(kfd->fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &free_args);
+      kfd_va_free(kfd, va, va_size);
       free(buffer);
-      return -errno;
+      return err;
     }
     buffer->mapping = mapping;
     buffer->mapping_size = map_size;
@@ -363,8 +526,8 @@ static int kfd_make_buffer(amdoss_kfd *kfd, uint64_t size, uint32_t extra_flags,
 int amdoss_kfd_buffer_alloc(amdoss_kfd *kfd, uint64_t size, amdoss_kfd_buffer **out) {
   if (!out) return -EINVAL;
   *out = NULL;
-  if (check_kfd(kfd) || !size || size > UINT64_MAX - 0x1fff) return -EINVAL;
-  size = (size + 0xfff) & ~0xfffULL;
+  if (check_kfd(kfd) || !size || size > UINT64_MAX - 0x1fffULL) return -EINVAL;
+  size = align_up_u64(size, 4096ULL);
   amdoss_kfd_buffer *buffer = NULL;
   int rc = kfd_make_buffer(kfd, size, 0, size, &buffer);
   if (rc) return rc;
@@ -391,28 +554,126 @@ void amdoss_kfd_buffer_free(amdoss_kfd_buffer *buffer) {
   if (kfd) {
     struct kfd_ioctl_free_memory_of_gpu_args args = {.handle = buffer->handle};
     (void)call_ioctl(kfd->fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &args);
+    if (buffer->va_alloc_size) kfd_va_free(kfd, buffer->address, buffer->va_alloc_size);
     for (struct amdoss_kfd_buffer **link = &kfd->buffers; *link; link = &(*link)->next)
-      if (*link == buffer) { *link = buffer->next; break; }
+      if (*link == buffer) {
+        *link = buffer->next;
+        break;
+      }
   }
   free(buffer);
 }
 
+/* ---- Signals ----------------------------------------------------------- */
+
+/* Adaptive wait on a 64-bit coherent signal value: ultra-low-latency spin for
+ * microsecond dispatches, yielding cleanly for multi-millisecond kernels. */
+static int wait_signal_value(volatile int64_t *ptr, int64_t expected,
+                             uint32_t timeout_ms) {
+  if (__atomic_load_n(ptr, __ATOMIC_ACQUIRE) == expected) return 0;
+  if (timeout_ms == 0) return -ETIMEDOUT;
+
+  uint64_t deadline = (timeout_ms == UINT32_MAX)
+                          ? UINT64_MAX
+                          : monotonic_ns() + (uint64_t)timeout_ms * 1000000ULL;
+  uint32_t spins = 0;
+  for (;;) {
+    if (__atomic_load_n(ptr, __ATOMIC_ACQUIRE) == expected) return 0;
+    if (spins < 8192u) {
+      ++spins;
+#if defined(__x86_64__) || defined(__i386__)
+      __asm__ __volatile__("pause");
+#endif
+      if ((spins & 0xfffu) == 0 && deadline != UINT64_MAX && monotonic_ns() >= deadline)
+        return -ETIMEDOUT;
+    } else if (spins < 16384u) {
+      ++spins;
+      sched_yield();
+      if ((spins & 0xffu) == 0 && deadline != UINT64_MAX && monotonic_ns() >= deadline)
+        return -ETIMEDOUT;
+    } else {
+      if (deadline != UINT64_MAX && monotonic_ns() >= deadline) return -ETIMEDOUT;
+      struct timespec ts = {.tv_sec = 0, .tv_nsec = 50000};
+      nanosleep(&ts, NULL);
+    }
+  }
+}
+
+int amdoss_kfd_signal_create(amdoss_kfd *kfd, int64_t initial_value,
+                             amdoss_kfd_signal **out) {
+  if (!out) return -EINVAL;
+  *out = NULL;
+  if (check_kfd(kfd)) return -EINVAL;
+
+  amdoss_kfd_signal *sig = calloc(1, sizeof(*sig));
+  if (!sig) return -ENOMEM;
+  int rc = kfd_make_buffer(kfd, 4096, KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE, 4096, &sig->bo);
+  if (rc) {
+    free(sig);
+    return rc;
+  }
+  sig->kfd = kfd;
+  sig->hdr = (struct kfd_signal *)sig->bo->mapping;
+  memset(sig->hdr, 0, sizeof(*sig->hdr));
+  sig->hdr->kind = 1; /* AMD_SIGNAL_KIND_USER */
+  __atomic_store_n(&sig->hdr->value, initial_value, __ATOMIC_RELEASE);
+  sig->next = kfd->signals;
+  kfd->signals = sig;
+  *out = sig;
+  return 0;
+}
+
+void amdoss_kfd_signal_destroy(amdoss_kfd_signal *sig) {
+  if (!sig) return;
+  amdoss_kfd *kfd = sig->kfd;
+  if (kfd) {
+    for (struct amdoss_kfd_signal **link = &kfd->signals; *link; link = &(*link)->next)
+      if (*link == sig) {
+        *link = sig->next;
+        break;
+      }
+  }
+  if (sig->bo) amdoss_kfd_buffer_free(sig->bo);
+  free(sig);
+}
+
+void amdoss_kfd_signal_store(amdoss_kfd_signal *sig, int64_t value) {
+  if (!sig || !sig->hdr) return;
+  __atomic_store_n(&sig->hdr->value, value, __ATOMIC_RELEASE);
+}
+
+int64_t amdoss_kfd_signal_load(const amdoss_kfd_signal *sig) {
+  if (!sig || !sig->hdr) return 0;
+  return __atomic_load_n(&sig->hdr->value, __ATOMIC_ACQUIRE);
+}
+
+int amdoss_kfd_signal_wait(const amdoss_kfd_signal *sig,
+                           int64_t expected_value, uint32_t timeout_ms) {
+  if (!sig || !sig->hdr) return -EINVAL;
+  return wait_signal_value(&sig->hdr->value, expected_value, timeout_ms);
+}
+
+/* ---- Doorbells & AQL queues -------------------------------------------- */
+
 static int kfd_doorbells(amdoss_kfd *kfd) {
   if (kfd->doorbells) return 0;
-  uint64_t va = 0, handle = 0, mmap_offset = 0;
+  uint64_t va = 0, va_size = 0, handle = 0, mmap_offset = 0;
   int rc = kfd_alloc_map(kfd, KFD_DOORBELL_PAGE_BYTES,
-                         KFD_IOC_ALLOC_MEM_FLAGS_DOORBELL, &va, &handle, &mmap_offset);
+                         KFD_IOC_ALLOC_MEM_FLAGS_DOORBELL,
+                         &va, &va_size, &handle, &mmap_offset);
   if (rc) return rc;
-  (void)va;
   amdoss_kfd_buffer *buffer = calloc(1, sizeof(*buffer));
   if (!buffer) {
     struct kfd_ioctl_free_memory_of_gpu_args free_args = {.handle = handle};
     (void)call_ioctl(kfd->fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &free_args);
+    kfd_va_free(kfd, va, va_size);
     return -ENOMEM;
   }
   buffer->kfd = kfd;
   buffer->handle = handle;
   buffer->size = KFD_DOORBELL_PAGE_BYTES;
+  buffer->address = va;
+  buffer->va_alloc_size = va_size;
   buffer->mmap_offset = mmap_offset;
   buffer->next = kfd->buffers;
   kfd->buffers = buffer;
@@ -432,12 +693,17 @@ static int kfd_doorbells(amdoss_kfd *kfd) {
 
 static uint32_t kfd_pow2_ceil(uint32_t value) {
   if (value <= 16) return 16;
-  value--; value |= value >> 1; value |= value >> 2; value |= value >> 4;
-  value |= value >> 8; value |= value >> 16;
+  value--;
+  value |= value >> 1;
+  value |= value >> 2;
+  value |= value >> 4;
+  value |= value >> 8;
+  value |= value >> 16;
   return value + 1;
 }
 
-static int kfd_queue_create_aql(amdoss_kfd *kfd, uint32_t ring_entries, amdoss_kfd_queue **out) {
+static int kfd_queue_create_aql(amdoss_kfd *kfd, uint32_t ring_entries,
+                                amdoss_kfd_queue **out) {
   if (!out) return -EINVAL;
   *out = NULL;
   if (check_kfd(kfd) || !kfd->cwsr_size) return -EINVAL;
@@ -464,24 +730,22 @@ static int kfd_queue_create_aql(amdoss_kfd *kfd, uint32_t ring_entries, amdoss_k
   queue->packets = queue->ring->mapping;
 
   uint64_t control_size = 4096;
-  rc = kfd_make_buffer(kfd, control_size, KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE, control_size, &queue->control);
+  rc = kfd_make_buffer(kfd, control_size, KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE,
+                       control_size, &queue->control);
   if (rc) goto fail;
-  rc = kfd_make_buffer(kfd, control_size, KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE, control_size, &queue->eop);
+  rc = kfd_make_buffer(kfd, control_size, KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE,
+                       control_size, &queue->eop);
   if (rc) goto fail;
 
-  /* AQL completion signal. The MQD sets NO_UPDATE_RPTR, so the CP does not
-   * write the read pointer back to memory; the only completion evidence a
-   * userspace queue gets is the per-packet completion signal, which the CP
-   * decrements from 1 to 0 when the dispatch retires. */
-  rc = kfd_make_buffer(kfd, control_size, KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE, control_size, &queue->signal);
+  rc = kfd_make_buffer(kfd, control_size, KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE,
+                       control_size, &queue->signal);
   if (rc) goto fail;
   struct kfd_signal *signal = queue->signal->mapping;
   memset(signal, 0, sizeof(*signal));
   signal->kind = 1; /* AMD_SIGNAL_KIND_USER */
   queue->signal_ptr = &signal->value;
 
-  uint64_t cwsr_bytes = (uint64_t)kfd->cwsr_size + kfd->debug_memory_size;
-  cwsr_bytes = (cwsr_bytes + 0xfff) & ~0xfffULL;
+  uint64_t cwsr_bytes = align_up_u64((uint64_t)kfd->cwsr_size + kfd->debug_memory_size, 4096ULL);
   rc = kfd_make_buffer(kfd, cwsr_bytes, 0, cwsr_bytes, &queue->cwsr);
   if (rc) goto fail;
 
@@ -493,8 +757,6 @@ static int kfd_queue_create_aql(amdoss_kfd *kfd, uint32_t ring_entries, amdoss_k
   queue->amd_queue->hsa_type = 0;     /* HSA_QUEUE_TYPE_MULTI */
   queue->amd_queue->hsa_features = 1; /* HSA_QUEUE_FEATURE_KERNEL_DISPATCH */
   queue->amd_queue->hsa_base_address = queue->ring->address;
-  /* hsa_queue_t.size counts packets, not bytes (hsa.h: "Maximum number of
-   * packets the queue can hold"); only args.ring_size below is in bytes. */
   queue->amd_queue->hsa_size = queue->ring_entries;
   queue->amd_queue->hsa_id = UINT64_MAX;
   queue->amd_queue->group_segment_aperture_base_hi = (uint32_t)(kfd->aperture.lds_base >> 32);
@@ -519,27 +781,21 @@ static int kfd_queue_create_aql(amdoss_kfd *kfd, uint32_t ring_entries, amdoss_k
   args.eop_buffer_address = queue->eop->address;
   args.eop_buffer_size = 4096;
   args.ctx_save_restore_address = queue->cwsr->address;
-  /* The kernel registers ctx_save_restore_size + debug_memory_size bytes
-   * (kfd_queue.c kfd_queue_buffer_get), and only checks that this field is at
-   * least cwsr_size, so the raw topology cwsr_size is the correct value here.
-   * The mapping above already reserves cwsr_size + debug_memory_size. */
   args.ctx_save_restore_size = kfd->cwsr_size;
-  args.ctl_stack_size = 16384;
+  args.ctl_stack_size = kfd->ctl_stack_size ? kfd->ctl_stack_size : 16384u;
   rc = call_ioctl(kfd->fd, AMDKFD_IOC_CREATE_QUEUE, &args);
   if (rc) goto fail;
   queue->queue_id = args.queue_id;
   queue->created = 1;
-  /* kfd_chardev.c returns KFD_MMAP_TYPE_DOORBELL | KFD_MMAP_GPU_ID(gpu_id) |
-   * offset_in_process. The type and gpu_id live in bits 46 and up and select
-   * the mmap (already done when the doorbell page was mapped); on SOC15 the
-   * process frame is two 4 KiB pages, so the byte offset of this queue's
-   * doorbell within our 8 KiB mapping is exactly the low 13 bits. */
+
   size_t doorbell_page_mask = KFD_DOORBELL_PAGE_BYTES - 1;
   size_t doorbell_offset = (size_t)(args.doorbell_offset & doorbell_page_mask);
-  if (doorbell_offset + sizeof(uint64_t) > KFD_DOORBELL_PAGE_BYTES) { rc = -EINVAL; goto fail; }
+  if (doorbell_offset + sizeof(uint64_t) > KFD_DOORBELL_PAGE_BYTES) {
+    rc = -EINVAL;
+    goto fail;
+  }
   queue->doorbell_offset = args.doorbell_offset;
-  queue->doorbell = (volatile uint64_t *)((unsigned char *)kfd->doorbells +
-                                          doorbell_offset);
+  queue->doorbell = (volatile uint64_t *)((unsigned char *)kfd->doorbells + doorbell_offset);
 
   queue->next = kfd->queues;
   kfd->queues = queue;
@@ -560,7 +816,10 @@ void amdoss_kfd_queue_destroy(amdoss_kfd_queue *queue) {
   }
   if (kfd) {
     for (struct amdoss_kfd_queue **link = &kfd->queues; *link; link = &(*link)->next)
-      if (*link == queue) { *link = queue->next; break; }
+      if (*link == queue) {
+        *link = queue->next;
+        break;
+      }
   }
   if (queue->ring) amdoss_kfd_buffer_free(queue->ring);
   if (queue->control) amdoss_kfd_buffer_free(queue->control);
@@ -571,60 +830,74 @@ void amdoss_kfd_queue_destroy(amdoss_kfd_queue *queue) {
   free(queue);
 }
 
-/* Program the queue's scratch descriptor the way ROCR's GFX11 AqlQueue does:
- * one 32-lane wave slot per scratch slot on every CU, a 256-byte WAVESIZE
- * granule, and a swizzled buffer resource whose base is the scratch backing. */
+/* Program the queue's scratch descriptor across GFX9 (CDNA), GFX10/11, and GFX12. */
 static int kfd_prepare_scratch(amdoss_kfd_queue *queue, uint32_t per_thread) {
   if (!per_thread) return 0;
-  if (per_thread > 262128) return -E2BIG;
+  if (per_thread > 262128u) return -E2BIG;
   if (per_thread <= queue->scratch_per_thread) return 0;
   amdoss_kfd *kfd = queue->kfd;
-  if (!kfd->compute_units || !kfd->scratch_slots_per_cu || !kfd->shader_engines) return -ENOTSUP;
+  if (!kfd->compute_units || !kfd->scratch_slots_per_cu || !kfd->shader_engines)
+    return -ENOTSUP;
   if (queue->timed_out) return -EIO;
   if (queue->scratch) {
-    /* Single-threaded synchronous queue: write_dispatch_id is only written by
-     * this process, and retired_dispatches only advances once the CP has
-     * signalled completion, so equality means no packet can touch scratch. */
-    if (queue->retired_dispatches != queue->amd_queue->write_dispatch_id) return -EBUSY;
+    /* Wait for any in-flight dispatches before replacing the scratch buffer. */
+    if (queue->retired_dispatches != queue->amd_queue->write_dispatch_id) {
+      int wrc = amdoss_kfd_queue_wait_idle(queue, KFD_DISPATCH_TIMEOUT_SEC * 1000u);
+      if (wrc) return wrc;
+    }
     amdoss_kfd_buffer_free(queue->scratch);
     queue->scratch = NULL;
     queue->scratch_per_thread = 0;
   }
-  per_thread = (per_thread + 7u) & ~7u; /* 256-byte wave granule / 32 lanes */
-  uint32_t lanes = 32;
+
+  uint32_t gfx_major = kfd->gfx_version / 10000u;
+  uint32_t lanes, granule, srd3;
+  if (gfx_major == 9u) {
+    lanes = 64u;
+    granule = 1024u;
+    per_thread = (per_thread + 15u) & ~15u; /* 1024 / 64 */
+    srd3 = 0x00800000u;
+  } else if (gfx_major >= 12u) {
+    lanes = 32u;
+    granule = 256u;
+    per_thread = (per_thread + 7u) & ~7u;
+    srd3 = 0x20014facu;
+  } else {
+    /* GFX10 / GFX11 / GFX11.5 */
+    lanes = 32u;
+    granule = 256u;
+    per_thread = (per_thread + 7u) & ~7u;
+    srd3 = 0x20814facu;
+  }
+
   uint32_t waves = kfd->compute_units * kfd->scratch_slots_per_cu;
   uint64_t wave_bytes = (uint64_t)per_thread * lanes;
-  uint64_t size = (wave_bytes * waves + 0xffffULL) & ~0xffffULL;
+  uint64_t size = align_up_u64(wave_bytes * waves, 65536ULL);
   if (size > UINT32_MAX) return -E2BIG;
   int rc = kfd_make_buffer(kfd, size, 0, 0, &queue->scratch);
   if (rc) return rc;
 
-  /* Field values follow ROCR AqlQueue::FillComputeTmpRingSize_Gfx11 and
-   * InitScratchSRD: WAVESIZE is ceil(lanes * per_thread / 256), WAVES is per
-   * shader engine, and scratch_wave64_lane_byte_size is deliberately
-   * per_thread * lanes / 64 ("the effective size for a 64 lane wave is
-   * halved" for wave32). */
-  uint32_t wave_granules = (uint32_t)((wave_bytes + 255) / 256);
+  uint32_t wave_granules = (uint32_t)((wave_bytes + granule - 1u) / granule);
   uint32_t waves_per_engine = waves / kfd->shader_engines;
-  if (waves_per_engine > 0xfff) waves_per_engine = 0xfff;
+  if (waves_per_engine > 0xfffu) waves_per_engine = 0xfffu;
   struct kfd_amd_queue *amd = queue->amd_queue;
   uint64_t base = queue->scratch->address;
   amd->scratch_resource_descriptor[0] = (uint32_t)base;
   amd->scratch_resource_descriptor[1] = (uint32_t)(base >> 32) | (1u << 30);
   amd->scratch_resource_descriptor[2] = (uint32_t)size;
-  amd->scratch_resource_descriptor[3] = 0x20814facu;
+  amd->scratch_resource_descriptor[3] = srd3;
   amd->compute_tmpring_size = waves_per_engine | (wave_granules << 12);
   amd->scratch_backing_memory_location = base;
   amd->scratch_backing_memory_byte_size = size;
-  amd->scratch_wave64_lane_byte_size = (per_thread * lanes) / 64;
+  amd->scratch_wave64_lane_byte_size = (per_thread * lanes) / 64u;
   queue->scratch_per_thread = per_thread;
   return 0;
 }
 
 /* One AQL kernel-dispatch packet, 64 bytes, matching hsa_kernel_dispatch_packet_t. */
 struct aql_dispatch {
-  uint16_t header;      /* type | barrier | acquire | release */
-  uint16_t setup;       /* dimensions in bits 0..1 */
+  uint16_t header;
+  uint16_t setup;
   uint16_t workgroup_size[3];
   uint16_t reserved0;
   uint32_t grid_size[3];
@@ -635,34 +908,61 @@ struct aql_dispatch {
   uint64_t reserved2;
   uint64_t completion_signal;
 };
+_Static_assert(sizeof(struct aql_dispatch) == 64, "AQL dispatch packet size");
+
+/* One AQL barrier-and packet, 64 bytes, matching hsa_barrier_and_packet_t. */
+struct aql_barrier_and {
+  uint16_t header;
+  uint16_t reserved0;
+  uint32_t reserved1;
+  uint64_t dep_signal[5];
+  uint64_t reserved2;
+  uint64_t completion_signal;
+};
+_Static_assert(sizeof(struct aql_barrier_and) == 64, "AQL barrier packet size");
 
 #define AQL_PACKET_TYPE_KERNEL_DISPATCH 2u
+#define AQL_PACKET_TYPE_BARRIER_AND 3u
 #define AQL_PACKET_HEADER(type, barrier, acquire, release) \
-  ((uint16_t)((type) | ((barrier) << 8) | ((acquire & 0x3u) << 9) | ((release & 0x3u) << 11)))
+  ((uint16_t)((type) | (((barrier) ? 1u : 0u) << 8) | (((acquire) & 0x3u) << 9) | (((release) & 0x3u) << 11)))
 
-int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatch *d) {
+static void kfd_ring_doorbell(amdoss_kfd_queue *queue, uint64_t dispatch_id) {
+  __atomic_store_n(&queue->amd_queue->write_dispatch_id, dispatch_id + 1, __ATOMIC_RELEASE);
+#if defined(__x86_64__) || defined(__i386__)
+  __asm__ __volatile__("sfence" ::: "memory");
+#else
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+  __atomic_store_n(queue->doorbell, dispatch_id, __ATOMIC_RELEASE);
+}
+
+static int kfd_enqueue_dispatch(amdoss_kfd_queue *queue,
+                                const struct amdoss_kfd_dispatch *d,
+                                uint64_t signal_va, int barrier,
+                                uint64_t *out_dispatch_id) {
   if (!queue || !d || !queue->kfd || !queue->amd_queue) return -EINVAL;
   if (!d->kernel_object || !d->block[0] || !d->block[1] || !d->block[2]) return -EINVAL;
   if (queue->timed_out) return -EIO;
   uint64_t threads = 1;
   for (unsigned i = 0; i < 3; ++i) {
-    if (!d->grid[i] || d->block[i] > 1024) return -EINVAL;
+    if (!d->grid[i] || d->block[i] > 1024u) return -EINVAL;
     threads *= d->block[i];
   }
-  if (threads > 1024) return -EINVAL;
+  if (threads > 1024u) return -EINVAL;
   int rc = kfd_prepare_scratch(queue, d->private_segment_size);
   if (rc) return rc;
 
   uint64_t dispatch_id = queue->amd_queue->write_dispatch_id;
+  /* Reserve 1 slot so amdoss_kfd_queue_wait_idle can always emit a barrier. */
   if (dispatch_id < queue->retired_dispatches ||
-      dispatch_id - queue->retired_dispatches >= queue->ring_entries) return -EBUSY;
+      dispatch_id - queue->retired_dispatches >= queue->ring_entries - 1u)
+    return -EBUSY;
+
   uint32_t slot = (uint32_t)dispatch_id & queue->ring_mask;
   struct aql_dispatch *packet = (struct aql_dispatch *)&queue->packets[slot * 16];
-  memset(packet, 0, 64);
-  /* HSA_KERNEL_DISPATCH_PACKET_SETUP_DIMENSIONS stores the dimension count
-   * itself (valid values 1, 2, 3), as ROCR's blit kernels do. */
-  packet->setup = (d->grid[2] > 1 || d->block[2] > 1) ? 3 :
-                  (d->grid[1] > 1 || d->block[1] > 1) ? 2 : 1;
+  memset((unsigned char *)packet + 2, 0, sizeof(*packet) - 2);
+  packet->setup = (d->grid[2] > 1 || d->block[2] > 1) ? 3u :
+                  (d->grid[1] > 1 || d->block[1] > 1) ? 2u : 1u;
   packet->workgroup_size[0] = (uint16_t)d->block[0];
   packet->workgroup_size[1] = (uint16_t)d->block[1];
   packet->workgroup_size[2] = (uint16_t)d->block[2];
@@ -673,72 +973,82 @@ int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatc
   packet->group_segment_size = d->group_segment_size;
   packet->kernel_object = d->kernel_object;
   packet->kernarg_address = d->kernarg_address;
-  /* Arm the completion signal with 1; the CP decrements it to 0 on retire.
-   * The packet carries the amd_signal_t handle, which is the address of the
-   * signal object itself; the CP finds the value word 8 bytes in. The arm is
-   * a release store sequenced before the header's release store, so the CP
-   * cannot see a valid packet before it sees the armed value, and the wait
-   * below cannot observe a stale 0 from an earlier dispatch. */
-  uint64_t signal_va = queue->signal->address;
-  __atomic_store_n(queue->signal_ptr, 1ULL, __ATOMIC_RELEASE);
   packet->completion_signal = signal_va;
 
-  /* Release the packet to the GPU, then ring the doorbell in 64-byte units. */
   __atomic_store_n(&packet->header,
-                   AQL_PACKET_HEADER(AQL_PACKET_TYPE_KERNEL_DISPATCH, 0, 2, 2),
+                   AQL_PACKET_HEADER(AQL_PACKET_TYPE_KERNEL_DISPATCH, barrier, 2u, 2u),
                    __ATOMIC_RELEASE);
-  /* ROCR stores dispatch_id + 1 in write_dispatch_id and rings the GFX9+
-   * 64-bit doorbell with the packet's dispatch id: hsa_signal_store_relaxed
-   * on the queue's doorbell signal is passed the packet index, and
-   * AqlQueue::StoreRelaxed (doorbell_type_ 2) writes that value verbatim. */
-  __atomic_store_n(&queue->amd_queue->write_dispatch_id, dispatch_id + 1, __ATOMIC_RELEASE);
-  /* The AQL ring and the write pointer live in uncached (WC) memory, which x86
-   * store-buffer ordering does not cover. libhsakmt/ROCR explicitly issue an
-   * sfence before ringing the doorbell so the packet body and the new write
-   * index are visible to the CP before it starts fetching. */
-  __asm__ __volatile__("sfence" ::: "memory");
-  __atomic_store_n(queue->doorbell, dispatch_id, __ATOMIC_RELEASE);
-  /* Synchronous completion. The MQD sets NO_UPDATE_RPTR, so the CP does not
-   * write the read pointer back to memory and the read pointer cannot be used
-   * as a completion indicator. Wait on the packet's completion signal: the CP
-   * decrements it from 1 to 0 when the dispatch retires. */
-  struct timespec start;
-  clock_gettime(CLOCK_MONOTONIC, &start);
-  unsigned spins = 0;
-  while (__atomic_load_n(queue->signal_ptr, __ATOMIC_ACQUIRE) != 0) {
-    if ((++spins & 0xfffu) == 0) {
-      struct timespec now;
-      clock_gettime(CLOCK_MONOTONIC, &now);
-      if (now.tv_sec - start.tv_sec >= KFD_DISPATCH_TIMEOUT_SEC) {
-        /* The packet may still be executing and the CP may still write the
-         * signal, so the slot and signal cannot be reused: retire the queue. */
-        queue->timed_out = 1;
-        return -ETIMEDOUT;
-      }
-    }
-    __asm__ __volatile__("pause");
-  }
-  queue->retired_dispatches = dispatch_id + 1;
+  kfd_ring_doorbell(queue, dispatch_id);
+  if (out_dispatch_id) *out_dispatch_id = dispatch_id;
   return 0;
+}
+
+int amdoss_kfd_dispatch_async(amdoss_kfd_queue *queue,
+                              const struct amdoss_kfd_dispatch *d,
+                              amdoss_kfd_signal *completion_signal,
+                              int barrier) {
+  uint64_t signal_va = completion_signal ? completion_signal->bo->address : 0;
+  return kfd_enqueue_dispatch(queue, d, signal_va, barrier, NULL);
+}
+
+int amdoss_kfd_queue_wait_idle(amdoss_kfd_queue *queue, uint32_t timeout_ms) {
+  if (!queue || !queue->kfd || !queue->amd_queue) return -EINVAL;
+  if (queue->timed_out) return -EIO;
+  uint64_t dispatch_id = queue->amd_queue->write_dispatch_id;
+  if (dispatch_id == queue->retired_dispatches) return 0;
+  if (dispatch_id < queue->retired_dispatches ||
+      dispatch_id - queue->retired_dispatches >= queue->ring_entries)
+    return -EBUSY;
+
+  uint32_t slot = (uint32_t)dispatch_id & queue->ring_mask;
+  struct aql_barrier_and *pkt = (struct aql_barrier_and *)&queue->packets[slot * 16];
+  memset((unsigned char *)pkt + 2, 0, sizeof(*pkt) - 2);
+  __atomic_store_n(queue->signal_ptr, 1LL, __ATOMIC_RELEASE);
+  pkt->completion_signal = queue->signal->address;
+  __atomic_store_n(&pkt->header,
+                   AQL_PACKET_HEADER(AQL_PACKET_TYPE_BARRIER_AND, 1u, 2u, 2u),
+                   __ATOMIC_RELEASE);
+  kfd_ring_doorbell(queue, dispatch_id);
+
+  int rc = wait_signal_value(queue->signal_ptr, 0, timeout_ms);
+  if (rc == -ETIMEDOUT) {
+    queue->timed_out = 1;
+    return rc;
+  }
+  if (!rc) queue->retired_dispatches = dispatch_id + 1;
+  return rc;
+}
+
+int amdoss_kfd_dispatch(amdoss_kfd_queue *queue, const struct amdoss_kfd_dispatch *d) {
+  if (!queue || !d || !queue->kfd || !queue->amd_queue) return -EINVAL;
+  if (queue->timed_out) return -EIO;
+
+  __atomic_store_n(queue->signal_ptr, 1LL, __ATOMIC_RELEASE);
+  uint64_t dispatch_id = 0;
+  int rc = kfd_enqueue_dispatch(queue, d, queue->signal->address, 0, &dispatch_id);
+  if (rc) return rc;
+
+  rc = wait_signal_value(queue->signal_ptr, 0, KFD_DISPATCH_TIMEOUT_SEC * 1000u);
+  if (rc == -ETIMEDOUT) {
+    queue->timed_out = 1;
+    return rc;
+  }
+  if (!rc) queue->retired_dispatches = dispatch_id + 1;
+  return rc;
 }
 
 void amdoss_kfd_close(amdoss_kfd *kfd) {
   if (!kfd) return;
   while (kfd->queues) amdoss_kfd_queue_destroy(kfd->queues);
+  while (kfd->signals) amdoss_kfd_signal_destroy(kfd->signals);
   while (kfd->buffers) amdoss_kfd_buffer_free(kfd->buffers);
+  kfd_va_fini(kfd);
   if (kfd->fd >= 0) close(kfd->fd);
   free(kfd);
 }
 
 /* ---- SDMA queues ------------------------------------------------------- */
 
-/* KFD builds an SDMA queue in PM4 format: the ring is a command stream of
- * dwords, not AQL packets, so queue->packets / the amd_queue header do not
- * apply. The kernel's v11 MQD programs only ring, wptr and rptr for an SDMA
- * queue (kfd_mqd_manager_v11.c update_mqd_sdma; kfd_queue.c skips EOP and the
- * CWSR area for anything that is not a compute queue), and the engine polls the
- * userspace wptr memory for the byte value wptr << 2 (amdgpu sdma_v6_0.c
- * sdma_v6_0_ring_set_wptr). */
 static int kfd_queue_create_sdma(amdoss_kfd *kfd, uint32_t ring_entries,
                                  amdoss_kfd_queue **out) {
   if (!out) return -EINVAL;
@@ -751,7 +1061,6 @@ static int kfd_queue_create_sdma(amdoss_kfd *kfd, uint32_t ring_entries,
   queue->kfd = kfd;
   queue->ring_entries = kfd_pow2_ceil(ring_entries);
   queue->ring_mask = queue->ring_entries - 1;
-  /* One ring entry is one SDMA dword. */
   uint64_t ring_bytes = (uint64_t)queue->ring_entries * 4;
   if (ring_bytes < KFD_MIN_QUEUE_RING_SIZE) ring_bytes = KFD_MIN_QUEUE_RING_SIZE;
 
@@ -767,9 +1076,11 @@ static int kfd_queue_create_sdma(amdoss_kfd *kfd, uint32_t ring_entries,
   rc = kfd_make_buffer(kfd, control_size, KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED,
                        control_size, &queue->control);
   if (rc) goto fail;
-  /* The engine polls this u32 for the byte write pointer. */
-  queue->wptr_mem = queue->control->mapping;
-  *queue->wptr_mem = 0;
+  memset(queue->control->mapping, 0, control_size);
+  /* wptr at offset 0, rptr at offset 8, completion fence on separate cache line (offset 64). */
+  queue->wptr_mem = (volatile uint32_t *)queue->control->mapping;
+  queue->fence_mem = (volatile uint32_t *)((unsigned char *)queue->control->mapping +
+                                           KFD_SDMA_FENCE_OFFSET);
 
   struct kfd_ioctl_create_queue_args args;
   memset(&args, 0, sizeof(args));
@@ -780,8 +1091,7 @@ static int kfd_queue_create_sdma(amdoss_kfd *kfd, uint32_t ring_entries,
   args.queue_percentage = 100;
   args.queue_priority = 7;
   args.write_pointer_address = queue->control->address;
-  args.read_pointer_address = queue->control->address + 4;
-  /* SDMA queues take no EOP buffer and no CWSR area. */
+  args.read_pointer_address = queue->control->address + 8;
   rc = call_ioctl(kfd->fd, AMDKFD_IOC_CREATE_QUEUE, &args);
   if (rc) goto fail;
   queue->queue_id = args.queue_id;
@@ -791,7 +1101,10 @@ static int kfd_queue_create_sdma(amdoss_kfd *kfd, uint32_t ring_entries,
 
   size_t mask = KFD_DOORBELL_PAGE_BYTES - 1;
   size_t off = (size_t)(args.doorbell_offset & mask);
-  if (off + sizeof(uint64_t) > KFD_DOORBELL_PAGE_BYTES) { rc = -EINVAL; goto fail; }
+  if (off + sizeof(uint64_t) > KFD_DOORBELL_PAGE_BYTES) {
+    rc = -EINVAL;
+    goto fail;
+  }
   queue->doorbell_offset = args.doorbell_offset;
   queue->doorbell = (volatile uint64_t *)((unsigned char *)kfd->doorbells + off);
 
@@ -814,7 +1127,6 @@ int amdoss_kfd_queue_create_type(amdoss_kfd *kfd, uint32_t queue_type,
   case KFD_IOC_QUEUE_TYPE_SDMA:
     return kfd_queue_create_sdma(kfd, ring_entries, out);
   default:
-    /* SDMA_XGMI needs an XGMI-connected peer, which this tree never sets up. */
     return -ENOTSUP;
   }
 }
@@ -824,63 +1136,102 @@ int amdoss_kfd_queue_create(amdoss_kfd *kfd, uint32_t ring_entries,
   return kfd_queue_create_aql(kfd, ring_entries, out);
 }
 
-/* One linear copy, then a fence at the end of the stream. The packet layout is
- * the kernel's own (sdma_v6_0_0_pkt_open.h): op in the low byte of dword 0,
- * sub_op in bits 8..15, then dlp/pde/count, src/dst lo, src/dst hi, count,
- * and the fence is op 5 with an uncached mtype. */
+static void sdma_emit_dwords(amdoss_kfd_queue *queue, const uint32_t *pkt, uint32_t count) {
+  uint32_t *ring = queue->ring->mapping;
+  const uint32_t total_dw = queue->ring_dwords;
+  uint32_t w = queue->wptr_dwords % total_dw;
+  /* Never split an SDMA packet across the ring end: pad tail with NOPs (0) first. */
+  if (w + count > total_dw) {
+    for (uint32_t i = w; i < total_dw; ++i) ring[i] = 0;
+    queue->wptr_dwords += total_dw - w;
+    w = 0;
+  }
+  for (uint32_t i = 0; i < count; ++i) ring[w + i] = pkt[i];
+  queue->wptr_dwords += count;
+}
+
 int amdoss_kfd_sdma_copy(amdoss_kfd_queue *queue, uint64_t src, uint64_t dst,
                          uint32_t bytes) {
   if (!queue || queue->queue_type != KFD_IOC_QUEUE_TYPE_SDMA) return -EINVAL;
-  if (!bytes || (bytes & 3)) return -EINVAL;
-  if (!src || !dst || (src & 3) || (dst & 3)) return -EINVAL;
+  if (!bytes || (bytes & 3u)) return -EINVAL;
+  if (!src || !dst || (src & 3u) || (dst & 3u)) return -EINVAL;
   if (queue->timed_out) return -EIO;
+  if (!queue->ring || !queue->ring->mapping || queue->ring_dwords < 16u) return -EINVAL;
 
-  uint32_t *ring = queue->ring->mapping;
-  if (!ring) return -EINVAL;
-  const uint32_t total_dw = queue->ring_dwords;
-  /* copy = 7 dwords, fence = 4 dwords. */
-  if (total_dw < 11) return -EINVAL;
+  uint32_t remaining = bytes;
+  uint64_t cur_src = src, cur_dst = dst;
+  /* Process in batches that comfortably fit in the ring (max 16 chunks + 1 fence). */
+  uint32_t max_chunks_per_batch = (queue->ring_dwords / 2u > 11u)
+                                      ? (queue->ring_dwords / 2u - 4u) / 7u
+                                      : 1u;
+  if (max_chunks_per_batch == 0) max_chunks_per_batch = 1u;
 
-  uint64_t seq = ++queue->sdma_seq;
-  uint32_t w = queue->wptr_dwords % total_dw;
-  uint32_t ring_slots = 0;
-  uint32_t pkt[11];
-  /* Field order is the kernel's sdma_v6_0_emit_copy_buffer: op|sub_op, then
-   * count-1, the endian-swap word, then src lo/hi and dst lo/hi. */
-  pkt[0] = (1u << 0) | (0u << 8);                    /* COPY, sub_op COPY_LINEAR */
-  pkt[1] = bytes - 1;
-  pkt[2] = 0;                                        /* src/dst endian swap */
-  pkt[3] = (uint32_t)src;
-  pkt[4] = (uint32_t)(src >> 32);
-  pkt[5] = (uint32_t)dst;
-  pkt[6] = (uint32_t)(dst >> 32);
-  pkt[7] = (5u << 0) | (3u << 16);                   /* FENCE, mtype 3 (UC) */
-  pkt[8] = (uint32_t)queue->control->address;        /* fence target lo */
-  pkt[9] = (uint32_t)(queue->control->address >> 32);
-  pkt[10] = (uint32_t)seq;
+  while (remaining > 0) {
+    uint32_t chunks = 0;
+    while (remaining > 0 && chunks < max_chunks_per_batch) {
+      uint32_t chunk = remaining > KFD_SDMA_MAX_COPY_BYTES ? KFD_SDMA_MAX_COPY_BYTES : remaining;
+      uint32_t copy_pkt[7];
+      copy_pkt[0] = (1u << 0) | (0u << 8); /* COPY, sub_op COPY_LINEAR */
+      copy_pkt[1] = chunk - 1u;
+      copy_pkt[2] = 0;
+      copy_pkt[3] = (uint32_t)cur_src;
+      copy_pkt[4] = (uint32_t)(cur_src >> 32);
+      copy_pkt[5] = (uint32_t)cur_dst;
+      copy_pkt[6] = (uint32_t)(cur_dst >> 32);
+      sdma_emit_dwords(queue, copy_pkt, 7u);
+      cur_src += chunk;
+      cur_dst += chunk;
+      remaining -= chunk;
+      ++chunks;
+    }
 
-  for (uint32_t i = 0; i < 11; i++) ring[(w + i) % total_dw] = pkt[i];
-  ring_slots = 11;
-  if (w + ring_slots > total_dw) {
-    /* Wrapped: the engine stops at the ring end, so the tail must be a NOP. */
-    for (uint32_t i = w; i < total_dw; i++) ring[i] = 0;
-    queue->wptr_dwords = (uint32_t)(total_dw + (ring_slots - (total_dw - w)));
-  } else {
-    queue->wptr_dwords += ring_slots;
+    uint64_t seq = ++queue->sdma_seq;
+    uint64_t fence_addr = queue->control->address + KFD_SDMA_FENCE_OFFSET;
+    uint32_t fence_pkt[4];
+    fence_pkt[0] = (5u << 0) | (3u << 16); /* FENCE, mtype 3 (UC) */
+    fence_pkt[1] = (uint32_t)fence_addr;
+    fence_pkt[2] = (uint32_t)(fence_addr >> 32);
+    fence_pkt[3] = (uint32_t)seq;
+    sdma_emit_dwords(queue, fence_pkt, 4u);
+
+    uint64_t wptr_bytes = (uint64_t)queue->wptr_dwords << 2;
+    __atomic_store_n(queue->wptr_mem, (uint32_t)wptr_bytes, __ATOMIC_RELEASE);
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("sfence" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+    __atomic_store_n(queue->doorbell, wptr_bytes, __ATOMIC_RELEASE);
+
+    /* Adaptive spin-then-yield wait on the dedicated fence cache line. */
+    uint64_t deadline = monotonic_ns() + (uint64_t)KFD_DISPATCH_TIMEOUT_SEC * 1000000000ULL;
+    uint32_t spins = 0;
+    while (__atomic_load_n(queue->fence_mem, __ATOMIC_ACQUIRE) != (uint32_t)seq) {
+      if (spins < 8192u) {
+        ++spins;
+#if defined(__x86_64__) || defined(__i386__)
+        __asm__ __volatile__("pause");
+#endif
+        if ((spins & 0xfffu) == 0 && monotonic_ns() >= deadline) {
+          queue->timed_out = 1;
+          return -ETIMEDOUT;
+        }
+      } else if (spins < 16384u) {
+        ++spins;
+        sched_yield();
+        if ((spins & 0xffu) == 0 && monotonic_ns() >= deadline) {
+          queue->timed_out = 1;
+          return -ETIMEDOUT;
+        }
+      } else {
+        if (monotonic_ns() >= deadline) {
+          queue->timed_out = 1;
+          return -ETIMEDOUT;
+        }
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 50000};
+        nanosleep(&ts, NULL);
+      }
+    }
   }
-
-  /* The engine reads the write pointer from memory as bytes. */
-  *queue->wptr_mem = queue->wptr_dwords << 2;
-  __atomic_thread_fence(__ATOMIC_SEQ_CST);
-  *queue->doorbell = (uint64_t)(queue->wptr_dwords << 2);
-
-  /* Wait for the fence value to appear in the target dword. */
-  volatile uint32_t *fence = (volatile uint32_t *)queue->control->mapping;
-  for (int i = 0; i < KFD_DISPATCH_TIMEOUT_SEC * 1000; i++) {
-    if (fence[0] == (uint32_t)seq) return 0;
-    struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000 };
-    nanosleep(&ts, NULL);
-  }
-  queue->timed_out = 1;
-  return -ETIMEDOUT;
+  return 0;
 }

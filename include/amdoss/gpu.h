@@ -13,8 +13,9 @@ typedef struct amdoss_gpu amdoss_gpu;
 typedef struct amdoss_gpu_buffer amdoss_gpu_buffer;
 
 enum amdoss_gpu_heap {
-    AMDOSS_GPU_HEAP_GTT = 1,  /* CPU-visible, GPU-accessible system memory */
-    AMDOSS_GPU_HEAP_VRAM = 2 /* local/APU VRAM; mapping is driver dependent */
+    AMDOSS_GPU_HEAP_GTT = 1,         /* CPU-visible, GPU-accessible system memory */
+    AMDOSS_GPU_HEAP_VRAM = 2,        /* CPU-visible local/APU VRAM */
+    AMDOSS_GPU_HEAP_VRAM_DEVICE = 3  /* Device-local VRAM (no BAR/CPU-access requirement) */
 };
 
 struct amdoss_gpu_identity {
@@ -142,10 +143,9 @@ int amdoss_gpu_sdma_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_o
 int amdoss_gpu_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset,
                     amdoss_gpu_buffer *src, uint64_t src_offset, uint64_t bytes);
 
-/* Fill a buffer range with a 32-bit pattern using the SDMA 6.0 constant-fill
- * packet. Bytes must be a multiple of 4 (the fill granularity is a dword);
- * up to 4 MiB per call, matching the kernel's fill_max_bytes. Synchronous,
- * with the same -ENOTSUP rule for non-SDMA-6.0 devices as the copy path. */
+/* Fill a buffer range with a 32-bit pattern using SDMA 6.0 constant-fill
+ * packets, chunked automatically across 4 MiB hardware packets in a single IB
+ * where possible. dst_offset and bytes must be multiples of 4. */
 int amdoss_gpu_fill(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset,
                     uint64_t bytes, uint32_t pattern);
 
@@ -267,16 +267,26 @@ struct amdoss_gpu_kernel {
     uint32_t buffer_count;
 };
 
-/* Launch a kernel from a loaded code object and wait for it to finish. A
- * kernel that needs a private (scratch) segment, flat-scratch state, preloaded
- * kernarg, or a user-SGPR map the PM4 encoder cannot build is run through a
- * lazily created KFD AQL queue bound to this device's render node; the rest
- * use the GFX11 compute CS path. -ENOTSUP means only that the KFD path is
- * unavailable (no /dev/kfd, open fails, or no queue can be created). kernarg
- * is copied into a driver-owned buffer, so it may be freed after the call
- * returns. Every buffer the kernel reads or writes must be listed. */
+/* Launch a kernel from a loaded code object and wait for it to finish.
+ * Supports GFX11, GFX12 (RDNA4), and GFX9 (CDNA2/CDNA3) code objects. Uses a
+ * lazily created persistent KFD AQL queue and mapped kernarg ring for
+ * zero-syscall dispatch whenever KFD is available, falling back to cached
+ * GFX11 compute PM4 CS when KFD is unavailable. -ENOTSUP is returned when a
+ * kernel requires KFD (scratch/non-GFX11) and /dev/kfd is unusable. */
 int amdoss_gpu_launch_kernel(amdoss_gpu *gpu, const amdoss_gpu_code_object *object,
                              const struct amdoss_gpu_kernel *kernel);
+
+/* Asynchronous zero-syscall kernel launch through the persistent KFD AQL queue
+ * and mapped kernarg ring. Set barrier != 0 to enforce ordering after prior
+ * queued dispatches. Call amdoss_gpu_wait_idle() to wait for completion. Falls
+ * back to synchronous PM4 dispatch if KFD is unavailable and the kernel does
+ * not require KFD. */
+int amdoss_gpu_launch_kernel_async(amdoss_gpu *gpu, const amdoss_gpu_code_object *object,
+                                   const struct amdoss_gpu_kernel *kernel, int barrier);
+
+/* Wait for all previously enqueued asynchronous GPU kernels to complete.
+ * timeout_ms == UINT32_MAX waits indefinitely. */
+int amdoss_gpu_wait_idle(amdoss_gpu *gpu, uint32_t timeout_ms);
 
 #ifdef __cplusplus
 }
