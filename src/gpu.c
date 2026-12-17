@@ -27,9 +27,9 @@ struct gpu_va_range {
     struct gpu_va_range *next;
 };
 
-#define AMDOSS_GPU_IB_POOL_BYTES     65536u  /* 64 KiB persistent IB buffer */
-#define AMDOSS_GPU_KERNARG_RING_SIZE 262144u /* 256 KiB persistent kernarg ring */
-#define AMDOSS_GPU_KERNARG_ALIGN     256u
+#define AMDOSS_GPU_IB_POOL_BYTES     65536u   /* 64 KiB persistent IB buffer */
+#define AMDOSS_GPU_KERNARG_RING_SIZE 2097152u /* 2 MiB persistent kernarg ring */
+#define AMDOSS_GPU_KERNARG_ALIGN     64u
 
 struct amdoss_gpu {
     int fd;
@@ -1710,7 +1710,7 @@ static int gpu_kfd_queue_get(amdoss_gpu *gpu, amdoss_kfd_queue **out) {
     if (gpu->kfd_unavailable) return gpu->kfd_unavailable;
     amdoss_kfd *kfd = NULL;
     int r = amdoss_kfd_open(NULL, gpu->fd, &kfd);
-    if (!r) r = amdoss_kfd_queue_create(kfd, 1024, &gpu->kfd_queue);
+    if (!r) r = amdoss_kfd_queue_create(kfd, 4096, &gpu->kfd_queue);
     if (r) {
         if (kfd) amdoss_kfd_close(kfd);
         gpu->kfd = NULL;

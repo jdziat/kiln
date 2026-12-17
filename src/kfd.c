@@ -977,8 +977,16 @@ static int kfd_enqueue_dispatch(amdoss_kfd_queue *queue,
   packet->kernarg_address = d->kernarg_address;
   packet->completion_signal = signal_va;
 
+  /* Use SYSTEM acquire on the first dispatch after idle so GPU L2 sees host writes,
+   * and AGENT scope (1u) between chained async kernels so GL2/MALL stays hot without
+   * flushing to DRAM on every launch. wait_idle() still uses SYSTEM scope (2u, 2u). */
+  uint32_t acquire_scope = (signal_va || dispatch_id == queue->retired_dispatches)
+                               ? 2u
+                               : (barrier ? 1u : 0u);
+  uint32_t release_scope = signal_va ? 2u : 1u;
   __atomic_store_n(&packet->header,
-                   AQL_PACKET_HEADER(AQL_PACKET_TYPE_KERNEL_DISPATCH, barrier, 2u, 2u),
+                   AQL_PACKET_HEADER(AQL_PACKET_TYPE_KERNEL_DISPATCH, barrier,
+                                     acquire_scope, release_scope),
                    __ATOMIC_RELEASE);
   kfd_ring_doorbell(queue, dispatch_id);
   if (out_dispatch_id) *out_dispatch_id = dispatch_id;
