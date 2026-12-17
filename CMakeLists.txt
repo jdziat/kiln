@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(amdoss VERSION 0.1.0 LANGUAGES C)
+project(amdoss VERSION 0.2.0 LANGUAGES C)
 enable_testing()
 
 include(GNUInstallDirs)
@@ -706,6 +706,17 @@ target_compile_options(amdoss-npu-load-pdi PRIVATE -Wall -Wextra -Wpedantic -Wer
 add_executable(amdoss-npu-run tools/amdoss_npu_run.c)
 target_link_libraries(amdoss-npu-run PRIVATE amdoss_npu)
 target_compile_options(amdoss-npu-run PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-smi tools/amdoss_smi.c)
+target_link_libraries(amdoss-smi PRIVATE amdoss_gpu amdoss_kfd amdoss_npu)
+target_compile_options(amdoss-smi PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME smi-cli COMMAND amdoss-smi --json)
+set_tests_properties(smi-cli PROPERTIES SKIP_RETURN_CODE 1)
+add_test(NAME npu-aie2p-schedule-cli
+         COMMAND ${CMAKE_COMMAND} -E env
+                 sh -c "$<TARGET_FILE:amdoss-aie2p-as> --schedule -o ${CMAKE_CURRENT_BINARY_DIR}/hazard_sched.elf ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/hazard_short.s && $<TARGET_FILE:amdoss-aie2p-objdump> --check ${CMAKE_CURRENT_BINARY_DIR}/hazard_sched.elf >/dev/null")
+add_executable(amdoss-bench tools/amdoss_bench.c)
+target_link_libraries(amdoss-bench PRIVATE amdoss_hetero amdoss_kfd amdoss_asm)
+target_compile_options(amdoss-bench PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME npu-run-cli
          COMMAND ${CMAKE_COMMAND}
                  -DRUN=$<TARGET_FILE:amdoss-npu-run>
@@ -721,7 +732,7 @@ install(TARGETS amdoss_npu amdoss_gpu amdoss_kfd amdoss_hetero EXPORT amdossTarg
 # module that drives them, so an out-of-tree project can build its own GPU and
 # NPU kernels with nothing but find_package(amdoss).
 install(TARGETS amdoss-npu-runtime amdoss-as amdoss-aie2p-as amdoss-aie2p-objdump amdoss-npu-irgen amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts
-                amdoss-npu-dump amdoss-npu-run
+                amdoss-npu-dump amdoss-npu-run amdoss-smi amdoss-bench
         EXPORT amdossTargets RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES cmake/amdossKernel.cmake cmake/amdossEmbedKernel.cmake
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/amdoss)
@@ -736,6 +747,9 @@ write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/amdossConfigVersion
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/amdossConfig.cmake
   ${CMAKE_CURRENT_BINARY_DIR}/amdossConfigVersion.cmake
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/amdoss)
+configure_file(cmake/amdoss.pc.in ${CMAKE_CURRENT_BINARY_DIR}/amdoss.pc @ONLY)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/amdoss.pc
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
 
 set_tests_properties(npu-gemm npu-passthrough npu-rmsnorm npu-softmax npu-chained npu-layer-chain npu-attention-chain npu-attention-full PROPERTIES
   ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES};AMDOSS_TEST_REQUIRE_GENERATED=1")

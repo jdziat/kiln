@@ -56,28 +56,51 @@ static void print_place(const char *out, const unsigned *map, size_t offset, con
     }
 }
 
+/* Insert `nops` standalone "nop\n" lines immediately before 1-based line `target_line`. */
+static char *insert_nops_before_line(const char *src, unsigned target_line, unsigned nops) {
+    if (!target_line || !nops) return NULL;
+    size_t pos = 0;
+    unsigned cur = 1;
+    while (src[pos] && cur < target_line) {
+        if (src[pos] == '\n') ++cur;
+        ++pos;
+    }
+    if (cur != target_line) return NULL;
+    size_t src_len = strlen(src);
+    size_t add_len = (size_t)nops * 4u; /* "nop\n" */
+    char *out = malloc(src_len + add_len + 1u);
+    if (!out) return NULL;
+    memcpy(out, src, pos);
+    for (unsigned i = 0; i < nops; ++i) memcpy(out + pos + (size_t)i * 4u, "nop\n", 4u);
+    memcpy(out + pos + add_len, src + pos, src_len - pos + 1u);
+    return out;
+}
+
 int main(int argc, char **argv) {
     const char *out = NULL;
     char *in[MAX_INPUTS];
     size_t n_in = 0;
-    int raw = 0, check = 0;
+    int raw = 0, check = 0, schedule = 0;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
-            printf("usage: %s [--raw] [--check] -o output input.s...\n"
-                   "  --raw    write program memory instead of an ELF\n"
-                   "  --check  reject register pipeline hazards\n", argv[0]);
+            printf("usage: %s [--raw] [--check] [--schedule] -o output input.s...\n"
+                   "  --raw       write program memory instead of an ELF\n"
+                   "  --check     reject register pipeline hazards\n"
+                   "  --schedule  automatically insert NOP bundles to resolve straight-line hazards\n",
+                   argv[0]);
             return 0;
         }
         if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--raw")) raw = 1;
         else if (!strcmp(argv[i], "--check")) check = 1;
+        else if (!strcmp(argv[i], "--schedule")) { schedule = 1; check = 1; }
         else if (strcmp(argv[i], "-o") == 0) { fprintf(stderr, "%s: -o needs an argument\n", argv[0]); return 2; }
         else if (*argv[i] == '-' && argv[i][1]) { fprintf(stderr, "%s: unknown option %s\n", argv[0], argv[i]); return 2; }
         else if (n_in == MAX_INPUTS) { fprintf(stderr, "%s: more than %d inputs\n", argv[0], MAX_INPUTS); return 2; }
         else in[n_in++] = argv[i];
     }
     if (!n_in || !out) {
-        fprintf(stderr, "usage: %s [--raw] [--check] -o output input.s...\n", argv[0]);
+        fprintf(stderr, "usage: %s [--raw] [--check] [--schedule] -o output input.s...\n", argv[0]);
         return 2;
     }
     char *src = NULL;
@@ -108,14 +131,43 @@ int main(int argc, char **argv) {
     size_t code_size = 0, file_size = 0;
     unsigned line = 0;
     unsigned *map = NULL;
-    int rc = amdoss_aie2p_assemble_lines(src, &code, &code_size, check ? &map : NULL, &line);
-    free(src);
-    if (rc) {
-        const char *why = amdoss_aie2p_last_error();
-        const char *file = source_line(lines, n_in, in, &line);
-        fprintf(stderr, "%s:%u: %s\n", file, line, why[0] ? why : rc < 0 ? strerror(-rc) : "assembly failed");
-        return 1;
+    int rc = 0;
+
+    for (unsigned pass = 0; pass < (schedule ? 128u : 1u); ++pass) {
+        free(code); code = NULL;
+        free(map); map = NULL;
+        rc = amdoss_aie2p_assemble_lines(src, &code, &code_size, check ? &map : NULL, &line);
+        if (rc) {
+            const char *why = amdoss_aie2p_last_error();
+            const char *src_file = source_line(lines, n_in, in, &line);
+            fprintf(stderr, "%s:%u: %s\n", src_file, line,
+                    why[0] ? why : rc < 0 ? strerror(-rc) : "assembly failed");
+            free(src);
+            return 1;
+        }
+        if (!schedule) break;
+        struct amdoss_aie2p_hazard h[64];
+        size_t count = 0, bad = 0;
+        if (amdoss_aie2p_check(code, code_size, h, 64, &count, &bad) != 0 || count == 0)
+            break;
+        /* Pick the first straight-line hazard (reader after writer) and insert
+         * the exact NOP deficit right before the reader line. */
+        int fixed = 0;
+        for (size_t i = 0; i < count && i < 64; ++i) {
+            if (h[i].reader > h[i].writer && h[i].need > h[i].distance && map && map[h[i].reader]) {
+                unsigned target = map[h[i].reader];
+                unsigned nops = h[i].need - h[i].distance;
+                char *patched = insert_nops_before_line(src, target, nops);
+                if (!patched) break;
+                free(src);
+                src = patched;
+                fixed = 1;
+                break;
+            }
+        }
+        if (!fixed) break;
     }
+    free(src);
     if (check) {
         enum { SHOWN = 64 };
         struct amdoss_aie2p_hazard h[SHOWN];

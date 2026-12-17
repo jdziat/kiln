@@ -1,0 +1,10 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: amdoss
+Description: Lightweight open-source C runtime and standalone kernel toolchain for AMD GPUs and XDNA NPUs
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lamdoss_hetero -lamdoss_gpu -lamdoss_kfd -lamdoss_npu -lamdoss_asm
+Cflags: -I${includedir}

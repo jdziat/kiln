@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "amdoss"
+version = "0.2.0"
+description = "Zero-dependency Python bindings for amdoss (AMD GPU + XDNA NPU runtime and in-memory kernel assembler)"
+readme = "../README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+
+[tool.setuptools.packages.find]
+where = ["."]
