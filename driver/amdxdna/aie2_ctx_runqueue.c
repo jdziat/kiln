@@ -202,6 +202,25 @@ rq_part_non_rt_select(struct aie2_ctx_rq *rq)
 static struct aie2_partition *
 rq_part_select(struct aie2_ctx_rq *rq, struct amdxdna_ctx *ctx)
 {
+	/* Honor explicit user_start_col requests on AIE2 when a matching
+	 * partition with capacity exists (upstream AIE2 ignores this hint). */
+	if (ctx && ctx->qos.user_start_col != USER_START_COL_NOT_REQUESTED) {
+		u32 req_col = ctx->qos.user_start_col;
+		bool is_rt = aie2_is_ctx_rt(ctx);
+		int i;
+
+		for (i = 0; i < rq->num_parts; i++) {
+			struct aie2_partition *part = &rq->parts[i];
+
+			if (part->start_col != req_col)
+				continue;
+			if (is_rt && part->rt_ctx_cnt < part->max_rt_ctx)
+				return part;
+			if (!is_rt && part->max_hwctx > part->max_rt_ctx)
+				return part;
+		}
+	}
+
 	if (aie2_is_ctx_rt(ctx))
 		return rq_part_rt_select(rq);
 	else

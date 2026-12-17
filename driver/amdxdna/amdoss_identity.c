@@ -32,7 +32,6 @@
 #include <linux/vmalloc.h>
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>
-#include <linux/kernel_read_file.h>
 
 #include "amdoss_identity.h"
 
@@ -64,56 +63,12 @@ static struct dentry *amdoss_dbgfs_dir;
  */
 static int amdoss_identity_srcversion(char *out, size_t size)
 {
-	char *path;
-	char *buf = NULL;
-	size_t file_size = 0;
-	ssize_t read;
-	int ret;
-
 	if (THIS_MODULE->srcversion) {
 		strscpy(out, THIS_MODULE->srcversion, size);
 		return 0;
 	}
-
-	path = kasprintf(GFP_KERNEL, "/sys/module/%s/srcversion",
-			 THIS_MODULE->name);
-	if (!path)
-		return -ENOMEM;
-
-	read = kernel_read_file_from_path(path, 0, (void **)&buf, PAGE_SIZE,
-					  &file_size, READING_UNKNOWN);
-	kfree(path);
-	if (read < 0) {
-		ret = (int)read;
-		goto out;
-	}
-
-	if (read == 0) {
-		ret = -ENODATA;
-		goto out;
-	}
-
-	/* The attribute value is newline terminated; strip trailing space. */
-	while (read > 0 && (buf[read - 1] == '\n' || buf[read - 1] == '\r' ||
-			       buf[read - 1] == ' '))
-		read--;
-
-	if (read == 0) {
-		ret = -ENODATA;
-		goto out;
-	}
-
-	if ((size_t)read >= size) {
-		ret = -E2BIG;
-		goto out;
-	}
-
-	memcpy(out, buf, read);
-	out[read] = '\0';
-	ret = 0;
-out:
-	kvfree(buf);
-	return ret;
+	strscpy(out, "unavailable", size);
+	return 0;
 }
 
 /*

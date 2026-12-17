@@ -147,7 +147,7 @@ static DEFINE_MUTEX(amdoss_kfd_ioctl_lock);
 struct amdoss_gpu_kfd_client {
 	struct amdoss_gpu_device	*adev;	/* resolved at open, may be NULL */
 	pid_t				tgid;
-	u32				next_queue_id;
+	u64				owned_queues; /* bitmask of queue slots owned by this fd */
 };
 
 void amdoss_gpu_kfd_chrdev_bind(struct amdoss_gpu_device *adev)
@@ -289,7 +289,9 @@ static int amdoss_kfd_ioctl_create_queue(struct amdoss_gpu_device *adev,
 	adev->kfd.queue[slot].ctx_save_restore_area_addr = scratch_base;
 	adev->kfd.queue[slot].ctx_save_restore_area_size = (u32)scratch_size;
 
-	args->queue_id = client->next_queue_id++;
+	if (slot < 64)
+		client->owned_queues |= (1ULL << slot);
+	args->queue_id = slot;
 	args->doorbell_offset = AMDOSS_KFD_MMAP_TYPE_DOORBELL |
 				AMDOSS_KFD_MMAP_GPU_ID(args->gpu_id) |
 				(u64)adev->kfd.queue[slot].doorbell_offset;
@@ -312,15 +314,24 @@ out:
  * slot == id because ids are allocated in slot order per client.
  */
 static int amdoss_kfd_ioctl_destroy_queue(struct amdoss_gpu_device *adev,
+					  struct file *file,
 					  struct kfd_ioctl_destroy_queue_args *args)
 {
+	struct amdoss_gpu_kfd_client *client = file->private_data;
 	int rc;
 
 	if (args->queue_id >= AMDOSS_GPU_KFD_MAX_QUEUES)
 		return -EINVAL;
 
 	mutex_lock(&amdoss_kfd_ioctl_lock);
+	if (client && args->queue_id < 64 &&
+	    !(client->owned_queues & (1ULL << args->queue_id))) {
+		mutex_unlock(&amdoss_kfd_ioctl_lock);
+		return -EPERM;
+	}
 	rc = amdoss_gpu_kfd_queue_destroy(&adev->kfd, args->queue_id);
+	if (!rc && client && args->queue_id < 64)
+		client->owned_queues &= ~(1ULL << args->queue_id);
 	mutex_unlock(&amdoss_kfd_ioctl_lock);
 
 	return rc;
@@ -389,15 +400,14 @@ static int amdoss_kfd_ioctl_map_memory_to_gpu(
 		struct amdoss_gpu_device *adev,
 		struct kfd_ioctl_map_memory_to_gpu_args *args)
 {
-	u64 gpu_addr, size;
+	u64 gpu_addr = 0, size = 0;
 	int rc;
 
+	if (!args->handle || args->handle > U32_MAX)
+		return -EINVAL;
+
 	mutex_lock(&amdoss_kfd_ioctl_lock);
-	rc = 0;
-	if (!amdoss_gpu_mem_lookup(adev, (u64)args->handle, &gpu_addr, &size,
-				   NULL) &&
-	    !amdoss_gpu_mem_lookup(adev, gpu_addr, &gpu_addr, &size, NULL))
-		rc = -EINVAL;
+	rc = amdoss_gpu_mem_lookup_handle(adev, (u32)args->handle, &gpu_addr, &size);
 	mutex_unlock(&amdoss_kfd_ioctl_lock);
 	if (rc)
 		return rc;
@@ -419,7 +429,7 @@ int amdoss_gpu_kfd_open(struct inode *inode, struct file *file)
 		return -ENOMEM;
 
 	client->tgid = current->tgid;
-	client->next_queue_id = 0;
+	client->owned_queues = 0;
 	client->adev = amdoss_gpu_kfd_chrdev_adev();
 	file->private_data = client;
 
@@ -430,18 +440,15 @@ int amdoss_gpu_kfd_release(struct inode *inode, struct file *file)
 {
 	struct amdoss_gpu_kfd_client *client = file->private_data;
 
-	/*
-	 * A process that exits without destroying its queues leaves no halfway
-	 * state: the table belongs to the device, so drop what this
-	 * description held.
-	 */
+	/* Tear down only the queues owned by this client fd, never other clients'. */
 	if (client && client->adev) {
 		struct amdoss_gpu_device *adev = client->adev;
 		u32 i;
 
 		mutex_lock(&amdoss_kfd_ioctl_lock);
-		for (i = 0; i < AMDOSS_GPU_KFD_MAX_QUEUES; i++)
-			if (adev->kfd.queue[i].active)
+		for (i = 0; i < AMDOSS_GPU_KFD_MAX_QUEUES && i < 64; i++)
+			if ((client->owned_queues & (1ULL << i)) &&
+			    adev->kfd.queue[i].active)
 				(void)amdoss_gpu_kfd_queue_destroy(&adev->kfd, i);
 		mutex_unlock(&amdoss_kfd_ioctl_lock);
 	}
@@ -509,7 +516,7 @@ long amdoss_gpu_kfd_unlocked_ioctl(struct file *file, unsigned int cmd,
 
 		if (copy_from_user(&args, uarg, sizeof(args)))
 			return -EFAULT;
-		return amdoss_kfd_ioctl_destroy_queue(adev, &args);
+		return amdoss_kfd_ioctl_destroy_queue(adev, file, &args);
 	}
 
 	case AMDKFD_IOC_ACQUIRE_VM: {
@@ -575,7 +582,7 @@ long amdoss_gpu_kfd_unlocked_ioctl(struct file *file, unsigned int cmd,
  * the queue's write pointer through BAR2, so it maps that BAR directly, page
  * by page, with remap_pfn_range.
  */
-static int amdoss_kfd_mmap(struct file *file, struct vm_area_struct *vma)
+int amdoss_gpu_kfd_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct amdoss_gpu_device *adev = amdoss_gpu_kfd_chrdev_adev();
 	u64 offset = (u64)vma->vm_pgoff << PAGE_SHIFT;
@@ -595,14 +602,10 @@ static int amdoss_kfd_mmap(struct file *file, struct vm_area_struct *vma)
 	if (size == 0 || (size & ~PAGE_MASK))
 		return -EINVAL;
 
-	/*
-	 * The doorbell aperture is BAR2 (AMDOSS_GPU_BAR_DOORBELL); probe
-	 * records the same layout it mapped, and a device without the BAR has
-	 * nothing to map.
-	 */
 	bar_start = pci_resource_start(adev->pdev, AMDOSS_GPU_BAR_DOORBELL);
 	bar_len = pci_resource_len(adev->pdev, AMDOSS_GPU_BAR_DOORBELL);
-	if (!bar_start || !bar_len || within + size > bar_len)
+	if (!bar_start || !bar_len || within >= (u64)bar_len ||
+	    (u64)size > (u64)bar_len - within)
 		return -EINVAL;
 
 	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
@@ -613,23 +616,13 @@ static int amdoss_kfd_mmap(struct file *file, struct vm_area_struct *vma)
 			       vma->vm_page_prot);
 }
 
-/*
- * The surface, in the vendor's order and with the vendor's members: owner,
- * unlocked_ioctl, compat_ioctl, open, release, mmap.  compat_ioctl is
- * compat_ptr_ioctl because every request either carries no pointer or is a
- * fixed-width structure whose layout is identical in both worlds.
- */
-/* The single live /dev/kfd is the misc device in amdoss_gpu_nodes.c; it
- * borrows this dispatch so the node answers the real AMDKFD_IOC_* family the
- * userspace library sends, instead of a private one.  Kept here because this
- * file owns the registration and the client lifecycle. */
 const struct file_operations amdoss_gpu_kfd_chrdev_fops = {
 	.owner		= THIS_MODULE,
 	.open		= amdoss_gpu_kfd_open,
 	.release	= amdoss_gpu_kfd_release,
 	.unlocked_ioctl	= amdoss_gpu_kfd_unlocked_ioctl,
 	.compat_ioctl	= compat_ptr_ioctl,
-	.mmap		= amdoss_kfd_mmap,
+	.mmap		= amdoss_gpu_kfd_mmap,
 };
 
 /* ------------------------------------------------------------------------

@@ -42,10 +42,12 @@ extern const struct file_operations amdoss_gpu_kfd_chrdev_fops;
 /* The dispatch and client lifecycle the misc /dev/kfd in amdoss_gpu_nodes.c
  * installs, so the one live node answers the real AMDKFD_IOC_* family. */
 struct file;
+struct vm_area_struct;
 long amdoss_gpu_kfd_unlocked_ioctl(struct file *file, unsigned int cmd,
 				   unsigned long arg);
 int amdoss_gpu_kfd_open(struct inode *inode, struct file *file);
 int amdoss_gpu_kfd_release(struct inode *inode, struct file *file);
+int amdoss_gpu_kfd_mmap(struct file *file, struct vm_area_struct *vma);
 
 int amdoss_gpu_kfd_chrdev_init(void);
 

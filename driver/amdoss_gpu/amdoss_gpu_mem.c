@@ -130,6 +130,8 @@ int amdoss_gpu_mem_create(struct amdoss_gpu_device *adev, u64 size, u32 flags,
 
 	if (!adev || !handle_out || !mmap_offset_out || !size)
 		return -EINVAL;
+	if (size > U64_MAX - (PAGE_SIZE - 1))
+		return -EINVAL;
 
 	for (slot = 0; slot < AMDOSS_GPU_MEM_MAX_OBJECTS; slot++)
 		if (!adev->mem_objects[slot])
@@ -222,6 +224,29 @@ int amdoss_gpu_mem_lookup(struct amdoss_gpu_device *adev, u64 mmap_offset,
 	return -EINVAL;
 }
 
+int amdoss_gpu_mem_lookup_handle(struct amdoss_gpu_device *adev, u32 handle,
+				 u64 *gpu_addr_out, u64 *size_out)
+{
+	u32 i;
+
+	if (!adev || !handle)
+		return -EINVAL;
+
+	for (i = 0; i < AMDOSS_GPU_MEM_MAX_OBJECTS; i++) {
+		struct amdoss_gpu_mem_object *obj = adev->mem_objects[i];
+
+		if (obj && obj->handle == handle) {
+			if (gpu_addr_out)
+				*gpu_addr_out = obj->gpu_addr;
+			if (size_out)
+				*size_out = obj->size;
+			return 0;
+		}
+	}
+
+	return -EINVAL;
+}
+
 void amdoss_gpu_mem_reset(struct amdoss_gpu_device *adev)
 {
 	u32 i;
@@ -247,54 +272,53 @@ void amdoss_gpu_mem_reset(struct amdoss_gpu_device *adev)
 }
 
 #ifdef AMDOSS_GPU_KERNEL_BUILD
-#include "linux/version.h"
+#include <linux/dma-mapping.h>
+#include <linux/mutex.h>
 
-/* Map a registry object into a userspace VMA.  This is the render node's side
- * of the contract: the harness issues ALLOC on /dev/kfd, gets a gpu_addr back
- * as mmap_offset, and mmaps that value on the render fd. */
+static DEFINE_MUTEX(amdoss_gpu_mem_lock);
+
+/* Map a registry object into a userspace VMA via dma_mmap_coherent() so
+ * IOMMU-backed DMA allocations map their true backing pages rather than
+ * treating an IOVA as a physical PFN. */
 int amdoss_gpu_mem_map_vma(struct amdoss_gpu_device *adev,
 			   struct vm_area_struct *vma)
 {
-	u64 gpu_addr, size, phys = 0;
-	unsigned long len = vma->vm_end - vma->vm_start;
+	u64 offset, gpu_addr = 0, size = 0;
+	unsigned long len;
 	u32 h = 0, i;
+	void *backing = NULL;
+	dma_addr_t dma = 0;
+	int ret = -EINVAL;
 
 	if (!adev || !vma)
 		return -EINVAL;
 
-	if (amdoss_gpu_mem_lookup(adev, (u64)vma->vm_pgoff << PAGE_SHIFT,
-				  &gpu_addr, &size, NULL))
-		return -EINVAL;
+	offset = (u64)vma->vm_pgoff << PAGE_SHIFT;
+	len = vma->vm_end - vma->vm_start;
 
-	if (len > size)
-		return -EINVAL;
-
-	if (amdoss_gpu_mem_lookup(adev, (u64)vma->vm_pgoff << PAGE_SHIFT,
-				  &gpu_addr, &size, &h) || !h)
-		return -EINVAL;
-
-	/* The aperture is mapped uncached, as GPU memory must be. */
-	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-	/* Kernel 6.3 made vm_flags read-only outside mm; the accessor is the
-	 * only way to add flags from a driver. */
-	vm_flags_set(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
-#else
-	vma->vm_flags |= VM_IO | VM_DONTEXPAND | VM_DONTDUMP;
-#endif
+	mutex_lock(&amdoss_gpu_mem_lock);
+	if (amdoss_gpu_mem_lookup(adev, offset, &gpu_addr, &size, &h) || !h ||
+	    !len || len > size)
+		goto out_unlock;
 
 	for (i = 0; i < AMDOSS_GPU_MEM_MAX_OBJECTS; i++) {
 		struct amdoss_gpu_mem_object *o = adev->mem_objects[i];
 
 		if (o && o->handle == h) {
-			phys = o->phys;
+			backing = o->backing;
+			dma = (dma_addr_t)o->phys;
 			break;
 		}
 	}
-	if (!phys)
-		return -EINVAL;
+	if (!backing)
+		goto out_unlock;
 
-	return remap_pfn_range(vma, vma->vm_start, phys >> PAGE_SHIFT, len,
-			       vma->vm_page_prot);
+	/* Reset vm_pgoff to 0 for dma_mmap_coherent (the token was only the
+	 * lookup key, not an offset within the allocation). */
+	vma->vm_pgoff = 0;
+	ret = dma_mmap_coherent(&adev->pdev->dev, vma, backing, dma, len);
+out_unlock:
+	mutex_unlock(&amdoss_gpu_mem_lock);
+	return ret;
 }
 #endif /* AMDOSS_GPU_KERNEL_BUILD */

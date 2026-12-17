@@ -27,6 +27,7 @@
 #include <linux/slab.h>
 
 #include "amdoss_gpu.h"
+#include "amdoss_gpu_kfd_chrdev.h"
 
 /* ---- register access ---- */
 
@@ -269,6 +270,14 @@ static int amdoss_gpu_probe(struct pci_dev *pdev, const struct pci_device_id *id
 	if (ret)
 		goto err_gmc_fini;
 
+	ret = amdoss_gpu_gfx_sw_init(adev);
+	if (ret)
+		goto err_gmc_hw_fini;
+
+	ret = amdoss_gpu_gfx_hw_init(adev);
+	if (ret)
+		goto err_gfx_sw_fini;
+
 	/* The DRM render node is published from probe, not at module load: a node
 	 * must exist only while a device is bound.  The publishing step
 	 * (amdoss_gpu_nodes_register) is deliberately last, so that a failure in
@@ -278,7 +287,7 @@ static int amdoss_gpu_probe(struct pci_dev *pdev, const struct pci_device_id *id
 		dev_err(&pdev->dev,
 			"amdoss: probe step amdoss_gpu_drm_init() failed (%d)\n",
 			ret);
-		goto err_gmc_hw_fini;
+		goto err_gfx_hw_fini;
 	}
 
 	ret = amdoss_gpu_kfd_init(adev);
@@ -289,6 +298,8 @@ static int amdoss_gpu_probe(struct pci_dev *pdev, const struct pci_device_id *id
 		goto err_drm_fini;
 	}
 
+	amdoss_gpu_kfd_chrdev_bind(adev);
+
 	/* The DRM render node and /dev/kfd.  This is the step that makes the
 	 * replacement a loadable *driver* rather than a device-less PCI stub:
 	 * without it there is no /dev/dri/renderD128 and no /dev/kfd. */
@@ -297,15 +308,20 @@ static int amdoss_gpu_probe(struct pci_dev *pdev, const struct pci_device_id *id
 		dev_err(&pdev->dev,
 			"amdoss: probe step amdoss_gpu_nodes_register() failed: no render node, no /dev/kfd (%d)\n",
 			ret);
-		goto err_kfd_fini;
+		goto err_kfd_unbind;
 	}
 
 	return 0;
 
-err_kfd_fini:
+err_kfd_unbind:
+	amdoss_gpu_kfd_chrdev_unbind(adev);
 	amdoss_gpu_kfd_fini(adev);
 err_drm_fini:
 	amdoss_gpu_drm_fini(adev);
+err_gfx_hw_fini:
+	amdoss_gpu_gfx_hw_fini(adev);
+err_gfx_sw_fini:
+	amdoss_gpu_gfx_sw_fini(adev);
 err_gmc_hw_fini:
 	amdoss_gpu_gmc_hw_fini(adev);
 err_gmc_fini:
@@ -332,8 +348,12 @@ static void amdoss_gpu_remove(struct pci_dev *pdev)
 	if (!adev)
 		return;
 	amdoss_gpu_nodes_unregister(adev);
+	amdoss_gpu_kfd_chrdev_unbind(adev);
+	amdoss_gpu_mem_reset(adev);
 	amdoss_gpu_kfd_fini(adev);
 	amdoss_gpu_drm_fini(adev);
+	amdoss_gpu_gfx_hw_fini(adev);
+	amdoss_gpu_gfx_sw_fini(adev);
 	amdoss_gpu_gmc_hw_fini(adev);
 	amdoss_gpu_gmc_sw_fini(adev);
 	amdoss_gpu_bar_unmap(adev);

@@ -74,8 +74,7 @@ struct amdoss_ip {
 	u8	major;
 	u8	minor;
 	u8	revision;
-	u8	harvest;
-	u8	reserved;
+	u8	harvest_reserved;
 	u8	base_address[];
 } __packed;
 

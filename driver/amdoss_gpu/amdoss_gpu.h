@@ -626,14 +626,15 @@ void amdoss_gpu_kfd_unregister(struct amdoss_gpu_device *adev);
 int amdoss_gpu_kfd_init(struct amdoss_gpu_device *adev);
 void amdoss_gpu_kfd_fini(struct amdoss_gpu_device *adev);
 
-#endif /* __AMDOSS_GPU_H__ */
-
-
 int  amdoss_gpu_mem_create(struct amdoss_gpu_device *adev, u64 size, u32 flags,
 			   u64 gpu_addr, u32 *handle_out, u64 *mmap_offset_out);
 int  amdoss_gpu_mem_destroy(struct amdoss_gpu_device *adev, u32 handle);
 int  amdoss_gpu_mem_lookup(struct amdoss_gpu_device *adev, u64 mmap_offset,
 			   u64 *gpu_addr_out, u64 *size_out, u32 *handle_out);
+int  amdoss_gpu_mem_lookup_handle(struct amdoss_gpu_device *adev, u32 handle,
+				  u64 *gpu_addr_out, u64 *size_out);
 int  amdoss_gpu_mem_map_vma(struct amdoss_gpu_device *adev,
 			    struct vm_area_struct *vma);
 void amdoss_gpu_mem_reset(struct amdoss_gpu_device *adev);
+
+#endif /* __AMDOSS_GPU_H__ */

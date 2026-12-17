@@ -72,6 +72,7 @@ static const struct file_operations amdoss_gpu_kfd_fops = {
 	.compat_ioctl	= compat_ptr_ioctl,
 	.open		= amdoss_gpu_kfd_open,
 	.release	= amdoss_gpu_kfd_release,
+	.mmap		= amdoss_gpu_kfd_mmap,
 	.llseek		= noop_llseek,
 };
 
@@ -220,7 +221,16 @@ static int amdoss_gpu_drm_ioctl_info(struct drm_device *dev, void *data,
 		v.feature = upper_32_bits(raw);
 		return copy_to_user(out, &v, min_t(u32, size, sizeof(v))) ? -EFAULT : 0;
 	}
-	case AMDGPU_INFO_VRAM_GTT:
+	case AMDGPU_INFO_VRAM_GTT: {
+		struct drm_amdgpu_info_vram_gtt v;
+		u64 vram = adev->gmc.real_vram_size ? adev->gmc.real_vram_size :
+						     adev->gmc.mc_vram_size;
+		memset(&v, 0, sizeof(v));
+		v.vram_size = vram;
+		v.vram_cpu_accessible_size = adev->is_apu ? vram : adev->gmc.visible_vram_size;
+		v.gtt_size = adev->gmc.gart_size;
+		return copy_to_user(out, &v, min_t(u32, size, sizeof(v))) ? -EFAULT : 0;
+	}
 	case AMDGPU_INFO_MEMORY: {
 		struct drm_amdgpu_memory_info v;
 		u64 vram = adev->gmc.real_vram_size ? adev->gmc.real_vram_size :

@@ -45,6 +45,10 @@ uint time_quantum_ms = 30; /* milliseconds */
 module_param(time_quantum_ms, uint, 0400);
 MODULE_PARM_DESC(time_quantum_ms, "Execution time quantum. Default 30 ms, MAX 2000 ms");
 
+bool allow_unpriv_telemetry = true;
+module_param(allow_unpriv_telemetry, bool, 0644);
+MODULE_PARM_DESC(allow_unpriv_telemetry, "Allow non-root render-group users to read NPU telemetry (default true)");
+
 /*
  * The management mailbox channel is allocated by firmware.
  * The related register and ring buffer information is on SRAM BAR.
@@ -1156,7 +1160,7 @@ static int aie2_get_info(struct amdxdna_client *client, struct amdxdna_drm_get_i
 		ret = aie2_get_power_mode(client, args);
 		break;
 	case DRM_AMDXDNA_QUERY_TELEMETRY:
-		if (!amdxdna_admin_access_allowed(xdna)) {
+		if (!allow_unpriv_telemetry && !amdxdna_admin_access_allowed(xdna)) {
 			ret = -EPERM;
 			break;
 		}
