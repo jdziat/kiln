@@ -528,8 +528,21 @@ static void unmap_gpu_va(amdoss_gpu *gpu, struct gpu_va_mapping *mapping) {
     mapping->mapped = 0;
 }
 
-int amdoss_gpu_buffer_alloc(amdoss_gpu *gpu, uint64_t size, enum amdoss_gpu_heap heap,
-                            amdoss_gpu_buffer **out) {
+static uint32_t gpu_default_vm_mtype(void) {
+    const char *env = getenv("AMDOSS_GPU_MTYPE");
+    if (env && env[0]) {
+        if (!strcmp(env, "default")) return AMDGPU_VM_MTYPE_DEFAULT;
+        if (!strcmp(env, "nc"))      return AMDGPU_VM_MTYPE_NC;
+        if (!strcmp(env, "wc"))      return AMDGPU_VM_MTYPE_WC;
+        if (!strcmp(env, "cc"))      return AMDGPU_VM_MTYPE_CC;
+        if (!strcmp(env, "uc"))      return AMDGPU_VM_MTYPE_UC;
+        if (!strcmp(env, "rw"))      return AMDGPU_VM_MTYPE_RW;
+    }
+    return AMDGPU_VM_MTYPE_RW;
+}
+
+static int gpu_buffer_alloc_mtype(amdoss_gpu *gpu, uint64_t size, enum amdoss_gpu_heap heap,
+                                  uint32_t mtype_flags, amdoss_gpu_buffer **out) {
     if (!out || !size || check_gpu(gpu)) return -EINVAL;
     *out = NULL;
     amdoss_gpu_buffer *buffer = calloc(1, sizeof(*buffer));
@@ -555,8 +568,13 @@ int amdoss_gpu_buffer_alloc(amdoss_gpu *gpu, uint64_t size, enum amdoss_gpu_heap
     buffer->handle = request.out.handle;
     /* Every buffer has one stable GPU address for its whole lifetime. Shader
      * code may live in any buffer, so mappings are also executable. */
-    r = map_gpu_va(gpu, buffer->handle, size, AMDGPU_VM_PAGE_READABLE |
-                   AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_PAGE_EXECUTABLE, &buffer->va);
+    uint32_t base_flags = AMDGPU_VM_PAGE_READABLE |
+                          AMDGPU_VM_PAGE_WRITEABLE |
+                          AMDGPU_VM_PAGE_EXECUTABLE;
+    r = map_gpu_va(gpu, buffer->handle, size, base_flags | mtype_flags, &buffer->va);
+    if (r && mtype_flags != AMDGPU_VM_MTYPE_DEFAULT) {
+        r = map_gpu_va(gpu, buffer->handle, size, base_flags, &buffer->va);
+    }
     if (r) {
         struct drm_gem_close close_request = {.handle = buffer->handle};
         (void)drm_ioctl_arg(gpu->fd, DRM_IOCTL_GEM_CLOSE, &close_request);
@@ -565,6 +583,11 @@ int amdoss_gpu_buffer_alloc(amdoss_gpu *gpu, uint64_t size, enum amdoss_gpu_heap
     }
     buffer->gpu = gpu; buffer->size = size; *out = buffer;
     return 0;
+}
+
+int amdoss_gpu_buffer_alloc(amdoss_gpu *gpu, uint64_t size, enum amdoss_gpu_heap heap,
+                            amdoss_gpu_buffer **out) {
+    return gpu_buffer_alloc_mtype(gpu, size, heap, gpu_default_vm_mtype(), out);
 }
 
 int amdoss_gpu_buffer_import_dmabuf(amdoss_gpu *gpu, int fd, amdoss_gpu_buffer **out) {
@@ -653,8 +676,9 @@ uint64_t amdoss_gpu_buffer_address(const amdoss_gpu_buffer *buffer) { return buf
 
 static int gpu_ensure_cs_resources(amdoss_gpu *gpu) {
     if (!gpu->ib_bo) {
-        int r = amdoss_gpu_buffer_alloc(gpu, AMDOSS_GPU_IB_POOL_BYTES,
-                                        AMDOSS_GPU_HEAP_GTT, &gpu->ib_bo);
+        int r = gpu_buffer_alloc_mtype(gpu, AMDOSS_GPU_IB_POOL_BYTES,
+                                       AMDOSS_GPU_HEAP_GTT, AMDGPU_VM_MTYPE_DEFAULT,
+                                       &gpu->ib_bo);
         if (r) return r;
         r = amdoss_gpu_buffer_map(gpu->ib_bo, &gpu->ib_map);
         if (r) {
@@ -1710,7 +1734,7 @@ static int gpu_kfd_queue_get(amdoss_gpu *gpu, amdoss_kfd_queue **out) {
     if (gpu->kfd_unavailable) return gpu->kfd_unavailable;
     amdoss_kfd *kfd = NULL;
     int r = amdoss_kfd_open(NULL, gpu->fd, &kfd);
-    if (!r) r = amdoss_kfd_queue_create(kfd, 4096, &gpu->kfd_queue);
+    if (!r) r = amdoss_kfd_queue_create(kfd, 8192, &gpu->kfd_queue);
     if (r) {
         if (kfd) amdoss_kfd_close(kfd);
         gpu->kfd = NULL;
@@ -1726,8 +1750,9 @@ static int gpu_kfd_queue_get(amdoss_gpu *gpu, amdoss_kfd_queue **out) {
 static int gpu_kernarg_alloc(amdoss_gpu *gpu, const void *src, uint64_t size,
                              uint64_t *out_va) {
     if (!gpu->kernarg_ring) {
-        int r = amdoss_gpu_buffer_alloc(gpu, AMDOSS_GPU_KERNARG_RING_SIZE,
-                                        AMDOSS_GPU_HEAP_GTT, &gpu->kernarg_ring);
+        int r = gpu_buffer_alloc_mtype(gpu, AMDOSS_GPU_KERNARG_RING_SIZE,
+                                       AMDOSS_GPU_HEAP_GTT, AMDGPU_VM_MTYPE_DEFAULT,
+                                       &gpu->kernarg_ring);
         if (r) return r;
         r = amdoss_gpu_buffer_map(gpu->kernarg_ring, &gpu->kernarg_map);
         if (r) {
@@ -1873,10 +1898,18 @@ int amdoss_gpu_launch_kernel_async(amdoss_gpu *gpu, const amdoss_gpu_code_object
     return launch_kernel_impl(gpu, object, kernel, 1, barrier);
 }
 
+int amdoss_gpu_flush(amdoss_gpu *gpu) {
+    if (check_gpu(gpu)) return -EINVAL;
+    if (!gpu->kfd_queue) return 0;
+    return amdoss_kfd_queue_flush(gpu->kfd_queue);
+}
+
 int amdoss_gpu_wait_idle(amdoss_gpu *gpu, uint32_t timeout_ms) {
     if (check_gpu(gpu)) return -EINVAL;
     if (!gpu->kfd_queue) return 0;
-    return amdoss_kfd_queue_wait_idle(gpu->kfd_queue, timeout_ms);
+    int r = amdoss_kfd_queue_wait_idle(gpu->kfd_queue, timeout_ms);
+    if (r == 0) gpu->kernarg_offset = 0;
+    return r;
 }
 
 int amdoss_gpu_dispatch(amdoss_gpu *gpu, const struct amdoss_gpu_dispatch *d) {

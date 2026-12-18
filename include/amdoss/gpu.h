@@ -284,6 +284,9 @@ int amdoss_gpu_launch_kernel(amdoss_gpu *gpu, const amdoss_gpu_code_object *obje
 int amdoss_gpu_launch_kernel_async(amdoss_gpu *gpu, const amdoss_gpu_code_object *object,
                                    const struct amdoss_gpu_kernel *kernel, int barrier);
 
+/* Flush any batched asynchronous GPU kernels by ringing the queue doorbell. */
+int amdoss_gpu_flush(amdoss_gpu *gpu);
+
 /* Wait for all previously enqueued asynchronous GPU kernels to complete.
  * timeout_ms == UINT32_MAX waits indefinitely. */
 int amdoss_gpu_wait_idle(amdoss_gpu *gpu, uint32_t timeout_ms);

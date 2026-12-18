@@ -127,6 +127,9 @@ int amdoss_kfd_dispatch_async(amdoss_kfd_queue *queue,
                               amdoss_kfd_signal *completion_signal,
                               int barrier);
 
+/* Flush any batched async AQL packets on this queue by ringing the doorbell. */
+int amdoss_kfd_queue_flush(amdoss_kfd_queue *queue);
+
 /* Submit an AQL barrier-and packet with an internal completion signal and wait
  * until all previously enqueued packets on this AQL queue have retired. */
 int amdoss_kfd_queue_wait_idle(amdoss_kfd_queue *queue, uint32_t timeout_ms);

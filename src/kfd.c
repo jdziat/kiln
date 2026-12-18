@@ -146,6 +146,7 @@ struct amdoss_kfd_queue {
   uint32_t scratch_per_thread;
   int timed_out;
   uint64_t retired_dispatches;
+  uint64_t doorbell_dispatch_id;
   volatile uint64_t *doorbell;
   uint64_t doorbell_offset;
   struct kfd_amd_queue *amd_queue;
@@ -575,29 +576,28 @@ static int wait_signal_value(volatile int64_t *ptr, int64_t expected,
   if (__atomic_load_n(ptr, __ATOMIC_ACQUIRE) == expected) return 0;
   if (timeout_ms == 0) return -ETIMEDOUT;
 
+  uint64_t start_ns = monotonic_ns();
   uint64_t deadline = (timeout_ms == UINT32_MAX)
                           ? UINT64_MAX
-                          : monotonic_ns() + (uint64_t)timeout_ms * 1000000ULL;
+                          : start_ns + (uint64_t)timeout_ms * 1000000ULL;
+  /* Spin with pause for up to 50 ms so sub-50 ms LLM token syncs wake in < 1 us
+   * instead of oversleeping 100-200 us in kernel nanosleep(). */
+  uint64_t spin_until = start_ns + 50000000ULL;
   uint32_t spins = 0;
   for (;;) {
     if (__atomic_load_n(ptr, __ATOMIC_ACQUIRE) == expected) return 0;
-    if (spins < 8192u) {
-      ++spins;
+    ++spins;
+    if ((spins & 0x3ffu) != 0) {
 #if defined(__x86_64__) || defined(__i386__)
       __asm__ __volatile__("pause");
 #endif
-      if ((spins & 0xfffu) == 0 && deadline != UINT64_MAX && monotonic_ns() >= deadline)
-        return -ETIMEDOUT;
-    } else if (spins < 16384u) {
-      ++spins;
-      sched_yield();
-      if ((spins & 0xffu) == 0 && deadline != UINT64_MAX && monotonic_ns() >= deadline)
-        return -ETIMEDOUT;
-    } else {
-      if (deadline != UINT64_MAX && monotonic_ns() >= deadline) return -ETIMEDOUT;
-      struct timespec ts = {.tv_sec = 0, .tv_nsec = 50000};
-      nanosleep(&ts, NULL);
+      continue;
     }
+    uint64_t now = monotonic_ns();
+    if (deadline != UINT64_MAX && now >= deadline) return -ETIMEDOUT;
+    if (now < spin_until) continue;
+    struct timespec ts = {.tv_sec = 0, .tv_nsec = 50000};
+    nanosleep(&ts, NULL);
   }
 }
 
@@ -936,6 +936,7 @@ static void kfd_ring_doorbell(amdoss_kfd_queue *queue, uint64_t dispatch_id) {
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
   __atomic_store_n(queue->doorbell, dispatch_id, __ATOMIC_RELEASE);
+  queue->doorbell_dispatch_id = dispatch_id + 1;
 }
 
 static int kfd_enqueue_dispatch(amdoss_kfd_queue *queue,
@@ -951,8 +952,10 @@ static int kfd_enqueue_dispatch(amdoss_kfd_queue *queue,
     threads *= d->block[i];
   }
   if (threads > 1024u) return -EINVAL;
-  int rc = kfd_prepare_scratch(queue, d->private_segment_size);
-  if (rc) return rc;
+  if (d->private_segment_size) {
+    int rc = kfd_prepare_scratch(queue, d->private_segment_size);
+    if (rc) return rc;
+  }
 
   uint64_t dispatch_id = queue->amd_queue->write_dispatch_id;
   /* Reserve 1 slot so amdoss_kfd_queue_wait_idle can always emit a barrier. */
@@ -962,12 +965,12 @@ static int kfd_enqueue_dispatch(amdoss_kfd_queue *queue,
 
   uint32_t slot = (uint32_t)dispatch_id & queue->ring_mask;
   struct aql_dispatch *packet = (struct aql_dispatch *)&queue->packets[slot * 16];
-  memset((unsigned char *)packet + 2, 0, sizeof(*packet) - 2);
   packet->setup = (d->grid[2] > 1 || d->block[2] > 1) ? 3u :
                   (d->grid[1] > 1 || d->block[1] > 1) ? 2u : 1u;
   packet->workgroup_size[0] = (uint16_t)d->block[0];
   packet->workgroup_size[1] = (uint16_t)d->block[1];
   packet->workgroup_size[2] = (uint16_t)d->block[2];
+  packet->reserved0 = 0;
   packet->grid_size[0] = d->grid[0];
   packet->grid_size[1] = d->grid[1];
   packet->grid_size[2] = d->grid[2];
@@ -975,21 +978,54 @@ static int kfd_enqueue_dispatch(amdoss_kfd_queue *queue,
   packet->group_segment_size = d->group_segment_size;
   packet->kernel_object = d->kernel_object;
   packet->kernarg_address = d->kernarg_address;
+  packet->reserved2 = 0;
   packet->completion_signal = signal_va;
 
-  /* Use SYSTEM acquire on the first dispatch after idle so GPU L2 sees host writes,
-   * and AGENT scope (1u) between chained async kernels so GL2/MALL stays hot without
-   * flushing to DRAM on every launch. wait_idle() still uses SYSTEM scope (2u, 2u). */
-  uint32_t acquire_scope = (signal_va || dispatch_id == queue->retired_dispatches)
-                               ? 2u
-                               : (barrier ? 1u : 0u);
-  uint32_t release_scope = signal_va ? 2u : 1u;
+  /* Use SYSTEM acquire on the first dispatch after idle so GPU L2 sees host writes.
+   * For chained async kernels:
+   *   barrier == 0: no barrier, acquire=0
+   *   barrier == 1 or 2: barrier=1, acquire=1 (safe AGENT coherence for general callers)
+   *   barrier == 3: barrier=1, acquire=0 (opt-in for shader-coherent glc/dlc kernels)
+   * AMDOSS_KFD_SCOPE env var (0|1|2) overrides when explicitly set. */
+  static int scope_env = -2;
+  if (scope_env == -2) {
+    const char *env = getenv("AMDOSS_KFD_SCOPE");
+    scope_env = (env && env[0]) ? atoi(env) : -1;
+  }
+  uint32_t hw_barrier = barrier ? 1u : 0u;
+  uint32_t acquire_scope;
+  if (signal_va || dispatch_id == queue->retired_dispatches) {
+    acquire_scope = 2u;
+  } else if (scope_env >= 0) {
+    acquire_scope = (barrier >= 2 && barrier != 3) ? 1u : ((hw_barrier && scope_env >= 1) ? 1u : 0u);
+  } else {
+    acquire_scope = (barrier == 1 || barrier == 2) ? 1u : 0u;
+  }
+  uint32_t release_scope = signal_va ? 2u : (scope_env >= 2 ? 1u : 0u);
   __atomic_store_n(&packet->header,
-                   AQL_PACKET_HEADER(AQL_PACKET_TYPE_KERNEL_DISPATCH, barrier,
+                   AQL_PACKET_HEADER(AQL_PACKET_TYPE_KERNEL_DISPATCH, hw_barrier,
                                      acquire_scope, release_scope),
                    __ATOMIC_RELEASE);
-  kfd_ring_doorbell(queue, dispatch_id);
+  /* Ring immediately on first dispatch after idle (zero launch latency), on
+   * signalled dispatches, or every 32 batched packets; callers can also call
+   * amdoss_kfd_queue_flush() at graph boundaries. */
+  if (signal_va || dispatch_id == queue->retired_dispatches ||
+      (dispatch_id + 1u - queue->doorbell_dispatch_id) >= 32u) {
+    kfd_ring_doorbell(queue, dispatch_id);
+  } else {
+    __atomic_store_n(&queue->amd_queue->write_dispatch_id, dispatch_id + 1, __ATOMIC_RELEASE);
+  }
   if (out_dispatch_id) *out_dispatch_id = dispatch_id;
+  return 0;
+}
+
+int amdoss_kfd_queue_flush(amdoss_kfd_queue *queue) {
+  if (!queue || !queue->kfd || !queue->amd_queue) return -EINVAL;
+  if (queue->timed_out) return -EIO;
+  uint64_t write_id = queue->amd_queue->write_dispatch_id;
+  if (write_id > queue->doorbell_dispatch_id) {
+    kfd_ring_doorbell(queue, write_id - 1u);
+  }
   return 0;
 }
 
