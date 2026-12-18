@@ -1037,6 +1037,79 @@ int amdoss_kfd_dispatch_async(amdoss_kfd_queue *queue,
   return kfd_enqueue_dispatch(queue, d, signal_va, barrier, NULL);
 }
 
+int amdoss_kfd_dispatch_batch(amdoss_kfd_queue *queue,
+                              const struct amdoss_kfd_batch_item *items,
+                              uint32_t count) {
+  if (!queue || !queue->kfd || !queue->amd_queue) return -EINVAL;
+  if (count && !items) return -EINVAL;
+  if (queue->timed_out) return -EIO;
+  if (count == 0) return 0;
+
+  static int scope_env = -2;
+  if (scope_env == -2) {
+    const char *env = getenv("AMDOSS_KFD_SCOPE");
+    scope_env = (env && env[0]) ? atoi(env) : -1;
+  }
+
+  for (uint32_t i = 0; i < count; ++i) {
+    const struct amdoss_kfd_dispatch *d = &items[i].dispatch;
+    int barrier = items[i].barrier;
+    if (d->private_segment_size) {
+      int rc = kfd_prepare_scratch(queue, d->private_segment_size);
+      if (rc) return rc;
+    }
+    uint64_t dispatch_id = queue->amd_queue->write_dispatch_id;
+    if (dispatch_id < queue->retired_dispatches ||
+        dispatch_id - queue->retired_dispatches >= queue->ring_entries - 1u) {
+      int wrc = amdoss_kfd_queue_wait_idle(queue, 10000u);
+      if (wrc) return wrc;
+      dispatch_id = queue->amd_queue->write_dispatch_id;
+    }
+
+    uint32_t slot = (uint32_t)dispatch_id & queue->ring_mask;
+    struct aql_dispatch *packet = (struct aql_dispatch *)&queue->packets[slot * 16];
+    packet->setup = (d->grid[2] > 1 || d->block[2] > 1) ? 3u :
+                    (d->grid[1] > 1 || d->block[1] > 1) ? 2u : 1u;
+    packet->workgroup_size[0] = (uint16_t)d->block[0];
+    packet->workgroup_size[1] = (uint16_t)d->block[1];
+    packet->workgroup_size[2] = (uint16_t)d->block[2];
+    packet->reserved0 = 0;
+    packet->grid_size[0] = d->grid[0];
+    packet->grid_size[1] = d->grid[1];
+    packet->grid_size[2] = d->grid[2];
+    packet->private_segment_size = d->private_segment_size;
+    packet->group_segment_size = d->group_segment_size;
+    packet->kernel_object = d->kernel_object;
+    packet->kernarg_address = d->kernarg_address;
+    packet->reserved2 = 0;
+    packet->completion_signal = 0;
+
+    uint32_t hw_barrier = barrier ? 1u : 0u;
+    uint32_t acquire_scope;
+    if (dispatch_id == queue->retired_dispatches) {
+      acquire_scope = 2u;
+    } else if (scope_env >= 0) {
+      acquire_scope = (barrier >= 2 && barrier != 3) ? 1u : ((hw_barrier && scope_env >= 1) ? 1u : 0u);
+    } else {
+      acquire_scope = (barrier == 1 || barrier == 2) ? 1u : 0u;
+    }
+    uint32_t release_scope = (scope_env >= 2) ? 1u : 0u;
+    __atomic_store_n(&packet->header,
+                     AQL_PACKET_HEADER(AQL_PACKET_TYPE_KERNEL_DISPATCH, hw_barrier,
+                                       acquire_scope, release_scope),
+                     __ATOMIC_RELEASE);
+
+    if (dispatch_id == queue->retired_dispatches ||
+        (dispatch_id + 1u - queue->doorbell_dispatch_id) >= 64u) {
+      kfd_ring_doorbell(queue, dispatch_id);
+    } else {
+      __atomic_store_n(&queue->amd_queue->write_dispatch_id, dispatch_id + 1, __ATOMIC_RELEASE);
+    }
+  }
+
+  return amdoss_kfd_queue_flush(queue);
+}
+
 int amdoss_kfd_queue_wait_idle(amdoss_kfd_queue *queue, uint32_t timeout_ms) {
   if (!queue || !queue->kfd || !queue->amd_queue) return -EINVAL;
   if (queue->timed_out) return -EIO;

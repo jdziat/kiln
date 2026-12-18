@@ -54,6 +54,23 @@ struct amdoss_gpu {
     amdoss_kfd *kfd;
     amdoss_kfd_queue *kfd_queue;
     int kfd_unavailable;
+    /* Active AQL graph capture (if non-NULL, async KFD launches are recorded). */
+    struct amdoss_gpu_graph *capturing_graph;
+};
+
+struct amdoss_gpu_graph {
+    amdoss_gpu *gpu;
+    struct amdoss_kfd_batch_item *items;
+    uint32_t count;
+    uint32_t capacity;
+    /* Staging host kernarg buffer during capture; freed on graph_end(). */
+    unsigned char *ka_host;
+    uint64_t ka_used;
+    uint64_t ka_cap;
+    /* Persistent GPU kernarg buffer populated on graph_end(). */
+    amdoss_gpu_buffer *ka_bo;
+    int finalized;
+    int failed;
 };
 struct gpu_va_mapping {
     uint64_t address;
@@ -1734,7 +1751,7 @@ static int gpu_kfd_queue_get(amdoss_gpu *gpu, amdoss_kfd_queue **out) {
     if (gpu->kfd_unavailable) return gpu->kfd_unavailable;
     amdoss_kfd *kfd = NULL;
     int r = amdoss_kfd_open(NULL, gpu->fd, &kfd);
-    if (!r) r = amdoss_kfd_queue_create(kfd, 8192, &gpu->kfd_queue);
+    if (!r) r = amdoss_kfd_queue_create(kfd, 16384, &gpu->kfd_queue);
     if (r) {
         if (kfd) amdoss_kfd_close(kfd);
         gpu->kfd = NULL;
@@ -1782,10 +1799,45 @@ static int gpu_kernarg_alloc(amdoss_gpu *gpu, const void *src, uint64_t size,
     return 0;
 }
 
+static int gpu_graph_record(struct amdoss_gpu_graph *g,
+                            const struct amdoss_kfd_dispatch *dispatch,
+                            int barrier,
+                            const void *kernarg,
+                            uint64_t kernarg_size) {
+    if (!g || g->failed) return 0;
+    uint64_t slot_size = (kernarg_size + AMDOSS_GPU_KERNARG_ALIGN - 1) & ~(uint64_t)(AMDOSS_GPU_KERNARG_ALIGN - 1);
+    if (slot_size == 0) slot_size = AMDOSS_GPU_KERNARG_ALIGN;
+    if (g->count == g->capacity) {
+        uint32_t new_cap = g->capacity ? g->capacity * 2u : 256u;
+        struct amdoss_kfd_batch_item *ni = realloc(g->items, (size_t)new_cap * sizeof(*ni));
+        if (!ni) { g->failed = -ENOMEM; return -ENOMEM; }
+        g->items = ni;
+        g->capacity = new_cap;
+    }
+    if (g->ka_used + slot_size > g->ka_cap) {
+        uint64_t new_cap = g->ka_cap ? g->ka_cap * 2u : 65536u;
+        while (new_cap < g->ka_used + slot_size) new_cap *= 2u;
+        unsigned char *nb = realloc(g->ka_host, (size_t)new_cap);
+        if (!nb) { g->failed = -ENOMEM; return -ENOMEM; }
+        g->ka_host = nb;
+        g->ka_cap = new_cap;
+    }
+    uint64_t off = g->ka_used;
+    memcpy(g->ka_host + off, kernarg, (size_t)kernarg_size);
+    if (slot_size > kernarg_size) memset(g->ka_host + off + kernarg_size, 0, (size_t)(slot_size - kernarg_size));
+    g->ka_used += slot_size;
+    struct amdoss_kfd_batch_item *item = &g->items[g->count++];
+    item->dispatch = *dispatch;
+    item->dispatch.kernarg_address = off; /* relative offset until graph_end() */
+    item->barrier = barrier;
+    return 0;
+}
+
 static int launch_kernel_kfd(amdoss_gpu *gpu, const amdoss_gpu_code_object *object,
                              const struct amdoss_gpu_kernel *kernel,
                              const struct amdoss_gpu_kernel_impl *k,
-                             uint64_t kernarg_va, int async, int barrier) {
+                             uint64_t kernarg_va, uint64_t kernarg_size,
+                             int async, int barrier) {
     amdoss_kfd_queue *queue = NULL;
     int r = gpu_kfd_queue_get(gpu, &queue);
     if (r) return r;
@@ -1804,7 +1856,13 @@ static int launch_kernel_kfd(amdoss_gpu *gpu, const amdoss_gpu_code_object *obje
         .private_segment_size = k->private_segment_size,
         .group_segment_size = k->group_segment_size,
     };
-    if (async) return amdoss_kfd_dispatch_async(queue, &dispatch, NULL, barrier);
+    if (async) {
+        int arc = amdoss_kfd_dispatch_async(queue, &dispatch, NULL, barrier);
+        if (arc == 0 && gpu->capturing_graph) {
+            (void)gpu_graph_record(gpu->capturing_graph, &dispatch, barrier, kernel->kernarg, kernarg_size);
+        }
+        return arc;
+    }
     return amdoss_kfd_dispatch(queue, &dispatch);
 }
 
@@ -1840,12 +1898,12 @@ static int launch_kernel_impl(amdoss_gpu *gpu, const amdoss_gpu_code_object *obj
     /* Prefer persistent KFD AQL queue (zero syscalls) whenever available. */
     amdoss_kfd_queue *kfd_q = NULL;
     if (gpu_kfd_queue_get(gpu, &kfd_q) == 0) {
-        r = launch_kernel_kfd(gpu, object, kernel, k, kernarg_address, async, barrier);
+        r = launch_kernel_kfd(gpu, object, kernel, k, kernarg_address, kernarg_size, async, barrier);
         if (r != -EBUSY) return r;
         /* Queue full on async: drain and retry once. */
         r = amdoss_kfd_queue_wait_idle(kfd_q, 10000u);
         if (r) return r;
-        return launch_kernel_kfd(gpu, object, kernel, k, kernarg_address, async, barrier);
+        return launch_kernel_kfd(gpu, object, kernel, k, kernarg_address, kernarg_size, async, barrier);
     }
     if (must_use_kfd) return -ENOTSUP;
 
@@ -1910,6 +1968,78 @@ int amdoss_gpu_wait_idle(amdoss_gpu *gpu, uint32_t timeout_ms) {
     int r = amdoss_kfd_queue_wait_idle(gpu->kfd_queue, timeout_ms);
     if (r == 0) gpu->kernarg_offset = 0;
     return r;
+}
+
+int amdoss_gpu_graph_begin(amdoss_gpu *gpu, amdoss_gpu_graph **out) {
+    if (check_gpu(gpu) || !out) return -EINVAL;
+    *out = NULL;
+    if (gpu->capturing_graph) return -EBUSY;
+    amdoss_kfd_queue *kfd_q = NULL;
+    int r = gpu_kfd_queue_get(gpu, &kfd_q);
+    if (r) return r;
+    amdoss_gpu_graph *g = calloc(1, sizeof(*g));
+    if (!g) return -ENOMEM;
+    g->gpu = gpu;
+    gpu->capturing_graph = g;
+    *out = g;
+    return 0;
+}
+
+int amdoss_gpu_graph_end(amdoss_gpu *gpu, amdoss_gpu_graph *graph) {
+    if (check_gpu(gpu) || !graph || graph->gpu != gpu) return -EINVAL;
+    if (gpu->capturing_graph != graph) return -EINVAL;
+    gpu->capturing_graph = NULL;
+    if (graph->failed) return graph->failed;
+    if (graph->count == 0) {
+        free(graph->ka_host);
+        graph->ka_host = NULL;
+        graph->finalized = 1;
+        return 0;
+    }
+    uint64_t bo_size = graph->ka_used ? graph->ka_used : 4096u;
+    int r = gpu_buffer_alloc_mtype(gpu, bo_size, AMDOSS_GPU_HEAP_GTT, AMDGPU_VM_MTYPE_DEFAULT, &graph->ka_bo);
+    if (r) return r;
+    void *map = NULL;
+    r = amdoss_gpu_buffer_map(graph->ka_bo, &map);
+    if (r) {
+        amdoss_gpu_buffer_free(graph->ka_bo);
+        graph->ka_bo = NULL;
+        return r;
+    }
+    memcpy(map, graph->ka_host, (size_t)graph->ka_used);
+    uint64_t base_va = amdoss_gpu_buffer_address(graph->ka_bo);
+    for (uint32_t i = 0; i < graph->count; ++i) {
+        graph->items[i].dispatch.kernarg_address += base_va;
+    }
+    free(graph->ka_host);
+    graph->ka_host = NULL;
+    graph->ka_cap = 0;
+    graph->finalized = 1;
+    return 0;
+}
+
+int amdoss_gpu_graph_replay(amdoss_gpu *gpu, const amdoss_gpu_graph *graph) {
+    if (check_gpu(gpu) || !graph || graph->gpu != gpu || !graph->finalized) return -EINVAL;
+    if (graph->count == 0) return 0;
+    amdoss_kfd_queue *kfd_q = NULL;
+    int r = gpu_kfd_queue_get(gpu, &kfd_q);
+    if (r) return r;
+    return amdoss_kfd_dispatch_batch(kfd_q, graph->items, graph->count);
+}
+
+uint32_t amdoss_gpu_graph_count(const amdoss_gpu_graph *graph) {
+    return graph ? graph->count : 0u;
+}
+
+void amdoss_gpu_graph_destroy(amdoss_gpu_graph *graph) {
+    if (!graph) return;
+    if (graph->gpu && graph->gpu->capturing_graph == graph) {
+        graph->gpu->capturing_graph = NULL;
+    }
+    if (graph->ka_bo) amdoss_gpu_buffer_free(graph->ka_bo);
+    free(graph->ka_host);
+    free(graph->items);
+    free(graph);
 }
 
 int amdoss_gpu_dispatch(amdoss_gpu *gpu, const struct amdoss_gpu_dispatch *d) {

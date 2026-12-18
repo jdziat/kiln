@@ -648,18 +648,22 @@ add_test(NAME gpu-grid2d COMMAND amdoss-gpu-grid2d-test ${CMAKE_CURRENT_BINARY_D
 add_executable(amdoss-gpu-async-test tests/gpu_async.c)
 target_link_libraries(amdoss-gpu-async-test PRIVATE amdoss_gpu amdoss_kfd)
 target_compile_options(amdoss-gpu-async-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(amdoss-gpu-graph-test tests/gpu_graph.c)
+target_link_libraries(amdoss-gpu-graph-test PRIVATE amdoss_gpu)
+target_compile_options(amdoss-gpu-graph-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-hetero-pipeline-test tests/hetero_pipeline.c)
 target_link_libraries(amdoss-hetero-pipeline-test PRIVATE amdoss_hetero)
 target_compile_options(amdoss-hetero-pipeline-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME gpu-matvec COMMAND amdoss-gpu-matvec-test ${CMAKE_CURRENT_BINARY_DIR}/matvec.co)
 add_test(NAME gpu-async COMMAND amdoss-gpu-async-test ${CMAKE_CURRENT_BINARY_DIR}/vadd.co)
+add_test(NAME gpu-graph COMMAND amdoss-gpu-graph-test ${CMAKE_CURRENT_BINARY_DIR}/vadd.co)
 add_test(NAME hetero-pipeline COMMAND amdoss-hetero-pipeline-test ${CMAKE_CURRENT_BINARY_DIR}/vadd.co)
 set_tests_properties(hetero-pipeline PROPERTIES
   ENVIRONMENT "AMDOSS_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;AMDOSS_TEST_GENERATED_DIR=${AMDOSS_GENERATED_FIXTURES};AMDOSS_TEST_REQUIRE_GENERATED=1"
   SKIP_RETURN_CODE 77
   RESOURCE_LOCK amdoss-npu-device)
 set_tests_properties(gpu-kernel gpu-multi-kernel gpu-scratch-guard gpu-kfd-dispatch gpu-kfd-scratch
-                     gpu-local-kernel gpu-grid2d gpu-matvec gpu-async PROPERTIES SKIP_RETURN_CODE 77)
+                     gpu-local-kernel gpu-grid2d gpu-matvec gpu-async gpu-graph PROPERTIES SKIP_RETURN_CODE 77)
 if(AMDOSS_HAVE_CLANG_KERNELS)
     add_test(NAME gpu-code-object-v4 COMMAND amdoss-gpu-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/vadd_v4.co)
     add_test(NAME gpu-code-object-v5 COMMAND amdoss-gpu-kernel-test ${CMAKE_CURRENT_BINARY_DIR}/vadd_v5.co)

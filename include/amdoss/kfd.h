@@ -130,6 +130,18 @@ int amdoss_kfd_dispatch_async(amdoss_kfd_queue *queue,
 /* Flush any batched async AQL packets on this queue by ringing the doorbell. */
 int amdoss_kfd_queue_flush(amdoss_kfd_queue *queue);
 
+/* One entry in a pre-validated AQL dispatch batch (for graph replay). */
+struct amdoss_kfd_batch_item {
+    struct amdoss_kfd_dispatch dispatch;
+    int barrier;
+};
+
+/* Submit a batch of pre-built AQL dispatches directly into the ring with
+ * immediate first-packet doorbell kick and batched trailing doorbells. */
+int amdoss_kfd_dispatch_batch(amdoss_kfd_queue *queue,
+                              const struct amdoss_kfd_batch_item *items,
+                              uint32_t count);
+
 /* Submit an AQL barrier-and packet with an internal completion signal and wait
  * until all previously enqueued packets on this AQL queue have retired. */
 int amdoss_kfd_queue_wait_idle(amdoss_kfd_queue *queue, uint32_t timeout_ms);

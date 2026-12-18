@@ -291,6 +291,29 @@ int amdoss_gpu_flush(amdoss_gpu *gpu);
  * timeout_ms == UINT32_MAX waits indefinitely. */
 int amdoss_gpu_wait_idle(amdoss_gpu *gpu, uint32_t timeout_ms);
 
+/* Captured AQL dispatch graph for zero-overhead replay of repeated compute
+ * sequences (e.g. autoregressive LLM decode graphs). */
+typedef struct amdoss_gpu_graph amdoss_gpu_graph;
+
+/* Begin capturing subsequent amdoss_gpu_launch_kernel_async() calls on gpu
+ * while still executing them normally. Only one capture may be active at a
+ * time per gpu. */
+int amdoss_gpu_graph_begin(amdoss_gpu *gpu, amdoss_gpu_graph **out);
+
+/* Finalize an active capture, uploading all captured kernargs into a single
+ * persistent GPU buffer so replays incur zero kernarg copies or validation. */
+int amdoss_gpu_graph_end(amdoss_gpu *gpu, amdoss_gpu_graph *graph);
+
+/* Replay all captured dispatches directly into the persistent KFD AQL queue
+ * and ring the doorbell. */
+int amdoss_gpu_graph_replay(amdoss_gpu *gpu, const amdoss_gpu_graph *graph);
+
+/* Number of kernel dispatches stored in a finalized graph. */
+uint32_t amdoss_gpu_graph_count(const amdoss_gpu_graph *graph);
+
+/* Release a captured graph and its persistent GPU kernarg buffer. */
+void amdoss_gpu_graph_destroy(amdoss_gpu_graph *graph);
+
 #ifdef __cplusplus
 }
 #endif
