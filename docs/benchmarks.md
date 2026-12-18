@@ -21,11 +21,11 @@ Measured with `./build/amdoss-bench --iters 1000 --fixtures build/fixtures`:
 | NPU 16 MiB DMA passthrough (1 column) | **8.66 GB/s** (`1.94 ms`) | Zero-copy GPU↔NPU DMA-BUF |
 | NPU 8-column bf16 GEMM (`512³`) | **1.41 TFLOPS** (`190.03 µs`) | Built entirely from in-repo AIE2P toolchain |
 
-## 2. End-to-End LLM Inference (`AMDOSS0` Backend in Salamander)
+## 2. End-to-End LLM Inference (`AMDOSS0` Backend in `llama.cpp`)
 
 To validate `amdoss` on real production workloads, the `AMDOSS0` ggml backend builds 133 GFX11 kernels entirely through `libamdoss_asm`, stores weights and KV cache zero-copy in `AMDOSS_GPU_HEAP_GTT`, and replays decode graphs through `amdoss_gpu_graph`.
 
-Measured on Strix Halo (`gmtek-002`) with `salamander-bench -fa 1 -ngl 99 -p 512 -n 32 -r 5` (standalone cold-KV `-p 0 -n 32` peak `tg32` in parentheses):
+Measured on Strix Halo (`gmtek-002`) with `llama-bench -fa 1 -ngl 99 -p 512 -n 32 -r 5` (standalone cold-KV `-p 0 -n 32` peak `tg32` in parentheses):
 
 | Model | Size | Baseline `pp512` | Optimized `pp512` | Gain | Baseline `tg32` | Optimized `tg32` | Gain |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

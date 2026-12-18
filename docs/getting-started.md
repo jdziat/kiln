@@ -88,7 +88,7 @@ add_executable(my_app main.c)
 target_link_libraries(my_app PRIVATE amdoss::hetero amdoss::asm)
 ```
 
-For in-tree embedding (such as the `AMDOSS0` backend in Salamander), you can also consume the repository directly via `add_subdirectory()` without a prior install step.
+For in-tree embedding (such as the `AMDOSS0` backend in `llama.cpp`), you can also consume the repository directly via `add_subdirectory()` without a prior install step.
 
 ### `pkg-config`
 
