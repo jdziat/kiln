@@ -1,12 +1,17 @@
+---
 name: CI
 
-on:
+"on":
   push:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -26,7 +31,8 @@ jobs:
             preset: asan
 
     steps:
-      - uses: actions/checkout@v4
+      # yamllint disable-line rule:line-length
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Configure (${{ matrix.name }})
         env:
@@ -51,7 +57,12 @@ jobs:
         run: |
           PYTHONPATH=python AMDOSS_LIB_DIR=$PWD/build-shared python3 -c "
           import amdoss
-          co = amdoss.assemble_gpu('.target gfx1151\n.kernel k\n  .vgprs 8\n  .sgprs 8\n  .kernarg_size 8\n  s_endpgm\n.end_kernel\n')
+          src = (
+              '.target gfx1151\n.kernel k\n'
+              '  .vgprs 8\n  .sgprs 8\n  .kernarg_size 8\n'
+              '  s_endpgm\n.end_kernel\n'
+          )
+          co = amdoss.assemble_gpu(src)
           assert co[:4] == b'\x7fELF' and len(co) > 256
           print('Python in-memory GFX11 assemble OK:', len(co), 'bytes')
           "

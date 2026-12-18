@@ -1,0 +1,89 @@
+---
+# nitpick review configuration for amdoss.
+
+models:
+  default:
+    provider: openrouter
+    model: z-ai/glm-5.3-flash
+    reasoning: low
+    timeout: 4m
+    fallback:
+      model: qwen/qwen3.8-27b
+
+  triage:
+    provider: openrouter
+    model: qwen/qwen3.8-27b
+    temperature: 0
+    reasoning: "off"
+
+  fix:
+    provider: openrouter
+    model: deepseek/deepseek-v4.1-flash
+    temperature: 0
+
+review:
+  # Advisory until calibrated on this repository.
+  fail_on: none
+  # Opens a draft pull request targeting the PR branch when NITPICK_AUTOFIX=true
+  # and the GitHub App secrets are configured. Never auto-merges.
+  autofix:
+    enabled: true
+    min_severity: error
+    classes: [correctness]
+    max_findings: 3
+    max_per_pull_request: 2
+    use_model: true
+    agentic: true
+    require_checks: false
+  min_severity: info
+  max_design_tasks: 100
+  concurrency: 4
+  approve:
+    enabled: true
+  token_budget_per_request: 120000
+  related_context: true
+  related_context_callers: true
+  ignore:
+    # Vendored Linux kernel UAPI headers and upstream driver reference sources.
+    - "include/amdoss/uapi/**"
+    - "driver/vendor/**"
+    # Generated MLIR/ELF/CDO/PDI test fixtures.
+    - "tests/fixtures/**"
+    # Package lockfiles and generated docs output.
+    - "website/package-lock.json"
+    - "public/**"
+
+instructions:
+  - path: "{src,include,tools}/**/*.{c,h}"
+    prompt: >-
+      Flag unchecked negative errno returns, file descriptor or GPU/NPU buffer
+      leaks on error paths, integer overflow in size/offset arithmetic, ABI or
+      AQL/PM4/SDMA packet layout mismatches, and missing cache/memory barriers.
+      Do not comment on formatting or naming style.
+
+  - path: "driver/**/*.{c,h}"
+    prompt: >-
+      This code runs in Linux kernel space. Treat copy_from_user/copy_to_user
+      validation, DMA-BUF lifetime, reference counting, locking order, and
+      use-after-free risks as high severity and verify error unwind paths.
+
+  - path: "python/**/*.py"
+    prompt: >-
+      Check ctypes argtypes/restype signatures against the C ABI in
+      include/amdoss/, buffer lifetime/ownership across FFI calls, and proper
+      negative errno propagation.
+
+  - path: "tests/**/*.c"
+    prompt: >-
+      Verify tests return exit code 77 (CTest skip) cleanly without leaking
+      allocated resources when AMD GPU/NPU hardware is absent, and confirm
+      assertions actually fail when the tested behavior breaks.
+
+linters:
+  mode: auto
+  enabled: [cppcheck, ruff, shellcheck, yamllint, actionlint, zizmor, gitleaks]
+  only_changed_lines: true
+
+practices:
+  profile: engineering
+  required: [linters, commits, slop-tells]
