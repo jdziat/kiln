@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="amdoss">
+  <defs>
+    <linearGradient id="ao-grad" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e54832"/>
+      <stop offset="100%" stop-color="#b91c1c"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="12" fill="#14171d"/>
+  <rect x="4.75" y="4.75" width="54.5" height="54.5" rx="11.25" fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.5"/>
+  <rect x="13" y="43" width="38" height="6" rx="3" fill="url(#ao-grad)"/>
+  <rect x="13" y="14" width="16" height="23" rx="3.5" fill="none" stroke="#f3f4f6" stroke-width="2.2"/>
+  <rect x="17" y="18" width="8" height="6" rx="1.2" fill="url(#ao-grad)"/>
+  <rect x="17" y="27" width="8" height="6" rx="1.2" fill="#f3f4f6" fill-opacity="0.88"/>
+  <rect x="35" y="14" width="16" height="23" rx="3.5" fill="none" stroke="#f3f4f6" stroke-width="2.2"/>
+  <rect x="39" y="18" width="3" height="15" rx="1" fill="#f3f4f6" fill-opacity="0.88"/>
+  <rect x="44" y="18" width="3" height="15" rx="1" fill="url(#ao-grad)"/>
+  <rect x="19.5" y="37" width="3" height="6" fill="#f3f4f6" fill-opacity="0.9"/>
+  <rect x="41.5" y="37" width="3" height="6" fill="#f3f4f6" fill-opacity="0.9"/>
+</svg>

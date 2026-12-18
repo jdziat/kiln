@@ -1,0 +1,311 @@
+---
+import BuildTabs from './BuildTabs.astro';
+---
+
+<div class="ao-home not-content">
+  <section class="ao-hero" aria-labelledby="ao-hero-heading">
+    <div>
+      <div class="ao-eyebrow">MIT &middot; ~2 MB C11 &middot; Zero ROCm / XRT / LLVM</div>
+      <h1 id="ao-hero-heading" class="ao-hero-title">Bare-metal AMD GPU &amp; NPU without the 15 GB stack.</h1>
+      <p class="ao-hero-lead">
+        amdoss talks directly to Linux AMDGPU DRM, KFD AQL/SDMA user queues, and AMDXDNA accelerator
+        UAPIs from one pure-C11 codebase. Assemble GFX11 and AIE2P kernels in memory, share zero-copy
+        DMA-BUF buffers across CPU, GPU, and NPU, and replay AQL graphs with zero syscalls.
+      </p>
+
+      <div class="ao-actions">
+        <a class="ao-btn ao-btn-primary" href="/amd-gpu-npu-oss/docs/getting-started/">Build &amp; run first test</a>
+        <a class="ao-btn ao-btn-secondary" href="/amd-gpu-npu-oss/docs/runtime-api/">Runtime &amp; Graph API</a>
+        <a class="ao-btn ao-btn-secondary" href="/amd-gpu-npu-oss/docs/benchmarks/">Strix Halo benchmarks</a>
+      </div>
+
+      <BuildTabs />
+    </div>
+
+    <aside class="ao-preview" aria-label="Strix Halo hardware telemetry and benchmark readout">
+      <div class="ao-preview-bar">
+        <span class="ao-preview-cmd">$ amdoss-smi &amp;&amp; amdoss-bench --iters 1000</span>
+        <span class="ao-preview-meta">
+          <span>gfx1151</span>
+          <span>&middot;</span>
+          <span>AIE 2.2</span>
+        </span>
+      </div>
+
+      <div class="ao-preview-body">
+        <article class="ao-card-row">
+          <div class="ao-card-head">
+            <span class="ao-tag ao-tag-gpu">GPU &middot; KFD AQL</span>
+            <span class="ao-card-loc">1002:1586 &middot; 40 CUs @ 2900 MHz</span>
+            <span class="ao-card-src">128 GB GTT</span>
+          </div>
+          <h2 class="ao-card-title">Zero-syscall AQL dispatch &amp; persistent graph replay</h2>
+          <p class="ao-card-desc">
+            Chained async AQL retires at <code>2.15 µs/kernel</code> (465k dispatches/s) and sync AQL
+            at <code>4.51 µs</code>. In-memory <code>amdoss-as</code> builds loadable GFX11 ELF64
+            code objects in <code>42.55 µs</code>.
+          </p>
+        </article>
+
+        <article class="ao-card-row">
+          <div class="ao-card-head">
+            <span class="ao-tag ao-tag-npu">NPU &middot; XDNA2</span>
+            <span class="ao-card-loc">1022:17f0 &middot; 8&times;6 AIE2P array</span>
+            <span class="ao-card-src">50 TOPS</span>
+          </div>
+          <h2 class="ao-card-title">Standalone AIE2P compiler + zero-copy DMA-BUF</h2>
+          <p class="ao-card-desc">
+            <code>amdoss-npu-irgen</code>, <code>amdoss-aie2p-as --schedule</code>, and CDO/PDI packers
+            drive 8-column bf16 GEMM at <code>1.41 TFLOPS</code> (<code>190.0 µs</code>) and 16 MiB
+            DMA passthrough at <code>8.66 GB/s</code> with zero MLIR-AIE.
+          </p>
+        </article>
+      </div>
+
+      <div class="ao-preview-receipt">
+        <span>SDMA 6.0 copy: <strong>73.98 GB/s</strong></span>
+        <span>CTest suite: <strong>100% passing</strong></span>
+        <span>Footprint: <strong>~2 MB</strong></span>
+      </div>
+    </aside>
+  </section>
+
+  <section aria-labelledby="ao-subsystems-heading">
+    <div class="ao-section-head">
+      <p class="ao-section-kicker">Three cohesive layers</p>
+      <h2 id="ao-subsystems-heading" class="ao-section-title">Link only what your workload needs</h2>
+      <p class="ao-section-sub">
+        Every library is strict C11 (<code>-Wall -Wextra -Wpedantic -Werror</code>), returns standard
+        negative <code>errno</code> codes, and runs on stock mainline Linux 6.x and 7.x kernels across
+        distros and containers.
+      </p>
+    </div>
+
+    <div class="ao-tiers">
+      <article class="ao-tier ao-tier-featured">
+        <div class="ao-tier-top">
+          <span class="ao-tier-cmd">libamdoss_gpu + kfd</span>
+          <span class="ao-badge">Zero-syscall AQL</span>
+        </div>
+        <p class="ao-tier-desc">
+          Direct DRM render-node + <code>/dev/kfd</code> AQL/SDMA user queues, multi-arch ELF64
+          loading (GFX11, GFX12 RDNA4, GFX9 CDNA), batched SDMA 6.0 copy/fill, and
+          <code>amdoss_gpu_graph</code> capture &amp; replay.
+        </p>
+        <div class="ao-tier-stats">
+          <div>
+            <span class="ao-stat-val">2.15 µs</span>
+            <span class="ao-stat-lbl">chained AQL</span>
+          </div>
+          <div>
+            <span class="ao-stat-val">42.5 µs</span>
+            <span class="ao-stat-lbl">GFX11 ELF64</span>
+          </div>
+          <div>
+            <span class="ao-stat-val">74 GB/s</span>
+            <span class="ao-stat-lbl">SDMA copy</span>
+          </div>
+        </div>
+      </article>
+
+      <article class="ao-tier">
+        <div class="ao-tier-top">
+          <span class="ao-tier-cmd">libamdoss_npu</span>
+          <span class="ao-badge ao-badge-muted">AIE2P</span>
+        </div>
+        <p class="ao-tier-desc">
+          Direct <code>/dev/accel/accel*</code> AMDXDNA execution with <code>ERT_CMD_CHAIN</code>
+          fusion, DDR patch resolution, timeline syncobjs, plus the complete in-repo object-FIFO
+          router, VLIW hazard checker, and CDO/PDI toolchain.
+        </p>
+        <div class="ao-tier-stats">
+          <div>
+            <span class="ao-stat-val">1.41 TF</span>
+            <span class="ao-stat-lbl">8-col bf16</span>
+          </div>
+          <div>
+            <span class="ao-stat-val">8.66 GB/s</span>
+            <span class="ao-stat-lbl">1-col DMA</span>
+          </div>
+          <div>
+            <span class="ao-stat-val">9 CLIs</span>
+            <span class="ao-stat-lbl">zero MLIR-AIE</span>
+          </div>
+        </div>
+      </article>
+
+      <article class="ao-tier">
+        <div class="ao-tier-top">
+          <span class="ao-tier-cmd">libamdoss_hetero</span>
+          <span class="ao-badge ao-badge-muted">Unified memory</span>
+        </div>
+        <p class="ao-tier-desc">
+          One unified handle and DMA-BUF buffer API mapped simultaneously to CPU virtual pointers,
+          GPU VM, and NPU PASID spaces. Overlap asynchronous NPU programs with GPU AQL dispatches
+          without host-staged copies.
+        </p>
+        <div class="ao-tier-stats">
+          <div>
+            <span class="ao-stat-val">0 copies</span>
+            <span class="ao-stat-lbl">CPU/GPU/NPU</span>
+          </div>
+          <div>
+            <span class="ao-stat-val">1 API</span>
+            <span class="ao-stat-lbl">C11 + Python</span>
+          </div>
+          <div>
+            <span class="ao-stat-val">128 GB</span>
+            <span class="ao-stat-lbl">Strix GTT</span>
+          </div>
+        </div>
+      </article>
+    </div>
+
+    <p class="ao-footnote">
+      Full hardware test matrix, compiler microbenchmarks, and end-to-end LLM throughput live in{' '}
+      <a href="/amd-gpu-npu-oss/docs/benchmarks/">Benchmarks</a> and{' '}
+      <a href="/amd-gpu-npu-oss/docs/hardware-validation/">Hardware validation</a>.
+    </p>
+  </section>
+
+  <section aria-labelledby="ao-pipeline-heading">
+    <div class="ao-section-head">
+      <p class="ao-section-kicker">Execution path</p>
+      <h2 id="ao-pipeline-heading" class="ao-section-title">From source text to hardware doorbells</h2>
+      <p class="ao-section-sub">
+        No hidden runtime daemons, no JIT cache directories, and no vendor SDK wrappers. Every packet,
+        buffer address, and cache fence is explicit and inspectable.
+      </p>
+    </div>
+
+    <div class="ao-pipeline">
+      <div class="ao-stage">
+        <div class="ao-stage-num">01 / ASSEMBLE</div>
+        <h3>Build code objects in memory</h3>
+        <p>
+          <code>libamdoss_asm</code> encodes GFX11 SOP/VOP/WMMA/DS instructions into ELF64
+          <code>.co</code> images in microseconds; <code>amdoss-aie2p-as</code> schedules and packs
+          NPU PDIs without LLVM.
+        </p>
+      </div>
+      <div class="ao-stage">
+        <div class="ao-stage-num">02 / ALLOCATE</div>
+        <h3>Map unified zero-copy buffers</h3>
+        <p>
+          Allocate directly in <code>AMDOSS_GPU_HEAP_GTT</code> or shared DMA-BUF via
+          <code>amdoss_hetero_buffer_alloc()</code> so host pointers, GPU VAs, and NPU PASIDs share
+          physical memory.
+        </p>
+      </div>
+      <div class="ao-stage">
+        <div class="ao-stage-num">03 / CAPTURE &amp; DISPATCH</div>
+        <h3>Ring BAR2 doorbells directly</h3>
+        <p>
+          Write 64-byte AQL packets straight into the KFD ring with exact agent-scope barriers, or
+          capture repeated decode sequences into an <code>amdoss_gpu_graph</code> persistent pool.
+        </p>
+      </div>
+      <div class="ao-stage">
+        <div class="ao-stage-num">04 / OVERLAP &amp; SYNC</div>
+        <h3>Overlap GPU, NPU, and host</h3>
+        <p>
+          Submit asynchronous NPU chains alongside GPU AQL batches and synchronize via coherent
+          user-mode HSA signals and DRM timeline syncobjs with adaptive spin-yield.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section class="ao-split" aria-labelledby="ao-llm-heading">
+    <div class="ao-panel">
+      <p class="ao-section-kicker">Production workload validation</p>
+      <h3 id="ao-llm-heading">LLM inference on Strix Halo (AMDOSS0)</h3>
+      <p>
+        Tested end-to-end as the pure-<code>amdoss</code> backend in Salamander (133 GFX11 kernels
+        assembled at startup via <code>libamdoss_asm</code>, zero-copy GTT weights, and
+        <code>amdoss_gpu_graph</code> decode replay on Radeon 8060S):
+      </p>
+      <div class="ao-bench-list">
+        <div class="ao-bench-row">
+          <span class="ao-bench-model">Zaya 1.5 FLUTE4B <code>max-q4k</code></span>
+          <span class="ao-bench-nums"><strong>2,415 t/s</strong> pp512 &middot; <strong>114.7 t/s</strong> tg32</span>
+        </div>
+        <div class="ao-bench-row">
+          <span class="ao-bench-model">Qwen3.5-35B-A3B <code>Q8_0</code> (34 GiB)</span>
+          <span class="ao-bench-nums"><strong>1,211 t/s</strong> pp512 &middot; <strong>50.5 t/s</strong> tg32</span>
+        </div>
+        <div class="ao-bench-row">
+          <span class="ao-bench-model">Qwen4-35B-A3B <code>QTIP2B</code></span>
+          <span class="ao-bench-nums"><strong>805 t/s</strong> pp512 &middot; <strong>42.7 t/s</strong> tg32</span>
+        </div>
+        <div class="ao-bench-row">
+          <span class="ao-bench-model">Inkling2-Mini-v3 <code>BitCos</code></span>
+          <span class="ao-bench-nums"><strong>555 t/s</strong> pp512 &middot; <strong>23.8 t/s</strong> tg32</span>
+        </div>
+      </div>
+      <p class="ao-footnote">
+        See <a href="/amd-gpu-npu-oss/docs/benchmarks/">Benchmarks</a> for full <code>-r 5</code>
+        averages, speedups vs. baseline, and Strix Halo unified-memory analysis.
+      </p>
+    </div>
+
+    <div class="ao-panel">
+      <p class="ao-section-kicker">Jump straight to</p>
+      <h3>Documentation map</h3>
+      <p>
+        Every page is staged directly from canonical Markdown in <code>docs/</code> and verified for
+        broken internal links on every build.
+      </p>
+      <ul class="ao-link-list ao-link-list-2col">
+        <li>
+          <a href="/amd-gpu-npu-oss/docs/getting-started/">
+            <span class="ao-link-title">Getting started</span>
+            <span class="ao-link-desc">Presets, device permissions, CMake &amp; pkg-config</span>
+          </a>
+        </li>
+        <li>
+          <a href="/amd-gpu-npu-oss/docs/architecture/">
+            <span class="ao-link-title">Architecture overview</span>
+            <span class="ao-link-desc">DRM, KFD AQL, AMDXDNA, and unified memory</span>
+          </a>
+        </li>
+        <li>
+          <a href="/amd-gpu-npu-oss/docs/runtime-api/">
+            <span class="ao-link-title">Runtime &amp; Graph API</span>
+            <span class="ao-link-desc">C11 guide for GPU, KFD, NPU, and Hetero</span>
+          </a>
+        </li>
+        <li>
+          <a href="/amd-gpu-npu-oss/docs/kernel-toolchain/">
+            <span class="ao-link-title">Kernel toolchain</span>
+            <span class="ao-link-desc">GFX11 assembler and AIE2P compiler pipeline</span>
+          </a>
+        </li>
+        <li>
+          <a href="/amd-gpu-npu-oss/docs/cli-reference/">
+            <span class="ao-link-title">CLI reference</span>
+            <span class="ao-link-desc">All 12 standalone tools and exact flags</span>
+          </a>
+        </li>
+        <li>
+          <a href="/amd-gpu-npu-oss/docs/python-bindings/">
+            <span class="ao-link-title">Python bindings</span>
+            <span class="ao-link-desc">Zero-dependency ctypes assembly &amp; buffers</span>
+          </a>
+        </li>
+        <li>
+          <a href="/amd-gpu-npu-oss/docs/drivers/">
+            <span class="ao-link-title">Kernel drivers</span>
+            <span class="ao-link-desc">Stock drivers vs. amdoss.ko &amp; amdoss_gpu.ko</span>
+          </a>
+        </li>
+        <li>
+          <a href="/amd-gpu-npu-oss/docs/hardware-validation/">
+            <span class="ao-link-title">Hardware validation</span>
+            <span class="ao-link-desc">Live Strix Halo bring-up &amp; CTest matrix</span>
+          </a>
+        </li>
+      </ul>
+    </div>
+  </section>
+</div>

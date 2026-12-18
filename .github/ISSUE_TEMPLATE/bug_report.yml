@@ -1,0 +1,30 @@
+name: Bug report
+description: Report a bug in amdoss runtime, assemblers, CLIs, or kernel modules
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware & Kernel
+      placeholder: "e.g. Ryzen AI Max+ 395 (gfx1151, XDNA2), Linux 6.17.0, Ubuntu 24.04"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: Exact commands, CTest name, or minimal `.amdoss.s` / C reproducer.
+    validations:
+      required: true
+  - type: textarea
+    id: smi
+    attributes:
+      label: "`amdoss-smi --json` output (if applicable)"
+      render: json

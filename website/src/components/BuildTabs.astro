@@ -1,0 +1,131 @@
+---
+interface Tab {
+  id: string;
+  label: string;
+  command: string;
+  note: string;
+}
+
+const tabs: Tab[] = [
+  {
+    id: 'release',
+    label: 'CMake Release',
+    command: `cmake --preset release
+cmake --build --preset release -j$(nproc)
+ctest --test-dir build --output-on-failure -j4`,
+    note: 'Builds static C11 libraries (~2 MB) and all 12 CLIs with zero LLVM, ROCm, or XRT dependencies.',
+  },
+  {
+    id: 'python',
+    label: 'Shared + Python',
+    command: `cmake --preset shared && cmake --build --preset shared -j$(nproc)
+pip install -e python/
+./build-shared/amdoss-smi`,
+    note: 'Builds libamdoss_*.so and installs zero-dependency ctypes bindings for GPU assembly and unified buffers.',
+  },
+  {
+    id: 'cmake',
+    label: 'CMake Consumer',
+    command: `find_package(amdoss REQUIRED)
+target_link_libraries(my_app PRIVATE amdoss::hetero amdoss::asm)`,
+    note: 'Also exports amdoss_add_gpu_kernel() and amdoss_add_npu_kernel() after cmake --install.',
+  },
+  {
+    id: 'pkgconfig',
+    label: 'pkg-config',
+    command: `cc -std=c11 app.c $(pkg-config --cflags --libs amdoss) -o app`,
+    note: 'Links directly against installed libamdoss libraries from any C or C++ build system.',
+  },
+];
+---
+
+<div class="ao-install" data-build-switcher>
+  <div class="ao-install-tabs">
+    <div class="ao-install-tab-list" role="tablist" aria-label="Build method">
+      {
+        tabs.map((tab, idx) => (
+          <button
+            type="button"
+            role="tab"
+            class="ao-install-tab"
+            id={`ao-tab-${tab.id}`}
+            aria-selected={idx === 0 ? 'true' : 'false'}
+            aria-controls={`ao-panel-${tab.id}`}
+            tabindex={idx === 0 ? 0 : -1}
+            data-tab={tab.id}
+          >
+            {tab.label}
+          </button>
+        ))
+      }
+    </div>
+    <button type="button" class="ao-copy-btn" data-copy-btn aria-live="polite">
+      Copy
+    </button>
+  </div>
+  {
+    tabs.map((tab, idx) => (
+      <div
+        id={`ao-panel-${tab.id}`}
+        role="tabpanel"
+        aria-labelledby={`ao-tab-${tab.id}`}
+        hidden={idx !== 0}
+        data-panel={tab.id}
+      >
+        <div class="ao-install-body">
+          <pre class="ao-install-code"><code data-code>{tab.command}</code></pre>
+        </div>
+        <div class="ao-install-note">{tab.note}</div>
+      </div>
+    ))
+  }
+</div>
+
+<script>
+  document.querySelectorAll('[data-build-switcher]').forEach((root) => {
+    const tabButtons = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-tab]'));
+    const panels = Array.from(root.querySelectorAll<HTMLElement>('[data-panel]'));
+    const copyBtn = root.querySelector<HTMLButtonElement>('[data-copy-btn]');
+
+    const activate = (id: string) => {
+      tabButtons.forEach((btn) => {
+        const selected = btn.dataset.tab === id;
+        btn.setAttribute('aria-selected', selected ? 'true' : 'false');
+        btn.tabIndex = selected ? 0 : -1;
+      });
+      panels.forEach((panel) => {
+        panel.hidden = panel.dataset.panel !== id;
+      });
+    };
+
+    tabButtons.forEach((btn, index) => {
+      btn.addEventListener('click', () => activate(btn.dataset.tab!));
+      btn.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        e.preventDefault();
+        const delta = e.key === 'ArrowRight' ? 1 : -1;
+        const next = tabButtons[(index + delta + tabButtons.length) % tabButtons.length];
+        activate(next.dataset.tab!);
+        next.focus();
+      });
+    });
+
+    copyBtn?.addEventListener('click', async () => {
+      const visiblePanel = panels.find((p) => !p.hidden);
+      const text = visiblePanel?.querySelector('[data-code]')?.textContent?.trim();
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        copyBtn.textContent = 'Copied';
+        setTimeout(() => {
+          copyBtn.textContent = 'Copy';
+        }, 1600);
+      } catch {
+        copyBtn.textContent = 'Failed';
+        setTimeout(() => {
+          copyBtn.textContent = 'Copy';
+        }, 1600);
+      }
+    });
+  });
+</script>

@@ -4,6 +4,13 @@
 /.build/
 /Testing/
 /dist/
+/public/
+
+# Docs website build artifacts
+website/node_modules/
+website/.astro/
+website/public/
+website/src/content/docs/docs/
 
 # Kernel module build outputs
 *.o
