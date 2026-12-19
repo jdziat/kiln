@@ -46,7 +46,9 @@ int main(int argc, char **argv) {
     if (r == -ENOENT || r == -EACCES || r == -ENODEV) return 77;
     CHECK(r == 0);
     CHECK(read_file(argv[1], &co_bytes, &co_size) == 0);
-    CHECK(amdoss_gpu_code_object_load(gpu, co_bytes, co_size, &co) == 0);
+    r = amdoss_gpu_code_object_load(gpu, co_bytes, co_size, &co);
+    if (r == -ENOTSUP) { rc = 77; goto fail; }
+    CHECK(r == 0);
     int kidx = amdoss_gpu_code_object_find_kernel(co, "vadd");
     CHECK(kidx >= 0);
 

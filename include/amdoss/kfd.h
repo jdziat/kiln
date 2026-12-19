@@ -40,6 +40,20 @@ uint32_t amdoss_kfd_gpu_id(const amdoss_kfd *kfd);
 /* GFX ISA target version from KFD topology (e.g. 110501 for gfx1151, 90402 for
  * gfx942), or 0 when unavailable. */
 uint32_t amdoss_kfd_gfx_version(const amdoss_kfd *kfd);
+/* Number of XCCs (shader dies) on this GPU partition (1 on APUs/dGPUs, 8 on
+ * MI300X/MI325X SPX). */
+uint32_t amdoss_kfd_num_xcc(const amdoss_kfd *kfd);
+/* XGMI hive identifier shared by peer GPUs in the same fabric, or 0 if none. */
+uint64_t amdoss_kfd_hive_id(const amdoss_kfd *kfd);
+/* LDS size per compute unit in KiB (typically 64). */
+uint32_t amdoss_kfd_lds_size_kb(const amdoss_kfd *kfd);
+/* Number of XGMI SDMA engines advertised in KFD topology (0 on non-XGMI GPUs). */
+uint32_t amdoss_kfd_sdma_xgmi_engines(const amdoss_kfd *kfd);
+/* Query whether a direct XGMI IO link exists between kfd and peer. Returns 1
+ * if a direct XGMI link exists (setting *out_bandwidth_mb_s if non-NULL),
+ * 0 if no direct XGMI link exists, or a negative errno on invalid arguments. */
+int amdoss_kfd_has_xgmi_peer(const amdoss_kfd *kfd, const amdoss_kfd *peer,
+                             uint32_t *out_bandwidth_mb_s);
 
 /* The four GPU apertures KFD reserved in the process's flat address space:
  * LDS and scratch are 4 GiB windows selected by SH_MEM_BASES, GPUVM is the
@@ -56,6 +70,13 @@ int amdoss_kfd_aperture(const amdoss_kfd *kfd, struct amdoss_kfd_aperture *out);
  * queue's control structures and for kernarg or scratch backing. size is
  * rounded up to 4 KiB; 0 or a size that would overflow returns -EINVAL. */
 int amdoss_kfd_buffer_alloc(amdoss_kfd *kfd, uint64_t size, amdoss_kfd_buffer **out);
+/* Allocate GPU-local HBM/VRAM memory through KFD (CPU-visible on large-BAR
+ * GPUs such as MI300X/MI325X). Requests EXT_COHERENT VRAM first and retries
+ * with standard COHERENT VRAM (never GTT) if the kernel rejects EXT_COHERENT. */
+int amdoss_kfd_buffer_alloc_vram(amdoss_kfd *kfd, uint64_t size, amdoss_kfd_buffer **out);
+/* Map a KFD buffer allocated on one GPU into a peer GPU's page tables for
+ * direct XGMI / PCIe peer-to-peer access at the same GPU virtual address. */
+int amdoss_kfd_buffer_map_peer(amdoss_kfd_buffer *buffer, amdoss_kfd *peer);
 void *amdoss_kfd_buffer_map(amdoss_kfd_buffer *buffer);
 uint64_t amdoss_kfd_buffer_address(const amdoss_kfd_buffer *buffer);
 uint64_t amdoss_kfd_buffer_size(const amdoss_kfd_buffer *buffer);
@@ -81,9 +102,9 @@ int amdoss_kfd_queue_create(amdoss_kfd *kfd, uint32_t ring_entries,
                             amdoss_kfd_queue **out_queue);
 void amdoss_kfd_queue_destroy(amdoss_kfd_queue *queue);
 
-/* Create a queue of an explicit KFD_IOC_QUEUE_TYPE_*. COMPUTE, COMPUTE_AQL and
- * SDMA are reachable; SDMA_XGMI and SDMA_BY_ENG_ID return -ENOTSUP because this
- * tree never sets up an XGMI peer or an engine id. */
+/* Create a queue of an explicit KFD_IOC_QUEUE_TYPE_*. COMPUTE, COMPUTE_AQL,
+ * SDMA, and SDMA_XGMI (on XGMI-capable GPUs) are supported; SDMA_BY_ENG_ID
+ * returns -ENOTSUP. */
 int amdoss_kfd_queue_create_type(amdoss_kfd *kfd, uint32_t queue_type,
                                  uint32_t ring_entries, amdoss_kfd_queue **out);
 

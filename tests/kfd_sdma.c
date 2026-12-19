@@ -42,8 +42,17 @@ int main(void) {
 
     /* Rejected types and arguments. */
     amdoss_kfd_queue *none = NULL;
-    CHECK(amdoss_kfd_queue_create_type(kfd, KFD_IOC_QUEUE_TYPE_SDMA_XGMI, 64, &none) == -ENOTSUP);
+    CHECK(amdoss_kfd_queue_create_type(kfd, 99u, 64, &none) == -ENOTSUP);
     CHECK(none == NULL);
+    if (amdoss_kfd_sdma_xgmi_engines(kfd) > 0) {
+        amdoss_kfd_queue *xgmi = NULL;
+        CHECK(amdoss_kfd_queue_create_type(kfd, KFD_IOC_QUEUE_TYPE_SDMA_XGMI, 256, &xgmi) == 0);
+        amdoss_kfd_queue_destroy(xgmi);
+    } else {
+        amdoss_kfd_queue *xgmi = NULL;
+        CHECK(amdoss_kfd_queue_create_type(kfd, KFD_IOC_QUEUE_TYPE_SDMA_XGMI, 256, &xgmi) < 0);
+        CHECK(xgmi == NULL);
+    }
 
     const uint64_t bytes = WORDS * 4;
     CHECK(amdoss_gpu_buffer_alloc(gpu, bytes, AMDOSS_GPU_HEAP_GTT, &src) == 0);

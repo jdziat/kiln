@@ -49,7 +49,7 @@ struct amdoss_co_kernel {
     unsigned first_line;               /* source line of code's first line, for diagnostics */
     uint32_t flags;                    /* AMDOSS_CO_* */
     uint32_t workitem_id_dims;         /* 0: x only, 1: x and y, 2: x, y and z */
-    uint32_t vgpr_count;               /* 1..256 */
+    uint32_t vgpr_count;               /* Arch VGPRs: 1..256 */
     uint32_t sgpr_count;               /* total SGPRs; recorded in metadata and in rsrc1 */
     uint32_t group_segment_size;       /* static LDS bytes */
     uint32_t private_segment_size;     /* scratch bytes per work-item */
@@ -57,6 +57,7 @@ struct amdoss_co_kernel {
     uint32_t max_flat_workgroup_size;  /* 0 means 1024 */
     const struct amdoss_co_arg *args;
     uint32_t arg_count;
+    uint32_t accvgpr_count;            /* CDNA2/3 AccVGPRs: 0..256 (gfx90a/942/950) */
 };
 
 struct amdoss_co_diag {

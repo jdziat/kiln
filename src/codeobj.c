@@ -24,11 +24,21 @@ enum {
 };
 
 #define S_CODE_END 0xBF9F0000u
+#define S_NOP_0    0xBF800000u
 
 static const struct { const char *name; uint32_t mach; } targets[] = {
+    { "gfx908",  0x30 }, { "gfx90a",  0x3f }, { "gfx942",  0x4c }, { "gfx950",  0x4f },
     { "gfx1100", 0x41 }, { "gfx1101", 0x46 }, { "gfx1102", 0x47 },
     { "gfx1103", 0x44 }, { "gfx1150", 0x43 }, { "gfx1151", 0x4a },
 };
+
+static int mach_is_gfx9(uint32_t mach) {
+    return mach == 0x30u || mach == 0x3fu || mach == 0x4cu || mach == 0x4fu;
+}
+
+static int mach_has_unified_vgprs(uint32_t mach) {
+    return mach == 0x3fu || mach == 0x4cu || mach == 0x4fu;
+}
 
 int amdoss_co_target_mach(const char *name) {
     if (!name) return -EINVAL;
@@ -72,8 +82,8 @@ static void pad_to(struct bytes *b, size_t align) {
 /* Pad code with s_code_end words. The loader scans every PROGBITS section in
  * 64-byte strides for kernel descriptors and accepts an all-zero block as
  * one, so zero fill between kernels would show up as phantom kernels. */
-static void pad_code(struct bytes *b, size_t align) {
-    while (b->len % align && !b->err) put_le(b, S_CODE_END, 4);
+static void pad_code_word(struct bytes *b, size_t align, uint32_t word) {
+    while (b->len % align && !b->err) put_le(b, word, 4);
 }
 
 /* ---- MessagePack writer (the subset the metadata note uses) ---- */
@@ -126,19 +136,38 @@ static uint32_t user_sgpr_count(uint32_t flags) {
     return n;
 }
 
-static void put_descriptor(struct bytes *b, const struct amdoss_co_kernel *k,
+static void put_descriptor(struct bytes *b, uint32_t mach, const struct amdoss_co_kernel *k,
                            int64_t entry_delta) {
-    int wave64 = (k->flags & AMDOSS_CO_WAVE64) != 0;
-    uint32_t granule = wave64 ? 4 : 8;
-    uint32_t vgpr_blocks = (k->vgpr_count + granule - 1) / granule - 1;
-    /* SGPRs are always allocated in blocks of 8, in both wave modes. The
-     * field is blocks minus one, like the VGPR count, and clang fills it in
-     * from the kernel's total SGPR count. k->sgpr_count is that total, the
-     * number the metadata note calls .sgpr_count. */
-    uint32_t sgpr_blocks = k->sgpr_count ? (k->sgpr_count + 7) / 8 - 1 : 0;
-    /* FLOAT_DENORM 32/16-64 = 3, DX10_CLAMP, IEEE_MODE, WGP mode, memory
-     * ordered: the defaults clang selects for compute kernels. */
-    uint32_t rsrc1 = 0x60af0000u | vgpr_blocks | (sgpr_blocks << 6);
+    int is_gfx9 = mach_is_gfx9(mach);
+    int wave64 = is_gfx9 || ((k->flags & AMDOSS_CO_WAVE64) != 0);
+    uint32_t rsrc3 = 0;
+    uint32_t vgpr_blocks = 0;
+    if (is_gfx9) {
+        if (mach_has_unified_vgprs(mach)) {
+            uint32_t arch_aligned = (k->vgpr_count + 3u) & ~3u;
+            if (arch_aligned < 4u) arch_aligned = 4u;
+            uint32_t accum_offset = (arch_aligned / 4u) - 1u;
+            rsrc3 = accum_offset & 0x3Fu;
+            uint32_t total_vgprs = arch_aligned + k->accvgpr_count;
+            vgpr_blocks = (total_vgprs + 7u) / 8u - 1u;
+        } else {
+            uint32_t vg = k->vgpr_count > k->accvgpr_count ? k->vgpr_count : k->accvgpr_count;
+            vgpr_blocks = (vg + 3u) / 4u - 1u;
+        }
+    } else {
+        uint32_t granule = wave64 ? 4 : 8;
+        vgpr_blocks = (k->vgpr_count + granule - 1) / granule - 1;
+    }
+    /* SGPRs are always allocated in blocks of 8. On GFX9, reserve 2 extra
+     * SGPR slots for VCC (matches llvm-mc -mcpu=gfx942); validate() caps
+     * sgpr_count at 102 so eff_sgprs <= 104 (sgpr_blocks <= 12). */
+    uint32_t eff_sgprs = k->sgpr_count;
+    if (is_gfx9) eff_sgprs += 2u;
+    uint32_t sgpr_blocks = eff_sgprs ? (eff_sgprs + 7u) / 8u - 1u : 0u;
+    /* GFX942 default: FLOAT_DENORM=0xc0 (bits 19:12), DX10_CLAMP (21), IEEE_MODE (23) -> 0x00ac0000.
+     * GFX11 default:  FLOAT_DENORM=0xc0, DX10_CLAMP, IEEE_MODE, WGP_MODE, MEM_ORDERED -> 0x60af0000. */
+    uint32_t rsrc1_base = is_gfx9 ? 0x00ac0000u : 0x60af0000u;
+    uint32_t rsrc1 = rsrc1_base | (vgpr_blocks & 0x3Fu) | ((sgpr_blocks & 0xFu) << 6);
     uint32_t rsrc2 = (user_sgpr_count(k->flags) << 1) | (k->private_segment_size ? 1u : 0u);
     if (k->flags & AMDOSS_CO_WORKGROUP_ID_X) rsrc2 |= 1u << 7;
     if (k->flags & AMDOSS_CO_WORKGROUP_ID_Y) rsrc2 |= 1u << 8;
@@ -148,8 +177,6 @@ static void put_descriptor(struct bytes *b, const struct amdoss_co_kernel *k,
     if (k->flags & AMDOSS_CO_DISPATCH_PTR) props |= 1u << 1;
     if (k->flags & AMDOSS_CO_QUEUE_PTR) props |= 1u << 2;
     if (k->flags & AMDOSS_CO_DISPATCH_ID) props |= 1u << 4;
-    /* Scratch use is rsrc2 bit 0 only. Bit 0 of the code properties is the
-     * private segment buffer user SGPR, which the launcher does not build. */
     if (!wave64) props |= 1u << 10;
 
     put_le(b, k->group_segment_size, 4);
@@ -158,7 +185,7 @@ static void put_descriptor(struct bytes *b, const struct amdoss_co_kernel *k,
     put_le(b, 0, 4);
     put_le(b, (uint64_t)entry_delta, 8);
     for (int i = 0; i < 20; ++i) put_le(b, 0, 1);
-    put_le(b, 0, 4);        /* compute_pgm_rsrc3 */
+    put_le(b, rsrc3, 4);        /* compute_pgm_rsrc3 (accum_offset on CDNA2/3) */
     put_le(b, rsrc1, 4);
     put_le(b, rsrc2, 4);
     put_le(b, props, 2);
@@ -168,8 +195,9 @@ static void put_descriptor(struct bytes *b, const struct amdoss_co_kernel *k,
 
 /* ---- metadata note ---- */
 
-static void put_metadata(struct bytes *b, const char *target,
+static void put_metadata(struct bytes *b, uint32_t mach, const char *target,
                          const struct amdoss_co_kernel *kernels, uint32_t count) {
+    int is_gfx9 = mach_is_gfx9(mach);
     mp_map(b, 3);
     mp_str(b, "amdhsa.kernels");
     mp_array(b, count);
@@ -177,7 +205,10 @@ static void put_metadata(struct bytes *b, const char *target,
         const struct amdoss_co_kernel *k = &kernels[i];
         char symbol[MAX_KERNEL_NAME + 4];
         snprintf(symbol, sizeof(symbol), "%s.kd", k->name);
-        mp_map(b, 11);
+        mp_map(b, is_gfx9 ? 12 : 11);
+        if (is_gfx9) {
+            mp_str(b, ".agpr_count"); mp_uint(b, k->accvgpr_count);
+        }
         mp_str(b, ".args");
         mp_array(b, k->arg_count);
         for (uint32_t a = 0; a < k->arg_count; ++a) {
@@ -202,7 +233,7 @@ static void put_metadata(struct bytes *b, const char *target,
         mp_str(b, ".sgpr_count"); mp_uint(b, k->sgpr_count);
         mp_str(b, ".symbol"); mp_str(b, symbol);
         mp_str(b, ".vgpr_count"); mp_uint(b, k->vgpr_count);
-        mp_str(b, ".wavefront_size"); mp_uint(b, (k->flags & AMDOSS_CO_WAVE64) ? 64 : 32);
+        mp_str(b, ".wavefront_size"); mp_uint(b, (is_gfx9 || (k->flags & AMDOSS_CO_WAVE64)) ? 64 : 32);
     }
     mp_str(b, "amdhsa.target"); mp_str(b, target);
     mp_str(b, "amdhsa.version");
@@ -216,9 +247,10 @@ static void put_metadata(struct bytes *b, const char *target,
  * register name must start a word, so vcc_lo, labels such as .Ls1 and names
  * inside sendmsg()/hwreg() do not count. Returns the source line (1-based
  * within code) of the first VGPR use above vgpr_limit, or 0. */
-static unsigned register_usage(const char *code, uint32_t vgpr_limit, int *max_vgpr, int *max_sgpr) {
+static unsigned register_usage(const char *code, uint32_t vgpr_limit, uint32_t agpr_limit,
+                               int *max_vgpr, int *max_agpr, int *max_sgpr) {
     unsigned line = 1, over_line = 0;
-    *max_vgpr = *max_sgpr = -1;
+    *max_vgpr = *max_agpr = *max_sgpr = -1;
     for (const char *p = code; *p; ++p) {
         if (*p == '\n') { ++line; continue; }
         /* Skip the mnemonic: register names only appear after whitespace. */
@@ -227,7 +259,7 @@ static unsigned register_usage(const char *code, uint32_t vgpr_limit, int *max_v
             if (!*p) break;
             if (*p == '\n') { ++line; continue; }
         }
-        if ((*p != 'v' && *p != 's') ||
+        if ((*p != 'v' && *p != 'a' && *p != 's') ||
             (p > code && (isalnum((unsigned char)p[-1]) || p[-1] == '_' || p[-1] == '.')))
             continue;
         char kind = *p;
@@ -245,15 +277,17 @@ static unsigned register_usage(const char *code, uint32_t vgpr_limit, int *max_v
         } else {
             continue;
         }
-        int *max = kind == 'v' ? max_vgpr : max_sgpr;
+        int *max = (kind == 'v') ? max_vgpr : (kind == 'a') ? max_agpr : max_sgpr;
         if (hi > *max) *max = (int)hi;
         if (kind == 'v' && (uint32_t)hi >= vgpr_limit && !over_line) over_line = line;
+        if (kind == 'a' && (uint32_t)hi >= agpr_limit && !over_line) over_line = line;
         p = end;
     }
     return over_line;
 }
 
-static int validate(const struct amdoss_co_kernel *k, struct amdoss_co_diag *diag) {
+static int validate(uint32_t mach, const struct amdoss_co_kernel *k, struct amdoss_co_diag *diag) {
+    int is_gfx9 = mach_is_gfx9(mach);
     if (!k->name || !k->code) return co_fail(diag, -EINVAL, 0, "", "kernel needs a name and code");
     size_t n = strlen(k->name);
     if (!n || n > MAX_KERNEL_NAME)
@@ -263,23 +297,31 @@ static int validate(const struct amdoss_co_kernel *k, struct amdoss_co_diag *dia
             return co_fail(diag, -EINVAL, 0, k->name, "kernel name is not a C identifier");
     if (k->vgpr_count < 1 || k->vgpr_count > 256)
         return co_fail(diag, -ERANGE, 0, k->name, "vgpr_count must be 1..256");
-    if (k->sgpr_count > 106)
-        return co_fail(diag, -ERANGE, 0, k->name, "sgpr_count must be at most 106");
-    /* A workgroup gets at most 64 KiB of LDS on GFX11, and the dispatch
-     * packet's workgroup size is capped at 1024 work-items. */
+    if (k->accvgpr_count > 256 || (k->accvgpr_count && !is_gfx9))
+        return co_fail(diag, -ERANGE, 0, k->name, "accvgpr_count invalid for target");
+    if (mach_has_unified_vgprs(mach) && ((k->vgpr_count + 3u) & ~3u) + k->accvgpr_count > 512u)
+        return co_fail(diag, -ERANGE, 0, k->name, "unified VGPR+AccVGPR count exceeds 512");
+    uint32_t sgpr_max = is_gfx9 ? 102u : 106u;
+    if (k->sgpr_count > sgpr_max)
+        return co_fail(diag, -ERANGE, 0, k->name, "sgpr_count must be at most %u", sgpr_max);
     if (k->group_segment_size > 65536)
         return co_fail(diag, -ERANGE, 0, k->name, "LDS size must be at most 65536 bytes");
     if (k->max_flat_workgroup_size > 1024)
         return co_fail(diag, -ERANGE, 0, k->name, "max workgroup size must be at most 1024");
-    /* The descriptor's VGPR count is the whole allocation: a wave that names
-     * a VGPR past it reads or clobbers another wave's registers. */
-    int max_vgpr, max_sgpr;
-    unsigned over = register_usage(k->code, k->vgpr_count, &max_vgpr, &max_sgpr);
+    int max_vgpr, max_agpr, max_sgpr;
+    unsigned over = register_usage(k->code, k->vgpr_count, k->accvgpr_count,
+                                   &max_vgpr, &max_agpr, &max_sgpr);
     if (over) {
         unsigned line = over + (k->first_line ? k->first_line - 1 : 0);
+        if (max_vgpr >= (int)k->vgpr_count)
+            return co_fail(diag, -ERANGE, line, k->name,
+                           "kernel %s uses v%d but declares %u VGPRs", k->name, max_vgpr, k->vgpr_count);
         return co_fail(diag, -ERANGE, line, k->name,
-                       "kernel %s uses v%d but declares %u VGPRs", k->name, max_vgpr, k->vgpr_count);
+                       "kernel %s uses a%d but declares %u AccVGPRs", k->name, max_agpr, k->accvgpr_count);
     }
+    if (max_agpr >= 0 && !k->accvgpr_count)
+        return co_fail(diag, -ERANGE, k->first_line ? k->first_line - 1 : 0, k->name,
+                       "kernel %s uses a%d but declares 0 AccVGPRs", k->name, max_agpr);
     if (k->sgpr_count && max_sgpr >= (int)k->sgpr_count)
         return co_fail(diag, -ERANGE, k->first_line ? k->first_line - 1 : 0, k->name,
                        "kernel %s uses s%d but declares %u SGPRs", k->name, max_sgpr, k->sgpr_count);
@@ -316,10 +358,14 @@ int amdoss_co_build(uint32_t mach, const struct amdoss_co_kernel *kernels, uint3
     uint64_t *code_len = calloc(count, sizeof(*code_len));
     if (!code_off || !code_len) { r = -ENOMEM; goto done; }
 
+    enum amdoss_isa isa = mach_is_gfx9(mach) ? AMDOSS_ISA_GFX942 : AMDOSS_ISA_GFX11;
+    uint32_t pad_word = mach_is_gfx9(mach) ? S_NOP_0 : S_CODE_END;
+
     /* Assemble each kernel into .text at a 256-byte boundary, followed by
-     * s_code_end padding so instruction prefetch never runs off the end. */
+     * non-zero padding (s_code_end on GFX11, s_nop 0 on GFX9) so instruction
+     * prefetch never runs off the end. */
     for (uint32_t i = 0; i < count; ++i) {
-        r = validate(&kernels[i], diag);
+        r = validate(mach, &kernels[i], diag);
         if (r) goto done;
         for (uint32_t j = 0; j < i; ++j)
             if (!strcmp(kernels[i].name, kernels[j].name)) {
@@ -332,7 +378,7 @@ int amdoss_co_build(uint32_t mach, const struct amdoss_co_kernel *kernels, uint3
         unsigned char *code = malloc(cap ? cap : 1);
         if (!code) { r = -ENOMEM; goto done; }
         struct amdoss_asm_diag ad;
-        int n = amdoss_asm_assemble_diag(kernels[i].code, code, cap, &ad);
+        int n = amdoss_asm_assemble_diag_isa(isa, kernels[i].code, code, cap, &ad);
         if (n < 0) {
             unsigned line = ad.line ? ad.line + (kernels[i].first_line ? kernels[i].first_line - 1 : 0) : 0;
             r = co_fail(diag, n, line, ad.text, "kernel %s: %s", kernels[i].name, ad.message);
@@ -344,20 +390,20 @@ int amdoss_co_build(uint32_t mach, const struct amdoss_co_kernel *kernels, uint3
             free(code);
             goto done;
         }
-        pad_code(&text, TEXT_ALIGN);
+        pad_code_word(&text, TEXT_ALIGN, pad_word);
         code_off[i] = text.len;
         code_len[i] = (uint64_t)n;
         put(&text, code, (size_t)n);
         free(code);
-        for (unsigned t = 0; t < CODE_TAIL / 4; ++t) put_le(&text, S_CODE_END, 4);
+        for (unsigned t = 0; t < CODE_TAIL / 4; ++t) put_le(&text, pad_word, 4);
         if (text.err) { r = text.err; goto done; }
     }
-    pad_code(&text, TEXT_ALIGN);
+    pad_code_word(&text, TEXT_ALIGN, pad_word);
 
     /* File layout (virtual address == file offset for allocatable sections):
      * ELF header | .note | .rodata (descriptors) | .text | .symtab | .strtab |
      * .shstrtab | section headers. */
-    put_metadata(&note, target_name, kernels, count);
+    put_metadata(&note, mach, target_name, kernels, count);
     struct bytes note_sec = { 0 };
     put_le(&note_sec, 7, 4);
     put_le(&note_sec, note.len, 4);
@@ -378,7 +424,7 @@ int amdoss_co_build(uint32_t mach, const struct amdoss_co_kernel *kernels, uint3
         const struct amdoss_co_kernel *k = &kernels[i];
         uint64_t kd_addr = rodata_off + (uint64_t)i * KD_SIZE;
         uint64_t entry = text_off + code_off[i];
-        put_descriptor(&rodata, k, (int64_t)entry - (int64_t)kd_addr);
+        put_descriptor(&rodata, mach, k, (int64_t)entry - (int64_t)kd_addr);
 
         char kd_name[MAX_KERNEL_NAME + 4];
         snprintf(kd_name, sizeof(kd_name), "%s.kd", k->name);
@@ -414,7 +460,8 @@ int amdoss_co_build(uint32_t mach, const struct amdoss_co_kernel *kernels, uint3
     put_le(&elf, 0, 8);                 /* entry */
     put_le(&elf, 0, 8);                 /* phoff: no program headers */
     put_le(&elf, shdr_off, 8);
-    put_le(&elf, mach, 4);
+    uint32_t e_flags = mach_is_gfx9(mach) ? (mach | 0x500u) : mach;
+    put_le(&elf, e_flags, 4);
     put_le(&elf, ELF_HEADER_SIZE, 2);
     put_le(&elf, 0, 2); put_le(&elf, 0, 2);
     put_le(&elf, ELF_SECTION_SIZE, 2);
@@ -525,7 +572,8 @@ static int apply_directive(struct parsed_kernel *pk, char *line, unsigned lineno
     }
     struct { const char *name; uint32_t *field; } numeric[] = {
         { ".workitem_id_dims", &k->workitem_id_dims }, { ".vgprs", &k->vgpr_count },
-        { ".sgprs", &k->sgpr_count }, { ".lds", &k->group_segment_size },
+        { ".accvgprs", &k->accvgpr_count }, { ".sgprs", &k->sgpr_count },
+        { ".lds", &k->group_segment_size },
         { ".scratch", &k->private_segment_size }, { ".kernarg_size", &k->kernarg_size },
         { ".max_workgroup_size", &k->max_flat_workgroup_size },
     };

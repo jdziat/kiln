@@ -1,16 +1,37 @@
 /* SPDX-License-Identifier: MIT */
 /* amdoss-smi: unified, instant-startup AMD GPU + XDNA NPU system management
- * and telemetry CLI. Replaces separate rocm-smi and xrt-smi invocations with
- * a single zero-dependency C binary (human-readable table or --json). */
+ * and telemetry CLI. Supports single-GPU APUs (Strix Halo) and multi-GPU
+ * AMD Instinct XGMI nodes (MI300X/MI325X). */
 #include <amdoss/gpu.h>
 #include <amdoss/kfd.h>
 #include <amdoss/npu.h>
 #include <amdoss/uapi/amdgpu_drm.h>
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define MAX_GPUS 32
+
+struct gpu_snapshot {
+    char node[64];
+    struct amdoss_gpu_identity gid;
+    struct amdoss_gpu_memory gmem;
+    struct amdoss_gpu_ip_info gcomp;
+    struct amdoss_gpu_ip_info gdma;
+    struct amdoss_gpu_sensor s_sclk, s_mclk, s_temp, s_load, s_pwr;
+    int have_sclk, have_mclk, have_temp, have_load, have_pwr;
+    int userq_compute;
+    uint32_t kfd_gpu_id;
+    uint32_t kfd_gfx_ver;
+    uint32_t kfd_num_xcc;
+    uint32_t kfd_sdma_xgmi;
+    uint64_t kfd_hive_id;
+    uint32_t xgmi_peers;
+    uint32_t xgmi_bw_mb_s;
+};
 
 static const char *power_mode_name(enum amdoss_npu_power_mode m) {
     switch (m) {
@@ -25,6 +46,36 @@ static const char *power_mode_name(enum amdoss_npu_power_mode m) {
 
 static void print_usage(const char *prog) {
     fprintf(stderr, "Usage: %s [--json] [--gpu NODE] [--npu NODE]\n", prog);
+}
+
+static void print_gpu_json(const struct gpu_snapshot *g, const char *indent) {
+    printf("%s\"node\": \"%s\",\n", indent, g->node);
+    printf("%s\"pci_id\": \"%04x:%04x\",\n", indent,
+           g->gid.pci_vendor_id & 0xFFFFu, g->gid.pci_device_id & 0xFFFFu);
+    printf("%s\"drm_version\": \"%u.%u\",\n", indent, g->gid.drm_major, g->gid.drm_minor);
+    printf("%s\"compute_units\": %u,\n", indent, g->gid.compute_units);
+    printf("%s\"shader_engines\": %u,\n", indent, g->gid.shader_engines);
+    printf("%s\"num_xcc\": %u,\n", indent, g->kfd_num_xcc);
+    printf("%s\"max_clock_mhz\": %" PRIu64 ",\n", indent,
+           g->gid.max_engine_clock_hz / UINT64_C(1000000));
+    printf("%s\"compute_ip\": \"%u.%u\",\n", indent, g->gcomp.major, g->gcomp.minor);
+    printf("%s\"sdma_ip\": \"%u.%u\",\n", indent, g->gdma.major, g->gdma.minor);
+    printf("%s\"sdma_xgmi_engines\": %u,\n", indent, g->kfd_sdma_xgmi);
+    printf("%s\"userq_compute\": %s,\n", indent, g->userq_compute ? "true" : "false");
+    printf("%s\"kfd_gpu_id\": %u,\n", indent, g->kfd_gpu_id);
+    printf("%s\"gfx_target_version\": %u,\n", indent, g->kfd_gfx_ver);
+    printf("%s\"hive_id\": \"0x%" PRIx64 "\",\n", indent, g->kfd_hive_id);
+    printf("%s\"xgmi_peers\": %u,\n", indent, g->xgmi_peers);
+    printf("%s\"xgmi_bandwidth_mb_s\": %u,\n", indent, g->xgmi_bw_mb_s);
+    printf("%s\"vram_used_mb\": %" PRIu64 ",\n", indent, g->gmem.vram_used >> 20);
+    printf("%s\"vram_total_mb\": %" PRIu64 ",\n", indent, g->gmem.vram_total >> 20);
+    printf("%s\"gtt_used_mb\": %" PRIu64 ",\n", indent, g->gmem.gtt_used >> 20);
+    printf("%s\"gtt_total_mb\": %" PRIu64 ",\n", indent, g->gmem.gtt_total >> 20);
+    printf("%s\"sclk_mhz\": %u,\n", indent, g->have_sclk ? g->s_sclk.value : 0u);
+    printf("%s\"mclk_mhz\": %u,\n", indent, g->have_mclk ? g->s_mclk.value : 0u);
+    printf("%s\"temp_c\": %.1f,\n", indent, g->have_temp ? (double)g->s_temp.value / 1000.0 : 0.0);
+    printf("%s\"load_pct\": %u,\n", indent, g->have_load ? g->s_load.value : 0u);
+    printf("%s\"power_w\": %.1f\n", indent, g->have_pwr ? (double)g->s_pwr.value : 0.0);
 }
 
 int main(int argc, char **argv) {
@@ -48,38 +99,82 @@ int main(int argc, char **argv) {
         }
     }
 
-    amdoss_gpu *gpu = NULL;
-    amdoss_npu *npu = NULL;
-    int has_gpu = (amdoss_gpu_open(gpu_node, &gpu) == 0);
-    int has_npu = (amdoss_npu_open(&npu, npu_node) == 0);
-
-    struct amdoss_gpu_identity gid = {0};
-    struct amdoss_gpu_memory gmem = {0};
-    struct amdoss_gpu_ip_info gcomp = {0}, gdma = {0};
-    struct amdoss_gpu_sensor s_sclk = {0}, s_mclk = {0}, s_temp = {0}, s_load = {0}, s_pwr = {0};
-    int have_sclk = 0, have_mclk = 0, have_temp = 0, have_load = 0, have_pwr = 0;
-    int userq_compute = 0;
-    uint32_t kfd_gpu_id = 0, kfd_gfx_ver = 0;
-
-    if (has_gpu) {
-        (void)amdoss_gpu_get_identity(gpu, &gid);
-        (void)amdoss_gpu_get_memory(gpu, &gmem);
-        (void)amdoss_gpu_ip_info(gpu, AMDGPU_HW_IP_COMPUTE, 0, &gcomp);
-        (void)amdoss_gpu_ip_info(gpu, AMDGPU_HW_IP_DMA, 0, &gdma);
-        (void)amdoss_gpu_user_queue_supported(gpu, AMDGPU_HW_IP_COMPUTE, &userq_compute);
-        have_sclk = (amdoss_gpu_sensor(gpu, AMDGPU_INFO_SENSOR_GFX_SCLK, &s_sclk) == 0);
-        have_mclk = (amdoss_gpu_sensor(gpu, AMDGPU_INFO_SENSOR_GFX_MCLK, &s_mclk) == 0);
-        have_temp = (amdoss_gpu_sensor(gpu, AMDGPU_INFO_SENSOR_GPU_TEMP, &s_temp) == 0);
-        have_load = (amdoss_gpu_sensor(gpu, AMDGPU_INFO_SENSOR_GPU_LOAD, &s_load) == 0);
-        have_pwr = (amdoss_gpu_sensor(gpu, AMDGPU_INFO_SENSOR_GPU_AVG_POWER, &s_pwr) == 0);
-        amdoss_kfd *kfd = NULL;
-        if (amdoss_kfd_open(NULL, amdoss_gpu_fd(gpu), &kfd) == 0) {
-            kfd_gpu_id = amdoss_kfd_gpu_id(kfd);
-            kfd_gfx_ver = amdoss_kfd_gfx_version(kfd);
-            amdoss_kfd_close(kfd);
+    char node_paths[MAX_GPUS][64];
+    uint32_t gpu_candidates = 0;
+    int gpu_open_errors = 0;
+    if (gpu_node) {
+        if (strlen(gpu_node) >= sizeof(node_paths[0])) {
+            fprintf(stderr, "amdoss-smi: GPU node path too long: %s\n", gpu_node);
+            return 2;
+        }
+        snprintf(node_paths[0], sizeof(node_paths[0]), "%s", gpu_node);
+        gpu_candidates = 1;
+    } else {
+        uint32_t total = 0;
+        int er = amdoss_gpu_enumerate(node_paths, MAX_GPUS, &total);
+        if (er == 0) {
+            gpu_candidates = total < MAX_GPUS ? total : MAX_GPUS;
+        } else if (er != -ENOENT) {
+            fprintf(stderr, "amdoss-smi: GPU enumeration failed: %d\n", er);
         }
     }
 
+    amdoss_gpu *gpus[MAX_GPUS] = {0};
+    amdoss_kfd *kfds[MAX_GPUS] = {0};
+    struct gpu_snapshot snaps[MAX_GPUS];
+    memset(snaps, 0, sizeof(snaps));
+    uint32_t ngpu = 0;
+
+    for (uint32_t i = 0; i < gpu_candidates; ++i) {
+        amdoss_gpu *g = NULL;
+        int or = amdoss_gpu_open(node_paths[i], &g);
+        if (or != 0) {
+            fprintf(stderr, "amdoss-smi: failed to open %s (%d)\n", node_paths[i], or);
+            ++gpu_open_errors;
+            continue;
+        }
+        struct gpu_snapshot *s = &snaps[ngpu];
+        memcpy(s->node, node_paths[i], sizeof(s->node));
+        s->node[sizeof(s->node) - 1] = '\0';
+        (void)amdoss_gpu_get_identity(g, &s->gid);
+        (void)amdoss_gpu_get_memory(g, &s->gmem);
+        (void)amdoss_gpu_ip_info(g, AMDGPU_HW_IP_COMPUTE, 0, &s->gcomp);
+        (void)amdoss_gpu_ip_info(g, AMDGPU_HW_IP_DMA, 0, &s->gdma);
+        (void)amdoss_gpu_user_queue_supported(g, AMDGPU_HW_IP_COMPUTE, &s->userq_compute);
+        s->have_sclk = (amdoss_gpu_sensor(g, AMDGPU_INFO_SENSOR_GFX_SCLK, &s->s_sclk) == 0);
+        s->have_mclk = (amdoss_gpu_sensor(g, AMDGPU_INFO_SENSOR_GFX_MCLK, &s->s_mclk) == 0);
+        s->have_temp = (amdoss_gpu_sensor(g, AMDGPU_INFO_SENSOR_GPU_TEMP, &s->s_temp) == 0);
+        s->have_load = (amdoss_gpu_sensor(g, AMDGPU_INFO_SENSOR_GPU_LOAD, &s->s_load) == 0);
+        s->have_pwr = (amdoss_gpu_sensor(g, AMDGPU_INFO_SENSOR_GPU_AVG_POWER, &s->s_pwr) == 0);
+        if (!s->have_pwr)
+            s->have_pwr = (amdoss_gpu_sensor(g, AMDGPU_INFO_SENSOR_GPU_INPUT_POWER, &s->s_pwr) == 0);
+        amdoss_kfd *kfd = NULL;
+        if (amdoss_kfd_open(NULL, amdoss_gpu_fd(g), &kfd) == 0) {
+            s->kfd_gpu_id = amdoss_kfd_gpu_id(kfd);
+            s->kfd_gfx_ver = amdoss_kfd_gfx_version(kfd);
+            s->kfd_num_xcc = amdoss_kfd_num_xcc(kfd);
+            s->kfd_hive_id = amdoss_kfd_hive_id(kfd);
+            s->kfd_sdma_xgmi = amdoss_kfd_sdma_xgmi_engines(kfd);
+            kfds[ngpu] = kfd;
+        }
+        gpus[ngpu++] = g;
+    }
+    (void)gpu_open_errors;
+
+    for (uint32_t i = 0; i < ngpu; ++i) {
+        if (!kfds[i]) continue;
+        for (uint32_t j = 0; j < ngpu; ++j) {
+            if (i == j || !kfds[j]) continue;
+            uint32_t bw = 0;
+            if (amdoss_kfd_has_xgmi_peer(kfds[i], kfds[j], &bw) > 0) {
+                snaps[i].xgmi_peers++;
+                if (bw > snaps[i].xgmi_bw_mb_s) snaps[i].xgmi_bw_mb_s = bw;
+            }
+        }
+    }
+
+    amdoss_npu *npu = NULL;
+    int has_npu = (amdoss_npu_open(&npu, npu_node) == 0);
     struct amdoss_npu_info ninfo = {0};
     struct amdoss_npu_clocks nclks = {0};
     struct amdoss_npu_aie_version naie = {0};
@@ -97,31 +192,20 @@ int main(int argc, char **argv) {
 
     if (json) {
         printf("{\n");
-        if (has_gpu) {
+        if (ngpu > 0) {
             printf("  \"gpu\": {\n");
-            printf("    \"pci_id\": \"%04x:%04x\",\n", gid.pci_vendor_id, gid.pci_device_id);
-            printf("    \"drm_version\": \"%u.%u\",\n", gid.drm_major, gid.drm_minor);
-            printf("    \"compute_units\": %u,\n", gid.compute_units);
-            printf("    \"shader_engines\": %u,\n", gid.shader_engines);
-            printf("    \"max_clock_mhz\": %" PRIu64 ",\n", gid.max_engine_clock_hz / UINT64_C(1000000));
-            printf("    \"compute_ip\": \"%u.%u\",\n", gcomp.major, gcomp.minor);
-            printf("    \"sdma_ip\": \"%u.%u\",\n", gdma.major, gdma.minor);
-            printf("    \"userq_compute\": %s,\n", userq_compute ? "true" : "false");
-            printf("    \"kfd_gpu_id\": %u,\n", kfd_gpu_id);
-            printf("    \"gfx_target_version\": %u,\n", kfd_gfx_ver);
-            printf("    \"vram_used_mb\": %" PRIu64 ",\n", gmem.vram_used >> 20);
-            printf("    \"vram_total_mb\": %" PRIu64 ",\n", gmem.vram_total >> 20);
-            printf("    \"gtt_used_mb\": %" PRIu64 ",\n", gmem.gtt_used >> 20);
-            printf("    \"gtt_total_mb\": %" PRIu64 ",\n", gmem.gtt_total >> 20);
-            printf("    \"sclk_mhz\": %u,\n", have_sclk ? s_sclk.value : 0u);
-            printf("    \"mclk_mhz\": %u,\n", have_mclk ? s_mclk.value : 0u);
-            printf("    \"temp_c\": %.1f,\n", have_temp ? (double)s_temp.value / 1000.0 : 0.0);
-            printf("    \"load_pct\": %u,\n", have_load ? s_load.value : 0u);
-            printf("    \"power_w\": %.1f\n", have_pwr ? (double)s_pwr.value : 0.0);
+            print_gpu_json(&snaps[0], "    ");
             printf("  },\n");
         } else {
             printf("  \"gpu\": null,\n");
         }
+        printf("  \"gpus\": [\n");
+        for (uint32_t i = 0; i < ngpu; ++i) {
+            printf("    {\n");
+            print_gpu_json(&snaps[i], "      ");
+            printf("    }%s\n", (i + 1 < ngpu) ? "," : "");
+        }
+        printf("  ],\n");
         if (has_npu) {
             printf("  \"npu\": {\n");
             printf("    \"node\": \"%s\",\n", ninfo.node);
@@ -149,23 +233,35 @@ int main(int argc, char **argv) {
         printf("========================================================================\n");
         printf("  amdoss-smi  |  Unified AMD GPU + XDNA NPU Telemetry\n");
         printf("========================================================================\n");
-        if (has_gpu) {
-            printf("GPU  PCI %04x:%04x  |  DRM %u.%u  |  Compute IP %u.%u  |  SDMA %u.%u\n",
-                   gid.pci_vendor_id, gid.pci_device_id, gid.drm_major, gid.drm_minor,
-                   gcomp.major, gcomp.minor, gdma.major, gdma.minor);
-            printf("     CUs: %-3u  SEs: %-2u  MaxClk: %" PRIu64 " MHz  KFD: id=%u gfx=%u  UserQ: %s\n",
-                   gid.compute_units, gid.shader_engines, gid.max_engine_clock_hz / UINT64_C(1000000),
-                   kfd_gpu_id, kfd_gfx_ver, userq_compute ? "yes" : "no");
-            printf("     VRAM: %" PRIu64 " / %" PRIu64 " MiB (CPU-vis %" PRIu64 " MiB)   GTT: %" PRIu64 " / %" PRIu64 " MiB\n",
-                   gmem.vram_used >> 20, gmem.vram_total >> 20, gmem.visible_vram_total >> 20,
-                   gmem.gtt_used >> 20, gmem.gtt_total >> 20);
-            printf("     Sensors: ");
-            if (have_sclk) printf("SCLK=%u MHz  ", s_sclk.value);
-            if (have_mclk) printf("MCLK=%u MHz  ", s_mclk.value);
-            if (have_temp) printf("Temp=%.1f C  ", (double)s_temp.value / 1000.0);
-            if (have_load) printf("Load=%u%%  ", s_load.value);
-            if (have_pwr) printf("Power=%u W", s_pwr.value);
-            printf("\n");
+        if (ngpu > 0) {
+            for (uint32_t i = 0; i < ngpu; ++i) {
+                const struct gpu_snapshot *g = &snaps[i];
+                printf("GPU%u %s  |  PCI %04x:%04x  |  DRM %u.%u  |  Compute %u.%u  |  SDMA %u.%u\n",
+                       i, g->node, g->gid.pci_vendor_id, g->gid.pci_device_id,
+                       g->gid.drm_major, g->gid.drm_minor,
+                       g->gcomp.major, g->gcomp.minor, g->gdma.major, g->gdma.minor);
+                printf("     CUs: %-3u  SEs: %-2u  XCCs: %-2u  MaxClk: %" PRIu64 " MHz  KFD: id=%u gfx=%u  UserQ: %s\n",
+                       g->gid.compute_units, g->gid.shader_engines,
+                       g->kfd_num_xcc ? g->kfd_num_xcc : 1u,
+                       g->gid.max_engine_clock_hz / UINT64_C(1000000),
+                       g->kfd_gpu_id, g->kfd_gfx_ver, g->userq_compute ? "yes" : "no");
+                printf("     VRAM: %" PRIu64 " / %" PRIu64 " MiB (CPU-vis %" PRIu64 " MiB)   GTT: %" PRIu64 " / %" PRIu64 " MiB\n",
+                       g->gmem.vram_used >> 20, g->gmem.vram_total >> 20, g->gmem.visible_vram_total >> 20,
+                       g->gmem.gtt_used >> 20, g->gmem.gtt_total >> 20);
+                if (g->kfd_hive_id || g->xgmi_peers || g->kfd_sdma_xgmi) {
+                    printf("     XGMI: hive=0x%" PRIx64 "  peers=%u  link=%u MB/s  sdma_xgmi=%u\n",
+                           g->kfd_hive_id, g->xgmi_peers, g->xgmi_bw_mb_s, g->kfd_sdma_xgmi);
+                }
+                printf("     Sensors: ");
+                if (g->have_sclk) printf("SCLK=%u MHz  ", g->s_sclk.value);
+                if (g->have_mclk) printf("MCLK=%u MHz  ", g->s_mclk.value);
+                if (g->have_temp) printf("Temp=%.1f C  ", (double)g->s_temp.value / 1000.0);
+                if (g->have_load) printf("Load=%u%%  ", g->s_load.value);
+                if (g->have_pwr) printf("Power=%u W", g->s_pwr.value);
+                printf("\n");
+                if (i + 1 < ngpu)
+                    printf("------------------------------------------------------------------------\n");
+            }
         } else {
             printf("GPU  (none detected)\n");
         }
@@ -213,6 +309,10 @@ int main(int argc, char **argv) {
     }
 
     if (npu) amdoss_npu_close(npu);
-    if (gpu) amdoss_gpu_close(gpu);
-    return (has_gpu || has_npu) ? 0 : 1;
+    for (uint32_t i = 0; i < ngpu; ++i) {
+        if (kfds[i]) amdoss_kfd_close(kfds[i]);
+        if (gpus[i]) amdoss_gpu_close(gpus[i]);
+    }
+    if (gpu_open_errors > 0 && gpu_node) return 1;
+    return (ngpu > 0 || has_npu) ? 0 : 1;
 }

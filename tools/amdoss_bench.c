@@ -9,6 +9,7 @@
 #include <amdoss/hetero.h>
 #include <amdoss/kfd.h>
 #include <amdoss/npu.h>
+#include <amdoss/uapi/amdgpu_drm.h>
 #include <amdoss/uapi/kfd_ioctl.h>
 
 #include <inttypes.h>
@@ -28,10 +29,22 @@ static int cmp_u64(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-/* Minimal GFX11 no-op kernel assembled in-memory with zero LLVM/ROCm. */
-static const char NOOP_KERNEL_SRC[] =
+/* Minimal GFX11 and GFX942 (CDNA3) no-op kernels assembled in-memory with zero LLVM/ROCm. */
+static const char NOOP_GFX11_SRC[] =
     ".target gfx1151\n"
     ".kernel noop\n"
+    "  .vgprs 8\n"
+    "  .sgprs 8\n"
+    "  .kernarg_size 8\n"
+    "  .max_workgroup_size 64\n"
+    "  .arg global_buffer 0 8\n"
+    "  s_endpgm\n"
+    ".end_kernel\n";
+
+static const char NOOP_GFX942_SRC[] =
+    ".target gfx942\n"
+    ".kernel noop\n"
+    "  .wave64\n"
     "  .vgprs 8\n"
     "  .sgprs 8\n"
     "  .kernarg_size 8\n"
@@ -48,9 +61,18 @@ static void bench_gpu(int iters) {
     }
 
     struct amdoss_gpu_identity id = {0};
+    struct amdoss_gpu_memory gmem = {0};
     (void)amdoss_gpu_get_identity(gpu, &id);
-    printf("\n--- GPU Benchmarks (PCI %04x:%04x, %u CUs, %.0f MHz) ---\n",
-           id.pci_vendor_id, id.pci_device_id, id.compute_units,
+    (void)amdoss_gpu_get_memory(gpu, &gmem);
+    struct amdoss_gpu_ip_info comp_ip = {0};
+    (void)amdoss_gpu_ip_info(gpu, AMDGPU_HW_IP_COMPUTE, 0, &comp_ip);
+    int is_gfx9 = (comp_ip.major == 9);
+    const char *isa_label = is_gfx9 ? "GFX942" : "GFX11";
+    const char *noop_src = is_gfx9 ? NOOP_GFX942_SRC : NOOP_GFX11_SRC;
+    uint32_t wave = is_gfx9 ? 64u : 32u;
+
+    printf("\n--- GPU Benchmarks (PCI %04x:%04x, %s, %u CUs, %.0f MHz) ---\n",
+           id.pci_vendor_id, id.pci_device_id, isa_label, id.compute_units,
            (double)id.max_engine_clock_hz / 1e6);
 
     /* 1. Assemble no-op kernel in-memory with amdoss_asm (measure compile time!) */
@@ -58,15 +80,15 @@ static void bench_gpu(int iters) {
     unsigned char *co_img = NULL;
     size_t co_size = 0;
     struct amdoss_co_diag diag = {0};
-    int r = amdoss_co_assemble_source(NOOP_KERNEL_SRC, &co_img, &co_size, &diag);
+    int r = amdoss_co_assemble_source(noop_src, &co_img, &co_size, &diag);
     uint64_t asm_ns = now_ns() - t0;
     if (r) {
         fprintf(stderr, "in-memory assemble failed: %d (%s)\n", r, diag.message);
         amdoss_gpu_close(gpu);
         return;
     }
-    printf("  In-memory GFX11 assemble+ELF64:     %7.2f us  (%zu bytes, 0 external tools)\n",
-           (double)asm_ns / 1e3, co_size);
+    printf("  In-memory %s assemble+ELF64:     %7.2f us  (%zu bytes, 0 external tools)\n",
+           isa_label, (double)asm_ns / 1e3, co_size);
 
     amdoss_gpu_code_object *co = NULL;
     amdoss_gpu_buffer *dummy = NULL;
@@ -76,7 +98,7 @@ static void bench_gpu(int iters) {
         amdoss_gpu_buffer *bufs[1] = {dummy};
         struct amdoss_gpu_kernel k = {
             .kernel_index = 0,
-            .workgroup_size = {32, 1, 1},
+            .workgroup_size = {wave, 1, 1},
             .grid_workgroups = {1, 1, 1},
             .kernarg = &ka,
             .buffers = bufs,
@@ -145,11 +167,14 @@ static void bench_gpu(int iters) {
         }
     }
 
-    /* 5. SDMA 64 MiB copy bandwidth (multi-packet single IB) */
+    /* 5. SDMA 64 MiB copy bandwidth (VRAM/HBM on large-BAR GPUs, else GTT) */
     const uint64_t copy_bytes = 64ULL << 20;
+    enum amdoss_gpu_heap copy_heap = (gmem.visible_vram_total >= (4ULL << 30))
+                                         ? AMDOSS_GPU_HEAP_VRAM
+                                         : AMDOSS_GPU_HEAP_GTT;
     amdoss_gpu_buffer *src = NULL, *dst = NULL;
-    if (amdoss_gpu_buffer_alloc(gpu, copy_bytes, AMDOSS_GPU_HEAP_GTT, &src) == 0 &&
-        amdoss_gpu_buffer_alloc(gpu, copy_bytes, AMDOSS_GPU_HEAP_GTT, &dst) == 0) {
+    if (amdoss_gpu_buffer_alloc(gpu, copy_bytes, copy_heap, &src) == 0 &&
+        amdoss_gpu_buffer_alloc(gpu, copy_bytes, copy_heap, &dst) == 0) {
         (void)amdoss_gpu_fill(gpu, src, 0, copy_bytes, 0x12345678u);
         (void)amdoss_gpu_copy(gpu, dst, 0, src, 0, copy_bytes); /* warmup */
         const int copy_iters = 10;
@@ -161,7 +186,8 @@ static void bench_gpu(int iters) {
         uint64_t dt = now_ns() - c0;
         if (cok && dt > 0) {
             double gb_s = ((double)copy_bytes * (double)copy_iters) / (double)dt;
-            printf("  GPU SDMA 64 MiB copy (batched IB):  %7.2f GB/s  (%.2f ms/copy)\n",
+            printf("  GPU SDMA 64 MiB %s copy (IB):     %7.2f GB/s  (%.2f ms/copy)\n",
+                   copy_heap == AMDOSS_GPU_HEAP_VRAM ? "HBM" : "GTT",
                    gb_s, (double)dt / (double)copy_iters / 1e6);
         }
     }

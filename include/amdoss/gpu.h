@@ -41,9 +41,13 @@ struct amdoss_gpu_memory {
 
 /* NULL selects a usable AMD PCI render node discovered by libdrm. An explicit
  * path selects that device only; the kernel driver must identify as amdgpu.
- * Render nodes need no DRM master. Selection order is libdrm's enumeration
- * order; use an explicit path when choosing among multiple AMD GPUs. */
+ * Render nodes need no DRM master. Selection order is numeric renderD order;
+ * use amdoss_gpu_enumerate() to discover all AMD GPUs in a multi-GPU system. */
 int amdoss_gpu_open(const char *path, amdoss_gpu **out_gpu);
+/* Enumerate usable amdgpu render-node paths (e.g. "/dev/dri/renderD128") in
+ * ascending numeric order. Writes up to max_count entries into paths and sets
+ * *out_count to the total number of AMD GPUs discovered. */
+int amdoss_gpu_enumerate(char (*paths)[64], uint32_t max_count, uint32_t *out_count);
 /* Free all buffers before closing their owning device. Calls on the same
  * device/buffer require caller-side synchronization. */
 void amdoss_gpu_close(amdoss_gpu *gpu);
@@ -132,20 +136,20 @@ uint64_t amdoss_gpu_buffer_size(const amdoss_gpu_buffer *buffer);
  * Pass it to shaders through amdoss_gpu_dispatch.user_data. */
 uint64_t amdoss_gpu_buffer_address(const amdoss_gpu_buffer *buffer);
 
-/* Submit a synchronous, non-overlapping SDMA 6.0 linear copy. The current
- * Strix Halo implementation accepts up to 4 MiB per call and returns
- * -ENOTSUP on a device whose DMA packet ABI is not SDMA 6.0. */
+/* Submit a synchronous, non-overlapping SDMA linear copy (supports SDMA 4.x
+ * on MI Instinct CDNA and SDMA 6.0 on RDNA3/Strix Halo), up to 4 MiB per call.
+ * Returns -ENOTSUP on devices whose DMA packet ABI is neither SDMA 4.x nor 6.0. */
 int amdoss_gpu_sdma_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset,
                          amdoss_gpu_buffer *src, uint64_t src_offset, uint64_t bytes);
-/* Copy an arbitrary non-overlapping range by issuing the required SDMA 6.0
- * packets. This is synchronous and preserves the same device restrictions as
- * amdoss_gpu_sdma_copy. */
+/* Copy an arbitrary non-overlapping range by issuing batched SDMA linear copy
+ * packets (SDMA 4.x / 6.0). Synchronous; returns -ENOTSUP for other SDMA versions. */
 int amdoss_gpu_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset,
                     amdoss_gpu_buffer *src, uint64_t src_offset, uint64_t bytes);
 
-/* Fill a buffer range with a 32-bit pattern using SDMA 6.0 constant-fill
- * packets, chunked automatically across 4 MiB hardware packets in a single IB
- * where possible. dst_offset and bytes must be multiples of 4. */
+/* Fill a buffer range with a 32-bit pattern using SDMA constant-fill packets
+ * (SDMA 4.x / 6.0), chunked automatically across 4 MiB hardware packets in a
+ * single IB where possible. dst_offset and bytes must be multiples of 4.
+ * Returns -ENOTSUP for other SDMA versions. */
 int amdoss_gpu_fill(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset,
                     uint64_t bytes, uint32_t pattern);
 

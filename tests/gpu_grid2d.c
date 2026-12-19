@@ -67,8 +67,8 @@ int main(int argc, char **argv) {
     amdoss_gpu_buffer_free(out); amdoss_gpu_close(gpu);
     return 0;
 fail:
-    fprintf(stderr, "gpu 2D kernel failed: %d\n", r);
+    if (r != -ENOTSUP) fprintf(stderr, "gpu 2D kernel failed: %d\n", r);
     free(image); amdoss_gpu_code_object_free(object);
     amdoss_gpu_buffer_free(out); amdoss_gpu_close(gpu);
-    return 1;
+    return r == -ENOTSUP ? 77 : 1;
 }

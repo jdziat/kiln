@@ -187,21 +187,26 @@ static int amdoss_gpu_mach_is_gfx11(uint32_t mach) {
     }
 }
 
-/* Non-zero when the ELF AMDGPU machine id names a target supported by either
- * the GFX11 PM4+AQL path or the multi-arch KFD AQL path (GFX12 RDNA4, GFX9 CDNA). */
-static int amdoss_gpu_code_object_target_supported(uint32_t mach) {
-    if (amdoss_gpu_mach_is_gfx11(mach)) return 1;
+static uint32_t amdoss_gpu_mach_major(uint32_t mach) {
+    if (amdoss_gpu_mach_is_gfx11(mach)) return 11u;
     switch (mach) {
     case EF_AMDGPU_MACH_AMDGCN_GFX1200:
     case EF_AMDGPU_MACH_AMDGCN_GFX1201:
+        return 12u;
     case EF_AMDGPU_MACH_AMDGCN_GFX908:
     case EF_AMDGPU_MACH_AMDGCN_GFX90A:
     case EF_AMDGPU_MACH_AMDGCN_GFX942:
     case EF_AMDGPU_MACH_AMDGCN_GFX950:
-        return 1;
+        return 9u;
     default:
-        return 0;
+        return 0u;
     }
+}
+
+/* Non-zero when the ELF AMDGPU machine id names a target supported by either
+ * the GFX11 PM4+AQL path or the multi-arch KFD AQL path (GFX12 RDNA4, GFX9 CDNA). */
+static int amdoss_gpu_code_object_target_supported(uint32_t mach) {
+    return amdoss_gpu_mach_major(mach) != 0u;
 }
 
 /* The render-node's sysfs device is the authoritative PCI identity. */
@@ -267,10 +272,69 @@ static int open_gpu_node(const char *path, amdoss_gpu **out_gpu) {
     return 0;
 }
 
+static int cmp_render_path(const void *a, const void *b) {
+    const char *sa = (const char *)a;
+    const char *sb = (const char *)b;
+    unsigned na = 0, nb = 0;
+    const char *pa = strstr(sa, "renderD");
+    const char *pb = strstr(sb, "renderD");
+    if (pa && pb && sscanf(pa + 7, "%u", &na) == 1 && sscanf(pb + 7, "%u", &nb) == 1)
+        return (na > nb) - (na < nb);
+    return strcmp(sa, sb);
+}
+
+int amdoss_gpu_enumerate(char (*paths)[64], uint32_t max_count, uint32_t *out_count) {
+    if (!out_count) return -EINVAL;
+    *out_count = 0;
+    DIR *dir = opendir("/dev/dri");
+    if (!dir) return -errno;
+    char found[64][64];
+    uint32_t stored = 0;
+    uint32_t total = 0;
+    for (struct dirent *entry; (entry = readdir(dir)) != NULL;) {
+        if (strncmp(entry->d_name, "renderD", 7) != 0) continue;
+        char node[64];
+        if (snprintf(node, sizeof(node), "/dev/dri/%s", entry->d_name) >= (int)sizeof(node))
+            continue;
+        int fd = open(node, O_RDWR | O_CLOEXEC);
+        if (fd < 0) continue;
+        int is_amd = (drm_driver_is_amdgpu(fd, NULL, NULL) == 0);
+        close(fd);
+        if (is_amd) {
+            if (stored < 64u) {
+                memcpy(found[stored], node, sizeof(found[stored]));
+                ++stored;
+            }
+            ++total;
+        }
+    }
+    closedir(dir);
+    if (stored > 1u) qsort(found, stored, sizeof(found[0]), cmp_render_path);
+    *out_count = total;
+    if (paths && max_count > 0) {
+        uint32_t copy = stored < max_count ? stored : max_count;
+        for (uint32_t i = 0; i < copy; ++i)
+            memcpy(paths[i], found[i], sizeof(paths[i]));
+    }
+    return 0;
+}
+
 int amdoss_gpu_open(const char *path, amdoss_gpu **out_gpu) {
     if (!out_gpu) return -EINVAL;
     *out_gpu = NULL;
     if (path) return open_gpu_node(path, out_gpu);
+
+    char nodes[64][64];
+    uint32_t count = 0;
+    if (amdoss_gpu_enumerate(nodes, 64, &count) == 0 && count > 0) {
+        int rc = -ENODEV;
+        for (uint32_t i = 0; i < count; ++i) {
+            int candidate = open_gpu_node(nodes[i], out_gpu);
+            if (!candidate) return 0;
+            if (candidate != -ENODEV && candidate != -ENOTTY) rc = candidate;
+        }
+        return rc;
+    }
 
     const char *render_dir = "/dev/dri/by-path";
     int rc = -ENODEV;
@@ -875,21 +939,29 @@ static int submit_ib(amdoss_gpu *gpu, unsigned ip_type,
     return r;
 }
 
+static int sdma_version_supported(const struct drm_amdgpu_info_hw_ip *ip) {
+    if (!(ip->available_rings & 1u)) return 0;
+    /* SDMA 4.x (CDNA/Instinct MI100/MI200/MI300/MI325X) and SDMA 6.0 (RDNA3/Strix Halo)
+     * share the identical 7-dword COPY_LINEAR (header, count-1, param=0, src_lo/hi, dst_lo/hi)
+     * and 5-dword CONST_FILL packet layouts (see Linux sdma_v4_4_2.c and sdma_v6_0.c). */
+    return ip->hw_ip_version_major == 4 ||
+           (ip->hw_ip_version_major == 6 && ip->hw_ip_version_minor == 0);
+}
+
 int amdoss_gpu_sdma_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset,
                          amdoss_gpu_buffer *src, uint64_t src_offset, uint64_t bytes) {
     if (check_gpu(gpu) || !dst || !src || dst->gpu != gpu || src->gpu != gpu ||
         dst_offset > dst->size || src_offset > src->size || bytes > dst->size - dst_offset ||
         bytes > src->size - src_offset) return -EINVAL;
     if (!bytes) return 0;
-    /* Match the kernel SDMA 6.0 copy_max_bytes per packet. */
+    /* Match SDMA 4.x/6.0 copy_max_bytes per packet (4 MiB). */
     if (bytes > 0x400000) return -E2BIG;
     if (src == dst && src_offset < dst_offset + bytes &&
         dst_offset < src_offset + bytes) return -EINVAL;
     struct drm_amdgpu_info_hw_ip ip = {0};
     int query = gpu_get_cached_ip(gpu, AMDGPU_HW_IP_DMA, &ip);
     if (query) return query;
-    if (ip.hw_ip_version_major != 6 || ip.hw_ip_version_minor != 0 ||
-        !(ip.available_rings & 1)) return -ENOTSUP;
+    if (!sdma_version_supported(&ip)) return -ENOTSUP;
 
     uint32_t packet[SDMA6_COPY_LINEAR_DWORDS];
     uint64_t src_address = src->va.address + src_offset;
@@ -915,8 +987,7 @@ int amdoss_gpu_fill(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset
     struct drm_amdgpu_info_hw_ip ip = {0};
     int query = gpu_get_cached_ip(gpu, AMDGPU_HW_IP_DMA, &ip);
     if (query) return query;
-    if (ip.hw_ip_version_major != 6 || ip.hw_ip_version_minor != 0 ||
-        !(ip.available_rings & 1)) return -ENOTSUP;
+    if (!sdma_version_supported(&ip)) return -ENOTSUP;
 
     /* Batch up to 128 4-MiB constant-fill packets (512 MiB) into a single IB. */
     uint32_t packets[128 * SDMA6_CONST_FILL_DWORDS];
@@ -954,8 +1025,7 @@ int amdoss_gpu_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset
     struct drm_amdgpu_info_hw_ip ip = {0};
     int query = gpu_get_cached_ip(gpu, AMDGPU_HW_IP_DMA, &ip);
     if (query) return query;
-    if (ip.hw_ip_version_major != 6 || ip.hw_ip_version_minor != 0 ||
-        !(ip.available_rings & 1)) return -ENOTSUP;
+    if (!sdma_version_supported(&ip)) return -ENOTSUP;
 
     /* Batch up to 128 4-MiB linear copies (512 MiB) into a single IB & fence. */
     uint32_t packets[128 * SDMA6_COPY_LINEAR_DWORDS];
@@ -1391,6 +1461,11 @@ int amdoss_gpu_code_object_load(amdoss_gpu *gpu, const void *image, uint64_t siz
     uint32_t mach = read_le32((const unsigned char *)&eh->flags) & ELF_AMDGPU_MACH_MASK;
     if (!amdoss_gpu_code_object_target_supported(mach))
         return -ENOTSUP;
+    uint32_t mach_major = amdoss_gpu_mach_major(mach);
+    struct drm_amdgpu_info_hw_ip comp_ip = {0};
+    if (gpu_get_cached_ip(gpu, AMDGPU_HW_IP_COMPUTE, &comp_ip) == 0 &&
+        comp_ip.hw_ip_version_major && comp_ip.hw_ip_version_major != mach_major)
+        return -ENOTSUP;
 
     uint64_t shoff = read_le64((const unsigned char *)&eh->shoff);
     uint16_t shnum = read_le16((const unsigned char *)&eh->shnum);
@@ -1794,9 +1869,16 @@ static int gpu_kfd_queue_get(amdoss_gpu *gpu, amdoss_kfd_queue **out) {
 static int gpu_kernarg_alloc(amdoss_gpu *gpu, const void *src, uint64_t size,
                              uint64_t *out_va) {
     if (!gpu->kernarg_ring) {
+        /* Prefer CPU-visible VRAM (HBM3E on Instinct Large-BAR GPUs) so all XCCs
+         * read kernargs locally instead of fanning out over PCIe into host GTT. */
         int r = gpu_buffer_alloc_mtype(gpu, AMDOSS_GPU_KERNARG_RING_SIZE,
+                                       AMDOSS_GPU_HEAP_VRAM, AMDGPU_VM_MTYPE_DEFAULT,
+                                       &gpu->kernarg_ring);
+        if (r) {
+            r = gpu_buffer_alloc_mtype(gpu, AMDOSS_GPU_KERNARG_RING_SIZE,
                                        AMDOSS_GPU_HEAP_GTT, AMDGPU_VM_MTYPE_DEFAULT,
                                        &gpu->kernarg_ring);
+        }
         if (r) return r;
         r = amdoss_gpu_buffer_map(gpu->kernarg_ring, &gpu->kernarg_map);
         if (r) {
@@ -2024,7 +2106,10 @@ int amdoss_gpu_graph_end(amdoss_gpu *gpu, amdoss_gpu_graph *graph) {
         return 0;
     }
     uint64_t bo_size = graph->ka_used ? graph->ka_used : 4096u;
-    int r = gpu_buffer_alloc_mtype(gpu, bo_size, AMDOSS_GPU_HEAP_GTT, AMDGPU_VM_MTYPE_DEFAULT, &graph->ka_bo);
+    int r = gpu_buffer_alloc_mtype(gpu, bo_size, AMDOSS_GPU_HEAP_VRAM, AMDGPU_VM_MTYPE_DEFAULT, &graph->ka_bo);
+    if (r) {
+        r = gpu_buffer_alloc_mtype(gpu, bo_size, AMDOSS_GPU_HEAP_GTT, AMDGPU_VM_MTYPE_DEFAULT, &graph->ka_bo);
+    }
     if (r) return r;
     void *map = NULL;
     r = amdoss_gpu_buffer_map(graph->ka_bo, &map);

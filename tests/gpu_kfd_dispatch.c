@@ -56,7 +56,10 @@ int main(int argc, char **argv) {
   if (r == -ENOENT || r == -EACCES || r == -ENODEV) { result = 77; goto out; }
   if (r) goto out;
   if ((r = read_file(argv[1], &image, &image_size))) goto out;
-  if ((r = amdoss_gpu_code_object_load(gpu, image, image_size, &object))) goto out;
+  if ((r = amdoss_gpu_code_object_load(gpu, image, image_size, &object))) {
+    if (r == -ENOTSUP) result = 77;
+    goto out;
+  }
   int index = amdoss_gpu_code_object_find_kernel(object, "vadd");
   if (index < 0) { r = index; goto out; }
   struct amdoss_gpu_kernel_info info;
@@ -111,7 +114,7 @@ int main(int argc, char **argv) {
   result = 0;
 
 out:
-  if (result && r) fprintf(stderr, "gpu kfd dispatch failed: %s\n", strerror(-r));
+  if (result == 1 && r) fprintf(stderr, "gpu kfd dispatch failed: %s\n", strerror(-r));
   amdoss_kfd_queue_destroy(queue);
   amdoss_kfd_buffer_free(kernarg);
   amdoss_kfd_close(kfd);

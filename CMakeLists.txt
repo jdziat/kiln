@@ -24,7 +24,7 @@ target_compile_features(amdoss_npu PUBLIC c_std_11)
 target_compile_options(amdoss_npu PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
 add_library(amdoss_gpu src/gpu.c)
-add_library(amdoss_asm src/asm.c src/codeobj.c)
+add_library(amdoss_asm src/asm.c src/asm_gfx9.c src/codeobj.c)
 add_library(amdoss::asm ALIAS amdoss_asm)
 set_target_properties(amdoss_asm PROPERTIES EXPORT_NAME asm)
 target_include_directories(amdoss_asm PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
@@ -36,6 +36,8 @@ add_library(amdoss_ir
             src/ir_opt.c
             src/ir_gfx11_hazard.c
             src/ir_gfx11.c
+            src/ir_gfx9_hazard.c
+            src/ir_gfx9.c
             src/ir_parse.c
             src/ir_aie2p.c)
 add_library(amdoss::ir ALIAS amdoss_ir)
@@ -59,6 +61,11 @@ target_link_libraries(amdoss-ir-gfx11-hazard-test PRIVATE amdoss_ir)
 target_compile_options(amdoss-ir-gfx11-hazard-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME ir-gfx11-hazard COMMAND amdoss-ir-gfx11-hazard-test)
 
+add_executable(amdoss-ir-gfx9-hazard-test tests/ir_gfx9_hazard.c)
+target_link_libraries(amdoss-ir-gfx9-hazard-test PRIVATE amdoss_ir)
+target_compile_options(amdoss-ir-gfx9-hazard-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME ir-gfx9-hazard COMMAND amdoss-ir-gfx9-hazard-test)
+
 add_executable(amdoss-ir-compile-test tests/ir_compile.c)
 target_link_libraries(amdoss-ir-compile-test PRIVATE amdoss_ir amdoss_npu)
 target_compile_options(amdoss-ir-compile-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -71,6 +78,7 @@ add_test(NAME ir-cc-cli
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/ir_cc_cli.cmake)
 
 add_executable(amdoss-asm-encode-test tests/asm_encode.c)
+add_executable(amdoss-asm-gfx9-encode-test tests/asm_gfx9_encode.c)
 
 add_executable(amdoss-as tools/amdoss_as.c)
 target_link_libraries(amdoss-as PRIVATE amdoss_asm)
@@ -88,6 +96,10 @@ target_include_directories(amdoss-asm-encode-test PRIVATE include tests)
 target_compile_options(amdoss-asm-encode-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 target_link_libraries(amdoss-asm-encode-test PRIVATE amdoss_asm)
 add_test(NAME asm-encode COMMAND amdoss-asm-encode-test)
+target_include_directories(amdoss-asm-gfx9-encode-test PRIVATE include tests)
+target_compile_options(amdoss-asm-gfx9-encode-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_link_libraries(amdoss-asm-gfx9-encode-test PRIVATE amdoss_asm)
+add_test(NAME asm-gfx9-encode COMMAND amdoss-asm-gfx9-encode-test)
 
 add_library(amdoss::gpu ALIAS amdoss_gpu)
 set_target_properties(amdoss_gpu PROPERTIES EXPORT_NAME gpu)
@@ -466,6 +478,10 @@ target_link_libraries(amdoss-gpu-dispatch-test PRIVATE amdoss_gpu)
 add_executable(amdoss-kfd-sdma-test tests/kfd_sdma.c)
 target_link_libraries(amdoss-kfd-sdma-test PRIVATE amdoss_kfd amdoss_gpu)
 target_compile_options(amdoss-kfd-sdma-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+add_executable(amdoss-gpu-xgmi-p2p-test tests/gpu_xgmi_p2p.c)
+target_link_libraries(amdoss-gpu-xgmi-p2p-test PRIVATE amdoss_kfd amdoss_gpu)
+target_compile_options(amdoss-gpu-xgmi-p2p-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(amdoss-gpu-userq-test tests/gpu_userq.c)
 target_link_libraries(amdoss-gpu-userq-test PRIVATE amdoss_gpu)
 target_compile_options(amdoss-gpu-userq-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -584,6 +600,7 @@ add_test(NAME npu-fixture-missing-fails-swiglu
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/npuFixtureFailGuard.cmake)
 set_tests_properties(npu-fixture-missing-fails npu-fixture-missing-fails-swiglu
                      PROPERTIES SKIP_RETURN_CODE 77
+                     SKIP_REGULAR_EXPRESSION "-- SKIP:"
                      RESOURCE_LOCK amdoss-npu-device)
 add_test(NAME npu-smoke COMMAND amdoss-npu-smoke)
 add_test(NAME npu-passthrough COMMAND amdoss-npu-passthrough-test)
@@ -667,6 +684,8 @@ add_test(NAME gpu-dispatch COMMAND amdoss-gpu-dispatch-test)
 set_tests_properties(gpu-dispatch PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME gpu-kfd-sdma COMMAND amdoss-kfd-sdma-test)
 set_tests_properties(gpu-kfd-sdma PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME gpu-xgmi-p2p COMMAND amdoss-gpu-xgmi-p2p-test)
+set_tests_properties(gpu-xgmi-p2p PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME gpu-user-queue COMMAND amdoss-gpu-userq-test)
 set_tests_properties(gpu-user-queue PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME gpu-fill COMMAND amdoss-gpu-fill-test)
@@ -700,6 +719,12 @@ target_link_libraries(amdoss-ir-gpu-live-test PRIVATE amdoss_ir amdoss_gpu m)
 target_compile_options(amdoss-ir-gpu-live-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME ir-gpu-live COMMAND amdoss-ir-gpu-live-test ${CMAKE_CURRENT_BINARY_DIR}/matvec.co)
 set_tests_properties(ir-gpu-live PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(amdoss-ir-gfx9-live-test tests/ir_gfx9_live.c)
+target_link_libraries(amdoss-ir-gfx9-live-test PRIVATE amdoss_ir amdoss_gpu amdoss_kfd m)
+target_compile_options(amdoss-ir-gfx9-live-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME ir-gfx9-live COMMAND amdoss-ir-gfx9-live-test)
+set_tests_properties(ir-gfx9-live PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(amdoss-ir-npu-live-test tests/ir_npu_live.c)
 target_link_libraries(amdoss-ir-npu-live-test PRIVATE amdoss_ir amdoss_npu m)
@@ -781,6 +806,7 @@ add_test(NAME npu-run-cli
                  -DOUT=${CMAKE_CURRENT_BINARY_DIR}/npu-run-cli
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/npu_run_cli.cmake)
 set_tests_properties(npu-run-cli PROPERTIES SKIP_RETURN_CODE 77
+  SKIP_REGULAR_EXPRESSION "-- SKIP:"
   RESOURCE_LOCK amdoss-npu-device)
 
 install(TARGETS amdoss_npu amdoss_gpu amdoss_kfd amdoss_hetero amdoss_ir EXPORT amdossTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})

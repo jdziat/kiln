@@ -3,6 +3,7 @@
  * Exits 77 (CTest SKIP) when no usable AMD GPU is present. */
 #include "amdoss/gpu.h"
 #include "amdoss/ir.h"
+#include "amdoss/uapi/amdgpu_drm.h"
 
 #include <errno.h>
 #include <math.h>
@@ -1298,6 +1299,12 @@ int main(int argc, char **argv) {
     if (r != 0) {
         fprintf(stderr, "amdoss_gpu_open failed: %d\n", r);
         return 1;
+    }
+    struct amdoss_gpu_ip_info comp = {0};
+    if (amdoss_gpu_ip_info(gpu, AMDGPU_HW_IP_COMPUTE, 0, &comp) != 0 || comp.major != 11) {
+        fprintf(stderr, "SKIP: GFX11 GPU required (found compute %u.%u)\n", comp.major, comp.minor);
+        amdoss_gpu_close(gpu);
+        return 77;
     }
 
     int rc = 0;

@@ -95,7 +95,17 @@ int amdoss_hetero_buffer_alloc(amdoss_hetero *ctx, size_t size, uint32_t flags,
 
     int rc = 0;
     if (want_gpu) {
-        rc = amdoss_gpu_buffer_alloc(ctx->gpu, alloc_size, AMDOSS_GPU_HEAP_GTT, &buf->gpu_bo);
+        enum amdoss_gpu_heap heap = AMDOSS_GPU_HEAP_GTT;
+        if (!want_npu) {
+            struct amdoss_gpu_memory gmem = {0};
+            if (amdoss_gpu_get_memory(ctx->gpu, &gmem) == 0 &&
+                gmem.visible_vram_total >= (4ULL << 30)) {
+                heap = AMDOSS_GPU_HEAP_VRAM;
+            }
+        }
+        rc = amdoss_gpu_buffer_alloc(ctx->gpu, alloc_size, heap, &buf->gpu_bo);
+        if (rc && heap == AMDOSS_GPU_HEAP_VRAM)
+            rc = amdoss_gpu_buffer_alloc(ctx->gpu, alloc_size, AMDOSS_GPU_HEAP_GTT, &buf->gpu_bo);
         if (rc) goto fail;
         rc = amdoss_gpu_buffer_map(buf->gpu_bo, &buf->host_map);
         if (rc) goto fail;
