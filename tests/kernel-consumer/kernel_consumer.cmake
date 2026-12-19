@@ -29,7 +29,7 @@ function(run what)
 endfunction()
 
 run("install" "${CMAKE_COMMAND}" --install "${BUILD_DIR}" --prefix "${prefix}")
-foreach(tool amdoss-as amdoss-aie2p-as amdoss-aie2p-objdump amdoss-npu-irgen amdoss-npu-cdo
+foreach(tool amdoss-as amdoss-cc amdoss-aie2p-as amdoss-aie2p-objdump amdoss-npu-irgen amdoss-npu-cdo
              amdoss-npu-pdi amdoss-npu-runtime amdoss-npu-insts amdoss-npu-run)
   if(NOT EXISTS "${prefix}/bin/${tool}")
     message(FATAL_ERROR "install did not provide bin/${tool}")

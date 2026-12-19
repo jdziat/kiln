@@ -5,7 +5,7 @@
  *   1. Placed MLIR (aie.device(npu2_1col) + objectFIFOs + runtime_sequence)
  *   2. VLIW-bundled, hazard-free AIE2P core assembly (verified to 0 hazards
  *      via amdoss_aie2p_check())
- *   3. In-memory AIE2P ELF -> elfs/init/enable CDOs -> PDI + insts.bin
+ *   3. In-memory AIE2P ELF, elfs/init/enable CDOs, and PDI + insts.bin
  *
  * Pure ISO C11 with zero external runtime dependencies. */
 #include "ir_internal.h"
@@ -27,14 +27,7 @@ enum {
     AIE2P_MAX_SLOTS = 3
 };
 
-/* Verified AIE2P scalar scratch registers (CTO Condition 6: NEVER r8..r15!).
- * Reserved fixed roles:
- *   r0 = +1 (lock release delta)
- *   r1 = -1 (lock acquire delta)
- *   r2 = inner loop counter / bytes remaining
- *   r3 = 0x33c (bf16->fp32 mul/mac config) or scalar temp
- *   r4 = 0x3c  (fp32 vadd/vsub config) or outer pair counter
- * General scratch pool for expression lowering: r5, r6, r7, r16..r23. */
+/* Verified AIE2P scalar scratch registers (exclude r8..r15; reserved roles: r0..r4). */
 static const uint8_t AIE2P_SCALAR_SCRATCH[] = {
     5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23
 };
@@ -198,13 +191,25 @@ struct aie2p_fifo_info {
     uint32_t param_idx;
     const struct ir_param *param;
     int is_input;
+    int broadcast; /* 1 = every column reads full buffer at offset 0 (e.g. matvec x) */
     uint32_t depth;
     uint32_t tile_elems;
     uint32_t buf_elems;
     uint32_t elem_bytes;
 };
 
+static const char *aie2p_device_name(uint32_t cols) {
+    switch (cols) {
+    case 1u: return "npu2_1col";
+    case 2u: return "npu2_2col";
+    case 4u: return "npu2_4col";
+    case 8u: return "npu2";
+    default: return NULL;
+    }
+}
+
 static int collect_and_validate_fifos(const amdoss_ir_kernel *k,
+                                      uint32_t cols,
                                       struct aie2p_fifo_info *fifos,
                                       uint32_t *fifo_count,
                                       uint32_t *in_count,
@@ -213,6 +218,13 @@ static int collect_and_validate_fifos(const amdoss_ir_kernel *k,
     uint32_t n = 0u, nin = 0u, nout = 0u;
     uint64_t total_ram = 0u;
 
+    if (!aie2p_device_name(cols)) {
+        ir_diag_set(diag, 0, 0,
+                    "AIE2P kernel '%s': unsupported column count %u (must be 1, 2, 4, or 8)",
+                    k->name, cols);
+        return -EINVAL;
+    }
+
     for (uint32_t i = 0; i < k->param_count; ++i) {
         const struct ir_param *p = &k->params[i];
         if (p->type != AMDOSS_IR_PTR_GLOBAL) {
@@ -220,6 +232,13 @@ static int collect_and_validate_fifos(const amdoss_ir_kernel *k,
                         "AIE2P kernel '%s': scalar parameter '%s' unsupported (use static shapes)",
                         k->name, p->name);
             return -ENOTSUP;
+        }
+        /* CTO Condition 6: ensure <name>_c<col> fits within SYMBOL_FIFO_MAX (40). */
+        if (cols > 1u && strlen(p->name) > 32u) {
+            ir_diag_set(diag, 0, 0,
+                        "AIE2P kernel '%s': param '%s' exceeds 32-char multi-column FIFO name limit",
+                        k->name, p->name);
+            return -EINVAL;
         }
         const char *mty = mlir_elem_type(p->elem_type);
         if (!mty) {
@@ -266,6 +285,7 @@ static int collect_and_validate_fifos(const amdoss_ir_kernel *k,
         fifos[n].param_idx = i;
         fifos[n].param = p;
         fifos[n].is_input = p->is_const ? 1 : 0;
+        fifos[n].broadcast = 0;
         fifos[n].depth = depth;
         fifos[n].tile_elems = p->tile_elems;
         fifos[n].buf_elems = p->buf_elems;
@@ -292,36 +312,78 @@ static int collect_and_validate_fifos(const amdoss_ir_kernel *k,
     return 0;
 }
 
-static char *generate_placed_mlir(const struct aie2p_fifo_info *fifos, uint32_t n) {
+static int validate_sharding(const amdoss_ir_kernel *k, uint32_t cols,
+                             const struct aie2p_fifo_info *fifos, uint32_t n,
+                             struct amdoss_ir_diag *diag) {
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t shard_elems = fifos[i].broadcast ? fifos[i].buf_elems : (fifos[i].buf_elems / cols);
+        if (!fifos[i].broadcast) {
+            if ((uint64_t)fifos[i].buf_elems % ((uint64_t)cols * (uint64_t)fifos[i].tile_elems) != 0u) {
+                ir_diag_set(diag, 0, 0,
+                            "AIE2P kernel '%s': param '%s' buf_elems (%u) not divisible by cols*tile (%u*%u)",
+                            k->name, fifos[i].param->name, fifos[i].buf_elems,
+                            cols, fifos[i].tile_elems);
+                return -EINVAL;
+            }
+        }
+        if (((uint64_t)shard_elems * (uint64_t)fifos[i].elem_bytes) % 4u != 0u) {
+            ir_diag_set(diag, 0, 0,
+                        "AIE2P kernel '%s': param '%s' per-column shard (%u elems) is not 4-byte aligned",
+                        k->name, fifos[i].param->name, shard_elems);
+            return -EINVAL;
+        }
+    }
+    return 0;
+}
+
+static void format_fifo_sym(char out[80], const char *name, uint32_t cols, uint32_t col) {
+    if (cols == 1u) {
+        snprintf(out, 80u, "%s", name);
+    } else {
+        snprintf(out, 80u, "%s_c%u", name, col);
+    }
+}
+
+static char *generate_placed_mlir(const struct aie2p_fifo_info *fifos, uint32_t n, uint32_t cols) {
     struct ir_strbuf sb;
     ir_sb_init(&sb);
 
-    ir_sb_append(&sb,
-        "module {\n"
-        "  aie.device(npu2_1col) {\n"
-        "    %tile_0_2 = aie.tile(0, 2)\n"
-        "    %shim_noc_tile_0_0 = aie.tile(0, 0)\n");
+    ir_sb_printf(&sb, "module {\n  aie.device(%s) {\n", aie2p_device_name(cols));
+    for (uint32_t c = 0; c < cols; ++c) {
+        ir_sb_printf(&sb,
+            "    %%tile_%u_2 = aie.tile(%u, 2)\n"
+            "    %%shim_noc_tile_%u_0 = aie.tile(%u, 0)\n",
+            c, c, c, c);
+    }
 
-    for (uint32_t i = 0; i < n; ++i) {
-        const char *mty = mlir_elem_type(fifos[i].param->elem_type);
-        if (fifos[i].is_input) {
-            ir_sb_printf(&sb,
-                "    aie.objectfifo @%s(%%shim_noc_tile_0_0, {%%tile_0_2}, %u : i32)"
-                " : !aie.objectfifo<memref<%ux%s>>\n",
-                fifos[i].param->name, fifos[i].depth, fifos[i].tile_elems, mty);
-        } else {
-            ir_sb_printf(&sb,
-                "    aie.objectfifo @%s(%%tile_0_2, {%%shim_noc_tile_0_0}, %u : i32)"
-                " : !aie.objectfifo<memref<%ux%s>>\n",
-                fifos[i].param->name, fifos[i].depth, fifos[i].tile_elems, mty);
+    for (uint32_t c = 0; c < cols; ++c) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const char *mty = mlir_elem_type(fifos[i].param->elem_type);
+            char fsym[80];
+            format_fifo_sym(fsym, fifos[i].param->name, cols, c);
+            if (fifos[i].is_input) {
+                ir_sb_printf(&sb,
+                    "    aie.objectfifo @%s(%%shim_noc_tile_%u_0, {%%tile_%u_2}, %u : i32)"
+                    " : !aie.objectfifo<memref<%ux%s>>\n",
+                    fsym, c, c, fifos[i].depth, fifos[i].tile_elems, mty);
+            } else {
+                ir_sb_printf(&sb,
+                    "    aie.objectfifo @%s(%%tile_%u_2, {%%shim_noc_tile_%u_0}, %u : i32)"
+                    " : !aie.objectfifo<memref<%ux%s>>\n",
+                    fsym, c, c, fifos[i].depth, fifos[i].tile_elems, mty);
+            }
         }
     }
 
-    ir_sb_append(&sb,
-        "    %core_0_2 = aie.core(%tile_0_2) {\n"
-        "      aie.end\n"
-        "    }\n"
-        "    aie.runtime_sequence(");
+    for (uint32_t c = 0; c < cols; ++c) {
+        ir_sb_printf(&sb,
+            "    %%core_%u_2 = aie.core(%%tile_%u_2) {\n"
+            "      aie.end\n"
+            "    }\n",
+            c, c);
+    }
+
+    ir_sb_append(&sb, "    aie.runtime_sequence(");
     for (uint32_t i = 0; i < n; ++i) {
         const char *mty = mlir_elem_type(fifos[i].param->elem_type);
         ir_sb_printf(&sb, "%s%%arg%u: memref<%ux%s>",
@@ -329,41 +391,52 @@ static char *generate_placed_mlir(const struct aie2p_fifo_info *fifos, uint32_t 
     }
     ir_sb_append(&sb, ") {\n");
 
-    for (uint32_t i = 0; i < n; ++i) {
-        const char *mty = mlir_elem_type(fifos[i].param->elem_type);
-        if (fifos[i].is_input) {
-            ir_sb_printf(&sb,
-                "      %%%u = aiex.dma_configure_task_for @%s {\n"
-                "        aie.dma_bd(%%arg%u : memref<%ux%s>, 0, %u,"
-                " [<size = 1, stride = 0>, <size = 1, stride = 0>,"
-                " <size = 1, stride = 0>, <size = %u, stride = 1>]) {burst_length = 0 : i32}\n"
-                "        aie.end\n"
-                "      }\n"
-                "      aiex.dma_start_task(%%%u)\n",
-                i, fifos[i].param->name, i, fifos[i].buf_elems, mty,
-                fifos[i].buf_elems, fifos[i].buf_elems, i);
-        } else {
-            ir_sb_printf(&sb,
-                "      %%%u = aiex.dma_configure_task_for @%s {\n"
-                "        aie.dma_bd(%%arg%u : memref<%ux%s>, 0, %u,"
-                " [<size = 1, stride = 0>, <size = 1, stride = 0>,"
-                " <size = 1, stride = 0>, <size = %u, stride = 1>]) {burst_length = 0 : i32}\n"
-                "        aie.end\n"
-                "      } {issue_token = true}\n"
-                "      aiex.dma_start_task(%%%u)\n",
-                i, fifos[i].param->name, i, fifos[i].buf_elems, mty,
-                fifos[i].buf_elems, fifos[i].buf_elems, i);
+    uint32_t task_id = 0u;
+    uint32_t out_tasks[64];
+    uint32_t in_tasks[64];
+    uint32_t n_out_tasks = 0u, n_in_tasks = 0u;
+
+    for (uint32_t c = 0; c < cols; ++c) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const char *mty = mlir_elem_type(fifos[i].param->elem_type);
+            char fsym[80];
+            format_fifo_sym(fsym, fifos[i].param->name, cols, c);
+            uint32_t shard_len = fifos[i].broadcast ? fifos[i].buf_elems
+                                                    : (fifos[i].buf_elems / cols);
+            uint32_t shard_off = fifos[i].broadcast ? 0u : (c * shard_len);
+            uint32_t tid = task_id++;
+            if (fifos[i].is_input) {
+                ir_sb_printf(&sb,
+                    "      %%%u = aiex.dma_configure_task_for @%s {\n"
+                    "        aie.dma_bd(%%arg%u : memref<%ux%s>, %u, %u,"
+                    " [<size = 1, stride = 0>, <size = 1, stride = 0>,"
+                    " <size = 1, stride = 0>, <size = %u, stride = 1>]) {burst_length = 0 : i32}\n"
+                    "        aie.end\n"
+                    "      }\n"
+                    "      aiex.dma_start_task(%%%u)\n",
+                    tid, fsym, i, fifos[i].buf_elems, mty,
+                    shard_off, shard_len, shard_len, tid);
+                in_tasks[n_in_tasks++] = tid;
+            } else {
+                ir_sb_printf(&sb,
+                    "      %%%u = aiex.dma_configure_task_for @%s {\n"
+                    "        aie.dma_bd(%%arg%u : memref<%ux%s>, %u, %u,"
+                    " [<size = 1, stride = 0>, <size = 1, stride = 0>,"
+                    " <size = 1, stride = 0>, <size = %u, stride = 1>]) {burst_length = 0 : i32}\n"
+                    "        aie.end\n"
+                    "      } {issue_token = true}\n"
+                    "      aiex.dma_start_task(%%%u)\n",
+                    tid, fsym, i, fifos[i].buf_elems, mty,
+                    shard_off, shard_len, shard_len, tid);
+                out_tasks[n_out_tasks++] = tid;
+            }
         }
     }
-    for (uint32_t i = 0; i < n; ++i) {
-        if (!fifos[i].is_input) {
-            ir_sb_printf(&sb, "      aiex.dma_await_task(%%%u)\n", i);
-        }
+    for (uint32_t i = 0; i < n_out_tasks; ++i) {
+        ir_sb_printf(&sb, "      aiex.dma_await_task(%%%u)\n", out_tasks[i]);
     }
-    for (uint32_t i = 0; i < n; ++i) {
-        if (fifos[i].is_input) {
-            ir_sb_printf(&sb, "      aiex.dma_free_task(%%%u)\n", i);
-        }
+    for (uint32_t i = 0; i < n_in_tasks; ++i) {
+        ir_sb_printf(&sb, "      aiex.dma_free_task(%%%u)\n", in_tasks[i]);
     }
     ir_sb_append(&sb,
         "    }\n"
@@ -372,15 +445,17 @@ static char *generate_placed_mlir(const struct aie2p_fifo_info *fifos, uint32_t 
     return ir_sb_take(&sb);
 }
 
-/* ---- Mode A: AIE2P bf16 Matvec Codegen (VLIW-Bundled) ---- */
+/* ---- Mode A: AIE2P bf16 Matvec Codegen (Software-Pipelined Unroll-by-2 VLIW) ---- */
 
 static int emit_aie2p_matvec_bf16(const amdoss_ir_kernel *k,
                                   const struct ir_inst *mv,
+                                  uint32_t npu_cols,
+                                  uint32_t col_idx,
                                   struct aie2p_prog *prog,
                                   struct amdoss_ir_diag *diag) {
     uint32_t rows = mv->imm_u32;
     uint32_t cols = mv->imm2_u32;
-    if (rows < 32u || (rows % 32u) != 0u || cols < 2u || (cols % 32u) != 0u) {
+    if (rows < 32u || (rows % 32u) != 0u || cols < 32u || (cols % 32u) != 0u) {
         ir_diag_set(diag, mv->line, 0,
                     "AIE2P matvec_bf16 requires rows%%32==0 and cols%%32==0 (got %ux%u)",
                     rows, cols);
@@ -425,40 +500,48 @@ static int emit_aie2p_matvec_bf16(const amdoss_ir_kernel *k,
         ir_diag_set(diag, mv->line, 0, "AIE2P matvec_bf16 requires matching w and y FIFO depths");
         return -EINVAL;
     }
-    uint32_t chunks_per_iter = w_depth;
-    if ((rows / 32u) % chunks_per_iter != 0u) {
+    if ((rows % (npu_cols * 32u * w_depth)) != 0u) {
         ir_diag_set(diag, mv->line, 0,
-                    "AIE2P matvec_bf16 rows/32 (%u) must be divisible by FIFO depth (%u)",
-                    rows / 32u, chunks_per_iter);
+                    "AIE2P matvec_bf16 rows (%u) must be divisible by cols*32*depth (%u)",
+                    rows, npu_cols * 32u * w_depth);
         return -EINVAL;
     }
-    uint32_t outer_iters = (rows / 32u) / chunks_per_iter;
+    uint32_t rows_per_col = rows / npu_cols;
+    uint32_t chunks_per_iter = w_depth;
+    uint32_t outer_iters = (rows_per_col / 32u) / chunks_per_iter;
+    uint32_t pair_iters = (cols / 2u) - 1u; /* prologue handles pair 0; loop handles remaining pairs */
 
-    char s0[96], s1[96], s2[96];
+    char wx_sym[80], x_sym[80], y_sym[80];
+    format_fifo_sym(wx_sym, pw->name, npu_cols, col_idx);
+    format_fifo_sym(x_sym, px->name, npu_cols, col_idx);
+    format_fifo_sym(y_sym, py->name, npu_cols, col_idx);
+
+    char s0[128], s1[128], s2[128];
 
     prog_label(prog, "__start");
-    /* Round fp32 -> bf16 to nearest-even (crrnd = 12). */
+    /* Round fp32 to bf16 nearest-even (crrnd = 12). */
     prog_emit(prog, "mov crrnd, #0xc");
     prog_emit_bundle2(prog, "mova r0, #0x1", "mova r1, #-0x1");
-    prog_emit(prog, "mova r3, #0x33c");
+    /* r3 = 0x33c (bf16-to-fp32 vmul.f/vmac.f), r16 = 0x3c (fp32 vadd.f epilogue merge). */
+    prog_emit_bundle2(prog, "mova r3, #0x33c", "mova r16, #0x3c");
     prog_nops(prog, 4);
 
     prog_label(prog, ".Lvector");
-    prog_emit(prog, "acq #%s_cons_lock, r1", px->name);
+    prog_emit(prog, "acq #%s_cons_lock, r1", x_sym);
     if (outer_iters <= 1023u) prog_emit(prog, "mova r4, #0x%x", outer_iters);
     else prog_emit(prog, "movxm r4, #0x%x", outer_iters);
     prog_nops(prog, 4);
 
     prog_label(prog, ".Lpair");
-    snprintf(s0, sizeof(s0), "movxm p2, #%s_buff_0", pw->name);
-    snprintf(s1, sizeof(s1), "movxm p3, #%s_buff_0", py->name);
+    snprintf(s0, sizeof(s0), "movxm p2, #%s_buff_0", wx_sym);
+    snprintf(s1, sizeof(s1), "movxm p3, #%s_buff_0", y_sym);
     prog_emit_bundle2(prog, s0, s1);
     prog_emit(prog, "jl #chunk");
     prog_nops(prog, 5);
 
     if (w_depth == 2u) {
-        snprintf(s0, sizeof(s0), "movxm p2, #%s_buff_1", pw->name);
-        snprintf(s1, sizeof(s1), "movxm p3, #%s_buff_1", py->name);
+        snprintf(s0, sizeof(s0), "movxm p2, #%s_buff_1", wx_sym);
+        snprintf(s1, sizeof(s1), "movxm p3, #%s_buff_1", y_sym);
         prog_emit_bundle2(prog, s0, s1);
         prog_emit(prog, "jl #chunk");
         prog_nops(prog, 5);
@@ -469,46 +552,56 @@ static int emit_aie2p_matvec_bf16(const amdoss_ir_kernel *k,
     prog_emit(prog, "jnz r4, #.Lpair");
     prog_nops(prog, 5);
 
-    prog_emit(prog, "rel #%s_prod_lock, r0", px->name);
+    prog_emit(prog, "rel #%s_prod_lock, r0", x_sym);
     prog_emit(prog, "j #.Lvector");
     prog_nops(prog, 5);
 
     prog_label(prog, "chunk");
-    prog_emit(prog, "acq #%s_cons_lock, r1", pw->name);
+    prog_emit(prog, "acq #%s_cons_lock, r1", wx_sym);
     prog_nops(prog, 3);
-    prog_emit(prog, "acq #%s_prod_lock, r1", py->name);
-    snprintf(s0, sizeof(s0), "movxm p1, #%s_buff_0", px->name);
-    if (cols - 1u <= 1023u) snprintf(s1, sizeof(s1), "mova r6, #0x%x", cols - 1u);
-    else snprintf(s1, sizeof(s1), "movxm r6, #0x%x", cols - 1u);
+    prog_emit(prog, "acq #%s_prod_lock, r1", y_sym);
+    snprintf(s0, sizeof(s0), "movxm p1, #%s_buff_0", x_sym);
+    if (pair_iters <= 1023u) snprintf(s1, sizeof(s1), "mova r6, #0x%x", pair_iters);
+    else snprintf(s1, sizeof(s1), "movxm r6, #0x%x", pair_iters);
     prog_emit_bundle2(prog, s0, s1);
     prog_nops(prog, 3);
 
-    /* k = 0 starts the fp32 accumulator with vmul.f; pack scalar + vector load! */
+    /* Software-pipelined unroll-by-2 VLIW with ping-pong regs
+     * (r5/x0/x2/dm0 even, r7/x1/x3/dm1 odd): 2 columns per 23 cycles (11.5 cyc/col). */
     prog_emit_bundle2(prog, "lda.s16 r5, [p1], #0x2", "vlda x0, [p2], #0x40");
-    prog_nops(prog, 7);
+    prog_emit_bundle2(prog, "lda.s16 r7, [p1], #0x2", "vlda x1, [p2], #0x40");
+    prog_nops(prog, 6);
     prog_emit(prog, "vbcst.16 x2, r5");
-    prog_nops(prog, 7);
+    prog_emit(prog, "vbcst.16 x3, r7");
+    prog_nops(prog, 6);
     prog_emit(prog, "vmul.f dm0, x0, x2, r3");
-    prog_nops(prog, 7);
+    prog_emit(prog, "vmul.f dm1, x1, x3, r3");
+    prog_nops(prog, 6);
 
-    /* Inner column accumulation loop: pack scalar load + vector load + counter dec! */
-    prog_label(prog, ".Lcolumn");
+    prog_label(prog, ".Lcolumn2");
     snprintf(s0, sizeof(s0), "lda.s16 r5, [p1], #0x2");
     snprintf(s1, sizeof(s1), "vlda x0, [p2], #0x40");
     snprintf(s2, sizeof(s2), "add r6, r6, #-0x1");
     prog_emit_bundle3(prog, s0, s1, s2);
-    prog_nops(prog, 7);
+    prog_emit_bundle2(prog, "lda.s16 r7, [p1], #0x2", "vlda x1, [p2], #0x40");
+    prog_nops(prog, 6);
     prog_emit(prog, "vbcst.16 x2, r5");
-    prog_nops(prog, 7);
+    prog_emit(prog, "vbcst.16 x3, r7");
+    prog_nops(prog, 6);
     prog_emit(prog, "vmac.f dm0, dm0, x0, x2, r3");
-    prog_emit(prog, "jnz r6, #.Lcolumn");
-    /* 12 NOP cycles cover both the 5-cycle branch delay and vmac->vst latency! */
-    prog_nops(prog, 12);
+    prog_emit(prog, "jnz r6, #.Lcolumn2");
+    /* First branch delay slot executes odd-column vmac.f on both taken & fall-through paths! */
+    prog_emit(prog, "vmac.f dm1, dm1, x1, x3, r3");
+    prog_nops(prog, 4);
 
+    /* Epilogue: wait for dm1, merge dm0 + dm1 into dm0, convert and store 32 bf16 outputs. */
+    prog_nops(prog, 3);
+    prog_emit(prog, "vadd.f dm0, dm0, dm1, r16");
+    prog_nops(prog, 8);
     prog_emit(prog, "vst.conv.bf16.fp32 cml0, [p3, #0x0]");
     prog_nops(prog, 7);
-    prog_emit(prog, "rel #%s_prod_lock, r0", pw->name);
-    prog_emit(prog, "rel #%s_cons_lock, r0", py->name);
+    prog_emit(prog, "rel #%s_prod_lock, r0", wx_sym);
+    prog_emit(prog, "rel #%s_cons_lock, r0", y_sym);
     prog_emit(prog, "ret lr");
     prog_nops(prog, 5);
     return prog->overflow ? -ENOMEM : 0;
@@ -642,6 +735,8 @@ static uint8_t lower_scalar_expr(struct scalar_dag_ctx *c, amdoss_ir_val v,
 static int emit_aie2p_scalar_i32(const amdoss_ir_kernel *k,
                                  const struct aie2p_fifo_info *fifos,
                                  uint32_t fifo_count,
+                                 uint32_t npu_cols,
+                                 uint32_t col_idx,
                                  const struct ir_inst *store,
                                  struct aie2p_prog *prog,
                                  struct amdoss_ir_diag *diag) {
@@ -669,17 +764,24 @@ static int emit_aie2p_scalar_i32(const amdoss_ir_kernel *k,
         }
     }
 
-    char s0[96], s1[96], s2[96];
+    char in_sym[AIE2P_MAX_IN_FIFOS][80];
+    char out_sym[80];
+    for (uint32_t i = 0; i < nin; ++i) {
+        format_fifo_sym(in_sym[i], ins[i]->param->name, npu_cols, col_idx);
+    }
+    format_fifo_sym(out_sym, out->param->name, npu_cols, col_idx);
+
+    char s0[128], s1[128], s2[128];
     prog_label(prog, "__start");
     prog_emit_bundle2(prog, "mova r0, #0x1", "mova r1, #-0x1");
     prog_nops(prog, 4);
 
     prog_label(prog, ".Lchunk");
     for (uint32_t b = 0; b < depth; ++b) {
-        snprintf(s0, sizeof(s0), "movxm p2, #%s_buff_%u", ins[0]->param->name, b);
-        snprintf(s1, sizeof(s1), "movxm p3, #%s_buff_%u", out->param->name, b);
+        snprintf(s0, sizeof(s0), "movxm p2, #%s_buff_%u", in_sym[0], b);
+        snprintf(s1, sizeof(s1), "movxm p3, #%s_buff_%u", out_sym, b);
         if (nin == 2u) {
-            snprintf(s2, sizeof(s2), "movxm p4, #%s_buff_%u", ins[1]->param->name, b);
+            snprintf(s2, sizeof(s2), "movxm p4, #%s_buff_%u", in_sym[1], b);
             prog_emit_bundle3(prog, s0, s1, s2);
         } else {
             prog_emit_bundle2(prog, s0, s1);
@@ -692,15 +794,15 @@ static int emit_aie2p_scalar_i32(const amdoss_ir_kernel *k,
 
     prog_label(prog, "process");
     for (uint32_t i = 0; i < nin; ++i) {
-        prog_emit(prog, "acq #%s_cons_lock, r1", ins[i]->param->name);
+        prog_emit(prog, "acq #%s_cons_lock, r1", in_sym[i]);
         prog_nops(prog, 3);
     }
-    prog_emit(prog, "acq #%s_prod_lock, r1", out->param->name);
+    prog_emit(prog, "acq #%s_prod_lock, r1", out_sym);
     prog_nops(prog, 3);
 
     uint32_t tile_bytes = out->tile_elems * 4u;
-    if (tile_bytes <= 1023u) prog_emit(prog, "mova r2, #%s_bytes", out->param->name);
-    else prog_emit(prog, "movxm r2, #%s_bytes", out->param->name);
+    if (tile_bytes <= 1023u) prog_emit(prog, "mova r2, #%s_bytes", out_sym);
+    else prog_emit(prog, "movxm r2, #%s_bytes", out_sym);
     prog_nops(prog, 5);
 
     prog_label(prog, ".Lword");
@@ -732,9 +834,9 @@ static int emit_aie2p_scalar_i32(const amdoss_ir_kernel *k,
     prog_nops(prog, 5);
 
     for (uint32_t i = 0; i < nin; ++i) {
-        prog_emit(prog, "rel #%s_prod_lock, r0", ins[i]->param->name);
+        prog_emit(prog, "rel #%s_prod_lock, r0", in_sym[i]);
     }
-    prog_emit(prog, "rel #%s_cons_lock, r0", out->param->name);
+    prog_emit(prog, "rel #%s_cons_lock, r0", out_sym);
     prog_emit(prog, "ret lr");
     prog_nops(prog, 5);
     return prog->overflow ? -ENOMEM : 0;
@@ -886,6 +988,8 @@ static uint8_t lower_bf16_to_dm(struct bf16_dag_ctx *c, amdoss_ir_val v) {
 static int emit_aie2p_vec_bf16(const amdoss_ir_kernel *k,
                                const struct aie2p_fifo_info *fifos,
                                uint32_t fifo_count,
+                               uint32_t npu_cols,
+                               uint32_t col_idx,
                                const struct ir_inst *store,
                                struct aie2p_prog *prog,
                                struct amdoss_ir_diag *diag) {
@@ -913,7 +1017,14 @@ static int emit_aie2p_vec_bf16(const amdoss_ir_kernel *k,
         }
     }
 
-    char s0[96], s1[96], s2[96];
+    char in_sym[AIE2P_MAX_IN_FIFOS][80];
+    char out_sym[80];
+    for (uint32_t i = 0; i < nin; ++i) {
+        format_fifo_sym(in_sym[i], ins[i]->param->name, npu_cols, col_idx);
+    }
+    format_fifo_sym(out_sym, out->param->name, npu_cols, col_idx);
+
+    char s0[128], s1[128], s2[128];
     prog_label(prog, "__start");
     prog_emit(prog, "mov crrnd, #0xc");
     prog_emit_bundle2(prog, "mova r0, #0x1", "mova r1, #-0x1");
@@ -921,10 +1032,10 @@ static int emit_aie2p_vec_bf16(const amdoss_ir_kernel *k,
 
     prog_label(prog, ".Lchunk");
     for (uint32_t b = 0; b < depth; ++b) {
-        snprintf(s0, sizeof(s0), "movxm p2, #%s_buff_%u", ins[0]->param->name, b);
-        snprintf(s1, sizeof(s1), "movxm p3, #%s_buff_%u", out->param->name, b);
+        snprintf(s0, sizeof(s0), "movxm p2, #%s_buff_%u", in_sym[0], b);
+        snprintf(s1, sizeof(s1), "movxm p3, #%s_buff_%u", out_sym, b);
         if (nin == 2u) {
-            snprintf(s2, sizeof(s2), "movxm p4, #%s_buff_%u", ins[1]->param->name, b);
+            snprintf(s2, sizeof(s2), "movxm p4, #%s_buff_%u", in_sym[1], b);
             prog_emit_bundle3(prog, s0, s1, s2);
         } else {
             prog_emit_bundle2(prog, s0, s1);
@@ -937,15 +1048,15 @@ static int emit_aie2p_vec_bf16(const amdoss_ir_kernel *k,
 
     prog_label(prog, "process");
     for (uint32_t i = 0; i < nin; ++i) {
-        prog_emit(prog, "acq #%s_cons_lock, r1", ins[i]->param->name);
+        prog_emit(prog, "acq #%s_cons_lock, r1", in_sym[i]);
         prog_nops(prog, 3);
     }
-    prog_emit(prog, "acq #%s_prod_lock, r1", out->param->name);
+    prog_emit(prog, "acq #%s_prod_lock, r1", out_sym);
     prog_nops(prog, 3);
 
     uint32_t tile_bytes = out->tile_elems * 2u;
-    if (tile_bytes <= 1023u) prog_emit(prog, "mova r2, #%s_bytes", out->param->name);
-    else prog_emit(prog, "movxm r2, #%s_bytes", out->param->name);
+    if (tile_bytes <= 1023u) prog_emit(prog, "mova r2, #%s_bytes", out_sym);
+    else prog_emit(prog, "movxm r2, #%s_bytes", out_sym);
     prog_emit_bundle2(prog, "mova r3, #0x33c", "mova r4, #0x3c");
     prog_nops(prog, 3);
 
@@ -977,9 +1088,9 @@ static int emit_aie2p_vec_bf16(const amdoss_ir_kernel *k,
     prog_nops(prog, 7);
 
     for (uint32_t i = 0; i < nin; ++i) {
-        prog_emit(prog, "rel #%s_prod_lock, r0", ins[i]->param->name);
+        prog_emit(prog, "rel #%s_prod_lock, r0", in_sym[i]);
     }
-    prog_emit(prog, "rel #%s_cons_lock, r0", out->param->name);
+    prog_emit(prog, "rel #%s_cons_lock, r0", out_sym);
     prog_emit(prog, "ret lr");
     prog_nops(prog, 5);
     return prog->overflow ? -ENOMEM : 0;
@@ -1001,9 +1112,11 @@ int amdoss_ir_compile_aie2p(const amdoss_ir_module *mod,
     }
 
     const amdoss_ir_kernel *k = mod->kernels[0];
+    uint32_t cols = k->npu_columns ? k->npu_columns : 1u;
+
     struct aie2p_fifo_info fifos[AIE2P_MAX_IN_FIFOS + AIE2P_MAX_OUT_FIFOS];
     uint32_t fifo_count = 0u, in_count = 0u, out_count = 0u;
-    rc = collect_and_validate_fifos(k, fifos, &fifo_count, &in_count, &out_count, diag);
+    rc = collect_and_validate_fifos(k, cols, fifos, &fifo_count, &in_count, &out_count, diag);
     if (rc) return rc;
 
     /* Classify kernel body and reject unsupported CF/memory ops rather than silently ignoring them. */
@@ -1017,11 +1130,16 @@ int amdoss_ir_compile_aie2p(const amdoss_ir_module *mod,
             in->op == AMDOSS_IR_OP_BARRIER ||
             in->op == AMDOSS_IR_OP_LOAD_SHARED ||
             in->op == AMDOSS_IR_OP_STORE_SHARED ||
+            in->op == AMDOSS_IR_OP_LOAD_SHARED_V4 ||
+            in->op == AMDOSS_IR_OP_STORE_SHARED_V4 ||
+            in->op == AMDOSS_IR_OP_LOAD_GLOBAL_V4 ||
+            in->op == AMDOSS_IR_OP_STORE_GLOBAL_V4 ||
             in->op == AMDOSS_IR_OP_ATOMIC_ADD_U32 ||
             in->op == AMDOSS_IR_OP_WAVE_SHUFFLE ||
             in->op == AMDOSS_IR_OP_WAVE_REDUCE_SUM ||
             in->op == AMDOSS_IR_OP_WAVE_REDUCE_MAX ||
-            in->op == AMDOSS_IR_OP_WMMA_F32_16X16X16) {
+            in->op == AMDOSS_IR_OP_WMMA_F32_16X16X16 ||
+            in->op == AMDOSS_IR_OP_WMMA_F32_16X16X16_BF16) {
             ir_diag_set(diag, in->line, 0,
                         "AIE2P backend does not support control-flow or GPU-only op %d",
                         (int)in->op);
@@ -1034,49 +1152,44 @@ int amdoss_ir_compile_aie2p(const amdoss_ir_module *mod,
         }
     }
 
-    struct aie2p_prog prog;
-    prog_init(&prog);
-
+    int mode = 0; /* 1=matvec, 2=scalar_i32, 3=vec_bf16 */
     if (mv_inst) {
-        rc = emit_aie2p_matvec_bf16(k, mv_inst, &prog, diag);
+        mode = 1;
+        /* Mark x vector FIFO as broadcast to all columns; w and y are row-sharded. */
+        for (uint32_t i = 0; i < fifo_count; ++i) {
+            if (fifos[i].param->val_id == mv_inst->b) fifos[i].broadcast = 1;
+        }
     } else if (store_count == 1u && store_inst) {
-        /* Determine element type from output FIFO. */
         enum amdoss_ir_type out_ety = AMDOSS_IR_VOID;
         for (uint32_t i = 0; i < fifo_count; ++i) {
             if (!fifos[i].is_input) out_ety = fifos[i].param->elem_type;
         }
-        if (out_ety == AMDOSS_IR_I32 || out_ety == AMDOSS_IR_U32) {
-            rc = emit_aie2p_scalar_i32(k, fifos, fifo_count, store_inst, &prog, diag);
-        } else if (out_ety == AMDOSS_IR_BF16) {
-            rc = emit_aie2p_vec_bf16(k, fifos, fifo_count, store_inst, &prog, diag);
-        } else {
+        if (out_ety == AMDOSS_IR_I32 || out_ety == AMDOSS_IR_U32) mode = 2;
+        else if (out_ety == AMDOSS_IR_BF16) mode = 3;
+        else {
             ir_diag_set(diag, 0, 0, "AIE2P elementwise supports i32 and bf16 output types");
-            rc = -ENOTSUP;
+            return -ENOTSUP;
         }
     } else {
         ir_diag_set(diag, 0, 0,
                     "AIE2P backend requires either npu_matvec_bf16() or a single elementwise store");
-        rc = -ENOTSUP;
+        return -ENOTSUP;
     }
+
+    rc = validate_sharding(k, cols, fifos, fifo_count, diag);
     if (rc) return rc;
 
-    char *placed_mlir = generate_placed_mlir(fifos, fifo_count);
-    char *core_asm = prog_to_text(&prog);
-    if (!placed_mlir || !core_asm) {
-        free(placed_mlir);
-        free(core_asm);
-        return -ENOMEM;
-    }
+    char *placed_mlir = generate_placed_mlir(fifos, fifo_count, cols);
+    if (!placed_mlir) return -ENOMEM;
 
     char *phys_mlir = NULL;
     size_t phys_mlir_sz = 0u;
-    char *sym_equs = NULL;
-    size_t sym_equs_sz = 0u;
-    char *full_asm = NULL;
-    uint8_t *code = NULL;
-    size_t code_sz = 0u;
-    uint8_t *elf = NULL;
-    size_t elf_sz = 0u;
+    char *col0_asm = NULL;
+    uint32_t col0_bundles = 0u, col0_packed = 0u;
+    uint8_t *elf_bufs[8] = { NULL };
+    size_t elf_sizes[8] = { 0 };
+    struct amdoss_aie2p_elf core_elfs[8];
+    memset(core_elfs, 0, sizeof(core_elfs));
     void *elfs_cdo = NULL;
     size_t elfs_cdo_sz = 0u;
     void *init_cdo = NULL;
@@ -1091,7 +1204,7 @@ int amdoss_ir_compile_aie2p(const amdoss_ir_module *mod,
     size_t insts_sz = 0u;
     char nbuf[256];
 
-    /* Step 1: Lower placed MLIR -> physical MLIR + .equ FIFO symbols. */
+    /* Step 1: Lower multi-column placed MLIR into physical MLIR. */
     nbuf[0] = '\0';
     rc = amdoss_npu_irgen(placed_mlir, strlen(placed_mlir), &phys_mlir, &phys_mlir_sz,
                           nbuf, sizeof(nbuf));
@@ -1099,52 +1212,96 @@ int amdoss_ir_compile_aie2p(const amdoss_ir_module *mod,
         ir_diag_set(diag, 0, 0, "amdoss_npu_irgen failed: %s", nbuf);
         goto fail;
     }
-    nbuf[0] = '\0';
-    rc = amdoss_npu_irgen_symbols(placed_mlir, strlen(placed_mlir), &sym_equs, &sym_equs_sz,
-                                  nbuf, sizeof(nbuf));
-    if (rc) {
-        ir_diag_set(diag, 0, 0, "amdoss_npu_irgen_symbols failed: %s", nbuf);
-        goto fail;
+
+    /* Step 2 & 3: For each column c = 0..cols-1, generate tile symbols, assemble,
+     * verify 0 hazards via amdoss_aie2p_check(), and build its ELF32. */
+    for (uint32_t c = 0; c < cols; ++c) {
+        struct aie2p_prog prog;
+        prog_init(&prog);
+        if (mode == 1) rc = emit_aie2p_matvec_bf16(k, mv_inst, cols, c, &prog, diag);
+        else if (mode == 2) rc = emit_aie2p_scalar_i32(k, fifos, fifo_count, cols, c, store_inst, &prog, diag);
+        else rc = emit_aie2p_vec_bf16(k, fifos, fifo_count, cols, c, store_inst, &prog, diag);
+        if (rc) goto fail;
+
+        char *core_asm = prog_to_text(&prog);
+        if (!core_asm) { rc = -ENOMEM; goto fail; }
+
+        char *sym_equs = NULL;
+        size_t sym_equs_sz = 0u;
+        nbuf[0] = '\0';
+        rc = amdoss_npu_irgen_tile_symbols(placed_mlir, strlen(placed_mlir), c, 2u,
+                                           &sym_equs, &sym_equs_sz, nbuf, sizeof(nbuf));
+        if (rc) {
+            free(core_asm);
+            ir_diag_set(diag, 0, 0, "amdoss_npu_irgen_tile_symbols(col=%u) failed: %s", c, nbuf);
+            goto fail;
+        }
+
+        struct ir_strbuf full_sb;
+        ir_sb_init(&full_sb);
+        ir_sb_append(&full_sb, sym_equs);
+        ir_sb_append(&full_sb, "\n");
+        ir_sb_append(&full_sb, core_asm);
+        free(sym_equs);
+        free(core_asm);
+        char *full_asm = ir_sb_take(&full_sb);
+        if (!full_asm) { rc = -ENOMEM; goto fail; }
+
+        uint8_t *code = NULL;
+        size_t code_sz = 0u;
+        unsigned err_line = 0u;
+        rc = amdoss_aie2p_assemble(full_asm, &code, &code_sz, &err_line);
+        if (rc) {
+            ir_diag_set(diag, err_line, 0, "AIE2P assembler (col %u) failed: %s",
+                        c, amdoss_aie2p_last_error());
+            free(full_asm);
+            goto fail;
+        }
+
+        /* Mandatory zero-hazard verification on every column. */
+        struct amdoss_aie2p_hazard hz[4];
+        size_t hz_count = 0u, hz_err_off = 0u;
+        rc = amdoss_aie2p_check(code, code_sz, hz, 4u, &hz_count, &hz_err_off);
+        if (rc) {
+            ir_diag_set(diag, 0, 0, "AIE2P hazard checker (col %u) decode error at %zu",
+                        c, hz_err_off);
+            free(code);
+            free(full_asm);
+            goto fail;
+        }
+        if (hz_count > 0u) {
+            ir_diag_set(diag, 0, 0,
+                        "AIE2P pipeline hazard (col %u, %zu total): reg %s need %u got %u",
+                        c, hz_count, hz[0].reg, hz[0].need, hz[0].distance);
+            free(code);
+            free(full_asm);
+            rc = -EFAULT;
+            goto fail;
+        }
+
+        rc = amdoss_aie2p_write_elf(code, code_sz, &elf_bufs[c], &elf_sizes[c]);
+        free(code);
+        if (rc) {
+            ir_diag_set(diag, 0, 0, "amdoss_aie2p_write_elf (col %u) failed", c);
+            free(full_asm);
+            goto fail;
+        }
+        core_elfs[c].column = (uint8_t)c;
+        core_elfs[c].row = 2u;
+        core_elfs[c].data = elf_bufs[c];
+        core_elfs[c].size = elf_sizes[c];
+
+        if (c == 0u) {
+            col0_asm = full_asm;
+            col0_bundles = prog.bundle_count;
+            col0_packed = prog.packed_bundles;
+        } else {
+            free(full_asm);
+        }
     }
 
-    /* Step 2: Prepend .equ symbol definitions and assemble AIE2P core program. */
-    struct ir_strbuf full_sb;
-    ir_sb_init(&full_sb);
-    ir_sb_append(&full_sb, sym_equs);
-    ir_sb_append(&full_sb, "\n");
-    ir_sb_append(&full_sb, core_asm);
-    full_asm = ir_sb_take(&full_sb);
-    if (!full_asm) { rc = -ENOMEM; goto fail; }
-
-    unsigned err_line = 0u;
-    rc = amdoss_aie2p_assemble(full_asm, &code, &code_sz, &err_line);
-    if (rc) {
-        ir_diag_set(diag, err_line, 0, "AIE2P assembler failed: %s", amdoss_aie2p_last_error());
-        goto fail;
-    }
-
-    /* Step 3: Mandatory zero-hazard verification (CTO Condition 6). */
-    struct amdoss_aie2p_hazard hz[4];
-    size_t hz_count = 0u, hz_err_off = 0u;
-    rc = amdoss_aie2p_check(code, code_sz, hz, 4u, &hz_count, &hz_err_off);
-    if (rc) {
-        ir_diag_set(diag, 0, 0, "AIE2P hazard checker decode error at offset %zu", hz_err_off);
-        goto fail;
-    }
-    if (hz_count > 0u) {
-        ir_diag_set(diag, 0, 0,
-                    "AIE2P internal pipeline hazard (%zu total): reg %s need %u got %u",
-                    hz_count, hz[0].reg, hz[0].need, hz[0].distance);
-        rc = -EFAULT;
-        goto fail;
-    }
-
-    /* Step 4: Wrap core code in ELF32, emit elfs/init/enable CDOs, build PDI. */
-    rc = amdoss_aie2p_write_elf(code, code_sz, &elf, &elf_sz);
-    if (rc) { ir_diag_set(diag, 0, 0, "amdoss_aie2p_write_elf failed"); goto fail; }
-
-    struct amdoss_aie2p_elf core_elf = { 0u, 2u, elf, elf_sz };
-    rc = amdoss_aie2p_elfs_cdo(&core_elf, 1u, &elfs_cdo, &elfs_cdo_sz);
+    /* Step 4: Emit multi-core elfs/init/enable CDOs and build PDI. */
+    rc = amdoss_aie2p_elfs_cdo(core_elfs, cols, &elfs_cdo, &elfs_cdo_sz);
     if (rc) { ir_diag_set(diag, 0, 0, "amdoss_aie2p_elfs_cdo failed"); goto fail; }
 
     rc = amdoss_npu_cdo_generate(AMDOSS_NPU_CDO_INIT, phys_mlir, phys_mlir_sz,
@@ -1168,7 +1325,7 @@ int amdoss_ir_compile_aie2p(const amdoss_ir_module *mod,
     rc = amdoss_npu_pdi_build(cdos, 3u, 0x14ca8093u, 1u, 0u, &pdi, &pdi_sz);
     if (rc) { ir_diag_set(diag, 0, 0, "amdoss_npu_pdi_build failed"); goto fail; }
 
-    /* Step 5: Lower runtime_sequence -> insts.bin. */
+    /* Step 5: Lower runtime_sequence into insts.bin. */
     nbuf[0] = '\0';
     rc = amdoss_npu_runtime(phys_mlir, phys_mlir_sz, &rt_mlir, &rt_mlir_sz, nbuf, sizeof(nbuf));
     if (rc) {
@@ -1186,15 +1343,13 @@ int amdoss_ir_compile_aie2p(const amdoss_ir_module *mod,
     out->insts = (uint8_t *)insts;
     out->insts_size = insts_sz;
     out->placed_mlir = placed_mlir;
-    out->core_asm = full_asm;
-    out->bundle_count = prog.bundle_count;
-    out->packed_bundles = prog.packed_bundles;
+    out->core_asm = col0_asm;
+    out->bundle_count = col0_bundles;
+    out->packed_bundles = col0_packed;
+    out->columns = cols;
 
-    free(core_asm);
+    for (uint32_t c = 0; c < cols; ++c) free(elf_bufs[c]);
     free(phys_mlir);
-    free(sym_equs);
-    free(code);
-    free(elf);
     free(elfs_cdo);
     free(init_cdo);
     free(enable_cdo);
@@ -1202,13 +1357,10 @@ int amdoss_ir_compile_aie2p(const amdoss_ir_module *mod,
     return 0;
 
 fail:
+    for (uint32_t c = 0; c < 8u; ++c) free(elf_bufs[c]);
     free(placed_mlir);
-    free(core_asm);
-    free(full_asm);
+    free(col0_asm);
     free(phys_mlir);
-    free(sym_equs);
-    free(code);
-    free(elf);
     free(elfs_cdo);
     free(init_cdo);
     free(enable_cdo);

@@ -1,7 +1,8 @@
 /* Check the consumer's kernels. argv[1] is the GPU code object built by
- * amdoss_add_gpu_kernel(); the NPU image is embedded by amdoss_add_npu_kernel()
- * through consumer_kernel.h. */
+ * amdoss_add_gpu_kernel(), argv[2] is the one built by amdoss_compile_kernel();
+ * the NPU images are embedded through consumer_kernel.h and consumer_cc_npu.h. */
 #include "consumer_kernel.h"
+#include "consumer_cc_npu.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -14,11 +15,10 @@
   } \
 } while (0)
 
-int main(int argc, char **argv)
+static int check_elf(const char *path)
 {
   unsigned char ehdr[64];
-  CHECK(argc == 2);
-  FILE *f = fopen(argv[1], "rb");
+  FILE *f = fopen(path, "rb");
   CHECK(f != NULL);
   size_t got = fread(ehdr, 1, sizeof(ehdr), f);
   fclose(f);
@@ -27,11 +27,24 @@ int main(int argc, char **argv)
   CHECK(ehdr[4] == 2);                        /* ELFCLASS64 */
   CHECK(ehdr[7] == 64);                       /* ELFOSABI_AMDGPU_HSA */
   CHECK((ehdr[18] | ehdr[19] << 8) == 224);   /* EM_AMDGPU */
+  return 0;
+}
+
+int main(int argc, char **argv)
+{
+  CHECK(argc == 3);
+  if (check_elf(argv[1])) return 1;
+  if (check_elf(argv[2])) return 1;
 
   CHECK(consumer_test_PDI_SIZE > 16u);
   CHECK(consumer_test_INSTS_SIZE > 0u && consumer_test_INSTS_SIZE % 4u == 0u);
   CHECK(sizeof(consumer_test_pdi) == consumer_test_PDI_SIZE);
   CHECK(sizeof(consumer_test_insts) == consumer_test_INSTS_SIZE);
-  printf("PASS: installed amdoss built a GPU code object and an NPU image\n");
+
+  CHECK(consumer_cc_npu_PDI_SIZE > 64u);
+  CHECK(consumer_cc_npu_INSTS_SIZE > 0u && consumer_cc_npu_INSTS_SIZE % 4u == 0u);
+  CHECK(sizeof(consumer_cc_npu_pdi) == consumer_cc_npu_PDI_SIZE);
+  CHECK(sizeof(consumer_cc_npu_insts) == consumer_cc_npu_INSTS_SIZE);
+  printf("PASS: installed amdoss built GPU + NPU images via amdoss_add_* and amdoss_compile_kernel\n");
   return 0;
 }

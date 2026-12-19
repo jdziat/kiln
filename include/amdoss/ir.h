@@ -30,7 +30,11 @@ enum amdoss_ir_type {
     AMDOSS_IR_PTR_GLOBAL = 9,
     AMDOSS_IR_PTR_SHARED = 10,
     AMDOSS_IR_F32X8 = 11,   /* wave32 WMMA 8-VGPR fp32 accumulator fragment */
-    AMDOSS_IR_F16X16 = 12   /* wave32 WMMA 8-VGPR packed 16xfp16 A/B fragment */
+    AMDOSS_IR_F16X16 = 12,  /* wave32 WMMA 8-VGPR packed 16xfp16/bf16 A/B fragment */
+    AMDOSS_IR_U8 = 13,
+    AMDOSS_IR_I8 = 14,
+    AMDOSS_IR_F32X4 = 15,   /* 128-bit 4-VGPR fp32 vector */
+    AMDOSS_IR_U32X4 = 16    /* 128-bit 4-VGPR u32/packed vector */
 };
 
 enum amdoss_ir_scope {
@@ -55,6 +59,7 @@ enum amdoss_ir_op {
     AMDOSS_IR_OP_PARAM,
     AMDOSS_IR_OP_CONST_I32,
     AMDOSS_IR_OP_CONST_U32,
+    AMDOSS_IR_OP_CONST_U64,
     AMDOSS_IR_OP_CONST_F32,
     AMDOSS_IR_OP_BUILTIN,
     AMDOSS_IR_OP_CAST,
@@ -97,21 +102,34 @@ enum amdoss_ir_op {
     /* Memory & synchronization */
     AMDOSS_IR_OP_LOAD_GLOBAL,     /* ptr, elem_idx -> elem_ty */
     AMDOSS_IR_OP_STORE_GLOBAL,    /* ptr, elem_idx, val */
+    AMDOSS_IR_OP_LOAD_GLOBAL_V4,  /* ptr, elem_idx -> f32x4 / u32x4 (128-bit) */
+    AMDOSS_IR_OP_STORE_GLOBAL_V4, /* ptr, elem_idx, val (f32x4 / u32x4) */
     AMDOSS_IR_OP_LOAD_SHARED,     /* shared_id, elem_idx -> elem_ty */
     AMDOSS_IR_OP_STORE_SHARED,    /* shared_id, elem_idx, val */
+    AMDOSS_IR_OP_LOAD_SHARED_V4,  /* shared_id, elem_idx -> f32x4 / u32x4 (128-bit) */
+    AMDOSS_IR_OP_STORE_SHARED_V4, /* shared_id, elem_idx, val (f32x4 / u32x4) */
+    AMDOSS_IR_OP_VEC4_MAKE,       /* a, b, c, d -> f32x4 / u32x4 */
+    AMDOSS_IR_OP_VEC4_EXTRACT,    /* vec4, imm_idx (0..3) -> f32 / u32 */
     AMDOSS_IR_OP_ATOMIC_ADD_U32,  /* ptr, elem_idx, val -> old u32 */
     AMDOSS_IR_OP_BARRIER,
 
-    /* Wave & matrix intrinsics */
-    AMDOSS_IR_OP_WAVE_SHUFFLE,      /* val, src_lane -> f32/u32 */
-    AMDOSS_IR_OP_WAVE_REDUCE_SUM,   /* f32 -> f32 */
-    AMDOSS_IR_OP_WAVE_REDUCE_MAX,   /* f32 -> f32 */
-    AMDOSS_IR_OP_FRAG_ZERO_F32X8,   /* -> f32x8 (all zeros) */
-    AMDOSS_IR_OP_FRAG_PACK_F16X16,  /* 8x packed u32 (each 2xf16) via slot or splat f16 */
-    AMDOSS_IR_OP_FRAG_SPLAT_F16X16, /* f32 scalar -> f16x16 fragment filled with f16(x) */
-    AMDOSS_IR_OP_FRAG_LOAD_F16X16,  /* ptr, base_elem_idx, stride_elems -> f16x16 */
-    AMDOSS_IR_OP_FRAG_EXTRACT_F32,  /* f32x8, imm_idx (0..7) -> f32 */
-    AMDOSS_IR_OP_WMMA_F32_16X16X16, /* a(f16x16), b(f16x16), c(f32x8) -> f32x8 */
+    /* Wave, dot-product & matrix intrinsics */
+    AMDOSS_IR_OP_WAVE_SHUFFLE,          /* val, src_lane -> f32/u32 */
+    AMDOSS_IR_OP_WAVE_REDUCE_SUM,       /* f32 -> f32 */
+    AMDOSS_IR_OP_WAVE_REDUCE_MAX,       /* f32 -> f32 */
+    AMDOSS_IR_OP_DOT2_F32_F16,          /* a(u32), b(u32), c(f32) -> f32 */
+    AMDOSS_IR_OP_DOT2_F32_BF16,         /* a(u32), b(u32), c(f32) -> f32 */
+    AMDOSS_IR_OP_DOT4_I32_I8,           /* a(u32), b(u32), c(i32) -> i32 (signed) */
+    AMDOSS_IR_OP_DOT4_U32_U8,           /* a(u32), b(u32), c(u32) -> u32 */
+    AMDOSS_IR_OP_FRAG_ZERO_F32X8,       /* -> f32x8 (all zeros) */
+    AMDOSS_IR_OP_FRAG_SPLAT_F16X16,     /* f32 scalar -> f16x16 fragment filled with f16(x) */
+    AMDOSS_IR_OP_FRAG_SPLAT_BF16X16,    /* f32 scalar -> f16x16 fragment filled with bf16(x) */
+    AMDOSS_IR_OP_FRAG_LOAD_F16X16,      /* ptr, base_elem_idx, stride_elems -> f16x16 */
+    AMDOSS_IR_OP_FRAG_LOAD_SHARED_F16X16, /* shared_id, base_elem_idx, stride_elems -> f16x16 */
+    AMDOSS_IR_OP_FRAG_STORE_F32X8,      /* ptr, base_elem_idx, stride_elems, frag(f32x8) */
+    AMDOSS_IR_OP_FRAG_EXTRACT_F32,      /* f32x8, imm_idx (0..7) -> f32 */
+    AMDOSS_IR_OP_WMMA_F32_16X16X16,     /* a(f16x16), b(f16x16), c(f32x8) -> f32x8 (f16) */
+    AMDOSS_IR_OP_WMMA_F32_16X16X16_BF16, /* a(f16x16), b(f16x16), c(f32x8) -> f32x8 (bf16) */
 
     /* Mutable register slots (structured local variables & loop accumulators) */
     AMDOSS_IR_OP_SLOT_ALLOC,
@@ -166,6 +184,7 @@ struct amdoss_ir_aie2p_output {
     char *core_asm;
     uint32_t bundle_count;
     uint32_t packed_bundles;
+    uint32_t columns;
 };
 
 /* ---- Module & Kernel Lifecycle ---- */
@@ -191,6 +210,9 @@ int amdoss_ir_param_set_shape(amdoss_ir_kernel *k, amdoss_ir_val param,
                               uint32_t buf_elems, uint32_t tile_elems,
                               uint32_t fifo_depth);
 
+/* Set AIE2P NPU column count for data-parallel placement (1, 2, 4, or 8; default 1). */
+int amdoss_ir_kernel_set_npu_columns(amdoss_ir_kernel *k, uint32_t cols);
+
 /* Declare static shared (LDS) memory array; returns shared_id (>=0) or negative errno. */
 int amdoss_ir_add_shared(amdoss_ir_kernel *k, const char *name,
                          enum amdoss_ir_type elem_type, uint32_t count);
@@ -199,6 +221,7 @@ int amdoss_ir_add_shared(amdoss_ir_kernel *k, const char *name,
 
 amdoss_ir_val amdoss_ir_const_i32(amdoss_ir_kernel *k, int32_t v);
 amdoss_ir_val amdoss_ir_const_u32(amdoss_ir_kernel *k, uint32_t v);
+amdoss_ir_val amdoss_ir_const_u64(amdoss_ir_kernel *k, uint64_t v);
 amdoss_ir_val amdoss_ir_const_f32(amdoss_ir_kernel *k, float v);
 amdoss_ir_val amdoss_ir_builtin(amdoss_ir_kernel *k, enum amdoss_ir_builtin b);
 amdoss_ir_val amdoss_ir_cast(amdoss_ir_kernel *k, amdoss_ir_val src,
@@ -214,10 +237,27 @@ amdoss_ir_val amdoss_ir_load_global(amdoss_ir_kernel *k, amdoss_ir_val ptr,
                                     amdoss_ir_val elem_idx);
 int amdoss_ir_store_global(amdoss_ir_kernel *k, amdoss_ir_val ptr,
                            amdoss_ir_val elem_idx, amdoss_ir_val val);
+/* Vectorized 128-bit (16-byte) loads and stores. Returns AMDOSS_IR_F32X4 for f32
+ * pointers/shared arrays and AMDOSS_IR_U32X4 (four packed 32-bit dwords, e.g. for
+ * dot4/dot2 inputs) for all integer and 16-bit floating-point element types.
+ * Callers must ensure the byte offset (elem_idx * elem_bytes) is 16-byte aligned
+ * for shared ds_load_b128/ds_store_b128 and frag_load_shared_f16x16 accesses. */
+amdoss_ir_val amdoss_ir_load_global_v4(amdoss_ir_kernel *k, amdoss_ir_val ptr,
+                                       amdoss_ir_val elem_idx);
+int amdoss_ir_store_global_v4(amdoss_ir_kernel *k, amdoss_ir_val ptr,
+                              amdoss_ir_val elem_idx, amdoss_ir_val val);
 amdoss_ir_val amdoss_ir_load_shared(amdoss_ir_kernel *k, int shared_id,
                                     amdoss_ir_val elem_idx);
 int amdoss_ir_store_shared(amdoss_ir_kernel *k, int shared_id,
                            amdoss_ir_val elem_idx, amdoss_ir_val val);
+amdoss_ir_val amdoss_ir_load_shared_v4(amdoss_ir_kernel *k, int shared_id,
+                                       amdoss_ir_val elem_idx);
+int amdoss_ir_store_shared_v4(amdoss_ir_kernel *k, int shared_id,
+                              amdoss_ir_val elem_idx, amdoss_ir_val val);
+amdoss_ir_val amdoss_ir_vec4_make(amdoss_ir_kernel *k, amdoss_ir_val a,
+                                  amdoss_ir_val b, amdoss_ir_val c, amdoss_ir_val d);
+amdoss_ir_val amdoss_ir_vec4_extract(amdoss_ir_kernel *k, amdoss_ir_val vec4,
+                                     uint32_t index);
 amdoss_ir_val amdoss_ir_atomic_add_u32(amdoss_ir_kernel *k, amdoss_ir_val ptr,
                                        amdoss_ir_val elem_idx, amdoss_ir_val val);
 int amdoss_ir_barrier(amdoss_ir_kernel *k);
@@ -227,15 +267,28 @@ amdoss_ir_val amdoss_ir_wave_shuffle(amdoss_ir_kernel *k, amdoss_ir_val val,
 amdoss_ir_val amdoss_ir_wave_reduce(amdoss_ir_kernel *k, enum amdoss_ir_op op,
                                     amdoss_ir_val val);
 
+amdoss_ir_val amdoss_ir_dot(amdoss_ir_kernel *k, enum amdoss_ir_op op,
+                            amdoss_ir_val a, amdoss_ir_val b, amdoss_ir_val c);
+
 amdoss_ir_val amdoss_ir_frag_zero_f32x8(amdoss_ir_kernel *k);
 amdoss_ir_val amdoss_ir_frag_splat_f16x16(amdoss_ir_kernel *k, amdoss_ir_val f32_val);
+amdoss_ir_val amdoss_ir_frag_splat_bf16x16(amdoss_ir_kernel *k, amdoss_ir_val f32_val);
 amdoss_ir_val amdoss_ir_frag_load_f16x16(amdoss_ir_kernel *k, amdoss_ir_val ptr,
                                          amdoss_ir_val base_elem_idx,
                                          amdoss_ir_val stride_elems);
+amdoss_ir_val amdoss_ir_frag_load_shared_f16x16(amdoss_ir_kernel *k, int shared_id,
+                                                amdoss_ir_val base_elem_idx,
+                                                amdoss_ir_val stride_elems);
+int amdoss_ir_frag_store_f32x8(amdoss_ir_kernel *k, amdoss_ir_val ptr,
+                               amdoss_ir_val base_elem_idx,
+                               amdoss_ir_val stride_elems,
+                               amdoss_ir_val frag);
 amdoss_ir_val amdoss_ir_frag_extract_f32(amdoss_ir_kernel *k, amdoss_ir_val frag,
                                          uint32_t index);
 amdoss_ir_val amdoss_ir_wmma_f32_16x16x16(amdoss_ir_kernel *k, amdoss_ir_val a,
                                           amdoss_ir_val b, amdoss_ir_val c);
+amdoss_ir_val amdoss_ir_wmma_f32_16x16x16_bf16(amdoss_ir_kernel *k, amdoss_ir_val a,
+                                               amdoss_ir_val b, amdoss_ir_val c);
 
 amdoss_ir_val amdoss_ir_slot_alloc(amdoss_ir_kernel *k, enum amdoss_ir_type type,
                                    enum amdoss_ir_scope scope, amdoss_ir_val init);

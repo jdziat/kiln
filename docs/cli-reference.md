@@ -6,7 +6,7 @@
 
 ### `amdoss-smi`
 
-Unified AMD GPU + XDNA NPU telemetry and live AIE column map — replaces both `rocm-smi` and `xrt-smi` with instant C startup and structured JSON output.
+Unified AMD GPU + XDNA NPU telemetry and live AIE column map, replacing both `rocm-smi` and `xrt-smi` with instant C startup and structured JSON output.
 
 ```sh
 amdoss-smi [--json] [--gpu NODE] [--npu NODE]
@@ -53,17 +53,18 @@ amdoss-bench [--iters N] [--fixtures DIR]
 Compile cleanroom `.amdoss.k` kernel source into a loadable GFX11 AMDHSA ELF64 `.co` code object or an AIE2P NPU PDI + `insts.bin` pair with zero external dependencies.
 
 ```sh
-amdoss-cc [--target gfx1151|aie2p] [-o out.co] [--pdi out.pdi --insts out.insts.bin] [--emit-ir|--emit-asm|--emit-mlir] [--no-opt] kernel.k
+amdoss-cc [--target gfx1151|aie2p] [--columns 1|2|4|8] [-o out.co] [--pdi out.pdi --insts out.insts.bin] [--emit-ir|--emit-asm|--emit-mlir] [--no-opt] kernel.k
 ```
 
 | Flag | Description |
 | --- | --- |
-| `--target TARGET` | Target architecture: `gfx1151` (default), `gfx1100`..`gfx1103`, or `aie2p` |
+| `--target TARGET` | Target architecture: `gfx1151` (default), `gfx1100`..`gfx1103`, `gfx1150`, or `aie2p` |
+| `--columns N` | Override AIE2P data-parallel column count (`1`, `2`, `4`, or `8`; valid only with `--target aie2p`) |
 | `-o FILE` | Output `.co` code object (or text output path for `--emit-*`) |
 | `--pdi FILE` / `--insts FILE` | Output AIE2P PDI and runtime instruction stream (for `--target aie2p`) |
 | `--emit-ir` | Print typed SSA IR (after optimization unless `--no-opt` is set) |
 | `--emit-asm` | Print generated GFX11 or AIE2P VLIW assembly |
-| `--emit-mlir` | Print auto-generated placed `aie.device(npu2_1col)` MLIR (`--target aie2p`) |
+| `--emit-mlir` | Print auto-generated placed `aie.device(npu2_1col|npu2_2col|npu2_4col|npu2)` MLIR (`--target aie2p`) |
 | `--no-opt` | Skip SSA optimization passes |
 
 ### `amdoss-as`

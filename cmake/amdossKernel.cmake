@@ -32,7 +32,17 @@
 #       the target <name> and sets <name>_PDI and <name>_INSTS, and <name>_ELF
 #       to the core ELF (CORE) or the list of core ELFs (CORES).
 #
-# The tools come from AMDOSS_AS, AMDOSS_AIE2P_AS, AMDOSS_NPU_IRGEN, AMDOSS_NPU_CDO,
+#   amdoss_compile_kernel(<name> SOURCE <file.k> [TARGET <gfx1151|...|aie2p>]
+#                         [COLUMNS <1|2|4|8>] [OUTPUT <path>] [OUTPUT_DIR <dir>]
+#                         [HEADER <file.h>] [SYMBOL <prefix>] [NO_OPT]
+#                         [DEPENDS <file-or-target>...])
+#       Compile a cleanroom .amdoss.k kernel with amdoss-cc. For GFX11 targets
+#       (default gfx1151), creates target <name> and sets <name>_CODE_OBJECT to
+#       the output .co path. For TARGET aie2p, emits image.pdi + insts.bin (plus
+#       optional C header embedding via HEADER/SYMBOL), creates target <name>,
+#       and sets <name>_PDI and <name>_INSTS. COLUMNS is valid only for aie2p.
+#
+# The tools come from AMDOSS_AS, AMDOSS_CC, AMDOSS_AIE2P_AS, AMDOSS_NPU_IRGEN, AMDOSS_NPU_CDO,
 # AMDOSS_NPU_RUNTIME, AMDOSS_NPU_PDI and AMDOSS_NPU_INSTS when set, otherwise from the amdoss::
 # imported executables, otherwise from PATH.
 
@@ -259,4 +269,85 @@ function(amdoss_add_npu_kernel name)
   set(${name}_ELF "${elfs}" PARENT_SCOPE)
   set(${name}_PDI "${pdi}" PARENT_SCOPE)
   set(${name}_INSTS "${insts}" PARENT_SCOPE)
+endfunction()
+
+function(amdoss_compile_kernel name)
+  cmake_parse_arguments(PARSE_ARGV 1 ARG "NO_OPT"
+    "SOURCE;TARGET;COLUMNS;OUTPUT;OUTPUT_DIR;HEADER;SYMBOL" "DEPENDS")
+  if(NOT ARG_SOURCE OR ARG_UNPARSED_ARGUMENTS)
+    message(FATAL_ERROR "amdoss_compile_kernel(${name} SOURCE <file.k> [TARGET <tgt>] ...)")
+  endif()
+  set(target "gfx1151")
+  if(ARG_TARGET)
+    set(target "${ARG_TARGET}")
+  endif()
+  if(ARG_COLUMNS AND NOT target STREQUAL "aie2p")
+    message(FATAL_ERROR "amdoss_compile_kernel(${name}): COLUMNS is only valid with TARGET aie2p")
+  endif()
+  _amdoss_tool(AMDOSS_CC amdoss-cc cc_depends)
+  get_filename_component(source "${ARG_SOURCE}" ABSOLUTE)
+  set(opt_flags "")
+  if(ARG_NO_OPT)
+    list(APPEND opt_flags --no-opt)
+  endif()
+
+  if(target STREQUAL "aie2p")
+    if(ARG_OUTPUT)
+      message(FATAL_ERROR "amdoss_compile_kernel(${name}): use OUTPUT_DIR (not OUTPUT) for TARGET aie2p")
+    endif()
+    if(ARG_SYMBOL AND NOT ARG_HEADER)
+      message(FATAL_ERROR "amdoss_compile_kernel(${name}): SYMBOL requires HEADER")
+    endif()
+    set(dir "${CMAKE_CURRENT_BINARY_DIR}/${name}")
+    if(ARG_OUTPUT_DIR)
+      get_filename_component(dir "${ARG_OUTPUT_DIR}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+    endif()
+    file(MAKE_DIRECTORY "${dir}")
+    set(pdi "${dir}/image.pdi")
+    set(insts "${dir}/insts.bin")
+    set(col_flags "")
+    if(ARG_COLUMNS)
+      list(APPEND col_flags --columns "${ARG_COLUMNS}")
+    endif()
+    add_custom_command(OUTPUT "${pdi}" "${insts}"
+      COMMAND "${AMDOSS_CC}" --target aie2p ${col_flags} ${opt_flags}
+              --pdi "${pdi}" --insts "${insts}" "${source}"
+      DEPENDS "${source}" ${cc_depends} ${ARG_DEPENDS}
+      COMMENT "Compiling AIE2P kernel ${name}"
+      VERBATIM)
+    set(outputs "${pdi}" "${insts}")
+    if(ARG_HEADER)
+      set(symbol "${name}")
+      if(ARG_SYMBOL)
+        set(symbol "${ARG_SYMBOL}")
+      endif()
+      get_filename_component(header "${ARG_HEADER}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+      set(script "${_AMDOSS_KERNEL_MODULE_DIR}/amdossEmbedKernel.cmake")
+      add_custom_command(OUTPUT "${header}"
+        COMMAND "${CMAKE_COMMAND}" "-DPDI=${pdi}" "-DINSTS=${insts}"
+                "-DHEADER=${header}" "-DSYMBOL=${symbol}" -P "${script}"
+        DEPENDS "${pdi}" "${insts}" "${script}"
+        COMMENT "Embedding compiled AIE2P kernel ${name}"
+        VERBATIM)
+      list(APPEND outputs "${header}")
+    endif()
+    add_custom_target(${name} DEPENDS ${outputs})
+    set(${name}_PDI "${pdi}" PARENT_SCOPE)
+    set(${name}_INSTS "${insts}" PARENT_SCOPE)
+  else()
+    if(ARG_HEADER OR ARG_SYMBOL OR ARG_OUTPUT_DIR)
+      message(FATAL_ERROR "amdoss_compile_kernel(${name}): HEADER/SYMBOL/OUTPUT_DIR are only valid for TARGET aie2p")
+    endif()
+    set(out "${CMAKE_CURRENT_BINARY_DIR}/${name}.co")
+    if(ARG_OUTPUT)
+      get_filename_component(out "${ARG_OUTPUT}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+    endif()
+    add_custom_command(OUTPUT "${out}"
+      COMMAND "${AMDOSS_CC}" --target "${target}" ${opt_flags} -o "${out}" "${source}"
+      DEPENDS "${source}" ${cc_depends} ${ARG_DEPENDS}
+      COMMENT "Compiling GPU kernel ${name} (${target})"
+      VERBATIM)
+    add_custom_target(${name} DEPENDS "${out}")
+    set(${name}_CODE_OBJECT "${out}" PARENT_SCOPE)
+  endif()
 endfunction()

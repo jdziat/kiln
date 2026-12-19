@@ -8,9 +8,9 @@ Built directly on top of `libamdoss_asm` and `libamdoss_npu`, `libamdoss_ir` (`i
 
 | Layer | Files | Responsibility |
 | --- | --- | --- |
-| Layer 1: SSA IR + GFX11 Backend | `src/ir.c`, `src/ir_opt.c`, `src/ir_gfx11.c`, `src/ir_gfx11_hazard.c` | Typed SSA IR (`uniform`/`lane` scopes), constant folding/FMA fusion/CSE/DCE, structured EXEC-mask CF (`if/else`, `for`/`while`, `break`/`continue`), linear-scan register allocation (1/2/8-reg tuples), wave32 reductions & `v_wmma_f32_16x16x16_f16`, and self-checking static GFX11 hazard verifier |
-| Layer 2: `.amdoss.k` DSL + CLI + Python JIT | `src/ir_parse.c`, `tools/amdoss_cc.c`, `python/amdoss/kernel.py` | Cleanroom kernel DSL (`amdoss-cc`) and zero-dependency stdlib-`ast` `@amdoss.kernel` Python decorator |
-| Layer 3: AIE2P NPU Backend | `src/ir_aie2p.c` | Auto-generates placed `aie.device(npu2_1col)` MLIR, VLIW-bundled AIE2P core assembly (verified to `0` hazards via `amdoss_aie2p_check()`), and in-memory PDI + `insts.bin` for statically shaped scalar `i32`, 32-lane `bf16`, and `bf16` matvec kernels |
+| Layer 1: SSA IR + GFX11 Backend | `src/ir.c`, `src/ir_opt.c`, `src/ir_gfx11.c`, `src/ir_gfx11_hazard.c` | Typed SSA IR (`u8`/`i8`/`u64`/`f32x4`/`u32x4`/`f32x8`/`f16x16`, `uniform`/`lane` scopes), constant folding/FMA fusion/CSE/DCE, structured EXEC-mask CF (`if/else`, `for`/`while`, `break`/`continue`), 1/2/4/8-reg tuple allocator, FIFO `vmcnt(N)` scoreboard, 64-bit VADDR, 128-bit `load4`/`store4`, `dot2`/`dot4`, 2D/3D-safe wave reductions, `v_wmma_f32_16x16x16_{f16,bf16}`, and self-checking static GFX11 hazard verifier |
+| Layer 2: `.amdoss.k` DSL + CLI + Python JIT | `src/ir_parse.c`, `tools/amdoss_cc.c`, `cmake/amdossKernel.cmake`, `python/amdoss/kernel.py` | Cleanroom kernel DSL (`unroll(N)`, `columns(N)`, `amdoss-cc`), `amdoss_compile_kernel()` CMake macro, and zero-dependency stdlib-`ast` `@amdoss.kernel` Python decorator (`shared()` LDS, closure constants, CO caching, async/graph replay) |
+| Layer 3: AIE2P NPU Backend | `src/ir_aie2p.c` | Auto-generates 1/2/4/8-column placed `aie.device(npu2_1col|npu2_2col|npu2_4col|npu2)` MLIR with sharded DMA BDs, software-pipelined unroll-by-2 VLIW `matvec_bf16` (11.5 cyc/col, `0` hazards on every column via `amdoss_aie2p_check()`), and multi-core PDI + `insts.bin` |
 
 ### Example `.amdoss.k` Kernels
 
@@ -29,19 +29,19 @@ kernel matvec(global const f32* a, global const f32* x, global f32* y,
   }
 }
 
-// AIE2P NPU kernel: compiles directly to PDI + insts.bin in memory
-kernel npu_mv(global const bf16* x[64 : tile 64 : depth 1],
-              global const bf16* w[16384 : tile 2048 : depth 2],
-              global bf16* y[256 : tile 32 : depth 2]) {
-  npu_matvec_bf16(w, x, y, 256, 64);
+// AIE2P NPU 8-column kernel: compiles directly to multi-core PDI + insts.bin in memory
+kernel npu_mv_8c(global const bf16* x[64 : tile 64 : depth 1],
+                 global const bf16* w[131072 : tile 2048 : depth 2],
+                 global bf16* y[2048 : tile 32 : depth 2]) columns(8) {
+  npu_matvec_bf16(w, x, y, 2048, 64);
 }
 ```
 
 ### Static Verification Guarantees
 
-- **Divergent synchronization safety:** `barrier()` and `wmma_f32_16x16x16()` inside divergent control flow are rejected statically during IR verification.
-- **GFX11 hazard self-check:** Every emitted GFX11 assembly module is verified by `amdoss_gfx11_check_hazards()` before assembly (`vmcnt`, `lgkmcnt`, `vscnt` before `s_barrier`, `depctr_va_sdst(0)`, WMMA register overlap, and `.vgprs`/`.sgprs` bounds).
-- **AIE2P resource & pipeline safety:** Enforces single-tile DMA limits (`<= 2` input and `<= 2` output FIFOs), `<= 63 KiB` tile RAM, 64-byte `bf16` tile alignment, verified register classes, and `0` pipeline hazards via `amdoss_aie2p_check()`.
+- **Divergent synchronization safety:** `barrier()` (including after a divergent `break` inside a uniform loop) and `wmma_f32_16x16x16[_bf16]()` inside divergent control flow are rejected statically during IR verification.
+- **GFX11 hazard self-check:** Every emitted GFX11 assembly module is verified by `amdoss_gfx11_check_hazards()` before assembly (FIFO `vmcnt(N)`, `lgkmcnt`, `vscnt` before `s_barrier`, `depctr_va_sdst(0)` including 2-destination carry ops, WMMA register overlap, and `.vgprs`/`.sgprs` bounds).
+- **AIE2P resource & pipeline safety:** Enforces single-tile DMA limits (`<= 2` input and `<= 2` output FIFOs), `<= 63 KiB` tile RAM per column, 4-byte shard and 64-byte `bf16` tile alignment, verified register classes, and `0` pipeline hazards on every column via `amdoss_aie2p_check()`.
 
 ## 1. GPU Toolchain (`libamdoss_asm`, `amdoss-as`)
 
@@ -105,7 +105,7 @@ Before emitting bytes, the writer verifies that no instruction references a VGPR
 `src/asm.c` is table-driven (`src/asm_tables.h`, `src/asm_mod_tables.h`, `src/asm_mem_tables.h`, generated once from `llvm-mc` and committed so builds need no LLVM):
 
 - **Encodings:** SOP1, SOP2, SOPC, SOPK, SOPP, VOP1, VOP2, VOPC, VOP3, VOP3P, DPP (`_dpp` optional, `quad_perm`, `row_*`, `bound_ctrl`, `fi`), WMMA, SMEM, FLAT/GLOBAL/SCRATCH, MUBUF, and DS.
-- **Modifiers:** Memory (`glc`, `slc`, `dlc`, `gds`, `offen`, `idxen`, `offset*`) and VALU (`clamp`, `mul:2/4`, `div:2`, `op_sel*`, `neg_lo/hi`, `-x`, `|x|`). Unsupported modifiers on an instruction are errors — nothing is silently dropped.
+- **Modifiers:** Memory (`glc`, `slc`, `dlc`, `gds`, `offen`, `idxen`, `offset*`) and VALU (`clamp`, `mul:2/4`, `div:2`, `op_sel*`, `neg_lo/hi`, `-x`, `|x|`). Unsupported modifiers on an instruction are errors; nothing is silently dropped.
 - **Error codes:** Unknown mnemonics return `-ENOSYS`, bad operands return `-EINVAL`, and out-of-range SOPP branch displacements return `-ERANGE`.
 - **Coverage:** Verified byte-for-byte against `llvm-mc` across 6,035 ALU/memory/modifier encodings (`tests/asm_corpus.h`) and 579 DPP encodings (`tests/dpp_corpus.h`). SDWA, export, MIMG, and LDS-direct are rejected.
 - **Code-object invariants:**
@@ -153,7 +153,7 @@ Use `amdoss-npu-cdo --elfs elfs.cdo --no-cores` for DMA-only designs with no com
 
 ### AIE2P Pipeline Hazards & Scheduling
 
-AIE2P has an exposed pipeline with no hardware interlocks. `amdoss-aie2p-as` models LLVM-AIE's AIE2P itinerary latencies (e.g., 7 cycles for vector/scalar loads, 6 cycles for `vmul.f` → `vadd.f`, 5 delay-slot bundles on branches/calls, 6-cycle `call` return):
+AIE2P has an exposed pipeline with no hardware interlocks. `amdoss-aie2p-as` models LLVM-AIE's AIE2P itinerary latencies (e.g., 7 cycles for vector/scalar loads, 6 cycles from `vmul.f` to `vadd.f`, 5 delay-slot bundles on branches/calls, 6-cycle `call` return):
 
 - `--check` walks straight-line paths within a 10-cycle window and fails with source file/line diagnostics on RAW/WAW hazards (enabled by default in `amdoss_add_npu_kernel`; pass `NO_HAZARD_CHECK` for software-pipelined loops that deliberately read one iteration late).
 - `--schedule` automatically inserts NOP bundles to resolve straight-line register hazards.
@@ -197,11 +197,24 @@ Reference hand-written kernels under `tests/aie2p/` demonstrate the complete pip
 
 ## 3. CMake Integration
 
-`find_package(amdoss REQUIRED)` loads `amdossKernel.cmake`, exporting `amdoss_add_gpu_kernel()` and `amdoss_add_npu_kernel()`:
+`find_package(amdoss REQUIRED)` loads `amdossKernel.cmake`, exporting `amdoss_compile_kernel()`, `amdoss_add_gpu_kernel()`, and `amdoss_add_npu_kernel()`:
 
 ```cmake
 find_package(amdoss REQUIRED)
 
+# High-level cleanroom compiler (.amdoss.k -> GFX11 .co or AIE2P PDI + insts)
+amdoss_compile_kernel(my_gpu_cc SOURCE matvec.amdoss.k TARGET gfx1151)
+# Outputs: ${my_gpu_cc_CODE_OBJECT}
+
+amdoss_compile_kernel(my_npu_cc
+  SOURCE npu_mv.amdoss.k
+  TARGET aie2p
+  COLUMNS 8
+  HEADER my_npu_cc.h
+  SYMBOL my_npu_cc)
+# Outputs: ${my_npu_cc_PDI}, ${my_npu_cc_INSTS}
+
+# Low-level assemblers (.amdoss.s / AIE2P .s + placed MLIR)
 amdoss_add_gpu_kernel(my_gpu_kernel SOURCE kernel.s)
 # Outputs: ${my_gpu_kernel_CODE_OBJECT}
 
@@ -215,4 +228,4 @@ amdoss_add_npu_kernel(my_npu_kernel
 # Outputs: ${my_npu_kernel_PDI}, ${my_npu_kernel_INSTS}, ${my_npu_kernel_ELF}
 ```
 
-Override tool paths with `AMDOSS_AS`, `AMDOSS_AIE2P_AS`, `AMDOSS_NPU_IRGEN`, `AMDOSS_NPU_RUNTIME`, `AMDOSS_NPU_CDO`, `AMDOSS_NPU_PDI`, or `AMDOSS_NPU_INSTS`.
+Override tool paths with `AMDOSS_CC`, `AMDOSS_AS`, `AMDOSS_AIE2P_AS`, `AMDOSS_NPU_IRGEN`, `AMDOSS_NPU_RUNTIME`, `AMDOSS_NPU_CDO`, `AMDOSS_NPU_PDI`, or `AMDOSS_NPU_INSTS`.

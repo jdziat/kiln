@@ -107,6 +107,9 @@ void ir_diag_set(struct amdoss_ir_diag *diag, unsigned line, unsigned col,
 
 uint32_t ir_type_bytes(enum amdoss_ir_type t) {
     switch (t) {
+    case AMDOSS_IR_U8:
+    case AMDOSS_IR_I8:
+        return 1u;
     case AMDOSS_IR_F16:
     case AMDOSS_IR_BF16:
         return 2u;
@@ -120,6 +123,9 @@ uint32_t ir_type_bytes(enum amdoss_ir_type t) {
     case AMDOSS_IR_U64:
     case AMDOSS_IR_PTR_GLOBAL:
         return 8u;
+    case AMDOSS_IR_F32X4:
+    case AMDOSS_IR_U32X4:
+        return 16u;
     case AMDOSS_IR_F32X8:
     case AMDOSS_IR_F16X16:
         return 32u;
@@ -132,6 +138,8 @@ const char *ir_type_name(enum amdoss_ir_type t) {
     switch (t) {
     case AMDOSS_IR_VOID: return "void";
     case AMDOSS_IR_BOOL: return "bool";
+    case AMDOSS_IR_U8: return "u8";
+    case AMDOSS_IR_I8: return "i8";
     case AMDOSS_IR_I32: return "i32";
     case AMDOSS_IR_U32: return "u32";
     case AMDOSS_IR_I64: return "i64";
@@ -141,6 +149,8 @@ const char *ir_type_name(enum amdoss_ir_type t) {
     case AMDOSS_IR_F32: return "f32";
     case AMDOSS_IR_PTR_GLOBAL: return "global_ptr";
     case AMDOSS_IR_PTR_SHARED: return "shared_ptr";
+    case AMDOSS_IR_F32X4: return "f32x4";
+    case AMDOSS_IR_U32X4: return "u32x4";
     case AMDOSS_IR_F32X8: return "f32x8";
     case AMDOSS_IR_F16X16: return "f16x16";
     default: return "?";
@@ -148,7 +158,8 @@ const char *ir_type_name(enum amdoss_ir_type t) {
 }
 
 int ir_type_is_int(enum amdoss_ir_type t) {
-    return t == AMDOSS_IR_I32 || t == AMDOSS_IR_U32 ||
+    return t == AMDOSS_IR_U8 || t == AMDOSS_IR_I8 ||
+           t == AMDOSS_IR_I32 || t == AMDOSS_IR_U32 ||
            t == AMDOSS_IR_I64 || t == AMDOSS_IR_U64;
 }
 
@@ -209,6 +220,7 @@ amdoss_ir_kernel *amdoss_ir_kernel_create(amdoss_ir_module *mod, const char *nam
     k->wg_x = wg_x;
     k->wg_y = wg_y;
     k->wg_z = wg_z;
+    k->npu_columns = 1u;
     mod->kernels[mod->kernel_count++] = k;
     return k;
 }
@@ -305,14 +317,22 @@ int amdoss_ir_param_set_shape(amdoss_ir_kernel *k, amdoss_ir_val param,
     return -ENOENT;
 }
 
+int amdoss_ir_kernel_set_npu_columns(amdoss_ir_kernel *k, uint32_t cols) {
+    if (!k) return -EINVAL;
+    if (cols != 1u && cols != 2u && cols != 4u && cols != 8u) return -EINVAL;
+    k->npu_columns = cols;
+    return 0;
+}
+
 int amdoss_ir_add_shared(amdoss_ir_kernel *k, const char *name,
                          enum amdoss_ir_type elem_type, uint32_t count) {
     if (!k || !ir_is_valid_ident(name) || k->shared_count >= IR_MAX_SHARED || count == 0u)
         return -EINVAL;
     uint32_t esz = ir_type_bytes(elem_type);
-    if (esz != 2u && esz != 4u) return -EINVAL;
+    if (esz != 1u && esz != 2u && esz != 4u) return -EINVAL;
     uint64_t bytes = (uint64_t)esz * count;
-    uint32_t off = (k->lds_bytes + 3u) & ~3u;
+    /* Align every LDS allocation to 16 bytes so ds_load_b128/ds_store_b128 are always aligned. */
+    uint32_t off = (k->lds_bytes + 15u) & ~15u;
     if ((uint64_t)off + bytes > 65536u) return -ENOMEM;
 
     uint32_t id = k->shared_count++;
@@ -345,6 +365,17 @@ amdoss_ir_val amdoss_ir_const_u32(amdoss_ir_kernel *k, uint32_t v) {
     in.type = AMDOSS_IR_U32;
     in.scope = AMDOSS_IR_UNIFORM;
     in.imm_u32 = v;
+    return ir_emit(k, &in);
+}
+
+amdoss_ir_val amdoss_ir_const_u64(amdoss_ir_kernel *k, uint64_t v) {
+    struct ir_inst in;
+    memset(&in, 0, sizeof(in));
+    in.op = AMDOSS_IR_OP_CONST_U64;
+    in.type = AMDOSS_IR_U64;
+    in.scope = AMDOSS_IR_UNIFORM;
+    in.imm_u32 = (uint32_t)(v & 0xffffffffull);
+    in.imm2_u32 = (uint32_t)(v >> 32);
     return ir_emit(k, &in);
 }
 
@@ -423,8 +454,9 @@ amdoss_ir_val amdoss_ir_binary(amdoss_ir_kernel *k, enum amdoss_ir_op op,
     in.scope = (ai->scope == AMDOSS_IR_LANE || bi->scope == AMDOSS_IR_LANE)
                    ? AMDOSS_IR_LANE
                    : AMDOSS_IR_UNIFORM;
-    /* GFX11 has no SALU fp32 arithmetic; float ops promote cleanly to LANE. */
-    if (ir_type_is_float(ai->type) || op == AMDOSS_IR_OP_DIV_F32) {
+    /* GFX11 has no SALU fp32 arithmetic or 64-bit integer multiply; promote to LANE. */
+    if (ir_type_is_float(ai->type) || op == AMDOSS_IR_OP_DIV_F32 ||
+        (op == AMDOSS_IR_OP_MUL && (ai->type == AMDOSS_IR_U64 || ai->type == AMDOSS_IR_I64))) {
         in.scope = AMDOSS_IR_LANE;
     }
     return ir_emit(k, &in);
@@ -468,9 +500,10 @@ amdoss_ir_val amdoss_ir_load_global(amdoss_ir_kernel *k, amdoss_ir_val ptr,
     memset(&in, 0, sizeof(in));
     in.op = AMDOSS_IR_OP_LOAD_GLOBAL;
     in.type = p->elem_type;
-    /* Uniform pointer + uniform index with 32-bit element can use SMEM s_load_b32;
-     * 16-bit elements (f16/bf16) load via VMEM global_load_u16. */
-    in.scope = (ii->scope == AMDOSS_IR_UNIFORM && ir_type_bytes(p->elem_type) == 4u)
+    /* Uniform pointer + uniform 32-bit index with 32-bit element can use SMEM s_load_b32;
+     * 8-bit/16-bit elements and 64-bit u64 indices load via VMEM global_load_*. */
+    in.scope = (ii->scope == AMDOSS_IR_UNIFORM && ir_type_bytes(p->elem_type) == 4u &&
+                ii->type != AMDOSS_IR_U64 && ii->type != AMDOSS_IR_I64)
                    ? AMDOSS_IR_UNIFORM
                    : AMDOSS_IR_LANE;
     in.a = ptr;
@@ -488,6 +521,43 @@ int amdoss_ir_store_global(amdoss_ir_kernel *k, amdoss_ir_val ptr,
     struct ir_inst in;
     memset(&in, 0, sizeof(in));
     in.op = AMDOSS_IR_OP_STORE_GLOBAL;
+    in.type = AMDOSS_IR_VOID;
+    in.scope = AMDOSS_IR_LANE;
+    in.a = ptr;
+    in.b = elem_idx;
+    in.c = val;
+    return ir_emit(k, &in) ? 0 : (k->error ? k->error : -ENOMEM);
+}
+
+amdoss_ir_val amdoss_ir_load_global_v4(amdoss_ir_kernel *k, amdoss_ir_val ptr,
+                                       amdoss_ir_val elem_idx) {
+    const struct ir_inst *pi = ir_get(k, ptr);
+    const struct ir_inst *ii = ir_get(k, elem_idx);
+    if (!pi || !ii || pi->op != AMDOSS_IR_OP_PARAM || pi->imm_u32 >= k->param_count) return 0u;
+    const struct ir_param *p = &k->params[pi->imm_u32];
+    if (p->type != AMDOSS_IR_PTR_GLOBAL) return 0u;
+
+    struct ir_inst in;
+    memset(&in, 0, sizeof(in));
+    in.op = AMDOSS_IR_OP_LOAD_GLOBAL_V4;
+    in.type = (p->elem_type == AMDOSS_IR_F32) ? AMDOSS_IR_F32X4 : AMDOSS_IR_U32X4;
+    in.scope = AMDOSS_IR_LANE;
+    in.a = ptr;
+    in.b = elem_idx;
+    return ir_emit(k, &in);
+}
+
+int amdoss_ir_store_global_v4(amdoss_ir_kernel *k, amdoss_ir_val ptr,
+                              amdoss_ir_val elem_idx, amdoss_ir_val val) {
+    const struct ir_inst *pi = ir_get(k, ptr);
+    const struct ir_inst *ii = ir_get(k, elem_idx);
+    const struct ir_inst *vi = ir_get(k, val);
+    if (!pi || !ii || !vi || pi->op != AMDOSS_IR_OP_PARAM || pi->type != AMDOSS_IR_PTR_GLOBAL ||
+        pi->imm_u32 >= k->param_count) return -EINVAL;
+    if (vi->type != AMDOSS_IR_F32X4 && vi->type != AMDOSS_IR_U32X4) return -EINVAL;
+    struct ir_inst in;
+    memset(&in, 0, sizeof(in));
+    in.op = AMDOSS_IR_OP_STORE_GLOBAL_V4;
     in.type = AMDOSS_IR_VOID;
     in.scope = AMDOSS_IR_LANE;
     in.a = ptr;
@@ -523,6 +593,94 @@ int amdoss_ir_store_shared(amdoss_ir_kernel *k, int shared_id,
     in.b = val;
     in.imm_u32 = (uint32_t)shared_id;
     return ir_emit(k, &in) ? 0 : (k->error ? k->error : -ENOMEM);
+}
+
+amdoss_ir_val amdoss_ir_load_shared_v4(amdoss_ir_kernel *k, int shared_id,
+                                       amdoss_ir_val elem_idx) {
+    if (!k || shared_id < 0 || (uint32_t)shared_id >= k->shared_count) return 0u;
+    const struct ir_inst *ii = ir_get(k, elem_idx);
+    if (!ii) return 0u;
+    if (ii->op == AMDOSS_IR_OP_CONST_I32 && (int32_t)ii->imm_u32 < 0) return 0u;
+    if ((ii->op == AMDOSS_IR_OP_CONST_U32 || ii->op == AMDOSS_IR_OP_CONST_I32) &&
+        ((uint64_t)ii->imm_u32 * ir_type_bytes(k->shared[shared_id].elem_type)) % 16u != 0u)
+        return 0u;
+    struct ir_inst in;
+    memset(&in, 0, sizeof(in));
+    in.op = AMDOSS_IR_OP_LOAD_SHARED_V4;
+    in.type = (k->shared[shared_id].elem_type == AMDOSS_IR_F32)
+                  ? AMDOSS_IR_F32X4 : AMDOSS_IR_U32X4;
+    in.scope = AMDOSS_IR_LANE;
+    in.a = elem_idx;
+    in.imm_u32 = (uint32_t)shared_id;
+    return ir_emit(k, &in);
+}
+
+int amdoss_ir_store_shared_v4(amdoss_ir_kernel *k, int shared_id,
+                              amdoss_ir_val elem_idx, amdoss_ir_val val) {
+    if (!k || shared_id < 0 || (uint32_t)shared_id >= k->shared_count) return -EINVAL;
+    const struct ir_inst *ii = ir_get(k, elem_idx);
+    const struct ir_inst *vi = ir_get(k, val);
+    if (!ii || !vi) return -EINVAL;
+    if (vi->type != AMDOSS_IR_F32X4 && vi->type != AMDOSS_IR_U32X4) return -EINVAL;
+    if (ii->op == AMDOSS_IR_OP_CONST_I32 && (int32_t)ii->imm_u32 < 0) return -EINVAL;
+    if ((ii->op == AMDOSS_IR_OP_CONST_U32 || ii->op == AMDOSS_IR_OP_CONST_I32) &&
+        ((uint64_t)ii->imm_u32 * ir_type_bytes(k->shared[shared_id].elem_type)) % 16u != 0u)
+        return -EINVAL;
+    struct ir_inst in;
+    memset(&in, 0, sizeof(in));
+    in.op = AMDOSS_IR_OP_STORE_SHARED_V4;
+    in.type = AMDOSS_IR_VOID;
+    in.scope = AMDOSS_IR_LANE;
+    in.a = elem_idx;
+    in.b = val;
+    in.imm_u32 = (uint32_t)shared_id;
+    return ir_emit(k, &in) ? 0 : (k->error ? k->error : -ENOMEM);
+}
+
+amdoss_ir_val amdoss_ir_vec4_make(amdoss_ir_kernel *k, amdoss_ir_val a,
+                                  amdoss_ir_val b, amdoss_ir_val c, amdoss_ir_val d) {
+    const struct ir_inst *ai = ir_get(k, a);
+    const struct ir_inst *bi = ir_get(k, b);
+    const struct ir_inst *ci = ir_get(k, c);
+    const struct ir_inst *di = ir_get(k, d);
+    if (!ai || !bi || !ci || !di) return 0u;
+    enum amdoss_ir_type vtype = AMDOSS_IR_VOID;
+    if (ai->type == AMDOSS_IR_F32 && bi->type == AMDOSS_IR_F32 &&
+        ci->type == AMDOSS_IR_F32 && di->type == AMDOSS_IR_F32) {
+        vtype = AMDOSS_IR_F32X4;
+    } else if ((ai->type == AMDOSS_IR_U32 || ai->type == AMDOSS_IR_I32) &&
+               (bi->type == AMDOSS_IR_U32 || bi->type == AMDOSS_IR_I32) &&
+               (ci->type == AMDOSS_IR_U32 || ci->type == AMDOSS_IR_I32) &&
+               (di->type == AMDOSS_IR_U32 || di->type == AMDOSS_IR_I32)) {
+        vtype = AMDOSS_IR_U32X4;
+    } else {
+        return 0u;
+    }
+    struct ir_inst in;
+    memset(&in, 0, sizeof(in));
+    in.op = AMDOSS_IR_OP_VEC4_MAKE;
+    in.type = vtype;
+    in.scope = AMDOSS_IR_LANE;
+    in.a = a;
+    in.b = b;
+    in.c = c;
+    in.d = d;
+    return ir_emit(k, &in);
+}
+
+amdoss_ir_val amdoss_ir_vec4_extract(amdoss_ir_kernel *k, amdoss_ir_val vec4,
+                                     uint32_t index) {
+    const struct ir_inst *vi = ir_get(k, vec4);
+    if (!vi || (vi->type != AMDOSS_IR_F32X4 && vi->type != AMDOSS_IR_U32X4) || index >= 4u)
+        return 0u;
+    struct ir_inst in;
+    memset(&in, 0, sizeof(in));
+    in.op = AMDOSS_IR_OP_VEC4_EXTRACT;
+    in.type = (vi->type == AMDOSS_IR_F32X4) ? AMDOSS_IR_F32 : AMDOSS_IR_U32;
+    in.scope = AMDOSS_IR_LANE;
+    in.a = vec4;
+    in.imm_u32 = index;
+    return ir_emit(k, &in);
 }
 
 amdoss_ir_val amdoss_ir_atomic_add_u32(amdoss_ir_kernel *k, amdoss_ir_val ptr,
@@ -578,6 +736,40 @@ amdoss_ir_val amdoss_ir_wave_reduce(amdoss_ir_kernel *k, enum amdoss_ir_op op,
     return ir_emit(k, &in);
 }
 
+amdoss_ir_val amdoss_ir_dot(amdoss_ir_kernel *k, enum amdoss_ir_op op,
+                            amdoss_ir_val a, amdoss_ir_val b, amdoss_ir_val c) {
+    const struct ir_inst *ai = ir_get(k, a);
+    const struct ir_inst *bi = ir_get(k, b);
+    const struct ir_inst *ci = ir_get(k, c);
+    if (!ai || !bi || !ci) return 0u;
+    if ((ai->type != AMDOSS_IR_U32 && ai->type != AMDOSS_IR_I32) ||
+        (bi->type != AMDOSS_IR_U32 && bi->type != AMDOSS_IR_I32)) {
+        return 0u;
+    }
+    enum amdoss_ir_type rt = AMDOSS_IR_VOID;
+    if (op == AMDOSS_IR_OP_DOT2_F32_F16 || op == AMDOSS_IR_OP_DOT2_F32_BF16) {
+        if (ci->type != AMDOSS_IR_F32) return 0u;
+        rt = AMDOSS_IR_F32;
+    } else if (op == AMDOSS_IR_OP_DOT4_I32_I8) {
+        if (ci->type != AMDOSS_IR_I32) return 0u;
+        rt = AMDOSS_IR_I32;
+    } else if (op == AMDOSS_IR_OP_DOT4_U32_U8) {
+        if (ci->type != AMDOSS_IR_U32) return 0u;
+        rt = AMDOSS_IR_U32;
+    } else {
+        return 0u;
+    }
+    struct ir_inst in;
+    memset(&in, 0, sizeof(in));
+    in.op = op;
+    in.type = rt;
+    in.scope = AMDOSS_IR_LANE;
+    in.a = a;
+    in.b = b;
+    in.c = c;
+    return ir_emit(k, &in);
+}
+
 amdoss_ir_val amdoss_ir_frag_zero_f32x8(amdoss_ir_kernel *k) {
     struct ir_inst in;
     memset(&in, 0, sizeof(in));
@@ -598,6 +790,17 @@ amdoss_ir_val amdoss_ir_frag_splat_f16x16(amdoss_ir_kernel *k, amdoss_ir_val f32
     return ir_emit(k, &in);
 }
 
+amdoss_ir_val amdoss_ir_frag_splat_bf16x16(amdoss_ir_kernel *k, amdoss_ir_val f32_val) {
+    if (!ir_get(k, f32_val)) return 0u;
+    struct ir_inst in;
+    memset(&in, 0, sizeof(in));
+    in.op = AMDOSS_IR_OP_FRAG_SPLAT_BF16X16;
+    in.type = AMDOSS_IR_F16X16;
+    in.scope = AMDOSS_IR_LANE;
+    in.a = f32_val;
+    return ir_emit(k, &in);
+}
+
 amdoss_ir_val amdoss_ir_frag_load_f16x16(amdoss_ir_kernel *k, amdoss_ir_val ptr,
                                          amdoss_ir_val base_elem_idx,
                                          amdoss_ir_val stride_elems) {
@@ -611,6 +814,58 @@ amdoss_ir_val amdoss_ir_frag_load_f16x16(amdoss_ir_kernel *k, amdoss_ir_val ptr,
     in.b = base_elem_idx;
     in.c = stride_elems;
     return ir_emit(k, &in);
+}
+
+amdoss_ir_val amdoss_ir_frag_load_shared_f16x16(amdoss_ir_kernel *k, int shared_id,
+                                                amdoss_ir_val base_elem_idx,
+                                                amdoss_ir_val stride_elems) {
+    if (!k || shared_id < 0 || (uint32_t)shared_id >= k->shared_count) return 0u;
+    if (k->shared[shared_id].elem_type != AMDOSS_IR_F16 &&
+        k->shared[shared_id].elem_type != AMDOSS_IR_BF16)
+        return 0u;
+    const struct ir_inst *bi = ir_get(k, base_elem_idx);
+    const struct ir_inst *si = ir_get(k, stride_elems);
+    if (!bi || !si) return 0u;
+    if ((bi->op == AMDOSS_IR_OP_CONST_I32 && (int32_t)bi->imm_u32 < 0) ||
+        (si->op == AMDOSS_IR_OP_CONST_I32 && (int32_t)si->imm_u32 < 0))
+        return 0u;
+    if ((bi->op == AMDOSS_IR_OP_CONST_U32 || bi->op == AMDOSS_IR_OP_CONST_I32) &&
+        (bi->imm_u32 % 8u) != 0u)
+        return 0u;
+    if ((si->op == AMDOSS_IR_OP_CONST_U32 || si->op == AMDOSS_IR_OP_CONST_I32) &&
+        (si->imm_u32 % 8u) != 0u)
+        return 0u;
+    struct ir_inst in;
+    memset(&in, 0, sizeof(in));
+    in.op = AMDOSS_IR_OP_FRAG_LOAD_SHARED_F16X16;
+    in.type = AMDOSS_IR_F16X16;
+    in.scope = AMDOSS_IR_LANE;
+    in.a = base_elem_idx;
+    in.b = stride_elems;
+    in.imm_u32 = (uint32_t)shared_id;
+    return ir_emit(k, &in);
+}
+
+int amdoss_ir_frag_store_f32x8(amdoss_ir_kernel *k, amdoss_ir_val ptr,
+                               amdoss_ir_val base_elem_idx,
+                               amdoss_ir_val stride_elems,
+                               amdoss_ir_val frag) {
+    const struct ir_inst *pi = ir_get(k, ptr);
+    const struct ir_inst *fi = ir_get(k, frag);
+    if (!pi || pi->op != AMDOSS_IR_OP_PARAM || pi->type != AMDOSS_IR_PTR_GLOBAL ||
+        !ir_get(k, base_elem_idx) || !ir_get(k, stride_elems) ||
+        !fi || fi->type != AMDOSS_IR_F32X8)
+        return -EINVAL;
+    struct ir_inst in;
+    memset(&in, 0, sizeof(in));
+    in.op = AMDOSS_IR_OP_FRAG_STORE_F32X8;
+    in.type = AMDOSS_IR_VOID;
+    in.scope = AMDOSS_IR_LANE;
+    in.a = ptr;
+    in.b = base_elem_idx;
+    in.c = stride_elems;
+    in.d = frag;
+    return ir_emit(k, &in) ? 0 : (k->error ? k->error : -ENOMEM);
 }
 
 amdoss_ir_val amdoss_ir_frag_extract_f32(amdoss_ir_kernel *k, amdoss_ir_val frag,
@@ -647,6 +902,26 @@ amdoss_ir_val amdoss_ir_wmma_f32_16x16x16(amdoss_ir_kernel *k, amdoss_ir_val a,
     return ir_emit(k, &in);
 }
 
+amdoss_ir_val amdoss_ir_wmma_f32_16x16x16_bf16(amdoss_ir_kernel *k, amdoss_ir_val a,
+                                               amdoss_ir_val b, amdoss_ir_val c) {
+    const struct ir_inst *ai = ir_get(k, a);
+    const struct ir_inst *bi = ir_get(k, b);
+    const struct ir_inst *ci = ir_get(k, c);
+    if (!ai || !bi || !ci) return 0u;
+    if (ai->type != AMDOSS_IR_F16X16 || bi->type != AMDOSS_IR_F16X16 ||
+        ci->type != AMDOSS_IR_F32X8)
+        return 0u;
+    struct ir_inst in;
+    memset(&in, 0, sizeof(in));
+    in.op = AMDOSS_IR_OP_WMMA_F32_16X16X16_BF16;
+    in.type = AMDOSS_IR_F32X8;
+    in.scope = AMDOSS_IR_LANE;
+    in.a = a;
+    in.b = b;
+    in.c = c;
+    return ir_emit(k, &in);
+}
+
 amdoss_ir_val amdoss_ir_slot_alloc(amdoss_ir_kernel *k, enum amdoss_ir_type type,
                                    enum amdoss_ir_scope scope, amdoss_ir_val init) {
     if (!k) return 0u;
@@ -655,7 +930,8 @@ amdoss_ir_val amdoss_ir_slot_alloc(amdoss_ir_kernel *k, enum amdoss_ir_type type
     memset(&in, 0, sizeof(in));
     in.op = AMDOSS_IR_OP_SLOT_ALLOC;
     in.type = type;
-    in.scope = (ir_type_is_float(type) || type == AMDOSS_IR_F32X8 || type == AMDOSS_IR_F16X16)
+    in.scope = (ir_type_is_float(type) || type == AMDOSS_IR_F32X4 || type == AMDOSS_IR_U32X4 ||
+                type == AMDOSS_IR_F32X8 || type == AMDOSS_IR_F16X16)
                    ? AMDOSS_IR_LANE
                    : scope;
     in.a = init;
@@ -793,6 +1069,7 @@ struct cf_frame {
     int is_loop;
     int has_else;
     int divergent;
+    uint32_t wave_op_line;
 };
 
 int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
@@ -818,7 +1095,7 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
             const struct ir_inst *in = &k->insts[i];
             if (in->dead) continue;
             amdoss_ir_val id = i + 1u;
-            if (in->a >= id || in->b >= id || in->c >= id) {
+            if (in->a >= id || in->b >= id || in->c >= id || in->d >= id) {
                 ir_diag_set(diag, in->line, 0,
                             "kernel '%s': SSA operand out of order at %%%u", k->name, id);
                 verify_rc = -EINVAL;
@@ -835,6 +1112,7 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
                 stack[sp].is_loop = 0;
                 stack[sp].has_else = 0;
                 stack[sp].divergent = (in->scope == AMDOSS_IR_LANE);
+                stack[sp].wave_op_line = 0u;
                 if (stack[sp].divergent) div_depth++;
                 sp++;
                 break;
@@ -865,6 +1143,7 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
                 stack[sp].is_loop = 1;
                 stack[sp].has_else = 0;
                 stack[sp].divergent = 0;
+                stack[sp].wave_op_line = 0u;
                 sp++;
                 break;
             case AMDOSS_IR_OP_LOOP_COND: {
@@ -886,14 +1165,31 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
             case AMDOSS_IR_OP_LOOP_BREAK:
             case AMDOSS_IR_OP_LOOP_CONTINUE:
             case AMDOSS_IR_OP_LOOP_STEP: {
-                int in_loop = 0;
+                int loop_idx = -1;
                 for (int s = (int)sp - 1; s >= 0; --s) {
-                    if (stack[s].is_loop) { in_loop = 1; break; }
+                    if (stack[s].is_loop) { loop_idx = s; break; }
                 }
-                if (!in_loop) {
+                if (loop_idx < 0) {
                     ir_diag_set(diag, in->line, 0, "break/continue outside loop in '%s'", k->name);
                     verify_rc = -EINVAL;
                     goto verify_done;
+                }
+                /* A divergent break or continue masks exec for exiting lanes, turning the
+                 * enclosing uniform loop divergent and forbidding barrier/wmma/fragment ops
+                 * anywhere in that loop body (both before and after the divergent jump). */
+                if ((in->op == AMDOSS_IR_OP_LOOP_BREAK ||
+                     in->op == AMDOSS_IR_OP_LOOP_CONTINUE) && div_depth > 0u) {
+                    if (stack[loop_idx].wave_op_line) {
+                        ir_diag_set(diag, stack[loop_idx].wave_op_line, 0,
+                                    "kernel '%s': barrier/wmma/fragment op forbidden in loop with divergent break/continue",
+                                    k->name);
+                        verify_rc = -EINVAL;
+                        goto verify_done;
+                    }
+                    if (!stack[loop_idx].divergent) {
+                        stack[loop_idx].divergent = 1;
+                        div_depth++;
+                    }
                 }
                 break;
             }
@@ -913,6 +1209,10 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
                                 k->name);
                     verify_rc = -EINVAL;
                     goto verify_done;
+                }
+                for (uint32_t s = 0; s < sp; ++s) {
+                    if (stack[s].is_loop && !stack[s].wave_op_line)
+                        stack[s].wave_op_line = in->line ? in->line : 1u;
                 }
                 break;
             case AMDOSS_IR_OP_SLOT_ALLOC:
@@ -948,11 +1248,44 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
                 break;
             }
             case AMDOSS_IR_OP_WMMA_F32_16X16X16:
+            case AMDOSS_IR_OP_WMMA_F32_16X16X16_BF16:
+            case AMDOSS_IR_OP_FRAG_LOAD_F16X16:
+            case AMDOSS_IR_OP_FRAG_LOAD_SHARED_F16X16:
+            case AMDOSS_IR_OP_FRAG_STORE_F32X8:
                 if (div_depth > 0u) {
                     ir_diag_set(diag, in->line, 0,
-                                "kernel '%s': wmma requires uniform wave32 execution (outside divergent CF)",
+                                "kernel '%s': wmma/fragment op requires uniform wave32 execution (outside divergent CF)",
                                 k->name);
                     verify_rc = -EINVAL;
+                    goto verify_done;
+                }
+                for (uint32_t s = 0; s < sp; ++s) {
+                    if (stack[s].is_loop && !stack[s].wave_op_line)
+                        stack[s].wave_op_line = in->line ? in->line : 1u;
+                }
+                break;
+            case AMDOSS_IR_OP_CAST: {
+                const struct ir_inst *src = ir_get(k, in->a);
+                if (src && (((in->type == AMDOSS_IR_U64 || in->type == AMDOSS_IR_I64) &&
+                             ir_type_is_float(src->type)) ||
+                            ((src->type == AMDOSS_IR_U64 || src->type == AMDOSS_IR_I64) &&
+                             ir_type_is_float(in->type)))) {
+                    ir_diag_set(diag, in->line, 0,
+                                "kernel '%s': float and 64-bit integer casts are not supported",
+                                k->name);
+                    verify_rc = -ENOTSUP;
+                    goto verify_done;
+                }
+                break;
+            }
+            case AMDOSS_IR_OP_MIN:
+            case AMDOSS_IR_OP_MAX:
+            case AMDOSS_IR_OP_DIV_F32:
+                if (in->type == AMDOSS_IR_U64 || in->type == AMDOSS_IR_I64) {
+                    ir_diag_set(diag, in->line, 0,
+                                "kernel '%s': min/max/div are not supported for 64-bit integers",
+                                k->name);
+                    verify_rc = -ENOTSUP;
                     goto verify_done;
                 }
                 break;
@@ -979,6 +1312,7 @@ static const char *ir_op_name(enum amdoss_ir_op op) {
     case AMDOSS_IR_OP_PARAM: return "param";
     case AMDOSS_IR_OP_CONST_I32: return "const.i32";
     case AMDOSS_IR_OP_CONST_U32: return "const.u32";
+    case AMDOSS_IR_OP_CONST_U64: return "const.u64";
     case AMDOSS_IR_OP_CONST_F32: return "const.f32";
     case AMDOSS_IR_OP_BUILTIN: return "builtin";
     case AMDOSS_IR_OP_CAST: return "cast";
@@ -1011,19 +1345,32 @@ static const char *ir_op_name(enum amdoss_ir_op op) {
     case AMDOSS_IR_OP_CMP_GE: return "cmp.ge";
     case AMDOSS_IR_OP_LOAD_GLOBAL: return "load.global";
     case AMDOSS_IR_OP_STORE_GLOBAL: return "store.global";
+    case AMDOSS_IR_OP_LOAD_GLOBAL_V4: return "load.global.v4";
+    case AMDOSS_IR_OP_STORE_GLOBAL_V4: return "store.global.v4";
     case AMDOSS_IR_OP_LOAD_SHARED: return "load.shared";
     case AMDOSS_IR_OP_STORE_SHARED: return "store.shared";
+    case AMDOSS_IR_OP_LOAD_SHARED_V4: return "load.shared.v4";
+    case AMDOSS_IR_OP_STORE_SHARED_V4: return "store.shared.v4";
+    case AMDOSS_IR_OP_VEC4_MAKE: return "vec4.make";
+    case AMDOSS_IR_OP_VEC4_EXTRACT: return "vec4.extract";
     case AMDOSS_IR_OP_ATOMIC_ADD_U32: return "atomic.add.u32";
     case AMDOSS_IR_OP_BARRIER: return "barrier";
     case AMDOSS_IR_OP_WAVE_SHUFFLE: return "wave.shuffle";
     case AMDOSS_IR_OP_WAVE_REDUCE_SUM: return "wave.reduce.sum";
     case AMDOSS_IR_OP_WAVE_REDUCE_MAX: return "wave.reduce.max";
+    case AMDOSS_IR_OP_DOT2_F32_F16: return "dot2.f32.f16";
+    case AMDOSS_IR_OP_DOT2_F32_BF16: return "dot2.f32.bf16";
+    case AMDOSS_IR_OP_DOT4_I32_I8: return "dot4.i32.i8";
+    case AMDOSS_IR_OP_DOT4_U32_U8: return "dot4.u32.u8";
     case AMDOSS_IR_OP_FRAG_ZERO_F32X8: return "frag.zero.f32x8";
-    case AMDOSS_IR_OP_FRAG_PACK_F16X16: return "frag.pack.f16x16";
     case AMDOSS_IR_OP_FRAG_SPLAT_F16X16: return "frag.splat.f16x16";
+    case AMDOSS_IR_OP_FRAG_SPLAT_BF16X16: return "frag.splat.bf16x16";
     case AMDOSS_IR_OP_FRAG_LOAD_F16X16: return "frag.load.f16x16";
+    case AMDOSS_IR_OP_FRAG_LOAD_SHARED_F16X16: return "frag.load.shared.f16x16";
+    case AMDOSS_IR_OP_FRAG_STORE_F32X8: return "frag.store.f32x8";
     case AMDOSS_IR_OP_FRAG_EXTRACT_F32: return "frag.extract.f32";
     case AMDOSS_IR_OP_WMMA_F32_16X16X16: return "wmma.f32.16x16x16.f16";
+    case AMDOSS_IR_OP_WMMA_F32_16X16X16_BF16: return "wmma.f32.16x16x16.bf16";
     case AMDOSS_IR_OP_SLOT_ALLOC: return "slot.alloc";
     case AMDOSS_IR_OP_SLOT_LOAD: return "slot.load";
     case AMDOSS_IR_OP_SLOT_STORE: return "slot.store";
@@ -1064,13 +1411,18 @@ int amdoss_ir_dump(const amdoss_ir_module *mod, char **out_text) {
             if (in->a) ir_sb_printf(&sb, " %%%u", in->a);
             if (in->b) ir_sb_printf(&sb, ", %%%u", in->b);
             if (in->c) ir_sb_printf(&sb, ", %%%u", in->c);
+            if (in->d) ir_sb_printf(&sb, ", %%%u", in->d);
             if (in->op == AMDOSS_IR_OP_CONST_I32) {
                 int32_t v;
                 memcpy(&v, &in->imm_u32, sizeof(v));
                 ir_sb_printf(&sb, " %d", v);
+            } else if (in->op == AMDOSS_IR_OP_CONST_U64) {
+                uint64_t v = ((uint64_t)in->imm2_u32 << 32) | (uint64_t)in->imm_u32;
+                ir_sb_printf(&sb, " #%llu", (unsigned long long)v);
             } else if (in->op == AMDOSS_IR_OP_CONST_U32 ||
                        in->op == AMDOSS_IR_OP_PARAM ||
                        in->op == AMDOSS_IR_OP_BUILTIN ||
+                       in->op == AMDOSS_IR_OP_VEC4_EXTRACT ||
                        in->op == AMDOSS_IR_OP_FRAG_EXTRACT_F32) {
                 ir_sb_printf(&sb, " #%u", in->imm_u32);
             } else if (in->op == AMDOSS_IR_OP_CONST_F32) {

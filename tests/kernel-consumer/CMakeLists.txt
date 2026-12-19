@@ -13,13 +13,32 @@ foreach(var AMDOSS_TEST_CORE AMDOSS_TEST_PLACED AMDOSS_TEST_RUNTIME)
   endif()
 endforeach()
 
-if(NOT COMMAND amdoss_add_gpu_kernel OR NOT COMMAND amdoss_add_npu_kernel)
+if(NOT COMMAND amdoss_add_gpu_kernel OR NOT COMMAND amdoss_add_npu_kernel OR
+   NOT COMMAND amdoss_compile_kernel)
   message(FATAL_ERROR "find_package(amdoss) did not provide the kernel module")
 endif()
 
 amdoss_add_gpu_kernel(consumer_gpu_kernel SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/gpu_kernel.s")
 if(NOT consumer_gpu_kernel_CODE_OBJECT)
   message(FATAL_ERROR "amdoss_add_gpu_kernel did not report its code object")
+endif()
+
+amdoss_compile_kernel(consumer_cc_gpu_kernel
+  SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/vadd.amdoss.k"
+  TARGET gfx1151)
+if(NOT consumer_cc_gpu_kernel_CODE_OBJECT)
+  message(FATAL_ERROR "amdoss_compile_kernel (GPU) did not report its code object")
+endif()
+
+amdoss_compile_kernel(consumer_cc_npu_kernel
+  SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/npu_sq7_8c.amdoss.k"
+  TARGET aie2p
+  COLUMNS 8
+  OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/cc_npu"
+  HEADER "${CMAKE_CURRENT_BINARY_DIR}/consumer_cc_npu.h"
+  SYMBOL consumer_cc_npu)
+if(NOT consumer_cc_npu_kernel_PDI OR NOT consumer_cc_npu_kernel_INSTS)
+  message(FATAL_ERROR "amdoss_compile_kernel (AIE2P) did not report its outputs")
 endif()
 
 amdoss_add_npu_kernel(consumer_npu_kernel
@@ -52,7 +71,8 @@ endif()
 
 add_executable(consumer_kernel_check "${CMAKE_CURRENT_SOURCE_DIR}/check.c")
 target_include_directories(consumer_kernel_check PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-add_dependencies(consumer_kernel_check consumer_npu_kernel consumer_gpu_kernel)
+add_dependencies(consumer_kernel_check
+  consumer_npu_kernel consumer_gpu_kernel consumer_cc_gpu_kernel consumer_cc_npu_kernel)
 add_custom_command(TARGET consumer_kernel_check POST_BUILD
-  COMMAND consumer_kernel_check "${consumer_gpu_kernel_CODE_OBJECT}"
+  COMMAND consumer_kernel_check "${consumer_gpu_kernel_CODE_OBJECT}" "${consumer_cc_gpu_kernel_CODE_OBJECT}"
   VERBATIM)
