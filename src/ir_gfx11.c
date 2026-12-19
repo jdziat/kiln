@@ -130,12 +130,20 @@ static void wait_vgpr(struct gfx11_emit_ctx *c, uint16_t base, uint8_t width) {
     }
 }
 
-static void push_vmcnt(struct gfx11_emit_ctx *c, uint16_t lo, uint16_t hi) {
-    /* WAW safety: wait if any in-flight VMEM load targets an overlapping VGPR. */
-    uint8_t w = (uint8_t)(hi - lo + 1u);
-    if (vmcnt_find_newest_overlap(c, lo, w) >= 0) {
-        wait_vgpr(c, lo, w);
+static void wait_vgpr_waw(struct gfx11_emit_ctx *c, uint16_t base, uint8_t width) {
+    int need_wait = (vmcnt_find_newest_overlap(c, base, width) >= 0);
+    for (uint8_t i = 0; !need_wait && i < width && (uint32_t)base + i < GFX11_MAX_VGPR; ++i) {
+        if (c->lgkm_v_dirty[base + i]) need_wait = 1;
     }
+    if (need_wait) {
+        wait_vgpr(c, base, width);
+    }
+}
+
+static void push_vmcnt(struct gfx11_emit_ctx *c, uint16_t lo, uint16_t hi) {
+    /* WAW safety: wait if any in-flight VMEM or LDS load targets an overlapping VGPR. */
+    uint8_t w = (uint8_t)(hi - lo + 1u);
+    wait_vgpr_waw(c, lo, w);
     if (c->vmcnt_q_len >= 62u) {
         ir_sb_append(c->sb, "  s_waitcnt vmcnt(31)\n");
         vmcnt_pop_to_keep(c, 31u);
@@ -195,16 +203,6 @@ static void wait_val(struct gfx11_emit_ctx *c, amdoss_ir_val v, int for_mem_sadd
     struct reg_loc loc = c->locs[v];
     if (loc.bank == 'v') wait_vgpr(c, loc.reg, loc.width);
     else if (loc.bank == 's') wait_sgpr(c, loc.reg, loc.width, for_mem_saddr);
-}
-
-static void wait_vgpr_waw(struct gfx11_emit_ctx *c, uint16_t base, uint8_t width) {
-    int need_wait = (vmcnt_find_newest_overlap(c, base, width) >= 0);
-    for (uint8_t i = 0; !need_wait && i < width && (uint32_t)base + i < GFX11_MAX_VGPR; ++i) {
-        if (c->lgkm_v_dirty[base + i]) need_wait = 1;
-    }
-    if (need_wait) {
-        wait_vgpr(c, base, width);
-    }
 }
 
 static void clear_vgpr_dirty(struct gfx11_emit_ctx *c, uint16_t base, uint8_t width) {
@@ -674,6 +672,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                     ir_sb_printf(sb, "  s_mov_b32 s%u, 0x%x\n", dst.reg, wv);
                     clear_sgpr_dirty(c, dst.reg, 1);
                 } else {
+                    wait_vgpr_waw(c, dst.reg, 1);
                     ir_sb_printf(sb, "  v_mov_b32_e32 v%u, 0x%x\n", dst.reg, wv);
                     clear_vgpr_dirty(c, dst.reg, 1);
                 }
@@ -898,6 +897,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                 }
                 clear_sgpr_dirty(c, dst.reg, 1);
             } else {
+                wait_vgpr_waw(c, dst.reg, 1);
                 uint16_t va = ensure_vgpr(c, in->a, c->v_tmp0);
                 switch (in->op) {
                 case AMDOSS_IR_OP_NEG:
@@ -1091,6 +1091,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                     clear_sgpr_dirty(c, dst.reg, 1);
                 }
             } else {
+                wait_vgpr_waw(c, dst.reg, 1);
                 uint16_t va = ensure_vgpr(c, in->a, c->v_tmp0);
                 uint16_t vb = ensure_vgpr(c, in->b, c->v_tmp1);
                 if (in->op == AMDOSS_IR_OP_DIV_F32) {
@@ -1134,6 +1135,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             wait_val(c, in->a, 0);
             wait_val(c, in->b, 0);
             wait_val(c, in->c, 0);
+            wait_vgpr_waw(c, dst.reg, 1);
             uint16_t va = ensure_vgpr(c, in->a, c->v_tmp0);
             uint16_t vb = ensure_vgpr(c, in->b, c->v_tmp1);
             uint16_t vc = ensure_vgpr(c, in->c, c->v_tmp2);
@@ -1154,6 +1156,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                 ir_sb_printf(sb, "  s_cselect_b32 s%u, %s, %s\n", dst.reg, ob, oc);
                 clear_sgpr_dirty(c, dst.reg, 1);
             } else {
+                wait_vgpr_waw(c, dst.reg, 1);
                 uint16_t vb = ensure_vgpr(c, in->b, c->v_tmp0);
                 uint16_t vc = ensure_vgpr(c, in->c, c->v_tmp1);
                 struct reg_loc cloc = c->locs[in->a];
@@ -1488,6 +1491,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             /* ds_bpermute_b32 takes byte lane index (lane * 4) + lgkmcnt(0). */
             wait_val(c, in->a, 0);
             wait_val(c, in->b, 0);
+            wait_vgpr_waw(c, dst.reg, 1);
             uint16_t vv = ensure_vgpr(c, in->a, c->v_tmp0);
             uint16_t vl = ensure_vgpr(c, in->b, c->v_tmp1);
             ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 2, v%u\n", c->v_tmp1, vl);

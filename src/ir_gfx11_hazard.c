@@ -85,7 +85,8 @@ struct vmcnt_entry {
 };
 
 static void vmcnt_fifo_trim(struct vmcnt_entry *q, size_t *qlen, unsigned keep) {
-    if (keep >= 64u) return;
+    /* On GFX11, s_waitcnt vmcnt(63) is a hardware no-op (max waitable count is 62). */
+    if (keep >= 63u) return;
     if (*qlen > (size_t)keep) {
         size_t drop = *qlen - (size_t)keep;
         if (keep > 0u) {
@@ -387,6 +388,39 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
         }
         if (!is_store && !starts_with(mnem, "s_cmp_") && nops > 0 && has_r[0]) {
             if (r[0].bank == 'v') {
+                /* WAW check: writing a VGPR with an outstanding unwaited VMEM/LDS load. */
+                if (!is_fmac) {
+                    for (unsigned reg = r[0].lo; reg <= r[0].hi; ++reg) {
+                        int hit = -1;
+                        for (int qi = (int)vmcnt_q_len - 1; qi >= 0; --qi) {
+                            if (reg >= vmcnt_q[qi].lo && reg <= vmcnt_q[qi].hi) {
+                                hit = qi;
+                                break;
+                            }
+                        }
+                        if (hit >= 0) {
+                            unsigned bit_idx = reg - vmcnt_q[hit].lo;
+                            uint32_t bit = (bit_idx < 32u) ? (1u << bit_idx) : 0u;
+                            if (bit == 0u || !(vmcnt_q[hit].reported_mask & bit)) {
+                                char rname[24];
+                                snprintf(rname, sizeof(rname), "v%u", reg);
+                                record_hazard(out_hazards, max_hazards, out_count,
+                                              AMDOSS_GFX11_HAZARD_VMCNT, line_no, rname,
+                                              "%s writes v%u with pending VMEM load (WAW hazard)",
+                                              mnem, reg);
+                                vmcnt_q[hit].reported_mask |= bit;
+                            }
+                        }
+                        if (lgkm_v_pending[reg]) {
+                            char rname[24];
+                            snprintf(rname, sizeof(rname), "v%u", reg);
+                            record_hazard(out_hazards, max_hazards, out_count,
+                                          AMDOSS_GFX11_HAZARD_LGKMCNT, line_no, rname,
+                                          "%s writes v%u with pending LDS/bpermute op (WAW hazard)",
+                                          mnem, reg);
+                        }
+                    }
+                }
                 if (is_global_load) {
                     if (vmcnt_q_len == 64u) {
                         char rname[24];

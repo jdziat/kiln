@@ -1,6 +1,6 @@
 /* Check the consumer's kernels. argv[1] is the GPU code object built by
- * amdoss_add_gpu_kernel(); the NPU image is embedded by amdoss_add_npu_kernel()
- * through consumer_kernel.h. */
+ * amdoss_add_gpu_kernel(), argv[2] is the one built by amdoss_compile_kernel();
+ * the NPU images are embedded through consumer_kernel.h and consumer_cc_npu.h. */
 #include "consumer_kernel.h"
 #include "consumer_cc_npu.h"
 

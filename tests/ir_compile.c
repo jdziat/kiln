@@ -418,6 +418,22 @@ int main(void) {
     amdoss_ir_free(uco);
     amdoss_ir_free(uasm);
 
+    /* Statement-form atomic_add (unused return value) followed immediately by 32-bit ALU
+     * reusing the expired VGPR must emit s_waitcnt vmcnt(0) to prevent WAW corruption. */
+    const char *src_atomic_waw =
+        "kernel atomic_waw(global u32* counter, global u32* out) workgroup(64) {\n"
+        "  lane u32 i = lane_id.x;\n"
+        "  atomic_add(counter, i, 1u);\n"
+        "  lane u32 x = i + 3u;\n"
+        "  out[i] = x;\n"
+        "}\n";
+    CHECK(amdoss_ir_compile_source_gfx11(src_atomic_waw, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
+          "statement-form atomic_add followed by ALU must compile with 0 WAW hazards");
+    CHECK(uasm && strstr(uasm, "s_waitcnt vmcnt(0)") != NULL,
+          "unused atomic_add destination reuse must emit s_waitcnt vmcnt(0)");
+    amdoss_ir_free(uco);
+    amdoss_ir_free(uasm);
+
     printf("ir-compile: all offline GFX11 & AIE2P compiler checks passed\n");
     return 0;
 }

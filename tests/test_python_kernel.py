@@ -154,7 +154,15 @@ def main() -> int:
                     want = (va[i] + vb[i]) * GLOBAL_SCALE
                     assert vc[i] == want, f"GPU graph replay mismatch at {i}"
                 ctx.clear_code_object_cache()
-                dangling_graph = graph  # Verify Hetero.close() tears down tracked graphs safely.
+                try:
+                    graph.replay()
+                    raise AssertionError("graph invalidated by clear_code_object_cache must fail replay")
+                except RuntimeError as exc:
+                    assert "closed" in str(exc).lower(), f"unexpected RuntimeError: {exc}"
+                with ctx.capture_graph() as graph2:
+                    py_vadd.launch_async(ctx, a, b, c, n, grid=((n + 63) // 64, 1, 1), with_barrier=True)
+                ctx.wait_gpu()
+                dangling_graph = graph2  # Verify Hetero.close() tears down tracked graphs safely.
             print(f"PASS [py-live] @amdoss.kernel GFX11 vadd + LDS/unroll + async + graph replay ({n} floats)")
 
         if ctx.has_npu:

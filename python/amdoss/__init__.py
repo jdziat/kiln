@@ -618,10 +618,17 @@ class Hetero:
             raise AmdossError("amdoss_gpu_wait_idle", rc)
 
     def clear_code_object_cache(self, timeout_ms: int = 10000) -> None:
-        """Drain queued GPU work and release all cached GPU code objects."""
-        if not self._co_cache:
+        """Drain queued GPU work, close tracked graphs, and release cached GPU code objects.
+
+        Captured GpuGraph instances hold device code VAs from cached code objects, so
+        tracked graphs are closed before releasing the code objects.
+        """
+        if not self._co_cache and not self._graphs:
             return
         self.wait_gpu(timeout_ms=timeout_ms)
+        for graph in list(self._graphs):
+            graph.close()
+        self._graphs.clear()
         for co_handle in self._co_cache.values():
             self._libs.gpu.amdoss_gpu_code_object_free(co_handle)
         self._co_cache.clear()

@@ -186,6 +186,27 @@ int main(void) {
                       "65 outstanding VMEM loads must report VMCNT FIFO overflow"))
         return 1;
 
-    printf("ir-gfx11-hazard: all 13 cases passed\n");
+    /* 12. WAW write to VGPR with pending VMEM or LDS load must report hazard */
+    const char *waw_vmem =
+        ".target gfx1151\n"
+        ".kernel k\n"
+        ".vgprs 8\n.sgprs 8\n.body\n"
+        "  global_load_b32 v2, v[0:1], off\n"
+        "  v_mov_b32_e32 v2, 0\n"
+        "  s_endpgm\n";
+    if (expect_hazard(waw_vmem, AMDOSS_GFX11_HAZARD_VMCNT, "WAW write to pending VMEM load must catch VMCNT"))
+        return 1;
+
+    const char *waw_lds =
+        ".target gfx1151\n"
+        ".kernel k\n"
+        ".vgprs 8\n.sgprs 8\n.body\n"
+        "  ds_load_b32 v2, v0\n"
+        "  v_mov_b32_e32 v2, 0\n"
+        "  s_endpgm\n";
+    if (expect_hazard(waw_lds, AMDOSS_GFX11_HAZARD_LGKMCNT, "WAW write to pending LDS load must catch LGKMCNT"))
+        return 1;
+
+    printf("ir-gfx11-hazard: all 15 cases passed\n");
     return 0;
 }

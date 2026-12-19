@@ -105,7 +105,7 @@ with amdoss.Hetero(flags=amdoss.Hetero.REQUIRE_BOTH) as ctx:
 | --- | --- |
 | `@amdoss.kernel(target=..., workgroup=..., columns=1)` | Compile a Python function AST via `libamdoss_ir` to a `CompiledKernel` (supports `shared()` LDS, closure/global constants, `unroll(N, uniform_range(...))`, and `columns=1|2|4|8` on AIE2P) |
 | `CompiledKernel.launch(ctx, *args, grid=(1,1,1), columns=None, timeout_ms=10000)` | Execute a compiled GPU or NPU kernel via `ctx.run_gpu()` / `ctx.run_npu()` (defaults `columns` to kernel's compiled column count) |
-| `CompiledKernel.launch_async(ctx, *args, grid=(1,1,1), barrier=1)` | Enqueue a compiled GPU kernel onto the persistent KFD AQL queue (compatible with `ctx.capture_graph()`) |
+| `CompiledKernel.launch_async(ctx, *args, grid=(1,1,1), with_barrier=True)` | Enqueue a compiled GPU kernel onto the persistent KFD AQL queue (compatible with `ctx.capture_graph()`) |
 | `compile_gpu(source, target="gfx1151", lib_dir=None)` | Compile `.amdoss.k` source into `(elf64_bytes, gfx11_asm)` |
 | `compile_npu(source, lib_dir=None)` | Compile `.amdoss.k` source into AIE2P `pdi`, `insts`, `placed_mlir`, `core_asm`, `columns`, and VLIW bundle stats |
 | `assemble_gpu(source, lib_dir=None)` | Assemble GFX11 `.amdoss.s` source into ELF64 `.co` `bytes` |
@@ -113,6 +113,7 @@ with amdoss.Hetero(flags=amdoss.Hetero.REQUIRE_BOTH) as ctx:
 | `Hetero.alloc(size, flags=0)` | Allocate a `HeteroBuffer` (`0` = shared DMA-BUF, `1` = GPU-only, `2` = NPU-only) |
 | `Hetero.run_gpu(code_object, kernel_name, args, grid=..., workgroup=...)` | Load (cached) ELF64 code object, pack kernargs via AMDGPU metadata, and launch on GPU |
 | `Hetero.run_gpu_async(...)` / `flush_gpu()` / `wait_gpu(timeout_ms=10000)` | Zero-syscall async GPU AQL enqueue, doorbell flush, and completion wait |
+| `Hetero.clear_code_object_cache(timeout_ms=10000)` | Drain GPU work, close tracked graphs, and release cached GPU code objects |
 | `Hetero.capture_graph()` / `GpuGraph.replay()` | Context manager capturing async GPU launches into a zero-overhead replayable AQL graph |
 | `Hetero.run_npu(pdi, insts, buffers, columns=1, timeout_ms=10000)` | Load, patch DDR addresses, execute, and wait on an NPU program |
 | `HeteroBuffer.view` | Zero-copy Python `memoryview` (byte-oriented, supports `.cast("f")`, `.cast("i")`, etc.) |

@@ -751,15 +751,20 @@ static float bf16_to_f32_host(uint16_t b) {
 }
 
 static uint16_t f32_to_f16_host(float f) {
-    /* Exact IEEE-754 half-precision conversion for normal/zero test values. */
+    /* IEEE-754 half-precision conversion for finite normal and zero test values. */
     uint32_t u = 0u;
     memcpy(&u, &f, 4u);
     uint32_t sign = (u >> 16) & 0x8000u;
     int exp = (int)((u >> 23) & 0xffu) - 127 + 15;
     uint32_t mant = u & 0x7fffffu;
     if (exp <= 0) return (uint16_t)sign;
+    uint32_t rounded = (mant + 0x1000u) >> 13;
+    if (rounded >= 0x400u) {
+        rounded = 0u;
+        exp++;
+    }
     if (exp >= 31) return (uint16_t)(sign | 0x7c00u);
-    return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant + 0x1000u) >> 13));
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | rounded);
 }
 
 static float f16_to_f32_host(uint16_t h) {
