@@ -205,6 +205,46 @@ int main(void) {
     CHECK(rc != 0, "oversized AIE2P tile RAM must be rejected");
     CHECK(strstr(bad_diag.message, "RAM") != NULL, "OOM diagnostic should mention RAM");
 
+    /* Negative AIE2P checks: control flow and mismatched load/store index must be rejected. */
+    const char *src_npu_cf =
+        "kernel npu_cf(global const i32* a[1024 : tile 32 : depth 2],\n"
+        "              global i32* b[1024 : tile 32 : depth 2]) {\n"
+        "  lane i32 v = a[lane_id.x];\n"
+        "  if (v > 0) { b[lane_id.x] = v; }\n"
+        "}\n";
+    memset(&bad_out, 0, sizeof(bad_out));
+    memset(&bad_diag, 0, sizeof(bad_diag));
+    CHECK(amdoss_ir_compile_source_aie2p(src_npu_cf, &bad_out, &bad_diag) != 0,
+          "AIE2P control-flow kernel must be rejected");
+
+    const char *src_npu_shift_idx =
+        "kernel npu_idx(global const i32* a[1024 : tile 32 : depth 2],\n"
+        "               global i32* b[1024 : tile 32 : depth 2]) {\n"
+        "  lane u32 i = lane_id.x;\n"
+        "  b[i] = a[i + 1u];\n"
+        "}\n";
+    memset(&bad_out, 0, sizeof(bad_out));
+    memset(&bad_diag, 0, sizeof(bad_diag));
+    CHECK(amdoss_ir_compile_source_aie2p(src_npu_shift_idx, &bad_out, &bad_diag) != 0,
+          "AIE2P non-matching elementwise load/store index must be rejected");
+
+    /* GFX11 uniform abs(i32) must emit s_abs_i32 (not s_mov_b32). */
+    const char *src_uabs =
+        "kernel uabs(global i32* out, uniform i32 v) workgroup(64) {\n"
+        "  uniform i32 av = abs(v);\n"
+        "  if (lane_id.x == 0u) { out[0u] = av; }\n"
+        "}\n";
+    unsigned char *uco = NULL;
+    size_t uco_sz = 0u;
+    char *uasm = NULL;
+    memset(&bad_diag, 0, sizeof(bad_diag));
+    CHECK(amdoss_ir_compile_source_gfx11(src_uabs, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
+          "uniform abs(i32) should compile");
+    CHECK(uasm != NULL && strstr(uasm, "s_abs_i32") != NULL,
+          "uniform abs(i32) must emit s_abs_i32");
+    amdoss_ir_free(uco);
+    amdoss_ir_free(uasm);
+
     printf("ir-compile: all offline GFX11 & AIE2P compiler checks passed\n");
     return 0;
 }

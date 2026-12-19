@@ -631,6 +631,8 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                 format_operand(c, in->a, oa);
                 if (in->op == AMDOSS_IR_OP_NEG) {
                     ir_sb_printf(sb, "  s_sub_u32 s%u, 0, %s\n", dst.reg, oa);
+                } else if (in->op == AMDOSS_IR_OP_ABS) {
+                    ir_sb_printf(sb, "  s_abs_i32 s%u, %s\n", dst.reg, oa);
                 } else if (in->op == AMDOSS_IR_OP_NOT) {
                     ir_sb_printf(sb, "  s_xor_b32 s%u, %s, -1\n", dst.reg, oa);
                 } else {
@@ -1119,6 +1121,9 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
 
         /* ---- Structured Control Flow (CTO Condition 1: break_mask & cont_mask) ---- */
         case AMDOSS_IR_OP_IF_BEGIN: {
+            /* Drain outstanding loads before branching so the else path never skips
+             * an s_waitcnt whose dirty bits get cleared at IF_ELSE. */
+            flush_all_waits(c, 0);
             wait_val(c, in->a, 1);
             struct gfx11_cf *f = &c->cf[c->cf_sp++];
             memset(f, 0, sizeof(*f));

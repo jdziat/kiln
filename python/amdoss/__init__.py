@@ -384,6 +384,8 @@ class Hetero:
             arg_count = self._libs.gpu.amdoss_gpu_code_object_kernel_arg_count(co_handle, kidx)
             if arg_count < 0:
                 raise AmdossError("amdoss_gpu_code_object_kernel_arg_count", arg_count)
+            if len(args) != arg_count:
+                raise TypeError(f"kernel '{kernel_name}' expects {arg_count} args, got {len(args)}")
             for i, a in enumerate(args):
                 if isinstance(a, HeteroBuffer):
                     gbuf = self._libs.hetero.amdoss_hetero_buffer_gpu(a.handle)
@@ -391,8 +393,6 @@ class Hetero:
                     arg_vals[i].data = None
                     gpu_bufs.append(gbuf)
                 elif isinstance(a, (int, float)):
-                    if i >= arg_count:
-                        raise TypeError(f"kernel '{kernel_name}' accepts {arg_count} args, got {len(args)}")
                     ainfo = _GpuKernelArg()
                     info_rc = self._libs.gpu.amdoss_gpu_code_object_kernel_arg_info(
                         co_handle, kidx, i, C.byref(ainfo)

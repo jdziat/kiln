@@ -916,6 +916,16 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
                 }
                 break;
             case AMDOSS_IR_OP_SLOT_ALLOC:
+                if (in->scope == AMDOSS_IR_UNIFORM && in->a) {
+                    const struct ir_inst *init = ir_get(k, in->a);
+                    if (init && init->scope == AMDOSS_IR_LANE) {
+                        ir_diag_set(diag, in->line, 0,
+                                    "kernel '%s': cannot initialize uniform slot with lane value",
+                                    k->name);
+                        verify_rc = -EINVAL;
+                        goto verify_done;
+                    }
+                }
                 if (in->imm_u32 < k->slot_count) slot_div_depth[in->imm_u32] = div_depth;
                 break;
             case AMDOSS_IR_OP_SLOT_STORE: {

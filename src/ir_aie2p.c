@@ -516,10 +516,20 @@ static int emit_aie2p_matvec_bf16(const amdoss_ir_kernel *k,
 
 /* ---- Mode B: Scalar i32 Elementwise Lowering ---- */
 
+static int same_elem_index(const amdoss_ir_kernel *k, amdoss_ir_val a, amdoss_ir_val b) {
+    if (a == b) return 1;
+    if (!a || !b || a > k->inst_count || b > k->inst_count) return 0;
+    const struct ir_inst *ia = &k->insts[a - 1u];
+    const struct ir_inst *ib = &k->insts[b - 1u];
+    return ia->op == AMDOSS_IR_OP_BUILTIN && ib->op == AMDOSS_IR_OP_BUILTIN &&
+           ia->imm_u32 == ib->imm_u32;
+}
+
 struct scalar_dag_ctx {
     const amdoss_ir_kernel *k;
     const struct aie2p_fifo_info *in_fifos[AIE2P_MAX_IN_FIFOS];
     uint32_t in_count;
+    amdoss_ir_val elem_idx;
     struct aie2p_prog *prog;
     uint8_t next_scratch;
     int err;
@@ -555,6 +565,12 @@ static uint8_t lower_scalar_expr(struct scalar_dag_ctx *c, amdoss_ir_val v,
     const struct ir_inst *in = &c->k->insts[v - 1u];
 
     if (in->op == AMDOSS_IR_OP_LOAD_GLOBAL) {
+        if (!same_elem_index(c->k, in->b, c->elem_idx)) {
+            c->err = -ENOTSUP;
+            ir_diag_set(c->diag, in->line, 0,
+                        "AIE2P elementwise load index must match store index");
+            return 5;
+        }
         for (uint32_t i = 0; i < c->in_count; ++i) {
             if (c->in_fifos[i]->param->val_id == in->a) return in_regs[i];
         }
@@ -640,6 +656,10 @@ static int emit_aie2p_scalar_i32(const amdoss_ir_kernel *k,
         ir_diag_set(diag, 0, 0, "AIE2P scalar kernel requires 1..2 inputs and exactly 1 output");
         return -EINVAL;
     }
+    if (store->a != out->param->val_id) {
+        ir_diag_set(diag, store->line, 0, "AIE2P elementwise store must target the output FIFO");
+        return -EINVAL;
+    }
     uint32_t depth = out->depth;
     for (uint32_t i = 0; i < nin; ++i) {
         if (ins[i]->tile_elems != out->tile_elems || ins[i]->depth != depth) {
@@ -700,6 +720,7 @@ static int emit_aie2p_scalar_i32(const amdoss_ir_kernel *k,
     dctx.in_fifos[0] = ins[0];
     dctx.in_fifos[1] = ins[1];
     dctx.in_count = nin;
+    dctx.elem_idx = store->b;
     dctx.prog = prog;
     dctx.diag = diag;
 
@@ -734,6 +755,7 @@ struct bf16_dag_ctx {
     const amdoss_ir_kernel *k;
     const struct aie2p_fifo_info *in_fifos[AIE2P_MAX_IN_FIFOS];
     uint32_t in_count;
+    amdoss_ir_val elem_idx;
     struct aie2p_prog *prog;
     uint8_t next_x;   /* x0, x1 reserved for inputs; scratch x2..x7 */
     uint8_t next_dm;  /* dm0..dm3 */
@@ -751,6 +773,12 @@ static int try_bf16_xreg(struct bf16_dag_ctx *c, amdoss_ir_val v, uint8_t *out_x
         return try_bf16_xreg(c, in->a, out_x);
     }
     if (in->op == AMDOSS_IR_OP_LOAD_GLOBAL) {
+        if (!same_elem_index(c->k, in->b, c->elem_idx)) {
+            c->err = -ENOTSUP;
+            ir_diag_set(c->diag, in->line, 0,
+                        "AIE2P bf16 elementwise load index must match store index");
+            return 0;
+        }
         for (uint32_t i = 0; i < c->in_count; ++i) {
             if (c->in_fifos[i]->param->val_id == in->a) {
                 *out_x = (uint8_t)i; /* x0 for input 0, x1 for input 1 */
@@ -872,6 +900,10 @@ static int emit_aie2p_vec_bf16(const amdoss_ir_kernel *k,
         ir_diag_set(diag, 0, 0, "AIE2P bf16 kernel requires 1..2 inputs and exactly 1 output");
         return -EINVAL;
     }
+    if (store->a != out->param->val_id) {
+        ir_diag_set(diag, store->line, 0, "AIE2P bf16 elementwise store must target the output FIFO");
+        return -EINVAL;
+    }
     uint32_t depth = out->depth;
     for (uint32_t i = 0; i < nin; ++i) {
         if (ins[i]->tile_elems != out->tile_elems || ins[i]->depth != depth) {
@@ -931,6 +963,7 @@ static int emit_aie2p_vec_bf16(const amdoss_ir_kernel *k,
     dctx.in_fifos[0] = ins[0];
     dctx.in_fifos[1] = ins[1];
     dctx.in_count = nin;
+    dctx.elem_idx = store->b;
     dctx.prog = prog;
     dctx.next_x = (uint8_t)nin;
     dctx.next_dm = 0;
@@ -973,13 +1006,27 @@ int amdoss_ir_compile_aie2p(const amdoss_ir_module *mod,
     rc = collect_and_validate_fifos(k, fifos, &fifo_count, &in_count, &out_count, diag);
     if (rc) return rc;
 
-    /* Classify kernel body: matvec_bf16 OR single-output elementwise store (i32 or bf16). */
+    /* Classify kernel body and reject unsupported CF/memory ops rather than silently ignoring them. */
     const struct ir_inst *mv_inst = NULL;
     const struct ir_inst *store_inst = NULL;
     uint32_t store_count = 0u;
     for (uint32_t i = 0; i < k->inst_count; ++i) {
         const struct ir_inst *in = &k->insts[i];
         if (in->dead) continue;
+        if ((in->op >= AMDOSS_IR_OP_IF_BEGIN && in->op <= AMDOSS_IR_OP_LOOP_END) ||
+            in->op == AMDOSS_IR_OP_BARRIER ||
+            in->op == AMDOSS_IR_OP_LOAD_SHARED ||
+            in->op == AMDOSS_IR_OP_STORE_SHARED ||
+            in->op == AMDOSS_IR_OP_ATOMIC_ADD_U32 ||
+            in->op == AMDOSS_IR_OP_WAVE_SHUFFLE ||
+            in->op == AMDOSS_IR_OP_WAVE_REDUCE_SUM ||
+            in->op == AMDOSS_IR_OP_WAVE_REDUCE_MAX ||
+            in->op == AMDOSS_IR_OP_WMMA_F32_16X16X16) {
+            ir_diag_set(diag, in->line, 0,
+                        "AIE2P backend does not support control-flow or GPU-only op %d",
+                        (int)in->op);
+            return -ENOTSUP;
+        }
         if (in->op == AMDOSS_IR_OP_NPU_MATVEC_BF16) mv_inst = in;
         if (in->op == AMDOSS_IR_OP_STORE_GLOBAL) {
             store_inst = in;
