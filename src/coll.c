@@ -514,7 +514,7 @@ int amdoss_coll_allreduce_f32(amdoss_coll_group *g,
         if (r != 0) return r;
 
         uint64_t chunk_elems = g->staging_bytes / sizeof(float);
-        uint64_t src_vas[AMDOSS_COLL_MAX_RANKS];
+        uint64_t src_vas[AMDOSS_COLL_MAX_RANKS] = {0};
         for (uint32_t i = 0; i < g->world_size; ++i)
             src_vas[i] = amdoss_kfd_buffer_address(g->staging[i]);
 
@@ -593,7 +593,7 @@ int amdoss_coll_allreduce_bf16(amdoss_coll_group *g,
         if (r != 0) return r;
 
         uint64_t chunk_elems = (g->staging_bytes / sizeof(uint16_t)) & ~1ULL;
-        uint64_t src_vas[AMDOSS_COLL_MAX_RANKS];
+        uint64_t src_vas[AMDOSS_COLL_MAX_RANKS] = {0};
         for (uint32_t i = 0; i < g->world_size; ++i)
             src_vas[i] = amdoss_kfd_buffer_address(g->staging[i]);
 
@@ -666,7 +666,7 @@ int amdoss_coll_allreduce_f32_p2p(amdoss_coll_group *g,
         for (uint64_t off = 0; off < count; off += chunk_elems) {
             uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
             uint64_t boff = off * sizeof(float);
-            uint64_t src_vas[AMDOSS_COLL_MAX_RANKS];
+            uint64_t src_vas[AMDOSS_COLL_MAX_RANKS] = {0};
             for (uint32_t i = 0; i < g->world_size; ++i)
                 src_vas[i] = amdoss_coll_buffer_address(bufs[i]) + boff;
 
@@ -766,7 +766,7 @@ int amdoss_coll_reduce_scatter_f32(amdoss_coll_group *g,
 
             /* Each rank d reduces shard d directly from staging[0..W-1] + d*nb -> recv_bufs[d]. */
             for (uint32_t d = 0; d < g->world_size; ++d) {
-                uint64_t src_vas[AMDOSS_COLL_MAX_RANKS];
+                uint64_t src_vas[AMDOSS_COLL_MAX_RANKS] = {0};
                 uint64_t stg_off = (uint64_t)d * nb;
                 for (uint32_t i = 0; i < g->world_size; ++i)
                     src_vas[i] = amdoss_kfd_buffer_address(g->staging[i]) + stg_off;

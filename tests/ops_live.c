@@ -15,6 +15,24 @@
 #include <stdlib.h>
 #include <string.h>
 
+static void *xmalloc(size_t n) {
+    void *p = malloc(n ? n : 1u);
+    if (!p) {
+        fprintf(stderr, "FAIL: out of memory allocating %zu bytes\n", n);
+        exit(1);
+    }
+    return p;
+}
+
+static void *xcalloc(size_t nmemb, size_t sz) {
+    void *p = calloc(nmemb ? nmemb : 1u, sz ? sz : 1u);
+    if (!p) {
+        fprintf(stderr, "FAIL: out of memory allocating %zu x %zu bytes\n", nmemb, sz);
+        exit(1);
+    }
+    return p;
+}
+
 static amdoss_gpu_buffer *alloc_upload(amdoss_gpu *gpu, const void *src, size_t bytes) {
     amdoss_gpu_buffer *b = NULL;
     size_t sz = (bytes + 4095u) & ~4095u;
@@ -29,7 +47,10 @@ static amdoss_gpu_buffer *alloc_upload(amdoss_gpu *gpu, const void *src, size_t 
 
 static void download_buf(amdoss_gpu_buffer *b, void *dst, size_t bytes) {
     void *m = NULL;
-    amdoss_gpu_buffer_map(b, &m);
+    if (!b || !dst || amdoss_gpu_buffer_map(b, &m) != 0 || !m) {
+        fprintf(stderr, "FAIL: download_buf map failed\n");
+        exit(1);
+    }
     memcpy(dst, m, bytes);
 }
 
@@ -85,8 +106,8 @@ static int check_max_err(const char *name, const float *got, const float *ref,
 static int test_gemm_and_moe(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     /* 1a. BF16 MFMA NT GEMM (64x64x32) with bias + SiLU -> F32 */
     const uint32_t M = 64, N = 64, K = 32;
-    uint16_t *hA = malloc(M * K * 2), *hB = malloc(N * K * 2);
-    float *hBias = malloc(N * 4), *hRef = malloc(M * N * 4), *hGot = malloc(M * N * 4);
+    uint16_t *hA = xmalloc(M * K * 2), *hB = xmalloc(N * K * 2);
+    float *hBias = xmalloc(N * 4), *hRef = xmalloc(M * N * 4), *hGot = xmalloc(M * N * 4);
     for (uint32_t i = 0; i < M * K; ++i) hA[i] = amdoss_opt_f32_to_bf16_rn(((int)(i % 13) - 6) * 0.125f);
     for (uint32_t i = 0; i < N * K; ++i) hB[i] = amdoss_opt_f32_to_bf16_rn(((int)((i * 3) % 11) - 5) * 0.125f);
     for (uint32_t j = 0; j < N; ++j) hBias[j] = ((int)(j % 7) - 3) * 0.1f;
@@ -120,8 +141,8 @@ static int test_gemm_and_moe(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
 
     /* 1b. Dense FP8 + 2:4 Pruner + 2:4 Sparse FP8 GEMM */
     const uint32_t FM = 32, FN = 32, FK = 32;
-    uint8_t *fA = malloc(FM * FK), *fB = malloc(FN * FK);
-    uint16_t *fB16 = malloc(FN * FK * 2);
+    uint8_t *fA = xmalloc(FM * FK), *fB = xmalloc(FN * FK);
+    uint16_t *fB16 = xmalloc(FN * FK * 2);
     for (uint32_t i = 0; i < FM * FK; ++i) fA[i] = f32_to_fp8_cpu(((int)(i % 9) - 4) * 0.25f);
     for (uint32_t i = 0; i < FN * FK; ++i) {
         float v = ((int)((i * 7) % 11) - 5) * 0.25f;
@@ -138,7 +159,7 @@ static int test_gemm_and_moe(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
                             AMDOSS_DTYPE_F32, AMDOSS_EPILOGUE_NONE);
     r |= amdoss_ops_prune_2to4_fp8(ctx, bfB16, AMDOSS_DTYPE_BF16, bSpV, bSpM, FN, FK, 1.0f);
     if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
-    float *fpGot = malloc(FM * FN * 4), *fpRef = malloc(FM * FN * 4);
+    float *fpGot = xmalloc(FM * FN * 4), *fpRef = xmalloc(FM * FN * 4);
     download_buf(bfC, fpGot, FM * FN * 4);
     for (uint32_t i = 0; i < FM; ++i)
         for (uint32_t j = 0; j < FN; ++j) {
@@ -151,7 +172,7 @@ static int test_gemm_and_moe(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
         r = amdoss_ops_gemm_sparse_fp8(ctx, bfA, bSpV, bSpM, bfC, NULL, FM, FN, FK, 1.0f,
                                        AMDOSS_DTYPE_F32, AMDOSS_EPILOGUE_NONE);
         if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
-        uint8_t *spV = malloc(FN * (FK / 2)), *spM = malloc(FN * (FK / 8));
+        uint8_t *spV = xmalloc(FN * (FK / 2)), *spM = xmalloc(FN * (FK / 8));
         download_buf(bSpV, spV, FN * (FK / 2));
         download_buf(bSpM, spM, FN * (FK / 8));
         download_buf(bfC, fpGot, FM * FN * 4);
@@ -177,9 +198,9 @@ static int test_gemm_and_moe(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     /* 1c. Zero-CPU-sync MoE Planner + Grouped MoE GEMM + Fused LoRA A/B */
     const uint32_t T = 16, top_k = 2, E = 4, mN = 32, mK = 32, R = 8;
     const uint32_t slots = T * top_k;
-    uint32_t *hIds = malloc(slots * 4);
-    float *hWts = malloc(slots * 4), *hX = malloc(T * mK * 4);
-    uint16_t *hW = malloc(E * mN * mK * 2), *hLA = malloc(E * R * mK * 2), *hLB = malloc(E * mN * R * 2);
+    uint32_t *hIds = xmalloc(slots * 4);
+    float *hWts = xmalloc(slots * 4), *hX = xmalloc(T * mK * 4);
+    uint16_t *hW = xmalloc(E * mN * mK * 2), *hLA = xmalloc(E * R * mK * 2), *hLB = xmalloc(E * mN * R * 2);
     for (uint32_t s = 0; s < slots; ++s) { hIds[s] = (s * 3u + 1u) % E; hWts[s] = 0.5f; }
     for (uint32_t i = 0; i < T * mK; ++i) hX[i] = ((int)(i % 9) - 4) * 0.1f;
     for (uint32_t i = 0; i < E * mN * mK; ++i) hW[i] = amdoss_opt_f32_to_bf16_rn(((int)(i % 7) - 3) * 0.1f);
@@ -210,8 +231,8 @@ static int test_gemm_and_moe(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     r |= amdoss_ops_grouped_moe_gemm(ctx, &md);
     if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
 
-    uint32_t *gOff = malloc((E + 1) * 4), *gST = malloc(slots * 4);
-    float *gY = malloc(slots * mN * 4), *refY = malloc(slots * mN * 4);
+    uint32_t *gOff = xmalloc((E + 1) * 4), *gST = xmalloc(slots * 4);
+    float *gY = xmalloc(slots * mN * 4), *refY = xmalloc(slots * mN * 4);
     download_buf(bOff, gOff, (E + 1) * 4);
     download_buf(bST, gST, slots * 4);
     download_buf(bY, gY, slots * mN * 4);
@@ -249,11 +270,11 @@ static int test_gemm_and_moe(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
 /* 2. Cut-Cross-Entropy + Top-K KL + Rho-1 Mask + Direct BF16 CE */
 static int test_loss_and_rho1(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     const uint32_t T = 8, D = 32, V = 64, TK = 2;
-    float *hH = malloc(T * D * 4), *hW = malloc(V * D * 4);
-    int32_t *hTgt = malloc(T * 4);
-    float *hTw = malloc(T * 4), *hRefLoss = malloc(T * 4);
-    uint32_t *hTeaIds = malloc(T * TK * 4);
-    float *hTeaP = malloc(T * TK * 4);
+    float *hH = xmalloc(T * D * 4), *hW = xmalloc(V * D * 4);
+    int32_t *hTgt = xmalloc(T * 4);
+    float *hTw = xmalloc(T * 4), *hRefLoss = xmalloc(T * 4);
+    uint32_t *hTeaIds = xmalloc(T * TK * 4);
+    float *hTeaP = xmalloc(T * TK * 4);
     for (uint32_t i = 0; i < T * D; ++i) hH[i] = ((int)(i % 7) - 3) * 0.15f;
     for (uint32_t i = 0; i < V * D; ++i) hW[i] = ((int)((i * 5) % 9) - 4) * 0.1f;
     for (uint32_t t = 0; t < T; ++t) {
@@ -288,8 +309,8 @@ static int test_loss_and_rho1(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     int r = amdoss_ops_cut_cross_entropy_fb(ctx, &cd);
     if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
 
-    float *gLoss = malloc(T * 4), *gDH = malloc(T * D * 4), *gDW = malloc(V * D * 4);
-    float *rLoss = calloc(T, 4), *rDH = calloc(T * D, 4), *rDW = calloc(V * D, 4);
+    float *gLoss = xmalloc(T * 4), *gDH = xmalloc(T * D * 4), *gDW = xmalloc(V * D * 4);
+    float *rLoss = xcalloc(T, 4), *rDH = xcalloc(T * D, 4), *rDW = xcalloc(V * D, 4);
     download_buf(bLoss, gLoss, T * 4);
     download_buf(bDH, gDH, T * D * 4);
     download_buf(bDW, gDW, V * D * 4);
@@ -330,7 +351,7 @@ static int test_loss_and_rho1(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     amdoss_gpu_buffer *bMask = alloc_upload(gpu, NULL, T * 4);
     r = amdoss_ops_rho1_mask(ctx, bLoss, bRef, bMask, T, 0.5f, 0.25f);
     if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
-    float *gMask = malloc(T * 4), *rMask = malloc(T * 4);
+    float *gMask = xmalloc(T * 4), *rMask = xmalloc(T * 4);
     download_buf(bMask, gMask, T * 4);
     for (uint32_t t = 0; t < T; ++t) rMask[t] = (gLoss[t] - hRefLoss[t] >= 0.5f) ? 0.25f : 0.0f;
     fail |= check_max_err("rho1_mask", gMask, rMask, T, 1e-6f);
@@ -348,8 +369,8 @@ static int test_loss_and_rho1(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
 static int test_attn_norm_mod(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     const uint32_t B = 1, Hq = 4, Hkv = 2, S = 12, D = 64, WIN = 6;
     const size_t qn = B * Hq * S * D, kvn = B * Hkv * S * D;
-    float *hQ = malloc(qn * 4), *hK = malloc(kvn * 4), *hV = malloc(kvn * 4), *hDO = malloc(qn * 4);
-    int32_t *hDoc = malloc(B * S * 4);
+    float *hQ = xmalloc(qn * 4), *hK = xmalloc(kvn * 4), *hV = xmalloc(kvn * 4), *hDO = xmalloc(qn * 4);
+    int32_t *hDoc = xmalloc(B * S * 4);
     for (size_t i = 0; i < qn; ++i) {
         hQ[i] = ((int)(i % 11) - 5) * 0.1f;
         hDO[i] = ((int)((i * 3) % 7) - 3) * 0.1f;
@@ -381,8 +402,8 @@ static int test_attn_norm_mod(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     r |= amdoss_ops_flash_attn_bwd(ctx, &fd);
     if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
 
-    float *gO = malloc(qn * 4), *gDQ = malloc(qn * 4), *gDK = malloc(kvn * 4), *gDV = malloc(kvn * 4);
-    float *rO = calloc(qn, 4), *rDQ = calloc(qn, 4), *rDK = calloc(kvn, 4), *rDV = calloc(kvn, 4);
+    float *gO = xmalloc(qn * 4), *gDQ = xmalloc(qn * 4), *gDK = xmalloc(kvn * 4), *gDV = xmalloc(kvn * 4);
+    float *rO = xcalloc(qn, 4), *rDQ = xcalloc(qn, 4), *rDK = xcalloc(kvn, 4), *rDV = xcalloc(kvn, 4);
     download_buf(bO, gO, qn * 4); download_buf(bDQ, gDQ, qn * 4);
     download_buf(bDK, gDK, kvn * 4); download_buf(bDV, gDV, kvn * 4);
 
@@ -441,8 +462,8 @@ static int test_attn_norm_mod(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
 
     /* 3b. RMSNorm Fwd+Bwd, RoPE Fwd+Bwd, SwiGLU Fwd+Bwd, ReLU^2 Fwd+Bwd, MoD Compact+Scatter */
     const uint32_t R = 8, C = 128;
-    float *hx = malloc(R * C * 4), *hw = malloc(C * 4), *hdy = malloc(R * C * 4);
-    float *hcs = malloc(R * 64 * 4);
+    float *hx = xmalloc(R * C * 4), *hw = xmalloc(C * 4), *hdy = xmalloc(R * C * 4);
+    float *hcs = xmalloc(R * 64 * 4);
     for (uint32_t i = 0; i < R * C; ++i) {
         hx[i] = ((int)(i % 13) - 6) * 0.15f;
         hdy[i] = ((int)((i * 3) % 9) - 4) * 0.1f;
@@ -464,8 +485,8 @@ static int test_attn_norm_mod(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     r = amdoss_ops_rmsnorm_fwd(ctx, bx, bw, by, brstd, R, C, 1e-5f, AMDOSS_DTYPE_F32);
     r |= amdoss_ops_rmsnorm_bwd(ctx, bdy, bx, bw, brstd, bdx, bdw, NULL, R, C, AMDOSS_DTYPE_F32);
     if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
-    float *gy = malloc(R * C * 4), *gdx = malloc(R * C * 4), *gdw = malloc(C * 4);
-    float *ry = malloc(R * C * 4), *rdx = malloc(R * C * 4), *rdw = calloc(C, 4);
+    float *gy = xmalloc(R * C * 4), *gdx = xmalloc(R * C * 4), *gdw = xmalloc(C * 4);
+    float *ry = xmalloc(R * C * 4), *rdx = xmalloc(R * C * 4), *rdw = xcalloc(C, 4);
     download_buf(by, gy, R * C * 4); download_buf(bdx, gdx, R * C * 4); download_buf(bdw, gdw, C * 4);
     for (uint32_t i = 0; i < R; ++i) {
         float ss = 0.0f;
@@ -535,8 +556,8 @@ static int test_attn_norm_mod(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
 static int test_optimizers(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     /* 4a. Bit-exact AdamW BF16+SR parity against CPU amdoss_opt_sr_rand()! */
     const uint32_t N = 512;
-    uint16_t *hP = malloc(N * 2), *hRefP = malloc(N * 2), *hGotP = malloc(N * 2);
-    float *hG = malloc(N * 4), *hM = calloc(N, 4), *hV = calloc(N, 4);
+    uint16_t *hP = xmalloc(N * 2), *hRefP = xmalloc(N * 2), *hGotP = xmalloc(N * 2);
+    float *hG = xmalloc(N * 4), *hM = xcalloc(N, 4), *hV = xcalloc(N, 4);
     for (uint32_t i = 0; i < N; ++i) {
         hP[i] = amdoss_opt_f32_to_bf16_rn(0.5f + (float)(i % 17) * 0.05f);
         hG[i] = ((int)(i % 11) - 5) * 0.03f;
@@ -601,7 +622,7 @@ static int test_optimizers(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
 
     /* 4c. Polar Express Gram-NS Dion3 on 32x32 matrix -> verify orthogonality! */
     const uint32_t R = 32, C = 32;
-    float *hW32 = malloc(R * C * 4), *hG32 = malloc(R * C * 4), *hM32 = calloc(R * C, 4);
+    float *hW32 = xmalloc(R * C * 4), *hG32 = xmalloc(R * C * 4), *hM32 = xcalloc(R * C, 4);
     for (uint32_t i = 0; i < R * C; ++i) {
         hW32[i] = 0.0f;
         hG32[i] = sinf((float)(i + 1) * 0.37f) + 0.1f * ((i / C) == (i % C) ? 1.0f : 0.0f);
@@ -644,7 +665,7 @@ static int test_optimizers(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
 static int test_qat_and_rlvr(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     /* 5a. Fast Walsh-Hadamard Transform self-inverse: FHT(FHT(x)) == x for block 64 & 128! */
     const uint32_t rows = 4, cols = 128;
-    float *hX = malloc(rows * cols * 4), *hGot = malloc(rows * cols * 4);
+    float *hX = xmalloc(rows * cols * 4), *hGot = xmalloc(rows * cols * 4);
     for (uint32_t i = 0; i < rows * cols; ++i) hX[i] = sinf((float)(i + 1) * 0.23f);
     amdoss_gpu_buffer *bX = alloc_upload(gpu, hX, rows * cols * 4);
     amdoss_gpu_buffer *bY = alloc_upload(gpu, NULL, rows * cols * 4);
@@ -674,8 +695,8 @@ static int test_qat_and_rlvr(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
 
     /* 5c. Zero-copy BF16 -> Q4 Repack + Q4 Decode GEMV + PM4_IB Graph Capture/Replay! */
     const uint32_t dN = 64, dK = 128;
-    uint16_t *hW16 = malloc(dN * dK * 2);
-    float *hVx = malloc(dK * 4), *hVy = malloc(dN * 4), *hRefY = malloc(dN * 4);
+    uint16_t *hW16 = xmalloc(dN * dK * 2);
+    float *hVx = xmalloc(dK * 4), *hVy = xmalloc(dN * 4), *hRefY = xmalloc(dN * 4);
     for (uint32_t i = 0; i < dN * dK; ++i) hW16[i] = amdoss_opt_f32_to_bf16_rn(((int)(i % 13) - 6) * 0.125f);
     for (uint32_t i = 0; i < dK; ++i) hVx[i] = ((int)(i % 7) - 3) * 0.25f;
     for (uint32_t n = 0; n < dN; ++n) {
@@ -710,7 +731,7 @@ static int test_qat_and_rlvr(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
 
     /* 5d. Fused CISPO + Schulman K3-KL (zero [G*T, V] HBM logits!) + Split-K GQA FlashDecoding */
     const uint32_t cT = 4, cD = 32, cV = 64;
-    float *cH = malloc(cT * cD * 4), *cW = malloc(cV * cD * 4);
+    float *cH = xmalloc(cT * cD * 4), *cW = xmalloc(cV * cD * 4);
     int32_t cTgt[4] = { 3, 17, -100, 42 };
     float cOld[4] = { -4.1f, -4.2f, -4.0f, -4.3f };
     float cRef[4] = { -4.0f, -4.1f, -4.0f, -4.2f };
@@ -738,7 +759,7 @@ static int test_qat_and_rlvr(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     r = amdoss_ops_cispo_kl_loss(ctx, &cis);
     if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
     float gLp[4], gLs[4], rLp[4] = {0}, rLs[4] = {0};
-    float *gDH = malloc(cT * cD * 4), *rDH = calloc(cT * cD, 4);
+    float *gDH = xmalloc(cT * cD * 4), *rDH = xcalloc(cT * cD, 4);
     download_buf(bcLp, gLp, 16); download_buf(bcLs, gLs, 16); download_buf(bcDH, gDH, cT * cD * 4);
     for (uint32_t t = 0; t < cT; ++t) {
         if (cTgt[t] < 0) continue;
@@ -775,7 +796,7 @@ static int test_qat_and_rlvr(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
 
     /* 5e. Cooperative Split-K GQA FlashDecoding */
     const uint32_t gHq = 4, gHkv = 2, gS = 32, gD = 64, gSK = 4;
-    float *dq = malloc(gHq * gD * 4), *dk = malloc(gHkv * gS * gD * 4), *dv = malloc(gHkv * gS * gD * 4);
+    float *dq = xmalloc(gHq * gD * 4), *dk = xmalloc(gHkv * gS * gD * 4), *dv = xmalloc(gHkv * gS * gD * 4);
     for (uint32_t i = 0; i < gHq * gD; ++i) dq[i] = ((int)(i % 9) - 4) * 0.1f;
     for (uint32_t i = 0; i < gHkv * gS * gD; ++i) {
         dk[i] = ((int)((i * 3) % 7) - 3) * 0.1f;
@@ -789,7 +810,7 @@ static int test_qat_and_rlvr(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     amdoss_gpu_buffer *bgO = alloc_upload(gpu, NULL, gHq * gD * 4);
     r = amdoss_ops_decode_gqa_flash(ctx, bgQ, bgK, bgV, bgPO, bgPL, bgO, gHq, gHkv, gS, gD, gSK);
     if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
-    float *gGO = malloc(gHq * gD * 4), *rGO = calloc(gHq * gD, 4);
+    float *gGO = xmalloc(gHq * gD * 4), *rGO = xcalloc(gHq * gD, 4);
     download_buf(bgO, gGO, gHq * gD * 4);
     float sm = 1.0f / sqrtf((float)gD);
     for (uint32_t h = 0; h < gHq; ++h) {
