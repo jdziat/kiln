@@ -12,6 +12,8 @@ Documentation: <https://jdziat.github.io/amd-gpu-npu-oss/>
 
 `amdoss` replaces gigabytes of fragmented, distro-locked vendor software (**ROCm/ROCr + XRT + MLIR-AIE + `rocm-smi` + `xrt-smi`**) with a single cohesive C11 stack (~2 MB built) that talks directly to Linux AMDGPU DRM, KFD AQL/SDMA user queues, and AMDXDNA accelerator UAPIs — with **zero LLVM, ROCm, XRT, or MLIR-AIE runtime dependencies**.
 
+> **Scope note:** Live hardware validation has focused on **AMD Ryzen AI Max+ 395 (Strix Halo: `gfx1151` + XDNA2 AIE2P)** on Linux 6.17 and 7.0. `amdoss-as` is a GFX11 ISA assembler (not a C/HIP compiler), and the `llama.cpp` `AMDOSS0` benchmark below comes from an external integration consuming `libamdoss_gpu` and `libamdoss_asm`.
+
 ## Why `amdoss` vs. AMD's Official Stack?
 
 | Dimension | Official AMD Stack (`ROCm` + `XRT` + `MLIR-AIE`) | `amdoss` |
