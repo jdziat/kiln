@@ -428,6 +428,7 @@ int amdoss_coll_allreduce_f32(amdoss_coll_group *g,
                               enum amdoss_coll_op op) {
     if (!g || !bufs) return -EINVAL;
     if (count == 0 || g->world_size == 1) return 0;
+    if (count > UINT64_MAX / sizeof(float)) return -EOVERFLOW;
     uint64_t total_bytes = count * sizeof(float);
     for (uint32_t i = 0; i < g->world_size; ++i) {
         if (!bufs[i] || amdoss_gpu_buffer_size(bufs[i]) < total_bytes) return -EINVAL;
@@ -499,6 +500,7 @@ int amdoss_coll_allreduce_bf16(amdoss_coll_group *g,
                                enum amdoss_coll_op op) {
     if (!g || !bufs) return -EINVAL;
     if (count == 0 || g->world_size == 1) return 0;
+    if (count > UINT64_MAX / sizeof(uint16_t)) return -EOVERFLOW;
     uint64_t total_bytes = count * sizeof(uint16_t);
     if ((total_bytes & 3ULL) != 0 && g->using_gpu_reduce && g->p2p_mapped) {
         /* Pad SDMA copy length to 4-byte multiple when buffer permits. */
@@ -572,6 +574,7 @@ int amdoss_coll_allreduce_f32_p2p(amdoss_coll_group *g,
                                   enum amdoss_coll_op op) {
     if (!g || !bufs) return -EINVAL;
     if (count == 0 || g->world_size == 1) return 0;
+    if (count > UINT64_MAX / sizeof(float)) return -EOVERFLOW;
     uint64_t total_bytes = count * sizeof(float);
     for (uint32_t i = 0; i < g->world_size; ++i) {
         if (!bufs[i] || bufs[i]->group != g || amdoss_coll_buffer_size(bufs[i]) < total_bytes)
@@ -640,6 +643,7 @@ int amdoss_coll_reduce_scatter_f32(amdoss_coll_group *g,
                                    enum amdoss_coll_op op) {
     if (!g || !send_bufs || !recv_bufs) return -EINVAL;
     if (recv_count == 0) return 0;
+    if (recv_count > UINT64_MAX / ((uint64_t)g->world_size * sizeof(float))) return -EOVERFLOW;
     uint64_t recv_bytes = recv_count * sizeof(float);
     uint64_t send_bytes = recv_bytes * g->world_size;
     for (uint32_t i = 0; i < g->world_size; ++i) {

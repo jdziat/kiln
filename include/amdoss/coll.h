@@ -78,8 +78,9 @@ int amdoss_coll_allreduce_bf16(amdoss_coll_group *group,
                                uint64_t count,
                                enum amdoss_coll_op op);
 
-/* Zero-copy AllReduce directly over peer-mapped amdoss_coll_buffer objects
- * (one per rank, each owned by its respective rank and peer-mapped). */
+/* Zero-copy in-place AllReduce directly over peer-mapped amdoss_coll_buffer
+ * objects (one per rank, each owned by its respective rank and peer-mapped).
+ * Overwrites each rank's buffer with the deterministic rank-order reduction. */
 int amdoss_coll_allreduce_f32_p2p(amdoss_coll_group *group,
                                   amdoss_coll_buffer *const *bufs,
                                   uint64_t count,

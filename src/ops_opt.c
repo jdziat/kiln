@@ -1075,17 +1075,25 @@ static int run_matrix_opt(amdoss_ops_ctx *ctx, const struct amdoss_ops_opt_desc 
 }
 
 int amdoss_ops_opt_step_ex(amdoss_ops_ctx *ctx, const struct amdoss_ops_opt_desc *d) {
-    if (!ctx || !d || !d->param || !d->grad || !d->numel || d->numel > UINT32_MAX)
+    if (!ctx || !d || !d->param || !d->grad || !d->numel || d->numel > (UINT32_MAX / 4u))
         return -EINVAL;
     if (d->param_dtype != AMDOSS_DTYPE_F32 && d->param_dtype != AMDOSS_DTYPE_BF16)
         return -EINVAL;
     if (d->grad_dtype != AMDOSS_DTYPE_F32 && d->grad_dtype != AMDOSS_DTYPE_BF16)
         return -EINVAL;
+    uint64_t p_bytes = d->numel * (d->param_dtype == AMDOSS_DTYPE_BF16 ? 2u : 4u);
+    uint64_t g_bytes = d->numel * (d->grad_dtype == AMDOSS_DTYPE_BF16 ? 2u : 4u);
+    if (amdoss_gpu_buffer_size(d->param) < p_bytes || amdoss_gpu_buffer_size(d->grad) < g_bytes)
+        return -ENOSPC;
 
     if (d->rule == AMDOSS_OPT_MEQMUON || d->rule == AMDOSS_OPT_NORMUON ||
         d->rule == AMDOSS_OPT_DION3) {
         return run_matrix_opt(ctx, d);
     }
+
+    uint64_t num_blocks = (d->numel + 255u) / 256u;
+    uint64_t scale_bytes = num_blocks * sizeof(float);
+    uint64_t q4_bytes = (d->numel + 1u) / 2u;
 
     uint32_t step = d->step ? d->step : 1u;
     double bc1 = 1.0 - pow((double)d->beta1, (double)step);
@@ -1124,19 +1132,36 @@ int amdoss_ops_opt_step_ex(amdoss_ops_ctx *ctx, const struct amdoss_ops_opt_desc
     switch (d->rule) {
     case AMDOSS_OPT_ADAMW:
         if (!d->state_m || !d->state_v) return -EINVAL;
+        if (amdoss_gpu_buffer_size(d->state_m) < d->numel * sizeof(float) ||
+            amdoss_gpu_buffer_size(d->state_v) < d->numel * sizeof(float))
+            return -ENOSPC;
         return ops_launch(ctx, OPS_KID_OPT_ADAMW, 64u, 1u, 1u,
                           ((uint32_t)d->numel + 63u) / 64u, 1u, 1u, &ka, 1);
     case AMDOSS_OPT_ADAMW8BIT:
         if (!d->state_m || !d->state_v || !d->state_ms || !d->state_vs) return -EINVAL;
+        if (amdoss_gpu_buffer_size(d->state_m) < d->numel ||
+            amdoss_gpu_buffer_size(d->state_v) < d->numel ||
+            amdoss_gpu_buffer_size(d->state_ms) < scale_bytes ||
+            amdoss_gpu_buffer_size(d->state_vs) < scale_bytes)
+            return -ENOSPC;
         return ops_launch(ctx, OPS_KID_OPT_ADAMW8BIT, 64u, 1u, 1u,
                           ((uint32_t)d->numel + 255u) / 256u, 1u, 1u, &ka, 1);
     case AMDOSS_OPT_ADAMW4BIT:
         if (!d->state_m || !d->state_v || !d->state_ms || !d->state_vs) return -EINVAL;
+        if (amdoss_gpu_buffer_size(d->state_m) < q4_bytes ||
+            amdoss_gpu_buffer_size(d->state_v) < q4_bytes ||
+            amdoss_gpu_buffer_size(d->state_ms) < scale_bytes ||
+            amdoss_gpu_buffer_size(d->state_vs) < scale_bytes)
+            return -ENOSPC;
         return ops_launch(ctx, OPS_KID_OPT_ADAMW4BIT, 64u, 1u, 1u,
                           ((uint32_t)d->numel + 255u) / 256u, 1u, 1u, &ka, 1);
     case AMDOSS_OPT_LION8BIT:
     case AMDOSS_OPT_LION4BIT:
         if (!d->state_m || !d->state_ms) return -EINVAL;
+        if (amdoss_gpu_buffer_size(d->state_m) <
+                (d->rule == AMDOSS_OPT_LION4BIT ? q4_bytes : d->numel) ||
+            amdoss_gpu_buffer_size(d->state_ms) < scale_bytes)
+            return -ENOSPC;
         return ops_launch(ctx, OPS_KID_OPT_LION_Q, 64u, 1u, 1u,
                           ((uint32_t)d->numel + 255u) / 256u, 1u, 1u, &ka, 1);
     default:

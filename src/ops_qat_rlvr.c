@@ -483,6 +483,7 @@ static char *gen_cispo_dhidden(void) {
         ".Lzdn:\n  s_mov_b64 exec, s[50:51]\n  s_waitcnt vmcnt(0)\n"
         "  s_lshl_b32 s28, s2, 2\n  s_load_dword s29, s[8:9], s28\n  s_waitcnt lgkmcnt(0)\n"
         "  s_cmp_lt_i32 s29, 0\n  s_cbranch_scc1 .Ldone\n"
+        "  s_cmp_ge_u32 s29, s22\n  s_cbranch_scc1 .Ldone\n"
         "  ; Compute scalar g_lp = dL/d_log_pi = (-clipped_ratio*adv + kl_beta*(1 - exp(ref - log_pi))) * inv_scale\n"
         "  s_load_dword s40, s[10:11], s28\n  s_load_dword s41, s[14:15], s28\n"
         "  s_load_dword s42, s[16:17], s28\n  s_load_dword s49, s[44:45], s28\n" /* log_pi, lse */
@@ -754,17 +755,7 @@ static char *gen_decode_gqa_s1(void) {
 }
 
 static char *gen_decode_gqa_s2(void) {
-    /* Grid = {heads_q, 1, 1}, WG = {64, 1, 1}: merges split_k partials using exact LSE! */
     struct ops_sb s = {0};
-    ops_sb_add(&s,
-        ".target gfx942\n.kernel ops_decode_gqa_s2\n"
-        "  .wave64\n  .workgroup_id x\n"
-        "  .vgprs 20\n  .sgprs 36\n  .kernarg_size 72\n  .max_workgroup_size 64\n"
-        "  s_load_dwordx4 s[10:13], s[0:1], 0x18\n" /* po=s[10:11], plse=s[12:13] - Wait: 0x18 not 4-aligned! */
-        "  s_waitcnt lgkmcnt(0)\n");
-    /* Rebuild cleanly with 4-aligned SGPR loads! */
-    ops_sb_free(&s);
-    memset(&s, 0, sizeof(s));
     ops_sb_add(&s,
         ".target gfx942\n.kernel ops_decode_gqa_s2\n"
         "  .wave64\n  .workgroup_id x\n"
