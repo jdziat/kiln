@@ -598,7 +598,11 @@ int amdoss_ir_store_shared(amdoss_ir_kernel *k, int shared_id,
 amdoss_ir_val amdoss_ir_load_shared_v4(amdoss_ir_kernel *k, int shared_id,
                                        amdoss_ir_val elem_idx) {
     if (!k || shared_id < 0 || (uint32_t)shared_id >= k->shared_count) return 0u;
-    if (!ir_get(k, elem_idx)) return 0u;
+    const struct ir_inst *ii = ir_get(k, elem_idx);
+    if (!ii) return 0u;
+    if ((ii->op == AMDOSS_IR_OP_CONST_U32 || ii->op == AMDOSS_IR_OP_CONST_I32) &&
+        ((uint64_t)ii->imm_u32 * ir_type_bytes(k->shared[shared_id].elem_type)) % 16u != 0u)
+        return 0u;
     struct ir_inst in;
     memset(&in, 0, sizeof(in));
     in.op = AMDOSS_IR_OP_LOAD_SHARED_V4;
@@ -613,9 +617,13 @@ amdoss_ir_val amdoss_ir_load_shared_v4(amdoss_ir_kernel *k, int shared_id,
 int amdoss_ir_store_shared_v4(amdoss_ir_kernel *k, int shared_id,
                               amdoss_ir_val elem_idx, amdoss_ir_val val) {
     if (!k || shared_id < 0 || (uint32_t)shared_id >= k->shared_count) return -EINVAL;
+    const struct ir_inst *ii = ir_get(k, elem_idx);
     const struct ir_inst *vi = ir_get(k, val);
-    if (!ir_get(k, elem_idx) || !vi) return -EINVAL;
+    if (!ii || !vi) return -EINVAL;
     if (vi->type != AMDOSS_IR_F32X4 && vi->type != AMDOSS_IR_U32X4) return -EINVAL;
+    if ((ii->op == AMDOSS_IR_OP_CONST_U32 || ii->op == AMDOSS_IR_OP_CONST_I32) &&
+        ((uint64_t)ii->imm_u32 * ir_type_bytes(k->shared[shared_id].elem_type)) % 16u != 0u)
+        return -EINVAL;
     struct ir_inst in;
     memset(&in, 0, sizeof(in));
     in.op = AMDOSS_IR_OP_STORE_SHARED_V4;
@@ -813,7 +821,15 @@ amdoss_ir_val amdoss_ir_frag_load_shared_f16x16(amdoss_ir_kernel *k, int shared_
     if (k->shared[shared_id].elem_type != AMDOSS_IR_F16 &&
         k->shared[shared_id].elem_type != AMDOSS_IR_BF16)
         return 0u;
-    if (!ir_get(k, base_elem_idx) || !ir_get(k, stride_elems)) return 0u;
+    const struct ir_inst *bi = ir_get(k, base_elem_idx);
+    const struct ir_inst *si = ir_get(k, stride_elems);
+    if (!bi || !si) return 0u;
+    if ((bi->op == AMDOSS_IR_OP_CONST_U32 || bi->op == AMDOSS_IR_OP_CONST_I32) &&
+        (bi->imm_u32 % 8u) != 0u)
+        return 0u;
+    if ((si->op == AMDOSS_IR_OP_CONST_U32 || si->op == AMDOSS_IR_OP_CONST_I32) &&
+        (si->imm_u32 % 8u) != 0u)
+        return 0u;
     struct ir_inst in;
     memset(&in, 0, sizeof(in));
     in.op = AMDOSS_IR_OP_FRAG_LOAD_SHARED_F16X16;
@@ -1154,13 +1170,13 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
                     goto verify_done;
                 }
                 /* A divergent break or continue masks exec for exiting lanes, turning the
-                 * enclosing uniform loop divergent (and invalidating any earlier barrier or
-                 * wave-cooperative op in that loop on subsequent iterations for break). */
+                 * enclosing uniform loop divergent and forbidding barrier/wmma/fragment ops
+                 * anywhere in that loop body (both before and after the divergent jump). */
                 if ((in->op == AMDOSS_IR_OP_LOOP_BREAK ||
                      in->op == AMDOSS_IR_OP_LOOP_CONTINUE) && div_depth > 0u) {
-                    if (in->op == AMDOSS_IR_OP_LOOP_BREAK && stack[loop_idx].wave_op_line) {
+                    if (stack[loop_idx].wave_op_line) {
                         ir_diag_set(diag, stack[loop_idx].wave_op_line, 0,
-                                    "kernel '%s': barrier/wmma/fragment op forbidden in loop with divergent break",
+                                    "kernel '%s': barrier/wmma/fragment op forbidden in loop with divergent break/continue",
                                     k->name);
                         verify_rc = -EINVAL;
                         goto verify_done;

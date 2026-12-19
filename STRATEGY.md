@@ -19,7 +19,7 @@ Build a cohesive, zero-dependency pure-C11 stack (~2–3 MB total) that owns the
 - **Footprint & CI hygiene:** Strict C11 (`-Wall -Wextra -Wpedantic -Werror`), zero external runtime dependencies, 100% pass across `gcc-release`, `clang-release`, `gcc-shared`, `gcc-asan-ubsan`, and `nitpick deep-review`.
 
 ## Active Tracks
-- **Layer 1: Cleanroom SSA IR + GFX11 Backend (`libamdoss_ir`)**: typed SSA IR (`u8`/`i8`/`u64`/`f32x4`/`u32x4`/`f32x8`/`f16x16`), structured EXEC masking, SGPR/VGPR 1/2/4/8-reg tuple allocator, FIFO `vmcnt(N)` scoreboard, 64-bit VADDR, `dot2`/`dot4`/f16+bf16 WMMA, static hazard checker, and in-memory ELF64 assembly _(status: implemented and validated on Strix Halo)_
+- **Layer 1: Cleanroom SSA IR + GFX11 Backend (`libamdoss_ir`)**: typed SSA IR (`u8`/`i8`/`u64`/`i64`/`f32x4`/`u32x4`/`f32x8`/`f16x16`), structured EXEC masking, SGPR/VGPR 1/2/4/8-reg tuple allocator, FIFO `vmcnt(N)` scoreboard, 64-bit VADDR, `dot2`/`dot4`/f16+bf16 WMMA, static hazard checker, and in-memory ELF64 assembly _(status: implemented and validated on Strix Halo)_
 - **Layer 2: Kernel DSL (`amdoss-cc`), CMake (`amdoss_compile_kernel`), & Python `@amdoss.kernel`**: cleanroom textual `.amdoss.k` compiler CLI (`unroll(N)`, `columns(N)`), CMake macro, and zero-dependency Python stdlib-AST JIT with `shared()` LDS, closure constants, CO caching, async/graph replay _(status: implemented and validated on Strix Halo)_
 - **Layer 3: Multi-Column AIE2P NPU Backend (`libamdoss_ir` NPU target)**: 1/2/4/8-column placed MLIR (`npu2_1col`..`npu2`), software-pipelined unroll-by-2 VLIW `matvec_bf16`, per-column zero-hazard verification via `amdoss_aie2p_check`, and multi-core PDI + `insts.bin` emission _(status: implemented and validated on Strix Halo)_
 

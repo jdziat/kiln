@@ -770,7 +770,14 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             } else if (in->type == AMDOSS_IR_U8 || in->type == AMDOSS_IR_I8) {
                 if (dst.bank == 'v') {
                     uint16_t va = ensure_vgpr(c, in->a, c->v_tmp0);
-                    if (st == AMDOSS_IR_F32) {
+                    if (st == AMDOSS_IR_F16) {
+                        ir_sb_printf(sb, "  v_cvt_f32_f16_e32 v%u, v%u\n", c->v_tmp1, va);
+                        va = c->v_tmp1;
+                    } else if (st == AMDOSS_IR_BF16) {
+                        ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 16, v%u\n", c->v_tmp1, va);
+                        va = c->v_tmp1;
+                    }
+                    if (ir_type_is_float(st)) {
                         ir_sb_printf(sb, "  %s v%u, v%u\n",
                                      in->type == AMDOSS_IR_I8 ? "v_cvt_i32_f32_e32" : "v_cvt_u32_f32_e32",
                                      c->v_tmp1, va);
@@ -833,6 +840,16 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                         ir_sb_printf(sb, "  v_cvt_i32_f32_e32 v%u, v%u\n", dst.reg, va);
                     } else if (st == AMDOSS_IR_F32 && in->type == AMDOSS_IR_U32) {
                         ir_sb_printf(sb, "  v_cvt_u32_f32_e32 v%u, v%u\n", dst.reg, va);
+                    } else if (st == AMDOSS_IR_F16 && (in->type == AMDOSS_IR_I32 || in->type == AMDOSS_IR_U32)) {
+                        ir_sb_printf(sb, "  v_cvt_f32_f16_e32 v%u, v%u\n", c->v_tmp1, va);
+                        ir_sb_printf(sb, "  %s v%u, v%u\n",
+                                     in->type == AMDOSS_IR_I32 ? "v_cvt_i32_f32_e32" : "v_cvt_u32_f32_e32",
+                                     dst.reg, c->v_tmp1);
+                    } else if (st == AMDOSS_IR_BF16 && (in->type == AMDOSS_IR_I32 || in->type == AMDOSS_IR_U32)) {
+                        ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 16, v%u\n", c->v_tmp1, va);
+                        ir_sb_printf(sb, "  %s v%u, v%u\n",
+                                     in->type == AMDOSS_IR_I32 ? "v_cvt_i32_f32_e32" : "v_cvt_u32_f32_e32",
+                                     dst.reg, c->v_tmp1);
                     } else if (st == AMDOSS_IR_F16 && in->type == AMDOSS_IR_F32) {
                         ir_sb_printf(sb, "  v_cvt_f32_f16_e32 v%u, v%u\n", dst.reg, va);
                     } else if (st == AMDOSS_IR_F32 && in->type == AMDOSS_IR_F16) {
@@ -1782,7 +1799,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             struct reg_loc vloc = c->locs[in->b];
             if (sloc.width > 1u) {
                 if (sloc.bank == 's') {
-                    if (sloc.reg != vloc.reg) {
+                    if (sloc.bank != vloc.bank || sloc.reg != vloc.reg) {
                         for (uint8_t r = 0; r < sloc.width; ++r) {
                             ir_sb_printf(sb, "  s_mov_b32 s%u, s%u\n",
                                          (unsigned)(sloc.reg + r), (unsigned)(vloc.reg + r));

@@ -480,6 +480,32 @@ int main(void) {
           "break inside a nested loop inside unroll(N) must be allowed");
     amdoss_ir_free(uco);
 
+    /* f16/bf16 to u8/i8 numeric conversion must convert via f32, not raw bit masking. */
+    const char *src_fp16_to_i8 =
+        "kernel fp16_i8(global const f16* a, global const bf16* b, global i8* oi, global u8* ou) workgroup(64) {\n"
+        "  lane u32 i = lane_id.x;\n"
+        "  oi[i] = i8(a[i]);\n"
+        "  ou[i] = u8(b[i]);\n"
+        "}\n";
+    CHECK(amdoss_ir_compile_source_gfx11(src_fp16_to_i8, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
+          "f16/bf16 to i8/u8 cast must compile cleanly");
+    CHECK(uasm && strstr(uasm, "v_cvt_f32_f16_e32") != NULL &&
+          strstr(uasm, "v_cvt_i32_f32_e32") != NULL &&
+          strstr(uasm, "v_cvt_u32_f32_e32") != NULL,
+          "f16/bf16 to i8/u8 cast must emit float-to-int conversion");
+    amdoss_ir_free(uco);
+    amdoss_ir_free(uasm);
+
+    const char *src_bar_before_cont =
+        "kernel bar_before_cont(global f32* a, uniform u32 n) workgroup(64) {\n"
+        "  for (uniform u32 i = 0u; i < n; i += 1u) {\n"
+        "    barrier();\n"
+        "    if (lane_id.x == i) { continue; }\n"
+        "  }\n"
+        "}\n";
+    CHECK(amdoss_ir_compile_source_gfx11(src_bar_before_cont, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) != 0,
+          "barrier before divergent continue in same loop must be rejected");
+
     printf("ir-compile: all offline GFX11 & AIE2P compiler checks passed\n");
     return 0;
 }

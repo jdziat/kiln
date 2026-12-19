@@ -471,6 +471,8 @@ class _AstToDsl:
                 if isinstance(val, bool):
                     return "bool"
                 if isinstance(val, int):
+                    if 2147483648 <= val <= 4294967295:
+                        return "u32"
                     return "i32"
                 if isinstance(val, float):
                     return "f32"
@@ -539,7 +541,13 @@ class _AstToDsl:
                 if isinstance(val, bool):
                     return "1u" if val else "0u"
                 if isinstance(val, int):
-                    return str(val)
+                    if -2147483648 <= val <= 2147483647:
+                        return str(val)
+                    if 2147483648 <= val <= 4294967295:
+                        return f"{val}u"
+                    raise OverflowError(
+                        f"captured int constant {node.id}={val} exceeds 32-bit kernel literal range"
+                    )
                 if isinstance(val, float):
                     return f"{val!r}f"
             return node.id

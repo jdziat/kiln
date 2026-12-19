@@ -327,7 +327,9 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
                             starts_with(mnem, "v_sub_co_") ||
                             starts_with(mnem, "v_subrev_co_");
 
-        /* Check source reads against pending trackers. */
+        /* Check source reads against pending trackers.
+         * Carry ops write two destinations: v_add_co_ci_u32_e64 vdst(0), sdst(1), src0(2), src1(3), carry_in(4),
+         * so first_src=2 skips vdst and sdst while checking src0, src1, and carry_in. */
         int first_src = (is_store || starts_with(mnem, "s_cmp_")) ? 0 : (is_carry_2dst ? 2 : 1);
         for (int i = 0; i < nops; ++i) {
             if (!has_r[i]) continue;

@@ -239,7 +239,9 @@ int amdoss_ir_store_global(amdoss_ir_kernel *k, amdoss_ir_val ptr,
                            amdoss_ir_val elem_idx, amdoss_ir_val val);
 /* Vectorized 128-bit (16-byte) loads and stores. Returns AMDOSS_IR_F32X4 for f32
  * pointers/shared arrays and AMDOSS_IR_U32X4 (four packed 32-bit dwords, e.g. for
- * dot4/dot2 inputs) for all integer and 16-bit floating-point element types. */
+ * dot4/dot2 inputs) for all integer and 16-bit floating-point element types.
+ * Callers must ensure the byte offset (elem_idx * elem_bytes) is 16-byte aligned
+ * for shared ds_load_b128/ds_store_b128 and frag_load_shared_f16x16 accesses. */
 amdoss_ir_val amdoss_ir_load_global_v4(amdoss_ir_kernel *k, amdoss_ir_val ptr,
                                        amdoss_ir_val elem_idx);
 int amdoss_ir_store_global_v4(amdoss_ir_kernel *k, amdoss_ir_val ptr,

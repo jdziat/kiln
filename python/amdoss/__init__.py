@@ -415,7 +415,12 @@ class Hetero:
         npu_node: Optional[str] = None,
         flags: int = 0,
         lib_dir: Optional[str] = None,
+        max_cached_code_objects: int = 256,
     ) -> None:
+        self._handle: Optional[C.c_void_p] = None
+        self._co_cache: Dict[Tuple[int, bytes], C.c_void_p] = {}
+        self._graphs: List[GpuGraph] = []
+        self._max_co_cache = max(1, int(max_cached_code_objects))
         self._libs = _Libs(lib_dir)
         handle = C.c_void_p()
         rc = self._libs.hetero.amdoss_hetero_open(
@@ -427,8 +432,6 @@ class Hetero:
         if rc != 0:
             raise AmdossError("amdoss_hetero_open", rc)
         self._handle = handle
-        self._co_cache: Dict[Tuple[int, bytes], C.c_void_p] = {}
-        self._graphs: List[GpuGraph] = []
 
     @property
     def is_open(self) -> bool:
@@ -452,11 +455,17 @@ class Hetero:
         return gpu
 
     def _get_code_object(self, gpu: C.c_void_p, code_object: bytes) -> C.c_void_p:
-        # CTO Condition 8: cache loaded GPU code objects by (len, sha256) to avoid hash collisions.
+        # Cache loaded GPU code objects by (len, sha256) with bounded FIFO eviction
+        # whenever no live GpuGraphs pin cached code VAs.
         key = (len(code_object), hashlib.sha256(code_object).digest())
         cached = self._co_cache.get(key)
         if cached is not None:
             return cached
+        if len(self._co_cache) >= self._max_co_cache and not self._graphs:
+            self.wait_gpu()
+            oldest_key = next(iter(self._co_cache))
+            oldest_handle = self._co_cache.pop(oldest_key)
+            self._libs.gpu.amdoss_gpu_code_object_free(oldest_handle)
         co_handle = C.c_void_p()
         rc = self._libs.gpu.amdoss_gpu_code_object_load(
             gpu, code_object, len(code_object), C.byref(co_handle)

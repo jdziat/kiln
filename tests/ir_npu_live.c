@@ -319,6 +319,7 @@ done_i32:
         "  out_buf[i] = bf16(x * x + x);\n"
         "}\n";
     memset(&diag, 0, sizeof(diag));
+    memset(&img, 0, sizeof(img));
     if (amdoss_ir_compile_source_aie2p(src_bf16, &img, &diag)) {
         fprintf(stderr, "FAIL [npu_bf16_8c] compile: %s\n", diag.message);
         return 1;
