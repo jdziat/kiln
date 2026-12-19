@@ -194,61 +194,90 @@ static char *gen_gemm_bf16_gen(void) {
 /* ---- 2. High-speed CDNA3 MFMA BF16 GEMM (64x64x16 tile, 4 waves, NT) --- */
 static char *gen_gemm_bf16_mfma(void) {
     /* 4 waves (256 threads): 2x2 wave grid, each wave computes 32x32 via 2x2 of
-     * v_mfma_f32_16x16x16bf16_1k! LDS holds A[64,16] (2 KiB) + B[64,16] (2 KiB). */
+     * v_mfma_f32_16x16x16bf16_1k. Supports all 4 layouts (NT Fwd, NN dX, TN dW, TT)
+     * by transposing into LDS A[64,16] + B[64,16] on the fly! */
     struct ops_sb s = {0};
     ops_sb_add(&s,
         ".target gfx942\n.kernel ops_gemm_bf16_mfma\n"
         "  .wave64\n  .workgroup_id x y\n"
-        "  .vgprs 48\n  .accvgprs 16\n  .sgprs 40\n  .lds 4096\n"
+        "  .vgprs 48\n  .accvgprs 16\n  .sgprs 44\n  .lds 4096\n"
         "  .kernarg_size 64\n  .max_workgroup_size 256\n"
         "  s_load_dwordx4 s[4:7], s[0:1], 0x0\n"
         "  s_load_dwordx4 s[8:11], s[0:1], 0x10\n"
         "  s_load_dwordx4 s[12:15], s[0:1], 0x20\n"
         "  s_load_dwordx2 s[16:17], s[0:1], 0x30\n"
         "  s_waitcnt lgkmcnt(0)\n"
-        "  ; tile_m = wgid_y * 64, tile_n = wgid_x * 64\n"
         "  s_lshl_b32 s18, s3, 6\n  s_lshl_b32 s19, s2, 6\n"
-        "  s_lshl_b32 s20, s14, 1\n" /* K_bytes = K * 2 */
-        "  ; Advance A to tile_m, B to tile_n\n"
-        "  s_mul_i32 s22, s18, s20\n  s_mul_hi_u32 s23, s18, s20\n"
-        "  s_add_u32 s4, s4, s22\n    s_addc_u32 s5, s5, s23\n"
-        "  s_mul_i32 s22, s19, s20\n  s_mul_hi_u32 s23, s19, s20\n"
-        "  s_add_u32 s6, s6, s22\n    s_addc_u32 s7, s7, s23\n"
-        "  ; 256 threads load 64x16 BF16 = 2048 B -> 8 B/thread (dwordx2):\n"
-        "  ; r = tid >> 2 (0..63), c4 = (tid & 3) * 8 (bytes)\n"
+        "  s_lshl_b32 s20, s14, 1\n"
+        "  s_and_b32 s30, s15, 1\n"
+        "  s_lshr_b32 s31, s15, 1\n  s_and_b32 s31, s31, 1\n"
         "  v_lshrrev_b32_e32 v1, 2, v0\n"
         "  v_and_b32_e32 v2, 3, v0\n  v_lshlrev_b32_e32 v2, 3, v2\n"
-        "  v_mov_b32_e32 v3, s20\n  v_mul_lo_u32 v3, v1, v3\n  v_add_u32_e32 v3, v3, v2\n" /* global off */
-        "  v_lshlrev_b32_e32 v4, 5, v1\n  v_add_u32_e32 v4, v4, v2\n" /* LDS write off (stride 32 B) */
-        "  ; Wave read offsets for 16x16x16bf16_1k:\n"
-        "  ; lane16 = tid & 15 (row/col in 16), kgrp = (tid & 63) >> 4 (0..3 -> 8 B = 4 bf16)\n"
-        "  ; wave_m = (tid >> 7) (0..1 -> +32 rows = +1024 B), wave_n = (tid >> 6) & 1 (+1024 B)\n"
+        "  v_lshlrev_b32_e32 v4, 5, v1\n  v_add_u32_e32 v4, v4, v2\n"
+        "  v_lshrrev_b32_e32 v32, 4, v0\n"
+        "  v_and_b32_e32 v33, 15, v0\n  v_lshlrev_b32_e32 v33, 2, v33\n"
+        "  v_lshlrev_b32_e32 v34, 1, v33\n"
+        "  v_lshlrev_b32_e32 v35, 5, v33\n  v_lshlrev_b32_e32 v36, 1, v32\n"
+        "  v_add_u32_e32 v35, v35, v36\n"
+        "  s_cmp_eq_u32 s30, 0\n  s_cbranch_scc0 .La_tr\n"
+        "  s_mul_i32 s22, s18, s20\n  s_mul_hi_u32 s23, s18, s20\n"
+        "  s_add_u32 s4, s4, s22\n    s_addc_u32 s5, s5, s23\n"
+        "  v_mov_b32_e32 v3, s20\n  v_mul_lo_u32 v3, v1, v3\n  v_add_u32_e32 v3, v3, v2\n"
+        "  s_mov_b32 s32, 32\n  s_branch .La_done\n"
+        ".La_tr:\n"
+        "  s_lshl_b32 s22, s18, 1\n  s_add_u32 s4, s4, s22\n  s_addc_u32 s5, s5, 0\n"
+        "  s_lshl_b32 s22, s12, 1\n"
+        "  v_mov_b32_e32 v3, s22\n  v_mul_lo_u32 v3, v32, v3\n  v_add_u32_e32 v3, v3, v34\n"
+        "  s_lshl_b32 s32, s12, 5\n"
+        ".La_done:\n"
+        "  s_cmp_eq_u32 s31, 0\n  s_cbranch_scc1 .Lb_nn\n"
+        "  s_mul_i32 s22, s19, s20\n  s_mul_hi_u32 s23, s19, s20\n"
+        "  s_add_u32 s6, s6, s22\n    s_addc_u32 s7, s7, s23\n"
+        "  v_mov_b32_e32 v37, s20\n  v_mul_lo_u32 v37, v1, v37\n  v_add_u32_e32 v37, v37, v2\n"
+        "  s_mov_b32 s33, 32\n  s_branch .Lb_done\n"
+        ".Lb_nn:\n"
+        "  s_lshl_b32 s22, s19, 1\n  s_add_u32 s6, s6, s22\n  s_addc_u32 s7, s7, 0\n"
+        "  s_lshl_b32 s22, s13, 1\n"
+        "  v_mov_b32_e32 v37, s22\n  v_mul_lo_u32 v37, v32, v37\n  v_add_u32_e32 v37, v37, v34\n"
+        "  s_lshl_b32 s33, s13, 5\n"
+        ".Lb_done:\n"
         "  v_and_b32_e32 v5, 15, v0\n"
         "  v_and_b32_e32 v6, 63, v0\n  v_lshrrev_b32_e32 v6, 4, v6\n  v_lshlrev_b32_e32 v6, 3, v6\n"
         "  v_lshlrev_b32_e32 v5, 5, v5\n  v_add_u32_e32 v5, v5, v6\n"
         "  v_lshrrev_b32_e32 v7, 7, v0\n  v_lshlrev_b32_e32 v7, 10, v7\n"
-        "  v_add_u32_e32 v8, v5, v7\n" /* A LDS read base */
+        "  v_add_u32_e32 v8, v5, v7\n"
         "  v_lshrrev_b32_e32 v7, 6, v0\n  v_and_b32_e32 v7, 1, v7\n  v_lshlrev_b32_e32 v7, 10, v7\n"
-        "  v_add_u32_e32 v9, v5, v7\n  v_add_u32_e32 v9, 2048, v9\n"); /* B LDS read base */
+        "  v_add_u32_e32 v9, v5, v7\n  v_add_u32_e32 v9, 2048, v9\n");
     for (int a = 0; a < 16; ++a) ops_sb_add(&s, "  v_accvgpr_write_b32 a%d, 0\n", a);
     ops_sb_add(&s,
-        "  s_lshr_b32 s24, s14, 4\n" /* K / 16 */
+        "  s_lshr_b32 s24, s14, 4\n"
         ".Lkloop:\n"
         "  s_cmp_eq_u32 s24, 0\n  s_cbranch_scc1 .Lkdone\n"
         "  global_load_dwordx2 v[10:11], v3, s[4:5]\n"
-        "  global_load_dwordx2 v[12:13], v3, s[6:7]\n"
-        "  s_add_u32 s4, s4, 32\n  s_addc_u32 s5, s5, 0\n"
-        "  s_add_u32 s6, s6, 32\n  s_addc_u32 s7, s7, 0\n"
+        "  global_load_dwordx2 v[12:13], v37, s[6:7]\n"
+        "  s_add_u32 s4, s4, s32\n  s_addc_u32 s5, s5, 0\n"
+        "  s_add_u32 s6, s6, s33\n  s_addc_u32 s7, s7, 0\n"
         "  s_waitcnt vmcnt(0)\n"
-        "  ds_write_b64 v4, v[10:11] offset:0\n"
-        "  ds_write_b64 v4, v[12:13] offset:2048\n"
+        "  s_cmp_eq_u32 s30, 0\n  s_cbranch_scc0 .Lwa_tr\n"
+        "  ds_write_b64 v4, v[10:11] offset:0\n  s_branch .Lwa_dn\n"
+        ".Lwa_tr:\n"
+        "  v_lshrrev_b32_e32 v38, 16, v10\n  v_lshrrev_b32_e32 v39, 16, v11\n"
+        "  ds_write_b16 v35, v10 offset:0\n   ds_write_b16 v35, v38 offset:32\n"
+        "  ds_write_b16 v35, v11 offset:64\n  ds_write_b16 v35, v39 offset:96\n"
+        ".Lwa_dn:\n"
+        "  s_cmp_eq_u32 s31, 0\n  s_cbranch_scc1 .Lwb_tr\n"
+        "  ds_write_b64 v4, v[12:13] offset:2048\n  s_branch .Lwb_dn\n"
+        ".Lwb_tr:\n"
+        "  v_lshrrev_b32_e32 v38, 16, v12\n  v_lshrrev_b32_e32 v39, 16, v13\n"
+        "  ds_write_b16 v35, v12 offset:2048\n  ds_write_b16 v35, v38 offset:2080\n"
+        "  ds_write_b16 v35, v13 offset:2112\n  ds_write_b16 v35, v39 offset:2144\n"
+        ".Lwb_dn:\n"
         "  s_waitcnt lgkmcnt(0)\n  s_barrier\n"
         "  ds_read_b64 v[14:15], v8 offset:0\n"
         "  ds_read_b64 v[16:17], v8 offset:512\n"
         "  ds_read_b64 v[18:19], v9 offset:0\n"
         "  ds_read_b64 v[20:21], v9 offset:512\n"
         "  s_waitcnt lgkmcnt(0)\n"
-        "  ; MFMA: D = B^T * A -> C[row, col] = sum_k A[row, k] * B[col, k] with src0=B, src1=A!\n"
         "  v_mfma_f32_16x16x16bf16_1k a[0:3],   v[18:19], v[14:15], a[0:3]\n"
         "  v_mfma_f32_16x16x16bf16_1k a[4:7],   v[20:21], v[14:15], a[4:7]\n"
         "  v_mfma_f32_16x16x16bf16_1k a[8:11],  v[18:19], v[16:17], a[8:11]\n"
@@ -385,7 +414,7 @@ static char *gen_gemm_fp8_gen(void) {
 }
 
 /* ---- 4. High-speed 8-wave 256x256x128 Dense FP8 MFMA (1,445 TF/s) ------ */
-static void emit_epilogue_fp8_fast_bf16(struct ops_sb *s, int fused_bias_silu, int scale_sgpr) {
+static void emit_epilogue_fp8_fast(struct ops_sb *s, int fused_bias_silu, int out_f32, int scale_sgpr) {
     ops_sb_add(s, "  s_nop 7\n");
     ops_sb_add(s,
         "  v_lshrrev_b32_e32 v8, 6, v0\n"
@@ -394,11 +423,12 @@ static void emit_epilogue_fp8_fast_bf16(struct ops_sb *s, int fused_bias_silu, i
         "  v_mov_b32_e32 v11, s21\n  v_mul_lo_u32 v10, v9, v11\n"
         "  v_and_b32_e32 v8, 1, v8\n  v_lshlrev_b32_e32 v8, 7, v8\n"
         "  v_and_b32_e32 v12, 63, v0\n  v_lshrrev_b32_e32 v12, 4, v12\n  v_lshlrev_b32_e32 v12, 2, v12\n"
-        "  v_add_u32_e32 v8, v8, v12\n  v_lshlrev_b32_e32 v12, 1, v8\n"
+        "  v_add_u32_e32 v8, v8, v12\n  v_lshlrev_b32_e32 v12, %d, v8\n"
         "  v_add_u32_e32 v10, v10, v12\n"
-        "  v_lshlrev_b32_e32 v13, 2, v8\n" /* f32 bias byte offset */
+        "  v_lshlrev_b32_e32 v13, 2, v8\n"
         "  s_lshl_b32 s27, s21, 4\n"
-        "  v_mov_b32_e32 v30, 0x00007fff\n  v_mov_b32_e32 v31, 0xbfb8aa3b\n");
+        "  v_mov_b32_e32 v30, 0x00007fff\n  v_mov_b32_e32 v31, 0xbfb8aa3b\n",
+        out_f32 ? 2 : 1);
     if (fused_bias_silu) {
         for (int ni = 0; ni < 8; ++ni)
             ops_sb_add(s, "  global_load_dwordx4 v[%d:%d], v13, s[10:11] offset:%d\n",
@@ -433,21 +463,27 @@ static void emit_epilogue_fp8_fast_bf16(struct ops_sb *s, int fused_bias_silu, i
                     "  v_mul_f32_e32 v16, v16, v22\n  v_mul_f32_e32 v17, v17, v23\n",
                     b, b + 1, b + 2, b + 3);
             }
-            ops_sb_add(s,
-                "  v_add_u32_e32 v14, v30, v14\n  v_add_u32_e32 v15, v30, v15\n"
-                "  v_add_u32_e32 v16, v30, v16\n  v_add_u32_e32 v17, v30, v17\n"
-                "  v_lshrrev_b32_e32 v14, 16, v14\n  v_and_b32_e32 v15, 0xffff0000, v15\n"
-                "  v_or_b32_e32 v18, v14, v15\n"
-                "  v_lshrrev_b32_e32 v16, 16, v16\n  v_and_b32_e32 v17, 0xffff0000, v17\n"
-                "  v_or_b32_e32 v19, v16, v17\n"
-                "  global_store_dwordx2 v10, v[18:19], s[8:9] offset:%d nt\n",
-                ni * 32);
+            if (out_f32) {
+                ops_sb_add(s,
+                    "  global_store_dwordx4 v10, v[14:17], s[8:9] offset:%d nt\n",
+                    ni * 64);
+            } else {
+                ops_sb_add(s,
+                    "  v_add_u32_e32 v14, v30, v14\n  v_add_u32_e32 v15, v30, v15\n"
+                    "  v_add_u32_e32 v16, v30, v16\n  v_add_u32_e32 v17, v30, v17\n"
+                    "  v_lshrrev_b32_e32 v14, 16, v14\n  v_and_b32_e32 v15, 0xffff0000, v15\n"
+                    "  v_or_b32_e32 v18, v14, v15\n"
+                    "  v_lshrrev_b32_e32 v16, 16, v16\n  v_and_b32_e32 v17, 0xffff0000, v17\n"
+                    "  v_or_b32_e32 v19, v16, v17\n"
+                    "  global_store_dwordx2 v10, v[18:19], s[8:9] offset:%d nt\n",
+                    ni * 32);
+            }
         }
     }
     ops_sb_add(s, "  s_waitcnt vmcnt(0)\n  s_endpgm\n.end_kernel\n");
 }
 
-static char *gen_gemm_fp8_fast(int fused_bias_silu) {
+static char *gen_gemm_fp8_fast(int fused_bias_silu, int out_f32) {
     struct ops_sb s = {0};
     ops_sb_add(&s,
         ".target gfx942\n.kernel %s\n"
@@ -456,20 +492,20 @@ static char *gen_gemm_fp8_fast(int fused_bias_silu) {
         "  .kernarg_size 64\n  .max_workgroup_size 512\n"
         "  s_load_dwordx4 s[4:7], s[0:1], 0x0\n"
         "  s_load_dwordx4 s[8:11], s[0:1], 0x10\n"
-        "  s_load_dwordx4 s[12:15], s[0:1], 0x20\n" /* M=s12, N=s13, K=s14, scale=s15 */
+        "  s_load_dwordx4 s[12:15], s[0:1], 0x20\n"
         "  s_waitcnt lgkmcnt(0)\n"
-        "  s_lshl_b32 s18, s3, 8\n" /* row0 = wgid_y * 256 */
-        "  s_lshl_b32 s19, s2, 8\n" /* col0 = wgid_x * 256 */
-        "  s_mov_b32 s20, s14\n  s_lshl_b32 s21, s13, 1\n"
+        "  s_lshl_b32 s18, s3, 8\n"
+        "  s_lshl_b32 s19, s2, 8\n"
+        "  s_mov_b32 s20, s14\n  s_lshl_b32 s21, s13, %d\n"
         "  s_mul_i32 s22, s18, s20\n  s_mul_hi_u32 s23, s18, s20\n"
         "  s_add_u32 s4, s4, s22\n  s_addc_u32 s5, s5, s23\n"
         "  s_mul_i32 s22, s19, s20\n  s_mul_hi_u32 s23, s19, s20\n"
         "  s_add_u32 s6, s6, s22\n  s_addc_u32 s7, s7, s23\n"
         "  s_mul_i32 s22, s18, s21\n  s_mul_hi_u32 s23, s18, s21\n"
-        "  s_lshl_b32 s24, s19, 1\n"
+        "  s_lshl_b32 s24, s19, %d\n"
         "  s_add_u32 s22, s22, s24\n  s_addc_u32 s23, s23, 0\n"
         "  s_add_u32 s8, s8, s22\n  s_addc_u32 s9, s9, s23\n"
-        "  s_lshl_b32 s24, s19, 2\n" /* f32 bias col0 * 4 */
+        "  s_lshl_b32 s24, s19, 2\n"
         "  s_add_u32 s10, s10, s24\n  s_addc_u32 s11, s11, 0\n"
         "  v_lshrrev_b32_e32 v96, 3, v0\n  v_and_b32_e32 v97, 7, v0\n"
         "  v_mov_b32_e32 v98, s20\n  v_mul_lo_u32 v1, v96, v98\n"
@@ -489,7 +525,9 @@ static char *gen_gemm_fp8_fast(int fused_bias_silu) {
         "  v_and_b32_e32 v103, 1, v102\n  v_lshlrev_b32_e32 v103, 14, v103\n"
         "  v_add_u32_e32 v103, 0x8000, v103\n"
         "  v_lshrrev_b32_e32 v102, 1, v102\n  v_lshlrev_b32_e32 v102, 13, v102\n",
-        fused_bias_silu ? "ops_gemm_fp8_fast_bs" : "ops_gemm_fp8_fast");
+        out_f32 ? "ops_gemm_fp8_fast_f32"
+                : (fused_bias_silu ? "ops_gemm_fp8_fast_bs" : "ops_gemm_fp8_fast"),
+        out_f32 ? 2 : 1, out_f32 ? 2 : 1);
     for (int ks = 0; ks < 4; ++ks) {
         ops_sb_add(&s,
             "  v_or_b32_e32 v104, %d, v98\n  v_xor_b32_e32 v104, v104, v100\n"
@@ -569,7 +607,7 @@ static char *gen_gemm_fp8_fast(int fused_bias_silu) {
                 "  s_cmp_gt_u32 s26, 0\n  s_cbranch_scc1 .Lloop\n");
         }
     }
-    emit_epilogue_fp8_fast_bf16(&s, fused_bias_silu, 15);
+    emit_epilogue_fp8_fast(&s, fused_bias_silu, out_f32, 15);
     return s.err ? (ops_sb_free(&s), NULL) : s.buf;
 }
 
@@ -796,21 +834,21 @@ static char *gen_gemm_sparse_fp8_gen(void) {
 }
 
 /* ---- 7. High-speed 8-wave 256x256x128 2:4 Sparse FP8 SMFMAC (1,648 eff TF/s) ---- */
-static char *gen_gemm_sparse_fp8_fast(int fused_bias_silu) {
+static char *gen_gemm_sparse_fp8_fast(int fused_bias_silu, int out_f32) {
     struct ops_sb s = {0};
     ops_sb_add(&s,
         ".target gfx942\n.kernel %s\n"
         "  .wave64\n  .workgroup_id x y\n"
         "  .vgprs 128\n  .accvgprs 128\n  .sgprs 52\n  .lds 57344\n"
         "  .kernarg_size 64\n  .max_workgroup_size 512\n"
-        "  s_load_dwordx4 s[4:7], s[0:1], 0x0\n"    /* A=s[4:5], B_comp=s[6:7] */
-        "  s_load_dwordx4 s[8:11], s[0:1], 0x10\n"  /* C=s[8:9], bias=s[10:11] */
-        "  s_load_dwordx4 s[12:15], s[0:1], 0x20\n" /* Idx=s[12:13], M=s14, N=s15 */
-        "  s_load_dwordx2 s[16:17], s[0:1], 0x30\n" /* K=s16, scale_ab=s17 */
+        "  s_load_dwordx4 s[4:7], s[0:1], 0x0\n"
+        "  s_load_dwordx4 s[8:11], s[0:1], 0x10\n"
+        "  s_load_dwordx4 s[12:15], s[0:1], 0x20\n"
+        "  s_load_dwordx2 s[16:17], s[0:1], 0x30\n"
         "  s_waitcnt lgkmcnt(0)\n"
         "  s_lshl_b32 s18, s3, 8\n  s_lshl_b32 s19, s2, 8\n"
         "  s_mov_b32 s20, s16\n  s_lshr_b32 s28, s16, 1\n  s_lshr_b32 s29, s16, 3\n"
-        "  s_lshl_b32 s21, s15, 1\n"
+        "  s_lshl_b32 s21, s15, %d\n"
         "  s_mul_i32 s22, s18, s20\n  s_mul_hi_u32 s23, s18, s20\n"
         "  s_add_u32 s4, s4, s22\n    s_addc_u32 s5, s5, s23\n"
         "  s_mul_i32 s22, s19, s28\n  s_mul_hi_u32 s23, s19, s28\n"
@@ -818,9 +856,13 @@ static char *gen_gemm_sparse_fp8_fast(int fused_bias_silu) {
         "  s_mul_i32 s22, s19, s29\n  s_mul_hi_u32 s23, s19, s29\n"
         "  s_add_u32 s12, s12, s22\n  s_addc_u32 s13, s13, s23\n"
         "  s_mul_i32 s22, s18, s21\n  s_mul_hi_u32 s23, s18, s21\n"
-        "  s_lshl_b32 s24, s19, 1\n"
+        "  s_lshl_b32 s24, s19, %d\n"
         "  s_add_u32 s22, s22, s24\n  s_addc_u32 s23, s23, 0\n"
-        "  s_add_u32 s8, s8, s22\n    s_addc_u32 s9, s9, s23\n"
+        "  s_add_u32 s8, s8, s22\n    s_addc_u32 s9, s9, s23\n",
+        out_f32 ? "ops_gemm_sp8_fast_f32"
+                : (fused_bias_silu ? "ops_gemm_sp8_fast_bs" : "ops_gemm_sp8_fast"),
+        out_f32 ? 2 : 1, out_f32 ? 2 : 1);
+    ops_sb_add(&s,
         "  s_lshl_b32 s24, s19, 2\n"
         "  s_add_u32 s10, s10, s24\n  s_addc_u32 s11, s11, 0\n"
         "  v_lshrrev_b32_e32 v114, 3, v0\n  v_and_b32_e32 v115, 7, v0\n"
@@ -867,8 +909,7 @@ static char *gen_gemm_sparse_fp8_fast(int fused_bias_silu) {
         "  v_lshlrev_b32_e32 v125, 4, v125\n"
         "  v_add_u32_e32 v14, v124, v125\n    v_add_u32_e32 v14, v14, v119\n"
         "  v_lshlrev_b32_e32 v124, 4, v114\n  v_lshlrev_b32_e32 v125, 2, v115\n"
-        "  v_add_u32_e32 v15, v124, v125\n    v_add_u32_e32 v15, v15, v120\n",
-        fused_bias_silu ? "ops_gemm_sp8_fast_bs" : "ops_gemm_sp8_fast");
+        "  v_add_u32_e32 v15, v124, v125\n    v_add_u32_e32 v15, v15, v120\n");
     for (int a = 0; a < 128; ++a) ops_sb_add(&s, "  v_accvgpr_write_b32 a%d, 0\n", a);
     for (int t = 0; t < 4; ++t)
         ops_sb_add(&s, "  global_load_dwordx4 v[%d:%d], v%d, s[4:5]\n", 88 + t * 4, 91 + t * 4, 1 + t);
@@ -949,7 +990,7 @@ static char *gen_gemm_sparse_fp8_fast(int fused_bias_silu) {
                 "  s_cmp_gt_u32 s26, 0\n  s_cbranch_scc1 .Lloop\n");
         }
     }
-    emit_epilogue_fp8_fast_bf16(&s, fused_bias_silu, 17);
+    emit_epilogue_fp8_fast(&s, fused_bias_silu, out_f32, 17);
     return s.err ? (ops_sb_free(&s), NULL) : s.buf;
 }
 
@@ -1590,12 +1631,14 @@ const char *ops_gemm_kernel_src(enum amdoss_ops_kid kid, char **owned_out) {
     case OPS_KID_GEMM_BF16_GEN:         *owned_out = gen_gemm_bf16_gen(); return *owned_out;
     case OPS_KID_GEMM_BF16_MFMA:        *owned_out = gen_gemm_bf16_mfma(); return *owned_out;
     case OPS_KID_GEMM_FP8_GEN:          *owned_out = gen_gemm_fp8_gen(); return *owned_out;
-    case OPS_KID_GEMM_FP8_FAST:         *owned_out = gen_gemm_fp8_fast(0); return *owned_out;
-    case OPS_KID_GEMM_FP8_FAST_BS:      *owned_out = gen_gemm_fp8_fast(1); return *owned_out;
+    case OPS_KID_GEMM_FP8_FAST:         *owned_out = gen_gemm_fp8_fast(0, 0); return *owned_out;
+    case OPS_KID_GEMM_FP8_FAST_BS:      *owned_out = gen_gemm_fp8_fast(1, 0); return *owned_out;
+    case OPS_KID_GEMM_FP8_FAST_F32:     *owned_out = gen_gemm_fp8_fast(0, 1); return *owned_out;
     case OPS_KID_PRUNE_2TO4_FP8:        *owned_out = gen_prune_2to4_fp8(); return *owned_out;
     case OPS_KID_GEMM_SPARSE_FP8_GEN:   *owned_out = gen_gemm_sparse_fp8_gen(); return *owned_out;
-    case OPS_KID_GEMM_SPARSE_FP8_FAST:  *owned_out = gen_gemm_sparse_fp8_fast(0); return *owned_out;
-    case OPS_KID_GEMM_SPARSE_FP8_FAST_BS: *owned_out = gen_gemm_sparse_fp8_fast(1); return *owned_out;
+    case OPS_KID_GEMM_SPARSE_FP8_FAST:  *owned_out = gen_gemm_sparse_fp8_fast(0, 0); return *owned_out;
+    case OPS_KID_GEMM_SPARSE_FP8_FAST_BS: *owned_out = gen_gemm_sparse_fp8_fast(1, 0); return *owned_out;
+    case OPS_KID_GEMM_SPARSE_FP8_FAST_F32: *owned_out = gen_gemm_sparse_fp8_fast(0, 1); return *owned_out;
     case OPS_KID_MOE_PLAN_HIST:         return k_moe_plan_hist_src;
     case OPS_KID_MOE_PLAN_SCAN:         return k_moe_plan_scan_src;
     case OPS_KID_MOE_PLAN_SCATTER:      return k_moe_plan_scatter_src;
@@ -1630,7 +1673,7 @@ int amdoss_ops_gemm_bf16(amdoss_ops_ctx *ctx, const struct amdoss_ops_gemm_desc 
                (((uint32_t)d->epilogue & 3u) << 4) |
                (d->bias ? 64u : 0u);
 
-    if (!d->trans_a && d->trans_b && (d->m % 64u == 0) && (d->n % 64u == 0) && (d->k % 16u == 0)) {
+    if ((d->m % 64u == 0) && (d->n % 64u == 0) && (d->k % 16u == 0)) {
         return ops_launch(ctx, OPS_KID_GEMM_BF16_MFMA, 256u, 1u, 1u,
                           d->n / 64u, d->m / 64u, 1u, &ka, 1);
     }
@@ -1662,13 +1705,17 @@ int amdoss_ops_gemm_fp8(amdoss_ops_ctx *ctx,
                (((uint32_t)epilogue & 3u) << 4) |
                (bias_f32 ? 64u : 0u);
 
-    if (out_dtype == AMDOSS_DTYPE_BF16 && (m % 256u == 0) && (n % 256u == 0) && (k % 128u == 0)) {
-        if (epilogue == AMDOSS_EPILOGUE_NONE && !bias_f32) {
+    if ((m % 256u == 0) && (n % 256u == 0) && (k % 128u == 0)) {
+        if (out_dtype == AMDOSS_DTYPE_BF16 && epilogue == AMDOSS_EPILOGUE_NONE && !bias_f32) {
             return ops_launch(ctx, OPS_KID_GEMM_FP8_FAST, 512u, 1u, 1u,
                               n / 256u, m / 256u, 1u, &ka, 1);
         }
-        if (epilogue == AMDOSS_EPILOGUE_SILU && bias_f32) {
+        if (out_dtype == AMDOSS_DTYPE_BF16 && epilogue == AMDOSS_EPILOGUE_SILU && bias_f32) {
             return ops_launch(ctx, OPS_KID_GEMM_FP8_FAST_BS, 512u, 1u, 1u,
+                              n / 256u, m / 256u, 1u, &ka, 1);
+        }
+        if (out_dtype == AMDOSS_DTYPE_F32 && epilogue == AMDOSS_EPILOGUE_NONE && !bias_f32) {
+            return ops_launch(ctx, OPS_KID_GEMM_FP8_FAST_F32, 512u, 1u, 1u,
                               n / 256u, m / 256u, 1u, &ka, 1);
         }
     }
@@ -1730,13 +1777,17 @@ int amdoss_ops_gemm_sparse_fp8(amdoss_ops_ctx *ctx,
                (((uint32_t)epilogue & 3u) << 4) |
                (bias_f32 ? 64u : 0u);
 
-    if (out_dtype == AMDOSS_DTYPE_BF16 && (m % 256u == 0) && (n % 256u == 0) && (k % 128u == 0)) {
-        if (epilogue == AMDOSS_EPILOGUE_NONE && !bias_f32) {
+    if ((m % 256u == 0) && (n % 256u == 0) && (k % 128u == 0)) {
+        if (out_dtype == AMDOSS_DTYPE_BF16 && epilogue == AMDOSS_EPILOGUE_NONE && !bias_f32) {
             return ops_launch(ctx, OPS_KID_GEMM_SPARSE_FP8_FAST, 512u, 1u, 1u,
                               n / 256u, m / 256u, 1u, &ka, 1);
         }
-        if (epilogue == AMDOSS_EPILOGUE_SILU && bias_f32) {
+        if (out_dtype == AMDOSS_DTYPE_BF16 && epilogue == AMDOSS_EPILOGUE_SILU && bias_f32) {
             return ops_launch(ctx, OPS_KID_GEMM_SPARSE_FP8_FAST_BS, 512u, 1u, 1u,
+                              n / 256u, m / 256u, 1u, &ka, 1);
+        }
+        if (out_dtype == AMDOSS_DTYPE_F32 && epilogue == AMDOSS_EPILOGUE_NONE && !bias_f32) {
+            return ops_launch(ctx, OPS_KID_GEMM_SPARSE_FP8_FAST_F32, 512u, 1u, 1u,
                               n / 256u, m / 256u, 1u, &ka, 1);
         }
     }
