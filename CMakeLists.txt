@@ -128,6 +128,45 @@ target_compile_features(amdoss_hetero PUBLIC c_std_11)
 target_compile_options(amdoss_hetero PRIVATE -Wall -Wextra -Wpedantic -Werror)
 target_link_libraries(amdoss_hetero PUBLIC amdoss_gpu amdoss_npu)
 
+add_library(amdoss_coll src/coll.c)
+add_library(amdoss::coll ALIAS amdoss_coll)
+set_target_properties(amdoss_coll PROPERTIES EXPORT_NAME coll)
+target_include_directories(amdoss_coll PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_compile_features(amdoss_coll PUBLIC c_std_11)
+target_compile_options(amdoss_coll PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_link_libraries(amdoss_coll PUBLIC amdoss_gpu amdoss_kfd PRIVATE amdoss_asm amdoss_ir m)
+
+add_library(amdoss_ops
+            src/ops.c
+            src/ops_gemm.c
+            src/ops_loss.c
+            src/ops_attn_norm.c
+            src/ops_opt.c
+            src/ops_qat_rlvr.c)
+add_library(amdoss::ops ALIAS amdoss_ops)
+set_target_properties(amdoss_ops PROPERTIES EXPORT_NAME ops)
+target_include_directories(amdoss_ops PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_compile_features(amdoss_ops PUBLIC c_std_11)
+target_compile_options(amdoss_ops PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_link_libraries(amdoss_ops PUBLIC amdoss_gpu amdoss_kfd PRIVATE amdoss_asm amdoss_ir m)
+
+add_executable(amdoss-ops-compile-test tests/ops_compile.c)
+target_link_libraries(amdoss-ops-compile-test PRIVATE amdoss_ops amdoss_coll m)
+target_compile_options(amdoss-ops-compile-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME ops-compile COMMAND amdoss-ops-compile-test)
+
+add_executable(amdoss-ops-live-test tests/ops_live.c)
+target_link_libraries(amdoss-ops-live-test PRIVATE amdoss_ops amdoss_kfd m)
+target_compile_options(amdoss-ops-live-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME ops-live COMMAND amdoss-ops-live-test)
+set_tests_properties(ops-live PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(amdoss-coll-live-test tests/coll_live.c)
+target_link_libraries(amdoss-coll-live-test PRIVATE amdoss_coll amdoss_kfd m)
+target_compile_options(amdoss-coll-live-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME coll-live COMMAND amdoss-coll-live-test)
+set_tests_properties(coll-live PROPERTIES SKIP_RETURN_CODE 77)
+
 add_executable(amdoss-aie2p-as tools/amdoss_aie2p_as.c)
 target_link_libraries(amdoss-aie2p-as PRIVATE amdoss_npu)
 target_compile_options(amdoss-aie2p-as PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -809,7 +848,7 @@ set_tests_properties(npu-run-cli PROPERTIES SKIP_RETURN_CODE 77
   SKIP_REGULAR_EXPRESSION "-- SKIP:"
   RESOURCE_LOCK amdoss-npu-device)
 
-install(TARGETS amdoss_npu amdoss_gpu amdoss_kfd amdoss_hetero amdoss_ir EXPORT amdossTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(TARGETS amdoss_npu amdoss_gpu amdoss_kfd amdoss_hetero amdoss_coll amdoss_ops amdoss_ir EXPORT amdossTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 # The kernel toolchain: install the assemblers and packers plus the CMake
 # module that drives them, so an out-of-tree project can build its own GPU and
 # NPU kernels with nothing but find_package(amdoss).

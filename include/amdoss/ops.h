@@ -1,0 +1,704 @@
+/* SPDX-License-Identifier: MIT */
+/* libamdoss_ops: Cleanroom C11 frontier training, QAT, and RLVR primitives
+ * for AMD Instinct CDNA3 (gfx942).
+ *
+ * Designed as the underlying kernel framework for Salamander / ggml-amdoss
+ * and Zephra / ZAYA / Qwen / DS training pipelines:
+ *   - Dense BF16, Dense FP8, and 2:4 Sparse FP8 (v_smfmac) GEMM
+ *   - Zero-CPU-sync GPU Token-to-Expert Planner + Grouped MoE GEMM + Fused LoRA
+ *   - Cut-Cross-Entropy (CCE) + Top-K JSD / Self-KL + Rho-1 Selective Backprop
+ *   - FlashAttention Fwd+Bwd (causal, sliding-window / YaRN, doc-ID block mask)
+ *   - RMSNorm Fwd+Bwd, RoPE Fwd+Bwd, SwiGLU / ReLU^2 Fwd+Bwd, MoD Compact/Scatter
+ *   - Bit-exact GGML_OP_OPT_STEP_EX optimizers (SplitMix64 BF16+SR, 8-bit AdamW,
+ *     4-bit ZIP-SR AdamW, 8/4-bit Lion, Cautious/CWD, Polar Express Muon / Dion3)
+ *   - QuEST Fast Hadamard Transform + Trust-Region & GSQ SmoothSign QAT STE
+ *   - Zero-copy in-VRAM BF16->Q4/FP8 weight repacking, Fused CISPO/DAPO/GRPO +
+ *     K3-KL loss, and PM4_IB-capturable Q4/GQA RLVR rollout decode primitives
+ *
+ * Every op submits through amdoss_gpu_launch_kernel_async(), so full training
+ * steps and rollout decode loops capture transparently into amdoss_gpu_graph
+ * single-packet PM4_IB replays. Pure ISO C11, zero ROCm/HIP/LLVM dependencies. */
+#ifndef AMDOSS_OPS_H
+#define AMDOSS_OPS_H
+
+#include <amdoss/gpu.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct amdoss_ops_ctx amdoss_ops_ctx;
+
+/* ---- Context & Offline Verification ------------------------------------ */
+
+struct amdoss_ops_verify_report {
+    uint32_t total_kernels;
+    uint32_t assembled_ok;
+    uint32_t hazard_free;
+    uint32_t total_hazards;
+    char first_error[160];
+};
+
+/* Assemble and statically hazard-check every CDNA3 kernel in libamdoss_ops
+ * offline without requiring a GPU. Returns 0 iff every kernel assembles cleanly
+ * and has zero static hazards. */
+int amdoss_ops_verify_all_kernels(struct amdoss_ops_verify_report *out);
+
+int amdoss_ops_create(amdoss_gpu *gpu, amdoss_ops_ctx **out);
+void amdoss_ops_destroy(amdoss_ops_ctx *ctx);
+amdoss_gpu *amdoss_ops_gpu(const amdoss_ops_ctx *ctx);
+/* Flush and wait for all enqueued ops on ctx's GPU to complete. */
+int amdoss_ops_sync(amdoss_ops_ctx *ctx, uint32_t timeout_ms);
+
+/* ---- Common Types & Flags ---------------------------------------------- */
+
+enum amdoss_ops_dtype {
+    AMDOSS_DTYPE_F32  = 0,
+    AMDOSS_DTYPE_BF16 = 1,
+    AMDOSS_DTYPE_FP16 = 2,
+    AMDOSS_DTYPE_FP8_E4M3FNUZ = 3,
+    AMDOSS_DTYPE_Q4_0 = 4,
+    AMDOSS_DTYPE_I8   = 5,
+    AMDOSS_DTYPE_U8   = 6
+};
+
+enum amdoss_ops_epilogue {
+    AMDOSS_EPILOGUE_NONE  = 0,
+    AMDOSS_EPILOGUE_BIAS  = 1,
+    AMDOSS_EPILOGUE_SILU  = 2,   /* bias (if non-NULL) + SiLU */
+    AMDOSS_EPILOGUE_RELU2 = 3    /* bias (if non-NULL) + max(x,0)^2 */
+};
+
+/* ---- Bit-Exact Salamander Optimizer Math (matches ggml-opt-step.h) ----- */
+
+#define AMDOSS_OPT_NS_A            3.4445f
+#define AMDOSS_OPT_NS_B           (-4.7750f)
+#define AMDOSS_OPT_NS_C            2.0315f
+#define AMDOSS_OPT_NS_STEPS        5
+#define AMDOSS_OPT_DION3_GRAM_STEPS 7
+#define AMDOSS_OPT_NS_EPS          1e-7f
+#define AMDOSS_OPT_Q8_V_FLOOR      ((0.5f / 255.0f) * (0.5f / 255.0f))
+
+static inline uint64_t amdoss_opt_sr_mix64(uint64_t z) {
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static inline uint32_t amdoss_opt_sr_rand(uint32_t seed, uint32_t salt,
+                                          uint32_t step, uint32_t stream,
+                                          uint64_t idx) {
+    const uint64_t k = ((uint64_t)seed << 32 | (uint64_t)salt) ^
+                       ((uint64_t)step * 0x9E3779B97F4A7C15ULL +
+                        (uint64_t)stream * 0xD1B54A32D192ED03ULL);
+    return (uint32_t)(amdoss_opt_sr_mix64(
+        amdoss_opt_sr_mix64(k) + idx * 0x9E3779B97F4A7C15ULL) >> 32);
+}
+
+static inline uint32_t amdoss_opt_name_salt(const char *name) {
+    uint32_t h = 2166136261u;
+    for (; name && *name; ++name) {
+        h = (h ^ (uint8_t)*name) * 16777619u;
+    }
+    return h;
+}
+
+static inline uint32_t amdoss_opt_f2u(float f) {
+    union { float f; uint32_t u; } c;
+    c.f = f;
+    return c.u;
+}
+
+static inline float amdoss_opt_u2f(uint32_t u) {
+    union { float f; uint32_t u; } c;
+    c.u = u;
+    return c.f;
+}
+
+static inline uint16_t amdoss_opt_f32_to_bf16_rn(float f) {
+    uint32_t u = amdoss_opt_f2u(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return (uint16_t)((u >> 16) | 64u);
+    }
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+static inline float amdoss_opt_bf16_to_f32(uint16_t h) {
+    return amdoss_opt_u2f((uint32_t)h << 16);
+}
+
+static inline uint16_t amdoss_opt_f32_to_bf16_sr(float f, uint32_t rnd) {
+    const uint32_t u = amdoss_opt_f2u(f);
+    if ((u & 0x7fffffffu) >= 0x7f800000u) {
+        return amdoss_opt_f32_to_bf16_rn(f);
+    }
+    const uint32_t r = u + (rnd & 0xffffu);
+    if ((r & 0x7fffffffu) >= 0x7f800000u) {
+        return amdoss_opt_f32_to_bf16_rn(f);
+    }
+    return (uint16_t)(r >> 16);
+}
+
+static inline void amdoss_opt_polar_express_coeffs(int step, float *a, float *b, float *c) {
+    switch (step) {
+    case 0:  *a = 8.3864642f; *b = -24.3696499f; *c = 17.7251165f; break;
+    case 1:  *a = 4.1423074f; *b =  -3.0181404f; *c =  0.5525975f; break;
+    case 2:  *a = 3.9285941f; *b =  -2.8723305f; *c =  0.5365259f; break;
+    case 3:  *a = 3.2762506f; *b =  -2.4117832f; *c =  0.4860086f; break;
+    case 4:  *a = 2.3018249f; *b =  -1.6762778f; *c =  0.4229524f; break;
+    default: *a = 1.8750000f; *b =  -1.2500000f; *c =  0.3750000f; break;
+    }
+}
+
+static inline float amdoss_opt_apply_update(float w, float lr, float wd,
+                                            bool cwd, float upd_dir, float step_delta) {
+    if (cwd) {
+        if (wd > 0.0f && (upd_dir * w >= 0.0f)) {
+            return w - lr * wd * w - step_delta;
+        }
+        return w - step_delta;
+    }
+    return w * (1.0f - lr * wd) - step_delta;
+}
+
+static inline int amdoss_opt_q8_encode(float x, float absmax, float levels,
+                                       bool is_signed, uint32_t rnd) {
+    const float a = fabsf(x);
+    const float denom = absmax > 1e-30f ? absmax : 1e-30f;
+    const float y = sqrtf(a / denom) * levels;
+    const float u = (float)(rnd >> 8) * (1.0f / 16777216.0f);
+    float q = floorf(y + u);
+    if (q < 0.0f) q = 0.0f;
+    if (q > levels) q = levels;
+    return is_signed ? (x < 0.0f ? -(int)q : (int)q) : (int)q;
+}
+
+static inline float amdoss_opt_q8_decode(int q, float absmax, float levels) {
+    const float f = (float)q / levels;
+    return (f < 0.0f ? -f * f : f * f) * absmax;
+}
+
+static inline float amdoss_opt_nf4_level(int code) {
+    static const float tbl[16] = {
+        -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
+        -0.28444138169288635f, -0.18477343022823334f, -0.09105003625154495f, 0.0f,
+         0.07958029955625534f,  0.16093020141124725f,  0.24611230194568634f, 0.33791524171829224f,
+         0.44070982933044434f,  0.5626170039176941f,   0.7229568362236023f,  1.0f,
+    };
+    return tbl[code & 15];
+}
+
+static inline float amdoss_opt_nf4_decode(int code, float scale) {
+    return amdoss_opt_nf4_level(code) * scale;
+}
+
+static inline int amdoss_opt_nf4_encode(float x, float absmax) {
+    if (absmax <= 1e-30f) return 7;
+    const float xn = x / absmax;
+    if (xn <= -1.0f) return 0;
+    if (xn >=  1.0f) return 15;
+    int lo = 0, hi = 15;
+    while (lo + 1 < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (amdoss_opt_nf4_level(mid) <= xn) lo = mid; else hi = mid;
+    }
+    return (xn - amdoss_opt_nf4_level(lo)) >= (amdoss_opt_nf4_level(hi) - xn) ? hi : lo;
+}
+
+static inline float amdoss_opt_v4_decode(int code, float vmax) {
+    const float f = (float)(code & 15) * (1.0f / 15.0f);
+    return f * f * vmax;
+}
+
+static inline int amdoss_opt_v4_encode_zipsr(float v, float vmax,
+                                             float inv_sqrt_bc2, float eps,
+                                             uint32_t rnd) {
+    if (v <= 0.0f || vmax <= 1e-30f) return 0;
+    const float vn = v / vmax;
+    if (vn >= 1.0f) return 15;
+    int k_lo = (int)floorf(sqrtf(vn) * 15.0f);
+    if (k_lo < 0) k_lo = 0;
+    if (k_lo > 14) k_lo = 14;
+    const int k_hi = k_lo + 1;
+    const float f_lo = (float)k_lo * (1.0f / 15.0f);
+    const float f_hi = (float)k_hi * (1.0f / 15.0f);
+    const float v_lo = f_lo * f_lo * vmax;
+    const float v_hi = f_hi * f_hi * vmax;
+    const float phi_lo = 1.0f / (sqrtf(v_lo) * inv_sqrt_bc2 + eps);
+    const float phi_hi = 1.0f / (sqrtf(v_hi) * inv_sqrt_bc2 + eps);
+    const float phi_v  = 1.0f / (sqrtf(v)    * inv_sqrt_bc2 + eps);
+    const float denom  = phi_lo - phi_hi;
+    float p_hi = denom > 1e-30f ? (phi_lo - phi_v) / denom : 0.0f;
+    if (p_hi < 0.0f) p_hi = 0.0f;
+    if (p_hi > 1.0f) p_hi = 1.0f;
+    const float u = (float)(rnd >> 8) * (1.0f / 16777216.0f);
+    return u < p_hi ? k_hi : k_lo;
+}
+
+/* ---- 1. GEMM (BF16 / FP8 / 2:4 Sparse FP8) & Grouped MoE + LoRA -------- */
+
+struct amdoss_ops_gemm_desc {
+    const amdoss_gpu_buffer *a;     /* [M, K] (or [K, M] if trans_a) */
+    const amdoss_gpu_buffer *b;     /* [N, K] if trans_b (NT), else [K, N] (NN) */
+    amdoss_gpu_buffer *c;           /* [M, N] output (F32 or BF16) */
+    const amdoss_gpu_buffer *bias;  /* optional [N] F32 bias, or NULL */
+    uint32_t m;
+    uint32_t n;
+    uint32_t k;
+    int trans_a;
+    int trans_b;
+    float alpha;                    /* 0.0f treated as 1.0f */
+    float beta;                     /* 0.0f overwrite, 1.0f accumulate */
+    enum amdoss_ops_dtype out_dtype;/* AMDOSS_DTYPE_F32 or AMDOSS_DTYPE_BF16 */
+    enum amdoss_ops_epilogue epilogue;
+};
+
+/* Dense BF16 MFMA GEMM (supports NT, NN, TN for Fwd, dX, dW). */
+int amdoss_ops_gemm_bf16(amdoss_ops_ctx *ctx, const struct amdoss_ops_gemm_desc *desc);
+
+/* Dense FP8 (E4M3FNUZ) 8-wave 256x256x128 MFMA GEMM (A[M,K] * B[N,K]^T).
+ * scale_ab multiplies the F32 accumulator before optional bias/epilogue. */
+int amdoss_ops_gemm_fp8(amdoss_ops_ctx *ctx,
+                        const amdoss_gpu_buffer *a_fp8,
+                        const amdoss_gpu_buffer *b_fp8,
+                        amdoss_gpu_buffer *c_out,
+                        const amdoss_gpu_buffer *bias_f32,
+                        uint32_t m, uint32_t n, uint32_t k,
+                        float scale_ab,
+                        enum amdoss_ops_dtype out_dtype,
+                        enum amdoss_ops_epilogue epilogue);
+
+/* Prune BF16 or FP8 dense matrix [M, K] (K multiple of 4) into 2:4 structured
+ * sparse FP8 values [M, K/2] + packed 2-bit index metadata [M, K/16] u32 for
+ * CDNA3 v_smfmac_f32_16x16x64_fp8_fp8. */
+int amdoss_ops_prune_2to4_fp8(amdoss_ops_ctx *ctx,
+                              const amdoss_gpu_buffer *src,
+                              enum amdoss_ops_dtype src_dtype,
+                              amdoss_gpu_buffer *dst_vals_fp8,
+                              amdoss_gpu_buffer *dst_meta_u32,
+                              uint32_t rows, uint32_t cols,
+                              float inv_scale);
+
+/* 2:4 Weight-Sparse FP8 SMFMAC GEMM: dense activations A_dense[M, K] *
+ * 2:4 pruned weights (B_sparse[N, K/2], B_meta[N, K/8])^T. */
+int amdoss_ops_gemm_sparse_fp8(amdoss_ops_ctx *ctx,
+                               const amdoss_gpu_buffer *a_dense_fp8,
+                               const amdoss_gpu_buffer *b_sparse_fp8,
+                               const amdoss_gpu_buffer *b_meta_u32,
+                               amdoss_gpu_buffer *c_out,
+                               const amdoss_gpu_buffer *bias_f32,
+                               uint32_t m, uint32_t n, uint32_t k,
+                               float scale_ab,
+                               enum amdoss_ops_dtype out_dtype,
+                               enum amdoss_ops_epilogue epilogue);
+
+/* Zero-CPU-sync GPU Token-to-Expert Planner for MoE (eliminates host syncs
+ * from torch.nonzero / argsort in LoRAZayaExperts & Salamander EP).
+ * Inputs:
+ *   topk_ids     : [T * top_k] uint32 expert indices in [0, num_experts)
+ *   topk_weights : [T * top_k] float32 routing weights (optional, may be NULL)
+ * Outputs (all in GPU VRAM, zero host roundtrip):
+ *   expert_counts  : [num_experts] uint32
+ *   expert_offsets : [num_experts + 1] uint32 prefix sums
+ *   sorted_tokens  : [T * top_k] uint32 original token index (slot / top_k)
+ *   sorted_slots   : [T * top_k] uint32 original flat slot index
+ *   sorted_weights : [T * top_k] float32 (written when topk_weights != NULL) */
+int amdoss_ops_moe_plan(amdoss_ops_ctx *ctx,
+                        const amdoss_gpu_buffer *topk_ids,
+                        const amdoss_gpu_buffer *topk_weights,
+                        amdoss_gpu_buffer *expert_counts,
+                        amdoss_gpu_buffer *expert_offsets,
+                        amdoss_gpu_buffer *sorted_tokens,
+                        amdoss_gpu_buffer *sorted_slots,
+                        amdoss_gpu_buffer *sorted_weights,
+                        uint32_t num_tokens, uint32_t top_k, uint32_t num_experts);
+
+/* Grouped MoE GEMM with optional fused LoRA A/B adapter in one GPU launch
+ * sequence (zero CPU sync on expert counts!).
+ * For each routed assignment s in [0, total_slots):
+ *   e = expert owning slot s (via expert_offsets[e]..expert_offsets[e+1])
+ *   tok = sorted_tokens[s]
+ *   y[s, :] = x[tok, :] @ W[e]^T + lora_scale * ((x[tok, :] @ A[e]^T) @ B[e]^T)
+ * W: [E, N, K] BF16; A: optional [E, R, K] BF16; B: optional [E, N, R] BF16. */
+struct amdoss_ops_moe_gemm_desc {
+    const amdoss_gpu_buffer *x;              /* [T, K] BF16 (or F32) */
+    const amdoss_gpu_buffer *w;              /* [E, N, K] BF16 */
+    const amdoss_gpu_buffer *lora_a;         /* optional [E, R, K] BF16, or NULL */
+    const amdoss_gpu_buffer *lora_b;         /* optional [E, N, R] BF16, or NULL */
+    const amdoss_gpu_buffer *expert_offsets; /* [E + 1] uint32 from moe_plan */
+    const amdoss_gpu_buffer *sorted_tokens;  /* [total_slots] uint32 from moe_plan */
+    amdoss_gpu_buffer *y;                    /* [total_slots, N] F32 or BF16 */
+    uint32_t num_tokens;
+    uint32_t total_slots;
+    uint32_t num_experts;
+    uint32_t n;
+    uint32_t k;
+    uint32_t lora_rank;                      /* 0 when no LoRA */
+    float lora_scale;                        /* alpha / r */
+    enum amdoss_ops_dtype x_dtype;           /* F32 or BF16 */
+    enum amdoss_ops_dtype y_dtype;           /* F32 or BF16 */
+};
+
+int amdoss_ops_grouped_moe_gemm(amdoss_ops_ctx *ctx,
+                                const struct amdoss_ops_moe_gemm_desc *desc);
+
+/* ---- 2. Cut-Cross-Entropy (CCE) + Top-K JSD/Self-KL + Rho-1 ------------ */
+
+/* Tiled Cut-Cross-Entropy Fwd + Bwd (zero [T, V] logits HBM materialization!).
+ * Handles huge vocabularies (e.g. V = 262,272 Gemma/ZAYA) with O(T) scratch.
+ * Supports:
+ *   - Exact online log-sum-exp CE loss per token (out_loss[T] F32)
+ *   - Optional Rho-1 selective token gradient mask (token_weights[T] F32:
+ *     0.0 skips token backprop, >0 scales token gradient; NULL => 1/T)
+ *   - Optional Top-K JSD / Self-KL distillation against teacher top-K ids/probs
+ *     (teacher_topk_ids [T, top_k] u32, teacher_topk_probs [T, top_k] f32,
+ *      kl_weight > 0.0f)
+ *   - Writes exact d_hidden [T, D] F32 and accumulates d_weight [V, D] F32
+ *     (either may be NULL for forward-only or d_hidden-only passes). */
+struct amdoss_ops_cce_desc {
+    const amdoss_gpu_buffer *hidden;             /* [T, D] BF16 or F32 */
+    const amdoss_gpu_buffer *lm_head;            /* [V, D] BF16 or F32 */
+    const amdoss_gpu_buffer *targets;            /* [T] int32 (-100 ignored) */
+    const amdoss_gpu_buffer *token_weights;      /* optional [T] F32 (Rho-1 mask), or NULL */
+    const amdoss_gpu_buffer *teacher_topk_ids;   /* optional [T, kl_topk] uint32 */
+    const amdoss_gpu_buffer *teacher_topk_probs; /* optional [T, kl_topk] F32 */
+    amdoss_gpu_buffer *out_loss;                 /* [T] F32 per-token loss */
+    amdoss_gpu_buffer *out_lse;                  /* [T] F32 scratch/log-sum-exp */
+    amdoss_gpu_buffer *d_hidden;                 /* optional [T, D] F32 */
+    amdoss_gpu_buffer *d_lm_head;                /* optional [V, D] F32 (zeroed or accumulated) */
+    uint32_t num_tokens;
+    uint32_t hidden_dim;
+    uint32_t vocab_size;
+    uint32_t kl_topk;                            /* 0 if no teacher KL */
+    float kl_weight;                             /* e.g. 0.15 for self_kl / JSD */
+    float inv_scale;                             /* global loss scale (e.g. 1/T) when token_weights==NULL */
+    enum amdoss_ops_dtype dtype;                 /* AMDOSS_DTYPE_F32 or AMDOSS_DTYPE_BF16 */
+    int zero_d_lm_head;                          /* 1 to zero d_lm_head before accumulating */
+};
+
+int amdoss_ops_cut_cross_entropy_fb(amdoss_ops_ctx *ctx,
+                                    const struct amdoss_ops_cce_desc *desc);
+
+/* Direct fused BF16 Cross-Entropy Fwd + Bwd on materialized logits [T, V]
+ * with optional per-token Rho-1 gradient weight buffer. */
+int amdoss_ops_cross_entropy_bf16_fb(amdoss_ops_ctx *ctx,
+                                     const amdoss_gpu_buffer *logits_bf16,
+                                     const amdoss_gpu_buffer *targets_i32,
+                                     const amdoss_gpu_buffer *token_weights_f32,
+                                     amdoss_gpu_buffer *out_loss_f32,
+                                     amdoss_gpu_buffer *d_logits_bf16,
+                                     uint32_t num_tokens, uint32_t vocab_size,
+                                     float inv_scale);
+
+/* Rho-1 selective token gradient weighting: computes excess = loss - ref_loss,
+ * keeps tokens with excess >= threshold (or non-negative excess when threshold
+ * == -FLT_MAX) and outputs normalized weights summing to 1.0 (or 0.0 for
+ * masked tokens). */
+int amdoss_ops_rho1_mask(amdoss_ops_ctx *ctx,
+                         const amdoss_gpu_buffer *loss_f32,
+                         const amdoss_gpu_buffer *ref_loss_f32,
+                         amdoss_gpu_buffer *out_weights_f32,
+                         uint32_t num_tokens, float excess_threshold,
+                         float kept_scale);
+
+/* ---- 3. FlashAttention, Norms, RoPE, Activations, MoD ------------------ */
+
+struct amdoss_ops_flash_attn_desc {
+    const amdoss_gpu_buffer *q;        /* [B, Hq, S, D] F32 or BF16 */
+    const amdoss_gpu_buffer *k;        /* [B, Hkv, S, D] */
+    const amdoss_gpu_buffer *v;        /* [B, Hkv, S, D] */
+    const amdoss_gpu_buffer *doc_ids;  /* optional [B, S] int32 document IDs (block-diagonal mask) */
+    amdoss_gpu_buffer *o;              /* [B, Hq, S, D] */
+    amdoss_gpu_buffer *lse;            /* [B, Hq, S] F32 log-sum-exp for backward */
+    /* Backward-only fields: */
+    const amdoss_gpu_buffer *d_o;      /* [B, Hq, S, D] */
+    amdoss_gpu_buffer *d_q;            /* [B, Hq, S, D] F32 */
+    amdoss_gpu_buffer *d_k;            /* [B, Hkv, S, D] F32 */
+    amdoss_gpu_buffer *d_v;            /* [B, Hkv, S, D] F32 */
+    uint32_t batch;
+    uint32_t heads_q;
+    uint32_t heads_kv;
+    uint32_t seq_len;
+    uint32_t head_dim;
+    uint32_t window_size;              /* 0 = full causal/unmasked; >0 = sliding window */
+    int causal;                        /* 1 = causal mask */
+    float sm_scale;                    /* 0.0f -> 1 / sqrt(head_dim) */
+    enum amdoss_ops_dtype dtype;       /* F32 or BF16 */
+};
+
+int amdoss_ops_flash_attn_fwd(amdoss_ops_ctx *ctx,
+                              const struct amdoss_ops_flash_attn_desc *desc);
+int amdoss_ops_flash_attn_bwd(amdoss_ops_ctx *ctx,
+                              const struct amdoss_ops_flash_attn_desc *desc);
+
+int amdoss_ops_rmsnorm_fwd(amdoss_ops_ctx *ctx,
+                           const amdoss_gpu_buffer *x,
+                           const amdoss_gpu_buffer *weight_f32,
+                           amdoss_gpu_buffer *y,
+                           amdoss_gpu_buffer *out_rstd_f32,
+                           uint32_t rows, uint32_t cols, float eps,
+                           enum amdoss_ops_dtype io_dtype);
+
+int amdoss_ops_rmsnorm_bwd(amdoss_ops_ctx *ctx,
+                           const amdoss_gpu_buffer *dy,
+                           const amdoss_gpu_buffer *x,
+                           const amdoss_gpu_buffer *weight_f32,
+                           const amdoss_gpu_buffer *rstd_f32,
+                           amdoss_gpu_buffer *dx,
+                           amdoss_gpu_buffer *dw_f32,
+                           amdoss_gpu_buffer *dw_partial_f32,
+                           uint32_t rows, uint32_t cols,
+                           enum amdoss_ops_dtype io_dtype);
+
+int amdoss_ops_rope_fwd(amdoss_ops_ctx *ctx,
+                        const amdoss_gpu_buffer *x,
+                        const amdoss_gpu_buffer *cos_sin_f32, /* [max_seq, head_dim] interleaved (cos, sin) */
+                        const amdoss_gpu_buffer *pos_ids_u32, /* optional [B*S] u32, NULL -> 0..S-1 */
+                        amdoss_gpu_buffer *y,
+                        uint32_t num_tokens, uint32_t num_heads, uint32_t head_dim,
+                        enum amdoss_ops_dtype io_dtype);
+
+int amdoss_ops_rope_bwd(amdoss_ops_ctx *ctx,
+                        const amdoss_gpu_buffer *dy,
+                        const amdoss_gpu_buffer *cos_sin_f32,
+                        const amdoss_gpu_buffer *pos_ids_u32,
+                        amdoss_gpu_buffer *dx,
+                        uint32_t num_tokens, uint32_t num_heads, uint32_t head_dim,
+                        enum amdoss_ops_dtype io_dtype);
+
+int amdoss_ops_swiglu_fwd(amdoss_ops_ctx *ctx,
+                          const amdoss_gpu_buffer *gate,
+                          const amdoss_gpu_buffer *up,
+                          amdoss_gpu_buffer *out,
+                          uint64_t count, enum amdoss_ops_dtype io_dtype);
+
+int amdoss_ops_swiglu_bwd(amdoss_ops_ctx *ctx,
+                          const amdoss_gpu_buffer *dout,
+                          const amdoss_gpu_buffer *gate,
+                          const amdoss_gpu_buffer *up,
+                          amdoss_gpu_buffer *dgate,
+                          amdoss_gpu_buffer *dup,
+                          uint64_t count, enum amdoss_ops_dtype io_dtype);
+
+int amdoss_ops_relu2_fwd(amdoss_ops_ctx *ctx,
+                         const amdoss_gpu_buffer *x,
+                         amdoss_gpu_buffer *y,
+                         uint64_t count, enum amdoss_ops_dtype io_dtype);
+
+int amdoss_ops_relu2_bwd(amdoss_ops_ctx *ctx,
+                         const amdoss_gpu_buffer *dy,
+                         const amdoss_gpu_buffer *x,
+                         amdoss_gpu_buffer *dx,
+                         uint64_t count, enum amdoss_ops_dtype io_dtype);
+
+/* Mixture-of-Depths (MoD) token compaction and weighted residual scatter-add.
+ * active_indices: [K_active] uint32 token indices selected by router. */
+int amdoss_ops_mod_compact(amdoss_ops_ctx *ctx,
+                           const amdoss_gpu_buffer *x_full,
+                           const amdoss_gpu_buffer *active_indices,
+                           amdoss_gpu_buffer *x_compact,
+                           uint32_t k_active, uint32_t hidden_dim,
+                           enum amdoss_ops_dtype io_dtype);
+
+int amdoss_ops_mod_scatter_add(amdoss_ops_ctx *ctx,
+                               const amdoss_gpu_buffer *y_compact,
+                               const amdoss_gpu_buffer *active_indices,
+                               const amdoss_gpu_buffer *router_weights_f32, /* optional */
+                               amdoss_gpu_buffer *y_full,
+                               uint32_t k_active, uint32_t hidden_dim,
+                               enum amdoss_ops_dtype io_dtype);
+
+/* ---- 4. Bit-Exact GGML_OP_OPT_STEP_EX Optimizers + Polar Express ------- */
+
+enum amdoss_opt_rule {
+    AMDOSS_OPT_ADAMW     = 0,
+    AMDOSS_OPT_ADAMW8BIT = 4,
+    AMDOSS_OPT_MEQMUON   = 5,
+    AMDOSS_OPT_NORMUON   = 6,
+    AMDOSS_OPT_ADAMW4BIT = 8,
+    AMDOSS_OPT_LION8BIT  = 9,
+    AMDOSS_OPT_LION4BIT  = 10,
+    AMDOSS_OPT_DION3     = 14
+};
+
+enum amdoss_opt_round {
+    AMDOSS_OPT_ROUND_NEAREST    = 0,
+    AMDOSS_OPT_ROUND_STOCHASTIC = 1
+};
+
+struct amdoss_ops_opt_desc {
+    enum amdoss_opt_rule rule;
+    enum amdoss_opt_round round_mode;
+    enum amdoss_ops_dtype param_dtype; /* F32 or BF16 */
+    enum amdoss_ops_dtype grad_dtype;  /* F32 or BF16 */
+    amdoss_gpu_buffer *param;          /* [numel] updated in-place */
+    const amdoss_gpu_buffer *grad;     /* [numel] */
+    /* Optimizer state buffers (interpretation depends on rule):
+     *   ADAMW:      m [numel] F32, v [numel] F32
+     *   ADAMW8BIT:  m_q [nb*B] i8, m_s [nb] F32, v_q [nb*B] u8, v_s [nb] F32
+     *   ADAMW4BIT:  m_q4 [nb*B/2] u8, m_s [nb] F32, v_q4 [nb*B/2] u8, v_s [nb] F32
+     *   LION8BIT:   m_q [nb*B] i8, m_s [nb] F32 (v_q, v_s NULL)
+     *   LION4BIT:   m_q4 [nb*B/2] u8, m_s [nb] F32 (v_q, v_s NULL)
+     *   MEQMUON:    m [L*R*C] F32, scratch >= 2*L*R*C + L*min(R,C)^2 F32
+     *   NORMUON:    m [L*R*C] F32, v [L*R] F32, scratch >= 2*L*R*C + L*min(R,C)^2 F32
+     *   DION3:      m [L*R*C] F32, v = right basis Q [L*C*r] F32, scratch >= ... */
+    amdoss_gpu_buffer *state_m;
+    amdoss_gpu_buffer *state_v;
+    amdoss_gpu_buffer *state_ms;       /* blockwise absmax for m (8/4-bit) */
+    amdoss_gpu_buffer *state_vs;       /* blockwise absmax for v (8/4-bit) */
+    amdoss_gpu_buffer *scratch;        /* matrix-rule workspace (Muon / Dion3) */
+    uint64_t numel;
+    uint64_t elem_offset;              /* global offset for ZeRO shard RNG parity */
+    uint32_t block_size;               /* 256 (default) for 8/4-bit; rank r for Dion3 */
+    /* Matrix dimensions for MEQMUON / NORMUON / DION3 (numel == L * R * C): */
+    uint32_t mat_slices;               /* L (>= 1) */
+    uint32_t mat_rows;                 /* R */
+    uint32_t mat_cols;                 /* C */
+    /* Hyperparameters: */
+    float lr;
+    float beta1;
+    float beta2;
+    float eps;
+    float weight_decay;
+    float rho;                         /* Muon/Dion3 update scale (default 0.2) */
+    uint32_t step;                     /* 1-based step counter */
+    uint32_t seed;                     /* SplitMix64 user seed */
+    uint32_t salt;                     /* FNV-1a parameter name salt */
+    int cautious;                      /* Cautious Optimizer mask (arXiv:2411.16085) */
+    int cwd;                           /* Cautious Weight Decay (ICLR 2026) */
+    int polar_express;                 /* Polar Express 5/7-step polynomial (arXiv:2505.16932) */
+};
+
+int amdoss_ops_opt_step_ex(amdoss_ops_ctx *ctx, const struct amdoss_ops_opt_desc *desc);
+
+/* ---- 5. QAT (QuEST FHT + Trust-Region & GSQ SmoothSign) ---------------- */
+
+/* Normalized Fast Walsh-Hadamard Transform along the last dimension in blocks
+ * of block_size (64 or 128). Self-inverse: H * H = I. */
+int amdoss_ops_hadamard_fht(amdoss_ops_ctx *ctx,
+                            const amdoss_gpu_buffer *x,
+                            amdoss_gpu_buffer *y,
+                            uint32_t rows, uint32_t cols, uint32_t block_size,
+                            enum amdoss_ops_dtype io_dtype);
+
+enum amdoss_qat_mode {
+    AMDOSS_QAT_QUEST_TERNARY_158 = 0, /* 1.58-bit {-1, 0, +1} * alpha with QuEST trust-region */
+    AMDOSS_QAT_QUEST_INT4        = 1, /* symmetric 4-bit [-7..7] * alpha with QuEST trust-region */
+    AMDOSS_QAT_GSQ_SMOOTHSIGN    = 2  /* GSQ temperature-annealed SmoothSign STE (arXiv:2604.18556) */
+};
+
+/* QuEST / GSQ QAT Fake-Quantize Forward + Backward STE.
+ * Per-row RMS scaling: alpha = scale_mult * sqrt(mean(x^2) + eps).
+ * Forward outputs quantized weights y_q [rows, cols] and per-row alpha [rows].
+ * Backward computes dx = dy * mask (QuEST trust region |x| <= clip_alpha) or
+ * dx = dy * sech^2(x / (tau * alpha)) (GSQ SmoothSign). */
+int amdoss_ops_quest_gsq_fwd(amdoss_ops_ctx *ctx,
+                             const amdoss_gpu_buffer *x,
+                             amdoss_gpu_buffer *y_q,
+                             amdoss_gpu_buffer *out_alpha_f32,
+                             uint32_t rows, uint32_t cols,
+                             enum amdoss_qat_mode mode,
+                             float scale_mult, float tau,
+                             enum amdoss_ops_dtype io_dtype);
+
+int amdoss_ops_quest_gsq_bwd(amdoss_ops_ctx *ctx,
+                             const amdoss_gpu_buffer *dy,
+                             const amdoss_gpu_buffer *x,
+                             const amdoss_gpu_buffer *alpha_f32,
+                             amdoss_gpu_buffer *dx,
+                             uint32_t rows, uint32_t cols,
+                             enum amdoss_qat_mode mode,
+                             float clip_mult, float tau,
+                             enum amdoss_ops_dtype io_dtype);
+
+/* ---- 6. RLVR Turbocharger (Repack, CISPO/K3-KL, Q4 Rollout Decode) ----- */
+
+/* Zero-copy in-VRAM BF16 -> Q4_0 (32-element blocks: F32 scale + 16 packed
+ * nibble bytes, or separated scales [rows, cols/32] + nibbles [rows, cols/2])
+ * weight repacker for immediate post-step RLVR rollouts. */
+int amdoss_ops_repack_bf16_to_q4(amdoss_ops_ctx *ctx,
+                                 const amdoss_gpu_buffer *w_bf16,
+                                 amdoss_gpu_buffer *out_q4_nibbles,
+                                 amdoss_gpu_buffer *out_q4_scales_f32,
+                                 uint32_t rows, uint32_t cols);
+
+/* Zero-copy in-VRAM BF16 -> FP8 (E4M3FNUZ) dynamic weight repacker. */
+int amdoss_ops_repack_bf16_to_fp8(amdoss_ops_ctx *ctx,
+                                  const amdoss_gpu_buffer *w_bf16,
+                                  amdoss_gpu_buffer *out_fp8,
+                                  uint64_t count, float inv_scale);
+
+/* Fused CISPO / DAPO / GRPO Policy-Gradient + Schulman K3-KL Loss (tiled over
+ * vocabulary, ZERO materialized [G*T, V] logits in HBM!).
+ * Computes:
+ *   log_pi(t) = logit(target[t]) - logsumexp(logits[t])
+ *   ratio = exp(log_pi - old_logp)
+ *   CISPO clipped IS weight = clamp(ratio, 1 - eps_low, 1 + eps_high) (detached)
+ *   K3-KL = exp(ref_logp - log_pi) - (ref_logp - log_pi) - 1
+ *   dL/d_log_pi = (-clipped_ratio * advantage + kl_beta * (1 - exp(ref_logp - log_pi))) * inv_scale
+ * And backpropagates directly into d_hidden [T, D] F32! */
+struct amdoss_ops_cispo_desc {
+    const amdoss_gpu_buffer *hidden;       /* [T, D] BF16 or F32 */
+    const amdoss_gpu_buffer *lm_head;      /* [V, D] BF16 or F32 */
+    const amdoss_gpu_buffer *targets;      /* [T] int32 (-100 masked/prompt tokens) */
+    const amdoss_gpu_buffer *old_logp;     /* [T] F32 rollout policy log-prob */
+    const amdoss_gpu_buffer *ref_logp;     /* optional [T] F32 reference log-prob */
+    const amdoss_gpu_buffer *advantages;   /* [T] F32 group-normalized advantage */
+    amdoss_gpu_buffer *out_logp;           /* [T] F32 current log_pi */
+    amdoss_gpu_buffer *out_loss;           /* [T] F32 per-token total objective */
+    amdoss_gpu_buffer *out_lse;            /* [T] F32 scratch/log-sum-exp */
+    amdoss_gpu_buffer *d_hidden;           /* optional [T, D] F32 */
+    uint32_t num_tokens;
+    uint32_t hidden_dim;
+    uint32_t vocab_size;
+    float eps_low;                         /* e.g. 0.2 */
+    float eps_high;                        /* e.g. 0.28 (DAPO/CISPO clip-higher) */
+    float kl_beta;                         /* e.g. 0.04 (0 disables K3-KL) */
+    float inv_scale;                       /* e.g. 1 / valid_tokens */
+    enum amdoss_ops_dtype dtype;           /* F32 or BF16 */
+};
+
+int amdoss_ops_cispo_kl_loss(amdoss_ops_ctx *ctx,
+                             const struct amdoss_ops_cispo_desc *desc);
+
+/* High-speed Q4 decode GEMV (y[N] = W_q4[N, K] * x[K]) and fused Q4 FFN
+ * Gate+Up+SwiGLU for PM4_IB-captured RLVR rollout generation. */
+int amdoss_ops_decode_q4_gemv(amdoss_ops_ctx *ctx,
+                              const amdoss_gpu_buffer *x_f32,
+                              const amdoss_gpu_buffer *w_q4_nibbles,
+                              const amdoss_gpu_buffer *w_q4_scales_f32,
+                              amdoss_gpu_buffer *y_f32,
+                              uint32_t n_out, uint32_t k_in,
+                              int residual_add);
+
+int amdoss_ops_decode_ffn_q4_swiglu(amdoss_ops_ctx *ctx,
+                                    const amdoss_gpu_buffer *x_f32,
+                                    const amdoss_gpu_buffer *w_gate_q4,
+                                    const amdoss_gpu_buffer *s_gate_f32,
+                                    const amdoss_gpu_buffer *w_up_q4,
+                                    const amdoss_gpu_buffer *s_up_f32,
+                                    amdoss_gpu_buffer *y_f32,
+                                    uint32_t n_inter, uint32_t k_in);
+
+/* Cooperative Split-K GQA FlashDecoding for single-token autoregressive RLVR
+ * rollout steps (q [Hq, D], k_cache/v_cache [Hkv, seq_len, D] F32). */
+int amdoss_ops_decode_gqa_flash(amdoss_ops_ctx *ctx,
+                                const amdoss_gpu_buffer *q_f32,
+                                const amdoss_gpu_buffer *k_cache_f32,
+                                const amdoss_gpu_buffer *v_cache_f32,
+                                amdoss_gpu_buffer *partial_out_f32,
+                                amdoss_gpu_buffer *partial_lse_f32,
+                                amdoss_gpu_buffer *out_f32,
+                                uint32_t heads_q, uint32_t heads_kv,
+                                uint32_t seq_len, uint32_t head_dim,
+                                uint32_t split_k);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
