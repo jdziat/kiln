@@ -1649,8 +1649,51 @@ static void sdma_emit_dwords(amdoss_kfd_queue *queue, const uint32_t *pkt, uint3
   queue->wptr_dwords += count;
 }
 
-int amdoss_kfd_sdma_copy(amdoss_kfd_queue *queue, uint64_t src, uint64_t dst,
-                         uint32_t bytes) {
+int amdoss_kfd_sdma_wait_idle(amdoss_kfd_queue *queue, uint32_t timeout_ms) {
+  if (!queue || (queue->queue_type != KFD_IOC_QUEUE_TYPE_SDMA &&
+                 queue->queue_type != KFD_IOC_QUEUE_TYPE_SDMA_XGMI))
+    return -EINVAL;
+  if (queue->timed_out) return -EIO;
+  if (!queue->fence_mem) return -EINVAL;
+  uint32_t target = (uint32_t)queue->sdma_seq;
+  if (__atomic_load_n(queue->fence_mem, __ATOMIC_ACQUIRE) == target) return 0;
+  if (timeout_ms == 0) return -ETIMEDOUT;
+
+  uint64_t deadline = (timeout_ms == UINT32_MAX)
+                          ? UINT64_MAX
+                          : monotonic_ns() + (uint64_t)timeout_ms * 1000000ULL;
+  uint32_t spins = 0;
+  while (__atomic_load_n(queue->fence_mem, __ATOMIC_ACQUIRE) != target) {
+    if (spins < 8192u) {
+      ++spins;
+#if defined(__x86_64__) || defined(__i386__)
+      __asm__ __volatile__("pause");
+#endif
+      if ((spins & 0xfffu) == 0 && deadline != UINT64_MAX && monotonic_ns() >= deadline) {
+        queue->timed_out = 1;
+        return -ETIMEDOUT;
+      }
+    } else if (spins < 16384u) {
+      ++spins;
+      sched_yield();
+      if ((spins & 0xffu) == 0 && deadline != UINT64_MAX && monotonic_ns() >= deadline) {
+        queue->timed_out = 1;
+        return -ETIMEDOUT;
+      }
+    } else {
+      if (deadline != UINT64_MAX && monotonic_ns() >= deadline) {
+        queue->timed_out = 1;
+        return -ETIMEDOUT;
+      }
+      struct timespec ts = {.tv_sec = 0, .tv_nsec = 50000};
+      nanosleep(&ts, NULL);
+    }
+  }
+  return 0;
+}
+
+static int sdma_submit_batch(amdoss_kfd_queue *queue, uint64_t src, uint64_t dst,
+                             uint32_t bytes, int wait_after_last) {
   if (!queue || (queue->queue_type != KFD_IOC_QUEUE_TYPE_SDMA &&
                  queue->queue_type != KFD_IOC_QUEUE_TYPE_SDMA_XGMI))
     return -EINVAL;
@@ -1662,13 +1705,20 @@ int amdoss_kfd_sdma_copy(amdoss_kfd_queue *queue, uint64_t src, uint64_t dst,
   uint32_t gfx_major = queue->kfd ? (queue->kfd->gfx_version / 10000u) : 11u;
   uint32_t remaining = bytes;
   uint64_t cur_src = src, cur_dst = dst;
-  /* Process in batches that comfortably fit in the ring (max 16 chunks + 1 fence). */
   uint32_t max_chunks_per_batch = (queue->ring_dwords / 2u > 11u)
                                       ? (queue->ring_dwords / 2u - 4u) / 7u
                                       : 1u;
   if (max_chunks_per_batch == 0) max_chunks_per_batch = 1u;
 
   while (remaining > 0) {
+    /* If async submissions are still in flight and we are about to emit another
+     * batch, drain first so the ring never overwrites unconsumed packets. */
+    if ((uint32_t)__atomic_load_n(queue->fence_mem, __ATOMIC_ACQUIRE) !=
+        (uint32_t)queue->sdma_seq) {
+      int wrc = amdoss_kfd_sdma_wait_idle(queue, KFD_DISPATCH_TIMEOUT_SEC * 1000u);
+      if (wrc) return wrc;
+    }
+
     uint32_t chunks = 0;
     while (remaining > 0 && chunks < max_chunks_per_batch) {
       uint32_t chunk = remaining > KFD_SDMA_MAX_COPY_BYTES ? KFD_SDMA_MAX_COPY_BYTES : remaining;
@@ -1706,35 +1756,20 @@ int amdoss_kfd_sdma_copy(amdoss_kfd_queue *queue, uint64_t src, uint64_t dst,
 #endif
     __atomic_store_n(queue->doorbell, wptr_bytes, __ATOMIC_RELEASE);
 
-    /* Adaptive spin-then-yield wait on the dedicated fence cache line. */
-    uint64_t deadline = monotonic_ns() + (uint64_t)KFD_DISPATCH_TIMEOUT_SEC * 1000000000ULL;
-    uint32_t spins = 0;
-    while (__atomic_load_n(queue->fence_mem, __ATOMIC_ACQUIRE) != (uint32_t)seq) {
-      if (spins < 8192u) {
-        ++spins;
-#if defined(__x86_64__) || defined(__i386__)
-        __asm__ __volatile__("pause");
-#endif
-        if ((spins & 0xfffu) == 0 && monotonic_ns() >= deadline) {
-          queue->timed_out = 1;
-          return -ETIMEDOUT;
-        }
-      } else if (spins < 16384u) {
-        ++spins;
-        sched_yield();
-        if ((spins & 0xffu) == 0 && monotonic_ns() >= deadline) {
-          queue->timed_out = 1;
-          return -ETIMEDOUT;
-        }
-      } else {
-        if (monotonic_ns() >= deadline) {
-          queue->timed_out = 1;
-          return -ETIMEDOUT;
-        }
-        struct timespec ts = {.tv_sec = 0, .tv_nsec = 50000};
-        nanosleep(&ts, NULL);
-      }
+    if (remaining > 0 || wait_after_last) {
+      int wrc = amdoss_kfd_sdma_wait_idle(queue, KFD_DISPATCH_TIMEOUT_SEC * 1000u);
+      if (wrc) return wrc;
     }
   }
   return 0;
+}
+
+int amdoss_kfd_sdma_copy_async(amdoss_kfd_queue *queue, uint64_t src, uint64_t dst,
+                               uint32_t bytes) {
+  return sdma_submit_batch(queue, src, dst, bytes, 0);
+}
+
+int amdoss_kfd_sdma_copy(amdoss_kfd_queue *queue, uint64_t src, uint64_t dst,
+                         uint32_t bytes) {
+  return sdma_submit_batch(queue, src, dst, bytes, 1);
 }

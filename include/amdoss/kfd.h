@@ -116,6 +116,15 @@ int amdoss_kfd_queue_create_type(amdoss_kfd *kfd, uint32_t queue_type,
  * fence does not land within 10 seconds. */
 int amdoss_kfd_sdma_copy(amdoss_kfd_queue *queue, uint64_t src, uint64_t dst,
                          uint32_t bytes);
+/* Asynchronous SDMA linear copy: submits chunked COPY_LINEAR packets plus a
+ * completion fence and rings the doorbell without blocking, allowing multiple
+ * GPUs' SDMA/XGMI engines to transfer in parallel. Call
+ * amdoss_kfd_sdma_wait_idle() to wait for completion. */
+int amdoss_kfd_sdma_copy_async(amdoss_kfd_queue *queue, uint64_t src, uint64_t dst,
+                               uint32_t bytes);
+/* Wait until all previously submitted async SDMA packets on queue have retired.
+ * timeout_ms == UINT32_MAX waits indefinitely. */
+int amdoss_kfd_sdma_wait_idle(amdoss_kfd_queue *queue, uint32_t timeout_ms);
 
 /* One AQL kernel dispatch. kernel_object is the GPU address of an AMDHSA
  * kernel descriptor (the .kd symbol); kernarg_address is the GPU address of the
