@@ -356,6 +356,10 @@ static int g9_extract_mods(char *ops, struct g9_mods *md) {
             unsigned long v = strtoul(start + 5, &end, 0);
             if (end == start + 5 || *end || v > 7ul) return g9_range("cbsz 0..7");
             md->cbsz = (uint32_t)v; is_mod = 1;
+        } else if (!strncmp(start, "index_key:", 10)) {
+            unsigned long v = strtoul(start + 10, &end, 0);
+            if (end == start + 10 || *end || v > 1ul) return g9_range("index_key 0..1");
+            md->cbsz = (uint32_t)v; is_mod = 1;
         } else if (!strncmp(start, "abid:", 5)) {
             unsigned long v = strtoul(start + 5, &end, 0);
             if (end == start + 5 || *end || v > 15ul) return g9_range("abid 0..15");
@@ -775,10 +779,10 @@ static int g9_enc_vop3p(const char *m, const struct g9_op *o, int n,
         return 2;
     }
 
-    /* VOP3P-MAI (MFMA): v_mfma_* dst, src0, src1, src2 */
-    if (!strncmp(m, "v_mfma_", 7)) {
-        if (n != 4) return g9_rej("MFMA needs 4 operands: dst, a, b, c");
-        if (!g9_is_vgpr(&o[0]) && !g9_is_agpr(&o[0])) return g9_rej("MFMA dst must be v or a");
+    /* VOP3P-MAI (MFMA & 2:4 sparse SMFMAC): v_{m,sm}fma* dst, src0, src1, src2 */
+    if (!strncmp(m, "v_mfma_", 7) || !strncmp(m, "v_smfmac_", 9)) {
+        if (n != 4) return g9_rej("MFMA/SMFMAC needs 4 operands: dst, a, b, c/idx");
+        if (!g9_is_vgpr(&o[0]) && !g9_is_agpr(&o[0])) return g9_rej("MFMA/SMFMAC dst must be v or a");
         uint32_t acc_cd = g9_is_agpr(&o[0]) ? 1u : 0u;
         uint32_t acc_a = g9_is_agpr(&o[1]) ? 1u : 0u;
         uint32_t acc_b = g9_is_agpr(&o[2]) ? 1u : 0u;
@@ -786,11 +790,7 @@ static int g9_enc_vop3p(const char *m, const struct g9_op *o, int n,
         if (g9_vop_src(&o[1], &s0, &lit) != 0 ||
             g9_vop_src(&o[2], &s1, &lit) != 0 ||
             g9_vop_src(&o[3], &s2, &lit) != 0)
-            return g9_rej("MFMA sources cannot be 32-bit literals");
-        /* GFX942 VOP3P-MAI:
-         * w0 = 0xD3800000 | op[22:16] | acc_cd[15] | blgp[14:12]? wait:
-         * w0[15] = acc_cd, w0[14:11] = abid, w0[10:8] = cbsz, w0[7:0] = vdst
-         * w1[31:29] = blgp, w1[28] = acc_b, w1[27] = acc_a, w1[26:18] = src2, w1[17:9] = src1, w1[8:0] = src0 */
+            return g9_rej("MFMA/SMFMAC sources cannot be 32-bit literals");
         w[0] = 0xD3800000u | ((op & 0x7Fu) << 16) | (acc_cd << 15) |
                ((md->abid & 0xFu) << 11) | ((md->cbsz & 0x7u) << 8) | (o[0].value & 0xFFu);
         w[1] = (s0 & 0x1FFu) | ((s1 & 0x1FFu) << 9) | ((s2 & 0x1FFu) << 18) |

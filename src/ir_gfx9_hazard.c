@@ -274,7 +274,7 @@ int amdoss_gfx9_check_hazards(const char *asm_source,
         int is_ds_load = g9_starts(mnem, "ds_read_") || g9_starts(mnem, "ds_bpermute_") ||
                          g9_starts(mnem, "ds_permute_");
         int is_ds_store = g9_starts(mnem, "ds_write_") || g9_starts(mnem, "ds_add_");
-        int is_mfma = g9_starts(mnem, "v_mfma_");
+        int is_mfma = g9_starts(mnem, "v_mfma_") || g9_starts(mnem, "v_smfmac_");
         int is_dot = g9_starts(mnem, "v_dot");
         int is_trans = g9_starts(mnem, "v_rcp_") || g9_starts(mnem, "v_rsq_") ||
                        g9_starts(mnem, "v_exp_") || g9_starts(mnem, "v_log_") ||
