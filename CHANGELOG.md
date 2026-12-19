@@ -2,6 +2,15 @@
 
 All notable changes to `amdoss` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **AQL graph capture and replay (`amdoss_gpu_graph`):** Capture repeated GPU kernel sequences into a persistent kernarg buffer and replay via `amdoss_kfd_dispatch_batch()` with immediate first-packet doorbell kick and zero syscalls (`tests/gpu_graph.c`).
+- **Documentation site:** Added Astro + Starlight GitHub Pages site (`website/`), API/CLI/Python/benchmark/driver guides, and GitHub community templates.
+
+### Fixed
+- **ASan/LeakSanitizer skip paths:** Freed pre-allocated test buffers on early hardware-skip (`exit 77`) and file-read error paths across `tests/npu_{rmsnorm,softmax}.c` and `tests/gpu_{kernel,multi_kernel,matvec}.c`.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added
@@ -20,10 +29,6 @@ All notable changes to `amdoss` are documented in this file.
 - **KFD SDMA corruption & latency:** Moved SDMA completion fence to a separate cache line (no longer aliasing `wptr_mem`), fixed ring wraparound packet splitting, added multi-chunk >4 MiB support, and replaced 1 ms `nanosleep` polling with adaptive spin-yield.
 - **GPU VA leak & CS bugs:** Replaced monotonic bump VA allocators in `src/gpu.c` and `src/kfd.c` with coalescing free-list allocators; fixed relative `AMDGPU_WAIT_CS` timeout; fixed wave64 VGPR granule and 64-buffer off-by-one; batched `amdoss_gpu_copy` and `amdoss_gpu_fill` into multi-packet IBs over persistent DRM contexts.
 - **Kernel driver safety (`driver/amdoss_gpu`, `driver/amdxdna`):** Wired GFX init, KFD chrdev bind/unbind, `.mmap`, and memory reset into probe/remove; fixed `MAP_MEMORY_TO_GPU` handle lookup, per-client queue isolation, IOMMU `dma_mmap_coherent`, `AMDGPU_INFO_VRAM_GTT` struct layout, and removed VFS sysfs read inside `amdoss_identity.c`.
-
-### Changed
-- Purged 314 agent-generated scratch logs, stale fold patches, dead task scripts, and hardcoded workstation paths (~26.7 MB removed from the working tree).
-- Rewrote `README.md` to accurately reflect the unified runtime, standalone toolchains, Python bindings, benchmarks, and kernel drivers.
 
 ## [0.1.0] - 2026-10-16
 

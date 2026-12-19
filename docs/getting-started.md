@@ -95,10 +95,3 @@ For in-tree embedding (such as the `AMDOSS0` backend in `llama.cpp`), you can al
 ```sh
 cc -std=c11 app.c $(pkg-config --cflags --libs amdoss) -o app
 ```
-
-## Next Steps
-
-- Read [Architecture Overview](architecture.md) to see how the DRM, KFD AQL, AMDXDNA, and compiler layers fit together.
-- Dive into [Runtime & Graph API](runtime-api.md) for C11 examples covering async AQL dispatch, `amdoss_gpu_graph` replay, and zero-copy GPU+NPU pipelines.
-- Explore [Kernel Toolchain](kernel-toolchain.md) to write and assemble custom GFX11 GPU and AIE2P NPU kernels with zero external compilers.
-- Check [Python Bindings](python-bindings.md) to call `amdoss` directly from Python with zero third-party packages.

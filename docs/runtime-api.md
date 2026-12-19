@@ -166,7 +166,7 @@ Buffer allocation flags:
 
 When targeting `/dev/accel/accel*` directly without `libamdoss_hetero`, `libamdoss_npu` exposes:
 
-- Device queries (`amdoss_npu_open`, `amdoss_npu_info`, `amdoss_npu_clocks`, `amdoss_npu_power_mode`, `amdoss_npu_context_status`)
-- Memory management (`amdoss_npu_buffer_alloc` for `SHMEM`, `DEVICE`, `DEVICE_HEAP`, and `COMMAND` BOs, plus `export_fd` / `import_fd` DMA-BUF interop)
-- Hardware contexts (`amdoss_npu_context_create` with column count and optional `user_start_col` hint on AIE2)
-- Command submission (`amdoss_npu_exec`, `ERT_START_NPU`, multi-kernel `ERT_CMD_CHAIN`, DDR address patching, and timeline syncobj waits)
+- Device queries (`amdoss_npu_open`, `amdoss_npu_info`, `amdoss_npu_clocks`, `amdoss_npu_set_power_mode`, `amdoss_npu_query_contexts`, `amdoss_npu_telemetry`)
+- Memory management (`amdoss_npu_buffer_create` for `SHMEM`, `DEVICE`, `DEVICE_HEAP`, and `COMMAND` BOs, plus `amdoss_npu_buffer_export_fd` / `amdoss_npu_buffer_import_fd` DMA-BUF interop)
+- Hardware contexts (`amdoss_npu_context_create`, `amdoss_npu_context_create_at` for AIE2 start-column hints, `amdoss_npu_context_configure`)
+- Command submission (`amdoss_npu_command_build_npu`, `amdoss_npu_command_chain_build`, `amdoss_npu_transaction_resolve_ddr_patches`, `amdoss_npu_submit`, and `amdoss_npu_wait`)
