@@ -513,20 +513,33 @@ int amdoss_kfd_open(const char *node, int drm_fd, amdoss_kfd **out) {
   if (rc == 0) {
     pthread_mutex_lock(&g_kfd_fd_lock);
     unsigned idx = g_kfd_acquired_vm_count;
+    unsigned free_idx = g_kfd_acquired_vm_count;
     for (unsigned i = 0; i < g_kfd_acquired_vm_count; ++i) {
-      if (g_kfd_acquired_vms[i].gpu_id == kfd->gpu_id) { idx = i; break; }
+      if (g_kfd_acquired_vms[i].gpu_id == kfd->gpu_id &&
+          g_kfd_acquired_vms[i].drm_fd == drm_fd) {
+        idx = i;
+        break;
+      }
+      if (free_idx == g_kfd_acquired_vm_count &&
+          g_kfd_acquired_vms[i].active_slots == 0u) {
+        free_idx = i;
+      }
     }
     if (idx == g_kfd_acquired_vm_count) {
-      if (g_kfd_acquired_vm_count >= 64u) {
-        pthread_mutex_unlock(&g_kfd_fd_lock);
-        rc = -ENOSPC;
-        goto fail;
+      if (free_idx < g_kfd_acquired_vm_count) {
+        idx = free_idx;
+      } else {
+        if (g_kfd_acquired_vm_count >= 64u) {
+          pthread_mutex_unlock(&g_kfd_fd_lock);
+          rc = -ENOSPC;
+          goto fail;
+        }
+        g_kfd_acquired_vm_count++;
       }
       g_kfd_acquired_vms[idx].gpu_id = kfd->gpu_id;
+      g_kfd_acquired_vms[idx].drm_fd = drm_fd;
       g_kfd_acquired_vms[idx].active_slots = 0u;
-      g_kfd_acquired_vm_count++;
     }
-    g_kfd_acquired_vms[idx].drm_fd = drm_fd;
     uint64_t used = g_kfd_acquired_vms[idx].active_slots;
     if (used == UINT64_MAX) {
       pthread_mutex_unlock(&g_kfd_fd_lock);
@@ -1213,8 +1226,21 @@ struct aql_barrier_and {
 };
 _Static_assert(sizeof(struct aql_barrier_and) == 64, "AQL barrier packet size");
 
+/* One AMD AQL VENDOR_SPECIFIC PM4_IB packet, 64 bytes (format == 1). */
+struct aql_pm4_ib {
+  uint16_t header;
+  uint16_t pm4_ib_format;
+  uint32_t pm4_ib_command[4];
+  uint32_t dw_count_remain;
+  uint32_t reserved[8];
+  uint64_t completion_signal;
+};
+_Static_assert(sizeof(struct aql_pm4_ib) == 64, "AQL PM4_IB packet size");
+
+#define AQL_PACKET_TYPE_VENDOR_SPECIFIC 0u
 #define AQL_PACKET_TYPE_KERNEL_DISPATCH 2u
 #define AQL_PACKET_TYPE_BARRIER_AND 3u
+#define AMD_AQL_FORMAT_PM4_IB 1u
 #define AQL_PACKET_HEADER(type, barrier, acquire, release) \
   ((uint16_t)((type) | (((barrier) ? 1u : 0u) << 8) | (((acquire) & 0x3u) << 9) | (((release) & 0x3u) << 11)))
 
@@ -1291,7 +1317,17 @@ static int kfd_enqueue_dispatch(amdoss_kfd_queue *queue,
   } else {
     acquire_scope = (barrier == 1 || barrier == 2) ? 1u : 0u;
   }
-  uint32_t release_scope = signal_va ? 2u : (scope_env >= 2 ? 1u : 0u);
+  /* Multi-XCC GPUs (e.g. CDNA3 gfx942 with 8 XCCs) have per-XCC L2 caches, so
+   * dependent cached dispatches (barrier == 1 or 2) also release L2 to AGENT
+   * scope; barrier == 3 opts out for shader-coherent (sc0/sc1) kernels. */
+  uint32_t release_scope;
+  if (signal_va) {
+    release_scope = 2u;
+  } else if (scope_env >= 0) {
+    release_scope = (scope_env >= 2) ? 1u : 0u;
+  } else {
+    release_scope = (queue->kfd->num_xcc > 1u && (barrier == 1 || barrier == 2)) ? 1u : 0u;
+  }
   __atomic_store_n(&packet->header,
                    AQL_PACKET_HEADER(AQL_PACKET_TYPE_KERNEL_DISPATCH, hw_barrier,
                                      acquire_scope, release_scope),
@@ -1383,7 +1419,12 @@ int amdoss_kfd_dispatch_batch(amdoss_kfd_queue *queue,
     } else {
       acquire_scope = (barrier == 1 || barrier == 2) ? 1u : 0u;
     }
-    uint32_t release_scope = (scope_env >= 2) ? 1u : 0u;
+    uint32_t release_scope;
+    if (scope_env >= 0) {
+      release_scope = (scope_env >= 2) ? 1u : 0u;
+    } else {
+      release_scope = (queue->kfd->num_xcc > 1u && (barrier == 1 || barrier == 2)) ? 1u : 0u;
+    }
     __atomic_store_n(&packet->header,
                      AQL_PACKET_HEADER(AQL_PACKET_TYPE_KERNEL_DISPATCH, hw_barrier,
                                        acquire_scope, release_scope),
@@ -1398,6 +1439,39 @@ int amdoss_kfd_dispatch_batch(amdoss_kfd_queue *queue,
   }
 
   return amdoss_kfd_queue_flush(queue);
+}
+
+int amdoss_kfd_submit_pm4_ib(amdoss_kfd_queue *queue,
+                             uint64_t ib_va,
+                             uint32_t ib_dwords) {
+  if (!queue || !queue->kfd || !queue->amd_queue) return -EINVAL;
+  if (!ib_va || (ib_va & 3u) || !ib_dwords || ib_dwords > 0xFFFFFu) return -EINVAL;
+  if (queue->timed_out) return -EIO;
+
+  uint64_t dispatch_id = queue->amd_queue->write_dispatch_id;
+  if (dispatch_id < queue->retired_dispatches ||
+      dispatch_id - queue->retired_dispatches >= queue->ring_entries - 1u) {
+    int wrc = amdoss_kfd_queue_wait_idle(queue, 10000u);
+    if (wrc) return wrc;
+    dispatch_id = queue->amd_queue->write_dispatch_id;
+  }
+
+  uint32_t slot = (uint32_t)dispatch_id & queue->ring_mask;
+  struct aql_pm4_ib *pkt = (struct aql_pm4_ib *)&queue->packets[slot * 16];
+  memset((unsigned char *)pkt + 2, 0, sizeof(*pkt) - 2);
+  /* PACKET3_INDIRECT_BUFFER (op 0x3F, 3 payload dwords, no shader_type bit). */
+  pkt->pm4_ib_command[0] = 0xC0023F00u;
+  pkt->pm4_ib_command[1] = (uint32_t)ib_va;
+  pkt->pm4_ib_command[2] = (uint32_t)(ib_va >> 32);
+  pkt->pm4_ib_command[3] = (ib_dwords & 0xFFFFFu) | (1u << 23); /* VALID = 1 */
+  pkt->dw_count_remain = 10u;
+  pkt->completion_signal = 0;
+
+  uint32_t hdr = (uint32_t)AQL_PACKET_HEADER(AQL_PACKET_TYPE_VENDOR_SPECIFIC, 1u, 2u, 2u) |
+                 ((uint32_t)AMD_AQL_FORMAT_PM4_IB << 16);
+  __atomic_store_n((uint32_t *)pkt, hdr, __ATOMIC_RELEASE);
+  kfd_ring_doorbell(queue, dispatch_id);
+  return 0;
 }
 
 int amdoss_kfd_queue_wait_idle(amdoss_kfd_queue *queue, uint32_t timeout_ms) {
@@ -1455,8 +1529,12 @@ void amdoss_kfd_close(amdoss_kfd *kfd) {
   if (kfd->has_va_slot) {
     pthread_mutex_lock(&g_kfd_fd_lock);
     for (unsigned i = 0; i < g_kfd_acquired_vm_count; ++i) {
-      if (g_kfd_acquired_vms[i].gpu_id == kfd->gpu_id) {
+      if (g_kfd_acquired_vms[i].gpu_id == kfd->gpu_id &&
+          g_kfd_acquired_vms[i].drm_fd == kfd->drm_fd) {
         g_kfd_acquired_vms[i].active_slots &= ~(1ULL << kfd->va_slot_bit);
+        if (g_kfd_acquired_vms[i].active_slots == 0u) {
+          g_kfd_acquired_vms[i].drm_fd = -1;
+        }
         break;
       }
     }

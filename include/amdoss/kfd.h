@@ -163,6 +163,14 @@ int amdoss_kfd_dispatch_batch(amdoss_kfd_queue *queue,
                               const struct amdoss_kfd_batch_item *items,
                               uint32_t count);
 
+/* Submit a pre-compiled PM4 indirect buffer via an AMD AQL VENDOR_SPECIFIC
+ * PM4_IB packet on this AQL compute queue (zero syscalls, single ring slot).
+ * ib_va must be 4-byte aligned GPU-accessible memory; ib_dwords must be
+ * 1..0xFFFFF. Call amdoss_kfd_queue_wait_idle() to wait for completion. */
+int amdoss_kfd_submit_pm4_ib(amdoss_kfd_queue *queue,
+                             uint64_t ib_va,
+                             uint32_t ib_dwords);
+
 /* Submit an AQL barrier-and packet with an internal completion signal and wait
  * until all previously enqueued packets on this AQL queue have retired. */
 int amdoss_kfd_queue_wait_idle(amdoss_kfd_queue *queue, uint32_t timeout_ms);

@@ -889,12 +889,16 @@ static int g9_enc_flat(const char *m, const struct g9_op *o, int n,
         else if (g9_is_sgpr(sa)) saddr = sa->value & 0x7Fu;
         else return g9_rej("saddr must be SGPR or off");
     }
-    if (md->offset < -4096 || md->offset > 4095) return g9_range("FLAT/GLOBAL offset out of range");
-    uint32_t off12 = (uint32_t)md->offset & 0xFFFu;
-    /* GFX942 FLAT/GLOBAL/SCRATCH: w0 = 0x37<<26 | op[24:18] | nt[17] | sc0[16] | seg[15:14] | sve[13] | sc1[12] | off[11:0] */
-    w[0] = (0x37u << 26) | ((uint32_t)def->op << 18) | ((md->nt ? 1u : 0u) << 17) |
-           ((md->sc0 ? 1u : 0u) << 16) | ((uint32_t)def->seg << 14) |
-           (sve << 13) | ((md->sc1 ? 1u : 0u) << 12) | off12;
+    if (def->seg == 0) {
+        if (md->offset < 0 || md->offset > 4095) return g9_range("FLAT offset out of range");
+    } else {
+        if (md->offset < -4096 || md->offset > 4095) return g9_range("GLOBAL/SCRATCH offset out of range");
+    }
+    uint32_t off13 = (uint32_t)md->offset & (def->seg == 0 ? 0xFFFu : 0x1FFFu);
+    /* GFX942 FLAT/GLOBAL/SCRATCH: w0 = 0x37<<26 | sc1[25] | op[24:18] | nt[17] | sc0[16] | seg[15:14] | sve[13] | off[12:0] */
+    w[0] = (0x37u << 26) | ((md->sc1 ? 1u : 0u) << 25) | ((uint32_t)def->op << 18) |
+           ((md->nt ? 1u : 0u) << 17) | ((md->sc0 ? 1u : 0u) << 16) |
+           ((uint32_t)def->seg << 14) | (sve << 13) | off13;
     w[1] = (vaddr & 0xFFu) | ((data & 0xFFu) << 8) | ((saddr & 0x7Fu) << 16) |
            (acc << 23) | ((vdst & 0xFFu) << 24);
     return 2;
