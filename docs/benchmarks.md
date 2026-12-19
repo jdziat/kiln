@@ -115,7 +115,7 @@ Measured back-to-back on the exact same **AMD Instinct MI325X** (`gfx942`, 304 C
 
 ## 3. Frontier Training, QAT & RLVR Primitives (`libamdoss_coll` & `libamdoss_ops`)
 
-Measured live on **2× AMD Instinct MI325X** (`gfx942`, `64,000 MB/s` direct XGMI mesh, `hive=0x9e850546694c991b`, `KFD_IOC_QUEUE_TYPE_SDMA_XGMI` + CDNA3 peer-load GPU reduction active). All 66 embedded CDNA3 kernels (`2` collective + `64` training/QAT/RLVR) assemble cleanly with `0` static hazards and pass `118/118` CTests (including `512/512` bit-exact `SplitMix64` `BF16+SR` parity against Salamander's `ggml-opt-step.h` reference and `ops-train-e2e`).
+Measured live on **2× AMD Instinct MI325X** (`gfx942`, `64,000 MB/s` direct XGMI mesh, `hive=0x9e850546694c991b`, `KFD_IOC_QUEUE_TYPE_SDMA_XGMI` + CDNA3 128-bit peer-load GPU reduction active). All 70 embedded CDNA3 kernels (`3` collective + `67` training/QAT/RLVR) assemble cleanly with `0` static hazards and pass `118/118` CTests (including `512/512` bit-exact `SplitMix64` `BF16+SR` parity against Salamander's `ggml-opt-step.h` reference and `ops-train-e2e`).
 
 ### End-to-End 2× MI325X Training, QAT & RLVR Validation (`ops-train-e2e`)
 
@@ -123,16 +123,17 @@ Validates a complete GPU-resident Transformer-MoE+LoRA LM (`V=64, D=128, Hq=4, H
 
 | Phase (`2× MI325X`, Pure C11) | Configuration | Measured Result |
 | --- | --- | --- |
-| **Phase 1: 2× DP Pre-Training (40 steps)** | CCE (zero `[T, V]` HBM logits), FlashAttn GQA+Window+DocID, Zero-Sync MoE+LoRA Fwd+Bwd, XGMI P2P AllReduce (`MEAN`), Dion3 Polar Express + 4-bit ZIP-SR + 8-bit AdamW + CWD + BF16+SR | Loss **`4.2828 → 0.3358`** (**12.75× drop**) in **`620.3 ms`** (`15.5 ms/step`), **`18/18` params bit-identical** across both GPUs; trained `W_q` pruned 2:4 + `v_smfmac` verified finite |
-| **Phase 2: QuEST + GSQ QAT (10 steps)** | Hadamard FHT-64 + QuEST INT4 & GSQ SmoothSign STE on `W_o` | Loss **`0.0931 → 0.1010`**, **`18/18` params bit-identical** across both GPUs |
-| **Phase 3: In-VRAM RLVR (8 steps)** | In-VRAM `BF16→Q4` repack + `PM4_IB` Q4/GQA decode rollout + tiled CISPO + Schulman K3-KL policy-gradient updates | Rewarded `mean_logp` **`-0.1368 → -0.0820`**, **`18/18` params bit-identical** across both GPUs |
+| **Phase 1: 2× DP Pre-Training (40 steps)** | CCE (zero `[T, V]` HBM logits), FlashAttn GQA+Window+DocID, Zero-Sync MoE+LoRA Fwd+Bwd, 128-bit XGMI P2P AllReduce (`MEAN`), FP32-MFMA Dion3 Polar Express + 4-bit ZIP-SR + 8-bit AdamW + CWD + BF16+SR | Loss **`4.2828 → 0.0945`** (**45.30× drop**) in **`538.2 ms`** (`13.5 ms/step`), **`18/18` params bit-identical** across both GPUs; trained `W_q` pruned 2:4 + `v_smfmac` verified finite |
+| **Phase 2: QuEST + GSQ QAT (10 steps)** | Hadamard FHT-64 + QuEST INT4 & GSQ SmoothSign STE on `W_o` | Loss **`0.1027 → 0.0605`**, **`18/18` params bit-identical** across both GPUs |
+| **Phase 3: In-VRAM RLVR (8 steps)** | In-VRAM `BF16→Q4` repack + `PM4_IB` Q4/GQA decode rollout + tiled CISPO + Schulman K3-KL policy-gradient updates | Rewarded `mean_logp` **`-0.0752 → -0.0608`**, **`18/18` params bit-identical** across both GPUs |
 
 ### 2× MI325X Direct XGMI P2P Collectives (`libamdoss_coll`)
 
 | Collective (`2× MI325X`, XGMI P2P) | Payload | Measured Latency (Median) | Bandwidth |
 | --- | ---: | ---: | ---: |
-| `amdoss_coll_allreduce_f32_p2p` (zero-copy peer-mapped) | `16 MiB` | **`675.4 µs`** | **`24.84 GB/s`** busbw |
-| `amdoss_coll_allreduce_f32_p2p` (zero-copy peer-mapped) | `64 MiB` | **`2,648.5 µs`** | **`25.34 GB/s`** algbw / busbw |
+| `amdoss_coll_allreduce_f32_p2p` (128-bit `dwordx4` + 5 TB/s writeback) | `16 MiB` | **`391.8 µs`** | **`42.82 GB/s`** busbw |
+| `amdoss_coll_allreduce_f32_p2p` (128-bit `dwordx4` + 5 TB/s writeback) | `64 MiB` | **`1,407.2 µs`** | **`47.69 GB/s`** busbw (~97% of 48.9 GB/s link) |
+| `amdoss_coll_allreduce_f32` (standard VRAM + 5 TB/s compute staging) | `64 MiB` | **`1,408.9 µs`** | **`47.63 GB/s`** busbw |
 | `amdoss_coll_allgather` (parallel `SDMA_XGMI`) | `64 MiB / rank` | **`3,709.5 µs`** | **`18.09 GB/s`** peer bw |
 | `amdoss_coll_ep_alltoall_v` (32 MiB local + 32 MiB remote/rank) | `64 MiB / rank` | **`1,842.6 µs`** | **`36.42 GB/s`** algbw |
 
@@ -140,10 +141,11 @@ Validates a complete GPU-resident Transformer-MoE+LoRA LM (`V=64, D=128, Hq=4, H
 
 | Primitive (`gfx942`, MI325X) | Problem Shape | Measured Latency (Median) | Throughput / Notes |
 | --- | --- | ---: | --- |
-| `amdoss_ops_gemm_fp8` (8-wave MFMA → BF16) | `4096 × 4096 × 4096` | **`145.8 µs`** | **`942.4 TFLOP/s`** |
+| `amdoss_ops_gemm_fp8` (8-wave MFMA → F32 / BF16) | `4096 × 4096 × 4096` | **`124.5 µs`** / **`145.8 µs`** | **`1,103.7 TF/s`** (F32) / **`942.4 TF/s`** (BF16) |
 | `amdoss_ops_gemm_fp8` (fused `+Bias+SiLU` → BF16) | `4096 × 4096 × 4096` | **`123.1 µs`** | **`1,116.7 TFLOP/s`** |
-| `amdoss_ops_gemm_sparse_fp8` (2:4 `v_smfmac` → BF16) | `4096 × 4096 × 4096` | **`110.5 µs`** | **`1,243.8 eff TFLOP/s`** (**1.32×** vs dense) |
+| `amdoss_ops_gemm_sparse_fp8` (2:4 `v_smfmac` → F32 / BF16) | `4096 × 4096 × 4096` | **`110.1 µs`** / **`110.5 µs`** | **`1,248.6 eff TF/s`** (F32) / **`1,243.8 eff TF/s`** (BF16) |
 | `amdoss_ops_gemm_sparse_fp8` (2:4 `+Bias+SiLU` → BF16) | `4096 × 4096 × 4096` | **`109.8 µs`** | **`1,251.2 eff TFLOP/s`** |
+| `amdoss_ops_gemm_bf16` (4-wave MFMA `NT` / `NN` dX / `TN` dW) | `4096 × 4096 × 4096` | **`907.5`** / **`1,425.7`** / **`2,257.6 µs`** | **`151.4`** / **`96.4`** / **`60.9 TFLOP/s`** |
 | `amdoss_ops_prune_2to4_fp8` (GPU 2:4 magnitude pruner) | `4096 × 4096` FP8 | **`29.3 µs`** | **`931.7 GB/s`** |
 | `amdoss_ops_moe_plan` (3-stage GPU planner) | `T=4096, k=8, E=128` (`32,768` slots) | **`83.2 µs`** | **Zero CPU sync**, zero scratch |
 | `amdoss_ops_hadamard_fht` (FHT-128, `ds_bpermute_b32`) | `4096 × 4096` BF16 (`16.8M`) | **`77.1 µs`** | **`870.0 GB/s`** (zero LDS, self-inverse) |
@@ -152,7 +154,7 @@ Validates a complete GPU-resident Transformer-MoE+LoRA LM (`V=64, D=128, Hq=4, H
 | `amdoss_ops_opt_step_ex` (`ADAMW8BIT` + BF16+SR + CWD) | `16.8M` params | **`97.1 µs`** | **`1,728.1 GB/s`** eff |
 | `amdoss_ops_opt_step_ex` (`ADAMW4BIT` NF4 + ZIP-SR) | `16.8M` params | **`137.9 µs`** | **`973.3 GB/s`** eff |
 | `amdoss_ops_opt_step_ex` (`LION4BIT` NF4 + BF16+SR) | `16.8M` params | **`94.8 µs`** | **`1,238.9 GB/s`** eff |
-| `amdoss_ops_opt_step_ex` (`DION3` 7-step Polar Express) | `512 × 512` matrix | **`5,334.1 µs`** | On-GPU Gram NS + error-feedback (`||UU^T-I||_∞=0.045`) |
+| `amdoss_ops_opt_step_ex` (`DION3` 7-step FP32-MFMA Polar Express) | `512 × 512` / `1024 × 1024` | **`2,811.8 µs`** / **`10.71 ms`** | On-GPU `v_mfma_f32_16x16x4_f32` Gram NS (`||UU^T-I||_∞=0.045`) |
 | `amdoss_ops_decode_q4_gemv` (`PM4_IB` graph replay) | `4096 × 4096` Q4 | **`25.5 µs`** | **`411.5 GB/s`** |
 | `amdoss_ops_decode_ffn_q4_swiglu` (`PM4_IB` graph replay) | `14336 × 4096` Q4 Gate+Up+SwiGLU | **`75.4 µs`** | **`973.1 GB/s`** |
 
