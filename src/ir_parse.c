@@ -61,6 +61,7 @@ struct parser {
     uint32_t var_count;
     uint32_t scope_depth;
     uint32_t unroll_depth;
+    uint32_t unroll_replay_depth;
 };
 
 static void p_error(struct parser *p, int code, const char *fmt, ...) {
@@ -270,6 +271,7 @@ static int parse_type(struct parser *p, enum amdoss_ir_type *out) {
     else if (strcmp(p->tok.text, "i32") == 0) *out = AMDOSS_IR_I32;
     else if (strcmp(p->tok.text, "u32") == 0) *out = AMDOSS_IR_U32;
     else if (strcmp(p->tok.text, "u64") == 0) *out = AMDOSS_IR_U64;
+    else if (strcmp(p->tok.text, "i64") == 0) *out = AMDOSS_IR_I64;
     else if (strcmp(p->tok.text, "f16") == 0) *out = AMDOSS_IR_F16;
     else if (strcmp(p->tok.text, "bf16") == 0) *out = AMDOSS_IR_BF16;
     else if (strcmp(p->tok.text, "f32") == 0) *out = AMDOSS_IR_F32;
@@ -418,6 +420,7 @@ static amdoss_ir_val parse_primary(struct parser *p) {
             if (strcmp(name, "i32") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_I32);
             if (strcmp(name, "u32") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_U32);
             if (strcmp(name, "u64") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_U64);
+            if (strcmp(name, "i64") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_I64);
             if (strcmp(name, "f16") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_F16);
             if (strcmp(name, "bf16") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_BF16);
 
@@ -913,6 +916,10 @@ static void parse_stmt(struct parser *p) {
     if (p->tok.kind == TOK_SEMI) { next_tok(p); return; }
 
     if (is_kw(p, "shared")) {
+        if (p->unroll_replay_depth > 0u) {
+            p_error(p, -EINVAL, "shared array declaration is forbidden inside unroll(N) body");
+            return;
+        }
         next_tok(p);
         enum amdoss_ir_type ety = AMDOSS_IR_VOID;
         if (parse_type(p, &ety) != 0) { p_error(p, -EINVAL, "expected shared element type"); return; }
@@ -975,7 +982,10 @@ static void parse_stmt(struct parser *p) {
             p_error(p, -EINVAL, "while condition must be boolean");
             return;
         }
+        uint32_t saved_unroll = p->unroll_depth;
+        p->unroll_depth = 0u;
         parse_stmt(p);
+        p->unroll_depth = saved_unroll;
         amdoss_ir_loop_end(p->cur_k);
         return;
     }
@@ -1025,6 +1035,11 @@ static void parse_stmt(struct parser *p) {
         amdoss_ir_val init_val = parse_expr(p);
         if (expect(p, TOK_SEMI, "';'")) return;
         if (p->err) return;
+        const struct ir_inst *ii0 = val_inst(p, init_val);
+        if (!ii0 || ii0->scope != AMDOSS_IR_UNIFORM) {
+            p_error(p, -EINVAL, "unroll(N) induction initializer must be uniform");
+            return;
+        }
 
         /* Condition: <ivar> < <bound_expr> */
         if (p->tok.kind != TOK_IDENT || strcmp(p->tok.text, ivar) != 0) {
@@ -1103,6 +1118,7 @@ static void parse_stmt(struct parser *p) {
         amdoss_ir_loop_cond(p->cur_k, main_cond);
 
         p->unroll_depth++;
+        p->unroll_replay_depth++;
         for (uint32_t u = 0u; u < factor && !p->err; ++u) {
             p->pos = body_pos; p->line = body_line; p->col = body_col; p->tok = body_tok;
             /* CTO Condition 5: fresh nested scope per replayed iteration. */
@@ -1118,6 +1134,7 @@ static void parse_stmt(struct parser *p) {
                 amdoss_ir_slot_store(p->cur_k, islot, kn);
             }
         }
+        p->unroll_replay_depth--;
         p->unroll_depth--;
         amdoss_ir_loop_end(p->cur_k);
         amdoss_ir_if_end(p->cur_k);
@@ -1148,10 +1165,12 @@ static void parse_stmt(struct parser *p) {
             amdoss_ir_val rcond = amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_CMP_LT, rk, bound_val);
             amdoss_ir_loop_cond(p->cur_k, rcond);
             p->unroll_depth++;
+            p->unroll_replay_depth++;
             p->pos = body_pos; p->line = body_line; p->col = body_col; p->tok = body_tok;
             p->scope_depth++;
             parse_stmt(p);
             pop_scope(p);
+            p->unroll_replay_depth--;
             p->unroll_depth--;
             if (!p->err) {
                 amdoss_ir_val kv = amdoss_ir_slot_load(p->cur_k, islot);
@@ -1196,7 +1215,10 @@ static void parse_stmt(struct parser *p) {
             next_tok(p);
         }
         expect(p, TOK_RPAREN, "')'");
+        uint32_t saved_unroll = p->unroll_depth;
+        p->unroll_depth = 0u;
         parse_stmt(p);
+        p->unroll_depth = saved_unroll;
         if (!p->err && has_step) {
             amdoss_ir_loop_step(p->cur_k);
             size_t after_pos = p->pos;

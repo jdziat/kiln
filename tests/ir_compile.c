@@ -327,7 +327,7 @@ int main(void) {
     CHECK(uasm && strstr(uasm, "global_load_b128") != NULL, "load4 must emit global_load_b128");
     CHECK(strstr(uasm, "v_dot4_i32_iu8") != NULL && strstr(uasm, "neg_lo:[1,1,0]") != NULL,
           "dot4_i32_i8 must emit v_dot4_i32_iu8 with neg_lo:[1,1,0]");
-    CHECK(strstr(uasm, "vmcnt(1)") != NULL, "paired loads must emit FIFO s_waitcnt vmcnt(1)");
+    CHECK(strstr(uasm, "s_waitcnt vmcnt(1)\n") != NULL, "paired loads must emit FIFO s_waitcnt vmcnt(1)");
     amdoss_ir_free(uco);
     amdoss_ir_free(uasm);
 
@@ -433,6 +433,52 @@ int main(void) {
           "unused atomic_add destination reuse must emit s_waitcnt vmcnt(0)");
     amdoss_ir_free(uco);
     amdoss_ir_free(uasm);
+
+    /* 64-bit signed arithmetic right shift (s_ashr_i64 / v_ashrrev_i64) and u64->u8 SGPR cast. */
+    const char *src_i64_shr_u8 =
+        "kernel i64_ops(global const i64* in_a, global i64* out_a, uniform i64 uval,\n"
+        "               uniform u32 sh, global u8* out_b) workgroup(64) {\n"
+        "  uniform i64 ushr = uval >> sh;\n"
+        "  uniform u8 lo8 = u8(ushr);\n"
+        "  lane i64 lv = in_a[lane_id.x] >> sh;\n"
+        "  out_a[lane_id.x] = lv + ushr;\n"
+        "  if (lane_id.x == 0u) { out_b[0u] = lo8; }\n"
+        "}\n";
+    CHECK(amdoss_ir_compile_source_gfx11(src_i64_shr_u8, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
+          "i64 SHR and u64->u8 uniform cast must compile with 0 hazards");
+    CHECK(uasm && strstr(uasm, "s_ashr_i64") != NULL && strstr(uasm, "v_ashrrev_i64") != NULL,
+          "signed i64 SHR must emit s_ashr_i64 and v_ashrrev_i64");
+    amdoss_ir_free(uco);
+    amdoss_ir_free(uasm);
+
+    /* unroll(N) guardrails: reject lane-varying init and shared decl inside unroll body,
+     * while allowing break inside a nested inner loop. */
+    const char *src_unroll_lane_init =
+        "kernel bad_uinit(global f32* a, uniform u32 n) workgroup(64) {\n"
+        "  unroll(2) for (uniform u32 i = lane_id.x; i < n; i += 1u) { a[i] = 1.0f; }\n"
+        "}\n";
+    CHECK(amdoss_ir_compile_source_gfx11(src_unroll_lane_init, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) != 0,
+          "unroll(N) with lane-varying init must be rejected");
+
+    const char *src_unroll_shared =
+        "kernel bad_ushared(global f32* a, uniform u32 n) workgroup(64) {\n"
+        "  unroll(2) for (uniform u32 i = 0u; i < n; i += 1u) { shared f32 t[16]; a[i] = t[0u]; }\n"
+        "}\n";
+    CHECK(amdoss_ir_compile_source_gfx11(src_unroll_shared, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) != 0,
+          "shared declaration inside unroll(N) body must be rejected");
+
+    const char *src_unroll_nested_brk =
+        "kernel ok_unested(global u32* a, uniform u32 n) workgroup(64) {\n"
+        "  unroll(2) for (uniform u32 i = 0u; i < n; i += 1u) {\n"
+        "    for (uniform u32 j = 0u; j < 4u; j += 1u) {\n"
+        "      if (j == 2u) { break; }\n"
+        "      a[lane_id.x] = i + j;\n"
+        "    }\n"
+        "  }\n"
+        "}\n";
+    CHECK(amdoss_ir_compile_source_gfx11(src_unroll_nested_brk, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) == 0,
+          "break inside a nested loop inside unroll(N) must be allowed");
+    amdoss_ir_free(uco);
 
     printf("ir-compile: all offline GFX11 & AIE2P compiler checks passed\n");
     return 0;

@@ -768,14 +768,14 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                     clear_vgpr_dirty(c, dst.reg, 1);
                 }
             } else if (in->type == AMDOSS_IR_U8 || in->type == AMDOSS_IR_I8) {
-                uint16_t va = ensure_vgpr(c, in->a, c->v_tmp0);
-                if (st == AMDOSS_IR_F32) {
-                    ir_sb_printf(sb, "  %s v%u, v%u\n",
-                                 in->type == AMDOSS_IR_I8 ? "v_cvt_i32_f32_e32" : "v_cvt_u32_f32_e32",
-                                 c->v_tmp1, va);
-                    va = c->v_tmp1;
-                }
                 if (dst.bank == 'v') {
+                    uint16_t va = ensure_vgpr(c, in->a, c->v_tmp0);
+                    if (st == AMDOSS_IR_F32) {
+                        ir_sb_printf(sb, "  %s v%u, v%u\n",
+                                     in->type == AMDOSS_IR_I8 ? "v_cvt_i32_f32_e32" : "v_cvt_u32_f32_e32",
+                                     c->v_tmp1, va);
+                        va = c->v_tmp1;
+                    }
                     wait_vgpr_waw(c, dst.reg, 1);
                     if (in->type == AMDOSS_IR_U8) {
                         ir_sb_printf(sb, "  v_and_b32_e32 v%u, 0xff, v%u\n", dst.reg, va);
@@ -785,18 +785,18 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                     }
                     clear_vgpr_dirty(c, dst.reg, 1);
                 } else {
-                    format_operand(c, in->a, oa);
+                    /* Use low 32-bit SGPR sloc.reg directly so 64-bit SGPR sources never emit a pair. */
                     if (in->type == AMDOSS_IR_U8) {
-                        ir_sb_printf(sb, "  s_and_b32 s%u, %s, 0xff\n", dst.reg, oa);
+                        ir_sb_printf(sb, "  s_and_b32 s%u, s%u, 0xff\n", dst.reg, sloc.reg);
                     } else {
-                        ir_sb_printf(sb, "  s_lshl_b32 s%u, %s, 24\n", dst.reg, oa);
+                        ir_sb_printf(sb, "  s_lshl_b32 s%u, s%u, 24\n", dst.reg, sloc.reg);
                         ir_sb_printf(sb, "  s_ashr_i32 s%u, s%u, 24\n", dst.reg, dst.reg);
                     }
                     clear_sgpr_dirty(c, dst.reg, 1);
                 }
             } else if (st == AMDOSS_IR_U8 || st == AMDOSS_IR_I8) {
-                uint16_t va = ensure_vgpr(c, in->a, c->v_tmp0);
                 if (dst.bank == 'v') {
+                    uint16_t va = ensure_vgpr(c, in->a, c->v_tmp0);
                     wait_vgpr_waw(c, dst.reg, 1);
                     if (st == AMDOSS_IR_U8) {
                         ir_sb_printf(sb, "  v_and_b32_e32 v%u, 0xff, v%u\n", c->v_tmp1, va);
@@ -813,11 +813,10 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                     }
                     clear_vgpr_dirty(c, dst.reg, 1);
                 } else {
-                    format_operand(c, in->a, oa);
                     if (st == AMDOSS_IR_U8) {
-                        ir_sb_printf(sb, "  s_and_b32 s%u, %s, 0xff\n", dst.reg, oa);
+                        ir_sb_printf(sb, "  s_and_b32 s%u, s%u, 0xff\n", dst.reg, sloc.reg);
                     } else {
-                        ir_sb_printf(sb, "  s_lshl_b32 s%u, %s, 24\n", dst.reg, oa);
+                        ir_sb_printf(sb, "  s_lshl_b32 s%u, s%u, 24\n", dst.reg, sloc.reg);
                         ir_sb_printf(sb, "  s_ashr_i32 s%u, s%u, 24\n", dst.reg, dst.reg);
                     }
                     clear_sgpr_dirty(c, dst.reg, 1);
@@ -973,7 +972,8 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                                      dst.reg, (unsigned)(dst.reg + 1u),
                                      la.reg, (unsigned)(la.reg + 1u), lb.reg);
                     } else if (in->op == AMDOSS_IR_OP_SHR) {
-                        ir_sb_printf(sb, "  s_lshr_b64 s[%u:%u], s[%u:%u], s%u\n",
+                        ir_sb_printf(sb, "  %s s[%u:%u], s[%u:%u], s%u\n",
+                                     in->type == AMDOSS_IR_I64 ? "s_ashr_i64" : "s_lshr_b64",
                                      dst.reg, (unsigned)(dst.reg + 1u),
                                      la.reg, (unsigned)(la.reg + 1u), lb.reg);
                     } else if (in->op == AMDOSS_IR_OP_AND || in->op == AMDOSS_IR_OP_OR ||
@@ -991,9 +991,11 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                     uint16_t va = ensure_vgpr64(c, in->a, c->v_tmp0);
                     if (in->op == AMDOSS_IR_OP_SHL || in->op == AMDOSS_IR_OP_SHR) {
                         uint16_t vb = ensure_vgpr(c, in->b, c->v_tmp2);
+                        const char *sh_mn = (in->op == AMDOSS_IR_OP_SHL)
+                                                ? "v_lshlrev_b64"
+                                                : (in->type == AMDOSS_IR_I64 ? "v_ashrrev_i64" : "v_lshrrev_b64");
                         ir_sb_printf(sb, "  %s v[%u:%u], v%u, v[%u:%u]\n",
-                                     in->op == AMDOSS_IR_OP_SHL ? "v_lshlrev_b64" : "v_lshrrev_b64",
-                                     dst.reg, (unsigned)(dst.reg + 1u), vb,
+                                     sh_mn, dst.reg, (unsigned)(dst.reg + 1u), vb,
                                      va, (unsigned)(va + 1u));
                     } else {
                         uint16_t vb = ensure_vgpr64(c, in->b, c->v_tmp2);
@@ -1012,6 +1014,8 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                                          (unsigned)(va + 1u), (unsigned)(vb + 1u), c->s_tmp0);
                             c->valu_s_dirty[c->s_tmp0] = 1;
                         } else if (in->op == AMDOSS_IR_OP_MUL) {
+                            /* Low 64 bits of a*b mod 2^64 are identical for signed i64 and unsigned u64:
+                             * a0*b0 + 2^32*(a0*b1 + a1*b0) where a0, b0 are unsigned low 32-bit limbs. */
                             if (va == c->v_tmp0 && vb == c->v_tmp2) {
                                 /* Both operands were staged into scratch v_tmp0:1 / v_tmp2:3,
                                  * so neither aliases dst and va can be overwritten in place. */

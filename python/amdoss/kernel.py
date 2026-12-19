@@ -493,8 +493,8 @@ class _AstToDsl:
                 return "i32"
             if node.func.id == "dot4_u32_u8":
                 return "u32"
-            if node.func.id == "load4" and node.args and isinstance(node.args[0], ast.Name):
-                return "f32x4" if self.var_types.get(node.args[0].id) == "f32" else "u32x4"
+            if node.func.id == "load4" and node.args:
+                return "f32x4" if self._infer_type(node.args[0]) == "f32" else "u32x4"
             if node.func.id == "vec4" and node.args:
                 return "f32x4" if self._infer_type(node.args[0]) == "f32" else "u32x4"
             if node.func.id == "vec4_get" and node.args:

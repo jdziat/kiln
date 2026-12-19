@@ -207,6 +207,19 @@ int main(void) {
     if (expect_hazard(waw_lds, AMDOSS_GFX11_HAZARD_LGKMCNT, "WAW write to pending LDS load must catch LGKMCNT"))
         return 1;
 
-    printf("ir-gfx11-hazard: all 15 cases passed\n");
+    /* 13. RAW hazard followed by WAW hazard on the same VGPR must report BOTH hazards */
+    const char *raw_then_waw =
+        ".target gfx1151\n"
+        ".kernel k\n"
+        ".vgprs 8\n.sgprs 8\n.body\n"
+        "  global_load_b32 v2, v[0:1], off\n"
+        "  v_add_nc_u32_e32 v3, v2, v2\n"
+        "  v_mov_b32_e32 v2, 0\n"
+        "  s_endpgm\n";
+    count = 0u;
+    rc = amdoss_gfx11_check_hazards(raw_then_waw, hz, 8u, &count);
+    CHECK(rc == 0 && count == 2u, "RAW hazard must not suppress subsequent WAW hazard on same VGPR");
+
+    printf("ir-gfx11-hazard: all 16 cases passed\n");
     return 0;
 }

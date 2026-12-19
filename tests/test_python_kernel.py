@@ -109,9 +109,11 @@ def main() -> int:
                     va[i] = float(i) * 0.5
                     vb[i] = float(i % 13) - 6.0
                     vc[i] = 0.0
-                # Repeated launches verify code-object caching works cleanly.
+                # Repeated launches reuse the cached GPU code object (cache size stays 1).
                 py_vadd.launch(ctx, a, b, c, n, grid=((n + 63) // 64, 1, 1))
+                assert ctx.cached_code_objects == 1
                 py_vadd.launch(ctx, a, b, c, n, grid=((n + 63) // 64, 1, 1))
+                assert ctx.cached_code_objects == 1
                 for i in range(n):
                     want = (va[i] + vb[i]) * GLOBAL_SCALE
                     assert vc[i] == want, f"GPU mismatch at {i}: got {vc[i]}, want {want}"
@@ -154,6 +156,7 @@ def main() -> int:
                     want = (va[i] + vb[i]) * GLOBAL_SCALE
                     assert vc[i] == want, f"GPU graph replay mismatch at {i}"
                 ctx.clear_code_object_cache()
+                assert ctx.cached_code_objects == 0
                 try:
                     graph.replay()
                     raise AssertionError("graph invalidated by clear_code_object_cache must fail replay")

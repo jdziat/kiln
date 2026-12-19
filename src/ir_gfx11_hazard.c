@@ -81,8 +81,17 @@ static int starts_with(const char *s, const char *pfx) {
 struct vmcnt_entry {
     unsigned lo;
     unsigned hi;
-    uint32_t reported_mask;
+    uint64_t raw_reported[4];
+    uint64_t waw_reported[4];
 };
+
+static int reg_bit_test_and_set(uint64_t mask[4], unsigned reg) {
+    if (reg >= 256u) return 0;
+    uint64_t bit = 1ull << (reg & 63u);
+    if (mask[reg >> 6] & bit) return 1;
+    mask[reg >> 6] |= bit;
+    return 0;
+}
 
 static void vmcnt_fifo_trim(struct vmcnt_entry *q, size_t *qlen, unsigned keep) {
     /* On GFX11, s_waitcnt vmcnt(63) is a hardware no-op (max waitable count is 62). */
@@ -334,16 +343,13 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
                         }
                     }
                     if (hit >= 0) {
-                        unsigned bit_idx = reg - vmcnt_q[hit].lo;
-                        uint32_t bit = (bit_idx < 32u) ? (1u << bit_idx) : 0u;
-                        if (bit == 0u || !(vmcnt_q[hit].reported_mask & bit)) {
+                        if (!reg_bit_test_and_set(vmcnt_q[hit].raw_reported, reg)) {
                             char rname[24];
                             snprintf(rname, sizeof(rname), "v%u", reg);
                             record_hazard(out_hazards, max_hazards, out_count,
                                           AMDOSS_GFX11_HAZARD_VMCNT, line_no, rname,
                                           "%s reads v%u with pending VMEM load (missing s_waitcnt vmcnt(%zu))",
                                           mnem, reg, vmcnt_q_len - 1u - (size_t)hit);
-                            vmcnt_q[hit].reported_mask |= bit;
                         }
                     }
                     if (lgkm_v_pending[reg]) {
@@ -399,16 +405,13 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
                             }
                         }
                         if (hit >= 0) {
-                            unsigned bit_idx = reg - vmcnt_q[hit].lo;
-                            uint32_t bit = (bit_idx < 32u) ? (1u << bit_idx) : 0u;
-                            if (bit == 0u || !(vmcnt_q[hit].reported_mask & bit)) {
+                            if (!reg_bit_test_and_set(vmcnt_q[hit].waw_reported, reg)) {
                                 char rname[24];
                                 snprintf(rname, sizeof(rname), "v%u", reg);
                                 record_hazard(out_hazards, max_hazards, out_count,
                                               AMDOSS_GFX11_HAZARD_VMCNT, line_no, rname,
                                               "%s writes v%u with pending VMEM load (WAW hazard)",
                                               mnem, reg);
-                                vmcnt_q[hit].reported_mask |= bit;
                             }
                         }
                         if (lgkm_v_pending[reg]) {
@@ -432,9 +435,9 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
                         memmove(vmcnt_q, vmcnt_q + 1, 63u * sizeof(*vmcnt_q));
                         vmcnt_q_len = 63u;
                     }
+                    memset(&vmcnt_q[vmcnt_q_len], 0, sizeof(vmcnt_q[vmcnt_q_len]));
                     vmcnt_q[vmcnt_q_len].lo = r[0].lo;
                     vmcnt_q[vmcnt_q_len].hi = r[0].hi;
-                    vmcnt_q[vmcnt_q_len].reported_mask = 0u;
                     vmcnt_q_len++;
                 }
                 for (unsigned reg = r[0].lo; reg <= r[0].hi; ++reg) {

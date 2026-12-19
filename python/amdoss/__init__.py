@@ -6,6 +6,7 @@ multi-target GFX11/AIE2P kernel compiler)."""
 from __future__ import annotations
 
 import ctypes as C
+import errno
 import hashlib
 import os
 import pathlib
@@ -314,7 +315,7 @@ class HeteroBuffer:
     def __enter__(self) -> "HeteroBuffer":
         return self
 
-    def __exit__(self, *args: Any) -> None:
+    def __exit__(self, *_args: Any) -> None:
         self.close()
 
     def __del__(self) -> None:
@@ -478,6 +479,8 @@ class Hetero:
         kidx = self._libs.gpu.amdoss_gpu_code_object_find_kernel(
             co_handle, kernel_name.encode("utf-8")
         )
+        if kidx == -errno.ENOENT:
+            raise LookupError(f"kernel '{kernel_name}' not found in code object")
         if kidx < 0:
             raise AmdossError(f"amdoss_gpu_code_object_find_kernel({kernel_name})", kidx)
 
@@ -617,6 +620,11 @@ class Hetero:
         if rc != 0:
             raise AmdossError("amdoss_gpu_wait_idle", rc)
 
+    @property
+    def cached_code_objects(self) -> int:
+        """Number of GPU code objects currently cached on this Hetero context."""
+        return len(self._co_cache)
+
     def clear_code_object_cache(self, timeout_ms: int = 10000) -> None:
         """Drain queued GPU work, close tracked graphs, and release cached GPU code objects.
 
@@ -678,8 +686,8 @@ class Hetero:
     def __enter__(self) -> "Hetero":
         return self
 
-    def __exit__(self, *args: Any) -> None:
-        self.close()
+    def __exit__(self, exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
+        self._close(ignore_errors=exc_type is not None)
 
     def __del__(self) -> None:
         self._close(ignore_errors=True)
