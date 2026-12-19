@@ -239,7 +239,7 @@ def assemble_gpu(source: str, lib_dir: Optional[str] = None) -> bytes:
 
 
 def list_gpus(lib_dir: Optional[str] = None) -> List[str]:
-    """Return up to 64 usable amdgpu render-node paths in ascending numeric order."""
+    """Return up to 64 usable amdgpu render-node paths from amdoss_gpu_enumerate()."""
     libs = _Libs(lib_dir)
     buf = (C.c_char * 64 * 64)()
     count = C.c_uint32(0)

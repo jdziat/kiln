@@ -275,9 +275,13 @@ static int kfd_va_init(amdoss_kfd *kfd, uint32_t va_slot) {
   struct kfd_va_range *node = calloc(1, sizeof(*node));
   if (!node) return -ENOMEM;
   node->base = base;
-  uint64_t avail = kfd->aperture.gpuvm_limit - base + 1ULL;
+  uint64_t avail = kfd->aperture.gpuvm_limit - base;
   if (avail > stride) avail = stride;
   node->size = avail & ~(KFD_VA_ALIGN - 1ULL);
+  if (node->size == 0) {
+    free(node);
+    return -ENOSPC;
+  }
   kfd->va_free = node;
   return 0;
 }
@@ -354,8 +358,9 @@ static int kfd_topology_find_node(uint32_t gpu_id, uint32_t *out_node_id) {
   for (struct dirent *ent; (ent = readdir(dir)) != NULL;) {
     if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
     char *end = NULL;
+    errno = 0;
     unsigned long idx = strtoul(ent->d_name, &end, 10);
-    if (!end || *end != '\0') continue;
+    if (errno != 0 || !end || *end != '\0' || idx > UINT32_MAX) continue;
     char path[160];
     snprintf(path, sizeof(path), "/sys/class/kfd/kfd/topology/nodes/%lu/gpu_id", idx);
     FILE *node = fopen(path, "r");
@@ -504,30 +509,52 @@ int amdoss_kfd_open(const char *node, int drm_fd, amdoss_kfd **out) {
   kfd->aperture.gpuvm_limit = selected->gpuvm_limit;
 
   /* Bind the process to the DRM VM so KFD and render-node buffers share one VA space.
-   * Linux KFD binds a GPU VM to the process once per mm; if this exact drm_fd already
-   * acquired this gpu_id in the current process, -EBUSY means it is already bound. */
+   * Reserve/locate a bookkeeping entry before issuing AMDKFD_IOC_ACQUIRE_VM so an
+   * out-of-slots condition cannot leak a kernel VM binding. */
   uint32_t slot_bit = 0u;
+  pthread_mutex_lock(&g_kfd_fd_lock);
+  unsigned existing = g_kfd_acquired_vm_count;
+  unsigned free_idx = g_kfd_acquired_vm_count;
+  for (unsigned i = 0; i < g_kfd_acquired_vm_count; ++i) {
+    if (g_kfd_acquired_vms[i].gpu_id == kfd->gpu_id &&
+        g_kfd_acquired_vms[i].drm_fd == drm_fd) {
+      existing = i;
+      break;
+    }
+    if (free_idx == g_kfd_acquired_vm_count &&
+        g_kfd_acquired_vms[i].active_slots == 0u) {
+      free_idx = i;
+    }
+  }
+  if (existing == g_kfd_acquired_vm_count && free_idx == g_kfd_acquired_vm_count &&
+      g_kfd_acquired_vm_count >= 64u) {
+    pthread_mutex_unlock(&g_kfd_fd_lock);
+    rc = -ENOSPC;
+    goto fail;
+  }
+  pthread_mutex_unlock(&g_kfd_fd_lock);
+
   struct kfd_ioctl_acquire_vm_args acquire = {
       .drm_fd = (uint32_t)drm_fd, .gpu_id = kfd->gpu_id};
   rc = call_ioctl(kfd->fd, AMDKFD_IOC_ACQUIRE_VM, &acquire);
   if (rc == 0) {
     pthread_mutex_lock(&g_kfd_fd_lock);
     unsigned idx = g_kfd_acquired_vm_count;
-    unsigned free_idx = g_kfd_acquired_vm_count;
+    unsigned reuse = g_kfd_acquired_vm_count;
     for (unsigned i = 0; i < g_kfd_acquired_vm_count; ++i) {
       if (g_kfd_acquired_vms[i].gpu_id == kfd->gpu_id &&
           g_kfd_acquired_vms[i].drm_fd == drm_fd) {
         idx = i;
         break;
       }
-      if (free_idx == g_kfd_acquired_vm_count &&
+      if (reuse == g_kfd_acquired_vm_count &&
           g_kfd_acquired_vms[i].active_slots == 0u) {
-        free_idx = i;
+        reuse = i;
       }
     }
     if (idx == g_kfd_acquired_vm_count) {
-      if (free_idx < g_kfd_acquired_vm_count) {
-        idx = free_idx;
+      if (reuse < g_kfd_acquired_vm_count) {
+        idx = reuse;
       } else {
         if (g_kfd_acquired_vm_count >= 64u) {
           pthread_mutex_unlock(&g_kfd_fd_lock);
@@ -606,6 +633,7 @@ int amdoss_kfd_open(const char *node, int drm_fd, amdoss_kfd **out) {
       uint64_t engine_waves = (uint64_t)kfd->shader_engines * 512u;
       if (arrays_per_engine && engine_waves < waves) waves = engine_waves;
     }
+    /* Pre-GFX10 KFD reserves debug trap memory for 40 waves/CU (matching libhsakmt). */
     uint64_t debug_waves = (gfx_version < 100100u) ? ((uint64_t)cu_num * 40u) : waves;
     uint64_t debug_bytes = align_up_u64(debug_waves * 32u, 64ULL);
     if (debug_bytes > UINT32_MAX) {
@@ -1533,6 +1561,7 @@ void amdoss_kfd_close(amdoss_kfd *kfd) {
           g_kfd_acquired_vms[i].drm_fd == kfd->drm_fd) {
         g_kfd_acquired_vms[i].active_slots &= ~(1ULL << kfd->va_slot_bit);
         if (g_kfd_acquired_vms[i].active_slots == 0u) {
+          g_kfd_acquired_vms[i].gpu_id = 0u;
           g_kfd_acquired_vms[i].drm_fd = -1;
         }
         break;
@@ -1740,8 +1769,8 @@ static int sdma_submit_batch(amdoss_kfd_queue *queue, uint64_t src, uint64_t dst
     uint64_t seq = ++queue->sdma_seq;
     uint64_t fence_addr = queue->control->address + KFD_SDMA_FENCE_OFFSET;
     uint32_t fence_pkt[4];
-    /* SDMA 6.0 encodes mtype=3 (UC) in bits [18:16]; SDMA 4.4.2 uses plain op=5. */
-    fence_pkt[0] = (gfx_major == 9u) ? (5u << 0) : ((5u << 0) | (3u << 16));
+    /* SDMA 6.0 (GFX11+) encodes mtype=3 (UC) in bits [18:16]; SDMA 4/5 uses plain op=5. */
+    fence_pkt[0] = (gfx_major >= 11u) ? ((5u << 0) | (3u << 16)) : (5u << 0);
     fence_pkt[1] = (uint32_t)fence_addr;
     fence_pkt[2] = (uint32_t)(fence_addr >> 32);
     fence_pkt[3] = (uint32_t)seq;

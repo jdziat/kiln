@@ -355,7 +355,8 @@ static char *gen_cce_dweight(void) {
         "  s_and_b32 s37, s26, 2\n  s_cmp_eq_u32 s37, 0\n  s_cbranch_scc1 .Ltw_ok\n"
         "  s_load_dword s47, s[10:11], s28\n  s_waitcnt lgkmcnt(0)\n"
         ".Ltw_ok:\n"
-        "  s_cmp_eq_u32 s47, 0\n  s_cbranch_scc1 .Ltnext\n");
+        "  s_and_b32 s37, s47, 0x7fffffff\n"
+        "  s_cmp_eq_u32 s37, 0\n  s_cbranch_scc1 .Ltnext\n");
     emit_wave_dot(&s, 34, 6, 21, 30, 1, 2, 3, 4, 5, 38, "dw");
     ops_sb_add(&s,
         "  ; p = exp2((z - lse[t]) * log2e)\n"
