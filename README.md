@@ -12,15 +12,15 @@ Documentation: <https://jdziat.github.io/amd-gpu-npu-oss/>
 
 `amdoss` replaces gigabytes of fragmented, distro-locked vendor software (**ROCm/ROCr + XRT + MLIR-AIE + `rocm-smi` + `xrt-smi`**) with a single cohesive C11 stack (~2 MB built) that talks directly to Linux AMDGPU DRM, KFD AQL/SDMA user queues, and AMDXDNA accelerator UAPIs — with **zero LLVM, ROCm, XRT, or MLIR-AIE runtime dependencies**.
 
-> **Scope note:** Live hardware validation has focused on **AMD Ryzen AI Max+ 395 (Strix Halo: `gfx1151` + XDNA2 AIE2P)** on Linux 6.17 and 7.0. `amdoss-as` is a GFX11 ISA assembler (not a C/HIP compiler), and the `llama.cpp` `AMDOSS0` benchmark below comes from an external integration consuming `libamdoss_gpu` and `libamdoss_asm`.
+> **Scope note:** Live hardware validation has focused on **AMD Ryzen AI Max+ 395 (Strix Halo: `gfx1151` + XDNA2 AIE2P)** on Linux 6.17 and 7.0. `amdoss` includes both low-level GFX11/AIE2P assemblers (`amdoss-as`, `amdoss-aie2p-as`) and a cleanroom typed-SSA kernel compiler (`libamdoss_ir`, `amdoss-cc`, and Python `@amdoss.kernel`) for compute kernels — it is not a general-purpose C/C++/HIP compiler. The `llama.cpp` `AMDOSS0` benchmark below comes from an external integration consuming `libamdoss_gpu` and `libamdoss_asm`.
 
 ## Why `amdoss` vs. AMD's Official Stack?
 
 | Dimension | Official AMD Stack (`ROCm` + `XRT` + `MLIR-AIE`) | `amdoss` |
 | --- | --- | --- |
-| **Install footprint** | ~10–15 GB across separate ROCm, XRT, and MLIR-AIE stacks | **~2 MB** pure C11 libraries + 12 standalone CLIs |
+| **Install footprint** | ~10–15 GB across separate ROCm, XRT, and MLIR-AIE stacks | **~2 MB** pure C11 libraries + 13 standalone CLIs |
 | **GPU + NPU integration** | Separate runtimes, separate buffers, host-staged copies | **Unified `amdoss_hetero` API**: zero-copy DMA-BUF shared memory + concurrent async GPU & NPU execution |
-| **Kernel compilation** | Heavy `clang`/`ld.lld`/LLVM-AIE/MLIR-AIE pipelines (~0.5–2 s) | **In-repo GFX11 & AIE2P assemblers, router, CDO/PDI packers** (**42.55 µs** in-memory GFX11 ELF64 build) |
+| **Kernel compilation** | Heavy `clang`/`ld.lld`/LLVM-AIE/MLIR-AIE pipelines (~0.5–2 s) | **Cleanroom `libamdoss_ir` / `amdoss-cc` / `@amdoss.kernel`** (<0.5 ms GFX11 ELF64, ~0.2 ms matvec, in-memory AIE2P PDI+`insts.bin`) + GFX11 & AIE2P assemblers (**42.55 µs** raw asm build) |
 | **GPU dispatch & replay** | HIP/ROCr runtime layers (~5–20 µs) | **2.15 µs/kernel** chained async AQL (465k dispatches/s), **4.51 µs** sync AQL, **`amdoss_gpu_graph`** zero-copy replay |
 | **Distro / kernel portability** | Tightly coupled to specific Ubuntu LTS + ROCm kernel versions | Standard Linux UAPI (`amdgpu`, `/dev/kfd`, `amdxdna`); works on Linux 6.x & 7.x across distros and containers |
 | **Telemetry CLI** | Separate `rocm-smi` (Python) + `xrt-smi` (root required for telemetry) | Single instant-startup **`amdoss-smi`** (`--json` + live AIE column map) |
@@ -95,9 +95,9 @@ amdoss_gpu_wait_idle(amdoss_hetero_gpu(ctx), 10000);
 | [Getting Started](docs/getting-started.md) | Prerequisites, CMake presets, building, testing, and CMake/`pkg-config` integration |
 | [Architecture Overview](docs/architecture.md) | Layered libraries, zero-syscall AQL & graph replay fast paths, and unified memory model |
 | [Runtime & Graph API](docs/runtime-api.md) | C11 API guide for `libamdoss_gpu`, `amdoss_gpu_graph`, `libamdoss_kfd`, `libamdoss_npu`, and `libamdoss_hetero` |
-| [Kernel Toolchain](docs/kernel-toolchain.md) | GFX11 GPU assembler (`amdoss-as`) and complete AIE2P NPU compiler pipeline |
-| [CLI Reference](docs/cli-reference.md) | All 12 standalone CLIs (`amdoss-smi`, `amdoss-bench`, `amdoss-as`, and NPU toolchain) |
-| [Python Bindings](docs/python-bindings.md) | Zero-dependency `ctypes` bindings for in-memory assembly and unified GPU+NPU buffers |
+| [Kernel Toolchain](docs/kernel-toolchain.md) | Cleanroom multi-target compiler (`libamdoss_ir`, `amdoss-cc`), GFX11 assembler (`amdoss-as`), and AIE2P NPU pipeline |
+| [CLI Reference](docs/cli-reference.md) | All 13 standalone CLIs (`amdoss-cc`, `amdoss-smi`, `amdoss-bench`, `amdoss-as`, and NPU toolchain) |
+| [Python Bindings](docs/python-bindings.md) | Zero-dependency `ctypes` bindings, `@amdoss.kernel` JIT decorator, and unified GPU+NPU buffers |
 | [Benchmarks](docs/benchmarks.md) | Strix Halo microbenchmarks and end-to-end LLM inference numbers |
 | [Hardware Validation](docs/hardware-validation.md) | Live device bring-up notes and complete hardware test coverage |
 | [Kernel Drivers](docs/drivers.md) | Stock `amdgpu`/`amdxdna` vs. `driver/amdxdna/` (`amdoss.ko`) and `driver/amdoss_gpu/` |

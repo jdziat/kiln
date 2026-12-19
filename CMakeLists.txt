@@ -31,6 +31,45 @@ target_include_directories(amdoss_asm PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_S
 target_compile_features(amdoss_asm PUBLIC c_std_11)
 target_compile_options(amdoss_asm PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
+add_library(amdoss_ir
+            src/ir.c
+            src/ir_opt.c
+            src/ir_gfx11_hazard.c
+            src/ir_gfx11.c
+            src/ir_parse.c
+            src/ir_aie2p.c)
+add_library(amdoss::ir ALIAS amdoss_ir)
+set_target_properties(amdoss_ir PROPERTIES EXPORT_NAME ir)
+target_include_directories(amdoss_ir PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_compile_features(amdoss_ir PUBLIC c_std_11)
+target_compile_options(amdoss_ir PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_link_libraries(amdoss_ir PRIVATE amdoss_asm amdoss_npu)
+
+add_executable(amdoss-cc tools/amdoss_cc.c)
+target_link_libraries(amdoss-cc PRIVATE amdoss_ir)
+target_compile_options(amdoss-cc PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+add_executable(amdoss-ir-opt-test tests/ir_opt.c)
+target_link_libraries(amdoss-ir-opt-test PRIVATE amdoss_ir)
+target_compile_options(amdoss-ir-opt-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME ir-opt COMMAND amdoss-ir-opt-test)
+
+add_executable(amdoss-ir-gfx11-hazard-test tests/ir_gfx11_hazard.c)
+target_link_libraries(amdoss-ir-gfx11-hazard-test PRIVATE amdoss_ir)
+target_compile_options(amdoss-ir-gfx11-hazard-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME ir-gfx11-hazard COMMAND amdoss-ir-gfx11-hazard-test)
+
+add_executable(amdoss-ir-compile-test tests/ir_compile.c)
+target_link_libraries(amdoss-ir-compile-test PRIVATE amdoss_ir amdoss_npu)
+target_compile_options(amdoss-ir-compile-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME ir-compile COMMAND amdoss-ir-compile-test)
+
+add_test(NAME ir-cc-cli
+         COMMAND ${CMAKE_COMMAND}
+                 -DCC=$<TARGET_FILE:amdoss-cc>
+                 -DOUT=${CMAKE_CURRENT_BINARY_DIR}/ir-cc-cli
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/ir_cc_cli.cmake)
+
 add_executable(amdoss-asm-encode-test tests/asm_encode.c)
 
 add_executable(amdoss-as tools/amdoss_as.c)
@@ -654,6 +693,19 @@ target_compile_options(amdoss-gpu-graph-test PRIVATE -Wall -Wextra -Wpedantic -W
 add_executable(amdoss-hetero-pipeline-test tests/hetero_pipeline.c)
 target_link_libraries(amdoss-hetero-pipeline-test PRIVATE amdoss_hetero)
 target_compile_options(amdoss-hetero-pipeline-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+add_executable(amdoss-ir-gpu-live-test tests/ir_gpu_live.c)
+add_dependencies(amdoss-ir-gpu-live-test amdoss-kernel-code)
+target_link_libraries(amdoss-ir-gpu-live-test PRIVATE amdoss_ir amdoss_gpu m)
+target_compile_options(amdoss-ir-gpu-live-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME ir-gpu-live COMMAND amdoss-ir-gpu-live-test ${CMAKE_CURRENT_BINARY_DIR}/matvec.co)
+set_tests_properties(ir-gpu-live PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(amdoss-ir-npu-live-test tests/ir_npu_live.c)
+target_link_libraries(amdoss-ir-npu-live-test PRIVATE amdoss_ir amdoss_npu m)
+target_compile_options(amdoss-ir-npu-live-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME ir-npu-live COMMAND amdoss-ir-npu-live-test)
+set_tests_properties(ir-npu-live PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK amdoss-npu-device)
 add_test(NAME gpu-matvec COMMAND amdoss-gpu-matvec-test ${CMAKE_CURRENT_BINARY_DIR}/matvec.co)
 add_test(NAME gpu-async COMMAND amdoss-gpu-async-test ${CMAKE_CURRENT_BINARY_DIR}/vadd.co)
 add_test(NAME gpu-graph COMMAND amdoss-gpu-graph-test ${CMAKE_CURRENT_BINARY_DIR}/vadd.co)
@@ -731,11 +783,11 @@ add_test(NAME npu-run-cli
 set_tests_properties(npu-run-cli PROPERTIES SKIP_RETURN_CODE 77
   RESOURCE_LOCK amdoss-npu-device)
 
-install(TARGETS amdoss_npu amdoss_gpu amdoss_kfd amdoss_hetero EXPORT amdossTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(TARGETS amdoss_npu amdoss_gpu amdoss_kfd amdoss_hetero amdoss_ir EXPORT amdossTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 # The kernel toolchain: install the assemblers and packers plus the CMake
 # module that drives them, so an out-of-tree project can build its own GPU and
 # NPU kernels with nothing but find_package(amdoss).
-install(TARGETS amdoss-npu-runtime amdoss-as amdoss-aie2p-as amdoss-aie2p-objdump amdoss-npu-irgen amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts
+install(TARGETS amdoss-npu-runtime amdoss-as amdoss-cc amdoss-aie2p-as amdoss-aie2p-objdump amdoss-npu-irgen amdoss-npu-cdo amdoss-npu-pdi amdoss-npu-insts
                 amdoss-npu-dump amdoss-npu-run amdoss-smi amdoss-bench
         EXPORT amdossTargets RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES cmake/amdossKernel.cmake cmake/amdossEmbedKernel.cmake

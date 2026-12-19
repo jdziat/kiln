@@ -1,0 +1,1121 @@
+/* SPDX-License-Identifier: MIT */
+/* Cleanroom textual kernel DSL (.amdoss.k) lexer + recursive-descent parser
+ * lowering directly into libamdoss_ir SSA. Pure ISO C11, zero dependencies. */
+#include "ir_internal.h"
+
+#include <ctype.h>
+#include <errno.h>
+
+enum tok_kind {
+    TOK_EOF = 0,
+    TOK_IDENT,
+    TOK_INT,
+    TOK_UINT,
+    TOK_FLOAT,
+    /* Punctuation */
+    TOK_LPAREN, TOK_RPAREN,
+    TOK_LBRACE, TOK_RBRACE,
+    TOK_LBRACK, TOK_RBRACK,
+    TOK_COMMA, TOK_SEMI, TOK_COLON, TOK_DOT, TOK_QMARK,
+    /* Operators */
+    TOK_PLUS, TOK_MINUS, TOK_STAR, TOK_SLASH, TOK_PERCENT,
+    TOK_AMP, TOK_PIPE, TOK_CARET, TOK_TILDE, TOK_BANG,
+    TOK_SHL, TOK_SHR,
+    TOK_EQ, TOK_EQEQ, TOK_NEQ, TOK_LT, TOK_LE, TOK_GT, TOK_GE,
+    TOK_PLUSEQ, TOK_MINUSEQ, TOK_STAREQ,
+    TOK_ANDAND, TOK_OROR
+};
+
+struct token {
+    enum tok_kind kind;
+    unsigned line;
+    unsigned col;
+    char text[IR_MAX_NAME];
+    uint32_t uval;
+    float fval;
+};
+
+struct var_entry {
+    char name[IR_MAX_NAME];
+    enum amdoss_ir_type type;
+    enum amdoss_ir_type elem_type;
+    enum amdoss_ir_scope scope;
+    amdoss_ir_val val;    /* PARAM or SLOT_ALLOC SSA id */
+    int is_slot;
+    int shared_id;        /* >= 0 if shared LDS array, else -1 */
+    uint32_t depth;
+};
+
+struct parser {
+    const char *src;
+    size_t pos;
+    unsigned line;
+    unsigned col;
+    struct token tok;
+    struct amdoss_ir_diag *diag;
+    int err;
+
+    amdoss_ir_module *mod;
+    amdoss_ir_kernel *cur_k;
+    struct var_entry vars[256];
+    uint32_t var_count;
+    uint32_t scope_depth;
+};
+
+static void p_error(struct parser *p, int code, const char *fmt, ...) {
+    if (p->err) return;
+    p->err = code;
+    if (!p->diag) return;
+    p->diag->line = p->tok.line;
+    p->diag->col = p->tok.col;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(p->diag->message, sizeof(p->diag->message), fmt, ap);
+    va_end(ap);
+}
+
+static char p_peek(const struct parser *p) { return p->src[p->pos]; }
+static char p_peek2(const struct parser *p) {
+    return p->src[p->pos] ? p->src[p->pos + 1u] : '\0';
+}
+static char p_adv(struct parser *p) {
+    char c = p->src[p->pos];
+    if (!c) return '\0';
+    p->pos++;
+    if (c == '\n') { p->line++; p->col = 1u; }
+    else { p->col++; }
+    return c;
+}
+
+static void skip_ws(struct parser *p) {
+    for (;;) {
+        while (isspace((unsigned char)p_peek(p))) p_adv(p);
+        if (p_peek(p) == '/' && p_peek2(p) == '/') {
+            while (p_peek(p) && p_peek(p) != '\n') p_adv(p);
+            continue;
+        }
+        if (p_peek(p) == '/' && p_peek2(p) == '*') {
+            p_adv(p); p_adv(p);
+            while (p_peek(p) && !(p_peek(p) == '*' && p_peek2(p) == '/')) p_adv(p);
+            if (p_peek(p)) { p_adv(p); p_adv(p); }
+            continue;
+        }
+        break;
+    }
+}
+
+static void next_tok(struct parser *p) {
+    skip_ws(p);
+    memset(&p->tok, 0, sizeof(p->tok));
+    p->tok.line = p->line;
+    p->tok.col = p->col;
+
+    char c = p_peek(p);
+    if (!c) { p->tok.kind = TOK_EOF; return; }
+
+    if (isalpha((unsigned char)c) || c == '_') {
+        size_t n = 0u;
+        while (isalnum((unsigned char)p_peek(p)) || p_peek(p) == '_') {
+            char ch = p_adv(p);
+            if (n + 1u < sizeof(p->tok.text)) p->tok.text[n++] = ch;
+        }
+        p->tok.text[n] = '\0';
+        p->tok.kind = TOK_IDENT;
+        return;
+    }
+
+    if (isdigit((unsigned char)c)) {
+        char buf[64];
+        size_t n = 0u;
+        int is_hex = 0, is_float = 0, is_unsigned = 0;
+        if (c == '0' && (p_peek2(p) == 'x' || p_peek2(p) == 'X')) {
+            is_hex = 1;
+            buf[n++] = p_adv(p);
+            buf[n++] = p_adv(p);
+            while (isxdigit((unsigned char)p_peek(p))) {
+                char ch = p_adv(p);
+                if (n + 1u < sizeof(buf)) buf[n++] = ch;
+            }
+        } else {
+            while (isdigit((unsigned char)p_peek(p))) {
+                char ch = p_adv(p);
+                if (n + 1u < sizeof(buf)) buf[n++] = ch;
+            }
+            if (p_peek(p) == '.' && isdigit((unsigned char)p_peek2(p))) {
+                is_float = 1;
+                if (n + 1u < sizeof(buf)) buf[n++] = p_adv(p);
+                while (isdigit((unsigned char)p_peek(p))) {
+                    char ch = p_adv(p);
+                    if (n + 1u < sizeof(buf)) buf[n++] = ch;
+                }
+            }
+            if (p_peek(p) == 'e' || p_peek(p) == 'E') {
+                is_float = 1;
+                if (n + 1u < sizeof(buf)) buf[n++] = p_adv(p);
+                if (p_peek(p) == '+' || p_peek(p) == '-') {
+                    if (n + 1u < sizeof(buf)) buf[n++] = p_adv(p);
+                }
+                while (isdigit((unsigned char)p_peek(p))) {
+                    char ch = p_adv(p);
+                    if (n + 1u < sizeof(buf)) buf[n++] = ch;
+                }
+            }
+        }
+        if (p_peek(p) == 'f' || p_peek(p) == 'F') {
+            is_float = 1;
+            p_adv(p);
+        } else if (p_peek(p) == 'u' || p_peek(p) == 'U') {
+            is_unsigned = 1;
+            p_adv(p);
+        }
+        buf[n] = '\0';
+        if (is_float) {
+            p->tok.kind = TOK_FLOAT;
+            p->tok.fval = strtof(buf, NULL);
+        } else {
+            errno = 0;
+            char *endp = NULL;
+            unsigned long v = strtoul(buf, &endp, is_hex ? 16 : 10);
+            if (errno == ERANGE || v > UINT32_MAX || (endp && *endp != '\0')) {
+                p_error(p, -ERANGE, "integer literal '%s' exceeds 32-bit range", buf);
+                p->tok.kind = TOK_EOF;
+                return;
+            }
+            p->tok.uval = (uint32_t)v;
+            p->tok.kind = (is_unsigned || is_hex) ? TOK_UINT : TOK_INT;
+        }
+        return;
+    }
+
+    p_adv(p);
+    switch (c) {
+    case '(': p->tok.kind = TOK_LPAREN; return;
+    case ')': p->tok.kind = TOK_RPAREN; return;
+    case '{': p->tok.kind = TOK_LBRACE; return;
+    case '}': p->tok.kind = TOK_RBRACE; return;
+    case '[': p->tok.kind = TOK_LBRACK; return;
+    case ']': p->tok.kind = TOK_RBRACK; return;
+    case ',': p->tok.kind = TOK_COMMA; return;
+    case ';': p->tok.kind = TOK_SEMI; return;
+    case ':': p->tok.kind = TOK_COLON; return;
+    case '.': p->tok.kind = TOK_DOT; return;
+    case '?': p->tok.kind = TOK_QMARK; return;
+    case '~': p->tok.kind = TOK_TILDE; return;
+    case '^': p->tok.kind = TOK_CARET; return;
+    case '/': p->tok.kind = TOK_SLASH; return;
+    case '%': p->tok.kind = TOK_PERCENT; return;
+    case '+':
+        if (p_peek(p) == '=') { p_adv(p); p->tok.kind = TOK_PLUSEQ; }
+        else p->tok.kind = TOK_PLUS;
+        return;
+    case '-':
+        if (p_peek(p) == '=') { p_adv(p); p->tok.kind = TOK_MINUSEQ; }
+        else p->tok.kind = TOK_MINUS;
+        return;
+    case '*':
+        if (p_peek(p) == '=') { p_adv(p); p->tok.kind = TOK_STAREQ; }
+        else p->tok.kind = TOK_STAR;
+        return;
+    case '=':
+        if (p_peek(p) == '=') { p_adv(p); p->tok.kind = TOK_EQEQ; }
+        else p->tok.kind = TOK_EQ;
+        return;
+    case '!':
+        if (p_peek(p) == '=') { p_adv(p); p->tok.kind = TOK_NEQ; }
+        else p->tok.kind = TOK_BANG;
+        return;
+    case '<':
+        if (p_peek(p) == '<') { p_adv(p); p->tok.kind = TOK_SHL; }
+        else if (p_peek(p) == '=') { p_adv(p); p->tok.kind = TOK_LE; }
+        else p->tok.kind = TOK_LT;
+        return;
+    case '>':
+        if (p_peek(p) == '>') { p_adv(p); p->tok.kind = TOK_SHR; }
+        else if (p_peek(p) == '=') { p_adv(p); p->tok.kind = TOK_GE; }
+        else p->tok.kind = TOK_GT;
+        return;
+    case '&':
+        if (p_peek(p) == '&') { p_adv(p); p->tok.kind = TOK_ANDAND; }
+        else p->tok.kind = TOK_AMP;
+        return;
+    case '|':
+        if (p_peek(p) == '|') { p_adv(p); p->tok.kind = TOK_OROR; }
+        else p->tok.kind = TOK_PIPE;
+        return;
+    default:
+        p_error(p, -EINVAL, "unexpected character '%c'", c);
+        p->tok.kind = TOK_EOF;
+        return;
+    }
+}
+
+static int is_kw(const struct parser *p, const char *kw) {
+    return p->tok.kind == TOK_IDENT && strcmp(p->tok.text, kw) == 0;
+}
+
+static int expect(struct parser *p, enum tok_kind k, const char *what) {
+    if (p->tok.kind != k) {
+        p_error(p, -EINVAL, "expected %s", what);
+        return -EINVAL;
+    }
+    next_tok(p);
+    return 0;
+}
+
+static int parse_type(struct parser *p, enum amdoss_ir_type *out) {
+    if (p->tok.kind != TOK_IDENT) return -EINVAL;
+    if (strcmp(p->tok.text, "i32") == 0) *out = AMDOSS_IR_I32;
+    else if (strcmp(p->tok.text, "u32") == 0) *out = AMDOSS_IR_U32;
+    else if (strcmp(p->tok.text, "f16") == 0) *out = AMDOSS_IR_F16;
+    else if (strcmp(p->tok.text, "bf16") == 0) *out = AMDOSS_IR_BF16;
+    else if (strcmp(p->tok.text, "f32") == 0) *out = AMDOSS_IR_F32;
+    else if (strcmp(p->tok.text, "bool") == 0) *out = AMDOSS_IR_BOOL;
+    else if (strcmp(p->tok.text, "f32x8") == 0) *out = AMDOSS_IR_F32X8;
+    else if (strcmp(p->tok.text, "f16x16") == 0) *out = AMDOSS_IR_F16X16;
+    else return -EINVAL;
+    next_tok(p);
+    return 0;
+}
+
+static struct var_entry *find_var(struct parser *p, const char *name) {
+    for (int i = (int)p->var_count - 1; i >= 0; --i) {
+        if (strcmp(p->vars[i].name, name) == 0) return &p->vars[i];
+    }
+    return NULL;
+}
+
+static int add_var(struct parser *p, const struct var_entry *e) {
+    if (p->var_count >= 256u) {
+        p_error(p, -ENOMEM, "too many local variables");
+        return -ENOMEM;
+    }
+    p->vars[p->var_count++] = *e;
+    return 0;
+}
+
+static void pop_scope(struct parser *p) {
+    while (p->var_count > 0u && p->vars[p->var_count - 1u].depth == p->scope_depth) {
+        p->var_count--;
+    }
+    if (p->scope_depth > 0u) p->scope_depth--;
+}
+
+static const struct ir_inst *val_inst(const struct parser *p, amdoss_ir_val v) {
+    if (!p->cur_k || !v || v > p->cur_k->inst_count) return NULL;
+    return &p->cur_k->insts[v - 1u];
+}
+
+/* Forward declarations for expression grammar */
+static amdoss_ir_val parse_expr(struct parser *p);
+static void parse_stmt(struct parser *p);
+
+static amdoss_ir_val parse_primary(struct parser *p) {
+    if (p->err) return 0u;
+    if (p->tok.kind == TOK_INT) {
+        int32_t iv;
+        memcpy(&iv, &p->tok.uval, sizeof(iv));
+        next_tok(p);
+        return amdoss_ir_const_i32(p->cur_k, iv);
+    }
+    if (p->tok.kind == TOK_UINT) {
+        uint32_t uv = p->tok.uval;
+        next_tok(p);
+        return amdoss_ir_const_u32(p->cur_k, uv);
+    }
+    if (p->tok.kind == TOK_FLOAT) {
+        float fv = p->tok.fval;
+        next_tok(p);
+        return amdoss_ir_const_f32(p->cur_k, fv);
+    }
+    if (p->tok.kind == TOK_LPAREN) {
+        next_tok(p);
+        amdoss_ir_val v = parse_expr(p);
+        expect(p, TOK_RPAREN, "')'");
+        return v;
+    }
+    if (p->tok.kind == TOK_IDENT) {
+        char name[IR_MAX_NAME];
+        snprintf(name, sizeof(name), "%s", p->tok.text);
+        next_tok(p);
+
+        /* Builtins: workgroup_id.{x,y,z}, lane_id.{x,y,z}, workgroup_size.{x,y,z} */
+        if (strcmp(name, "workgroup_id") == 0 || strcmp(name, "lane_id") == 0 ||
+            strcmp(name, "workgroup_size") == 0) {
+            if (expect(p, TOK_DOT, "'.'")) return 0u;
+            if (p->tok.kind != TOK_IDENT) { p_error(p, -EINVAL, "expected x/y/z"); return 0u; }
+            char axis = p->tok.text[0];
+            next_tok(p);
+            int base = (strcmp(name, "workgroup_id") == 0) ? 0
+                       : (strcmp(name, "lane_id") == 0 ? 3 : 6);
+            int off = (axis == 'x') ? 0 : (axis == 'y' ? 1 : (axis == 'z' ? 2 : -1));
+            if (off < 0) { p_error(p, -EINVAL, "invalid axis '%c'", axis); return 0u; }
+            return amdoss_ir_builtin(p->cur_k, (enum amdoss_ir_builtin)(base + off));
+        }
+
+        /* Type casts & intrinsics */
+        if (p->tok.kind == TOK_LPAREN) {
+            next_tok(p);
+            amdoss_ir_val args[4] = { 0, 0, 0, 0 };
+            uint32_t nargs = 0u;
+            if (p->tok.kind != TOK_RPAREN) {
+                for (;;) {
+                    if (nargs >= 4u) { p_error(p, -EINVAL, "too many args to %s", name); return 0u; }
+                    args[nargs++] = parse_expr(p);
+                    if (p->err) return 0u;
+                    if (p->tok.kind == TOK_COMMA) { next_tok(p); continue; }
+                    break;
+                }
+            }
+            if (expect(p, TOK_RPAREN, "')'")) return 0u;
+
+            if (strcmp(name, "f32") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_F32);
+            if (strcmp(name, "i32") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_I32);
+            if (strcmp(name, "u32") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_U32);
+            if (strcmp(name, "f16") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_F16);
+            if (strcmp(name, "bf16") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_BF16);
+
+            if (strcmp(name, "sqrt") == 0 && nargs == 1u) return amdoss_ir_unary(p->cur_k, AMDOSS_IR_OP_SQRT, args[0]);
+            if (strcmp(name, "rsq") == 0 && nargs == 1u) return amdoss_ir_unary(p->cur_k, AMDOSS_IR_OP_RSQ, args[0]);
+            if (strcmp(name, "exp2") == 0 && nargs == 1u) return amdoss_ir_unary(p->cur_k, AMDOSS_IR_OP_EXP2, args[0]);
+            if (strcmp(name, "log2") == 0 && nargs == 1u) return amdoss_ir_unary(p->cur_k, AMDOSS_IR_OP_LOG2, args[0]);
+            if (strcmp(name, "rcp") == 0 && nargs == 1u) return amdoss_ir_unary(p->cur_k, AMDOSS_IR_OP_RCP, args[0]);
+            if (strcmp(name, "abs") == 0 && nargs == 1u) return amdoss_ir_unary(p->cur_k, AMDOSS_IR_OP_ABS, args[0]);
+
+            if (strcmp(name, "min") == 0 && nargs == 2u) return amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_MIN, args[0], args[1]);
+            if (strcmp(name, "max") == 0 && nargs == 2u) return amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_MAX, args[0], args[1]);
+            if (strcmp(name, "fma") == 0 && nargs == 3u) return amdoss_ir_ternary(p->cur_k, AMDOSS_IR_OP_FMA, args[0], args[1], args[2]);
+            if (strcmp(name, "select") == 0 && nargs == 3u) return amdoss_ir_ternary(p->cur_k, AMDOSS_IR_OP_SELECT, args[0], args[1], args[2]);
+
+            if (strcmp(name, "wave_shuffle") == 0 && nargs == 2u)
+                return amdoss_ir_wave_shuffle(p->cur_k, args[0], args[1]);
+            if (strcmp(name, "wave_reduce_sum") == 0 && nargs == 1u)
+                return amdoss_ir_wave_reduce(p->cur_k, AMDOSS_IR_OP_WAVE_REDUCE_SUM, args[0]);
+            if (strcmp(name, "wave_reduce_max") == 0 && nargs == 1u)
+                return amdoss_ir_wave_reduce(p->cur_k, AMDOSS_IR_OP_WAVE_REDUCE_MAX, args[0]);
+            if (strcmp(name, "atomic_add") == 0 && nargs == 3u)
+                return amdoss_ir_atomic_add_u32(p->cur_k, args[0], args[1], args[2]);
+
+            if (strcmp(name, "frag_zero_f32x8") == 0 && nargs == 0u)
+                return amdoss_ir_frag_zero_f32x8(p->cur_k);
+            if (strcmp(name, "frag_splat_f16x16") == 0 && nargs == 1u)
+                return amdoss_ir_frag_splat_f16x16(p->cur_k, args[0]);
+            if (strcmp(name, "frag_load_f16x16") == 0 && nargs == 3u)
+                return amdoss_ir_frag_load_f16x16(p->cur_k, args[0], args[1], args[2]);
+            if ((strcmp(name, "frag_extract_f32") == 0 || strcmp(name, "frag_extract") == 0) &&
+                nargs == 2u) {
+                const struct ir_inst *ii = val_inst(p, args[1]);
+                if (!ii || (ii->op != AMDOSS_IR_OP_CONST_I32 && ii->op != AMDOSS_IR_OP_CONST_U32) ||
+                    ii->imm_u32 >= 8u) {
+                    p_error(p, -EINVAL, "frag_extract_f32 index must be constant 0..7");
+                    return 0u;
+                }
+                return amdoss_ir_frag_extract_f32(p->cur_k, args[0], ii->imm_u32);
+            }
+            if (strcmp(name, "wmma_f32_16x16x16") == 0 && nargs == 3u)
+                return amdoss_ir_wmma_f32_16x16x16(p->cur_k, args[0], args[1], args[2]);
+
+            p_error(p, -EINVAL, "unknown intrinsic or wrong arity: %s(%u)", name, nargs);
+            return 0u;
+        }
+
+        /* Variable or array indexing */
+        struct var_entry *v = find_var(p, name);
+        if (!v) {
+            p_error(p, -EINVAL, "undeclared identifier '%s'", name);
+            return 0u;
+        }
+        if (p->tok.kind == TOK_LBRACK) {
+            next_tok(p);
+            amdoss_ir_val idx = parse_expr(p);
+            if (expect(p, TOK_RBRACK, "']'")) return 0u;
+            if (v->shared_id >= 0) {
+                return amdoss_ir_load_shared(p->cur_k, v->shared_id, idx);
+            }
+            if (v->type == AMDOSS_IR_PTR_GLOBAL) {
+                return amdoss_ir_load_global(p->cur_k, v->val, idx);
+            }
+            p_error(p, -EINVAL, "cannot index non-array '%s'", name);
+            return 0u;
+        }
+        if (v->is_slot) return amdoss_ir_slot_load(p->cur_k, v->val);
+        return v->val;
+    }
+
+    p_error(p, -EINVAL, "expected expression");
+    return 0u;
+}
+
+static amdoss_ir_val parse_unary(struct parser *p) {
+    if (p->tok.kind == TOK_MINUS) {
+        next_tok(p);
+        amdoss_ir_val a = parse_unary(p);
+        return amdoss_ir_unary(p->cur_k, AMDOSS_IR_OP_NEG, a);
+    }
+    if (p->tok.kind == TOK_TILDE) {
+        next_tok(p);
+        amdoss_ir_val a = parse_unary(p);
+        return amdoss_ir_unary(p->cur_k, AMDOSS_IR_OP_NOT, a);
+    }
+    if (p->tok.kind == TOK_BANG) {
+        next_tok(p);
+        amdoss_ir_val a = parse_unary(p);
+        const struct ir_inst *ai = val_inst(p, a);
+        if (ai && ai->type == AMDOSS_IR_BOOL) {
+            amdoss_ir_val z = amdoss_ir_const_u32(p->cur_k, 0u);
+            amdoss_ir_val o = amdoss_ir_const_u32(p->cur_k, 1u);
+            amdoss_ir_val inv = amdoss_ir_ternary(p->cur_k, AMDOSS_IR_OP_SELECT, a, z, o);
+            return amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_CMP_NE, inv, z);
+        }
+        amdoss_ir_val z = amdoss_ir_const_u32(p->cur_k, 0u);
+        return amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_CMP_EQ, a, z);
+    }
+    return parse_primary(p);
+}
+
+static amdoss_ir_val parse_mul(struct parser *p) {
+    amdoss_ir_val lhs = parse_unary(p);
+    while (!p->err && (p->tok.kind == TOK_STAR || p->tok.kind == TOK_SLASH || p->tok.kind == TOK_PERCENT)) {
+        enum tok_kind op = p->tok.kind;
+        next_tok(p);
+        amdoss_ir_val rhs = parse_unary(p);
+        if (p->err) return 0u;
+        const struct ir_inst *li = val_inst(p, lhs);
+        const struct ir_inst *ri = val_inst(p, rhs);
+        if (!li || !ri) return 0u;
+        if (op == TOK_STAR) {
+            lhs = amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_MUL, lhs, rhs);
+        } else if (op == TOK_SLASH && li->type == AMDOSS_IR_F32) {
+            lhs = amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_DIV_F32, lhs, rhs);
+        } else {
+            /* Integer '/' and '%' strictly limited to unsigned u32 power-of-2 constants
+             * (signed i32 shift/mask disagrees with C truncation on negative dividends). */
+            if (li->type != AMDOSS_IR_U32) {
+                p_error(p, -EINVAL,
+                        "integer '%s' requires unsigned u32 operand (use explicit shifts for signed i32)",
+                        op == TOK_SLASH ? "/" : "%");
+                return 0u;
+            }
+            if ((ri->op != AMDOSS_IR_OP_CONST_I32 && ri->op != AMDOSS_IR_OP_CONST_U32) ||
+                ri->imm_u32 == 0u || (ri->imm_u32 & (ri->imm_u32 - 1u)) != 0u) {
+                p_error(p, -EINVAL,
+                        "integer '%s' requires a compile-time power-of-2 constant divisor",
+                        op == TOK_SLASH ? "/" : "%");
+                return 0u;
+            }
+            if (op == TOK_SLASH) {
+                uint32_t sh = 0u;
+                while ((ri->imm_u32 >> sh) > 1u) sh++;
+                amdoss_ir_val sv = amdoss_ir_const_u32(p->cur_k, sh);
+                lhs = amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_SHR, lhs, sv);
+            } else {
+                amdoss_ir_val mv = amdoss_ir_const_u32(p->cur_k, ri->imm_u32 - 1u);
+                lhs = amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_AND, lhs, mv);
+            }
+        }
+    }
+    return lhs;
+}
+
+static amdoss_ir_val parse_add(struct parser *p) {
+    amdoss_ir_val lhs = parse_mul(p);
+    while (!p->err && (p->tok.kind == TOK_PLUS || p->tok.kind == TOK_MINUS)) {
+        enum amdoss_ir_op op = (p->tok.kind == TOK_PLUS) ? AMDOSS_IR_OP_ADD : AMDOSS_IR_OP_SUB;
+        next_tok(p);
+        amdoss_ir_val rhs = parse_mul(p);
+        lhs = amdoss_ir_binary(p->cur_k, op, lhs, rhs);
+    }
+    return lhs;
+}
+
+static amdoss_ir_val parse_shift(struct parser *p) {
+    amdoss_ir_val lhs = parse_add(p);
+    while (!p->err && (p->tok.kind == TOK_SHL || p->tok.kind == TOK_SHR)) {
+        enum amdoss_ir_op op = (p->tok.kind == TOK_SHL) ? AMDOSS_IR_OP_SHL : AMDOSS_IR_OP_SHR;
+        next_tok(p);
+        amdoss_ir_val rhs = parse_add(p);
+        lhs = amdoss_ir_binary(p->cur_k, op, lhs, rhs);
+    }
+    return lhs;
+}
+
+static amdoss_ir_val parse_bitand(struct parser *p) {
+    amdoss_ir_val lhs = parse_shift(p);
+    while (!p->err && p->tok.kind == TOK_AMP) {
+        next_tok(p);
+        lhs = amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_AND, lhs, parse_shift(p));
+    }
+    return lhs;
+}
+
+static amdoss_ir_val parse_bitxor(struct parser *p) {
+    amdoss_ir_val lhs = parse_bitand(p);
+    while (!p->err && p->tok.kind == TOK_CARET) {
+        next_tok(p);
+        lhs = amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_XOR, lhs, parse_bitand(p));
+    }
+    return lhs;
+}
+
+static amdoss_ir_val parse_bitor(struct parser *p) {
+    amdoss_ir_val lhs = parse_bitxor(p);
+    while (!p->err && p->tok.kind == TOK_PIPE) {
+        next_tok(p);
+        lhs = amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_OR, lhs, parse_bitxor(p));
+    }
+    return lhs;
+}
+
+static amdoss_ir_val parse_cmp(struct parser *p) {
+    amdoss_ir_val lhs = parse_bitor(p);
+    if (!p->err && (p->tok.kind == TOK_EQEQ || p->tok.kind == TOK_NEQ ||
+                    p->tok.kind == TOK_LT || p->tok.kind == TOK_LE ||
+                    p->tok.kind == TOK_GT || p->tok.kind == TOK_GE)) {
+        enum amdoss_ir_op op = AMDOSS_IR_OP_CMP_EQ;
+        if (p->tok.kind == TOK_NEQ) op = AMDOSS_IR_OP_CMP_NE;
+        else if (p->tok.kind == TOK_LT) op = AMDOSS_IR_OP_CMP_LT;
+        else if (p->tok.kind == TOK_LE) op = AMDOSS_IR_OP_CMP_LE;
+        else if (p->tok.kind == TOK_GT) op = AMDOSS_IR_OP_CMP_GT;
+        else if (p->tok.kind == TOK_GE) op = AMDOSS_IR_OP_CMP_GE;
+        next_tok(p);
+        amdoss_ir_val rhs = parse_bitor(p);
+        lhs = amdoss_ir_binary(p->cur_k, op, lhs, rhs);
+    }
+    return lhs;
+}
+
+/* CTO Condition 3: short-circuit && and || via structured IF so rhs never faults. */
+static amdoss_ir_val parse_logand(struct parser *p) {
+    amdoss_ir_val lhs = parse_cmp(p);
+    while (!p->err && p->tok.kind == TOK_ANDAND) {
+        next_tok(p);
+        const struct ir_inst *li = val_inst(p, lhs);
+        enum amdoss_ir_scope sc = (li && li->scope == AMDOSS_IR_UNIFORM)
+                                      ? AMDOSS_IR_UNIFORM : AMDOSS_IR_LANE;
+        amdoss_ir_val zero = amdoss_ir_const_u32(p->cur_k, 0u);
+        amdoss_ir_val one = amdoss_ir_const_u32(p->cur_k, 1u);
+        amdoss_ir_val res_slot = amdoss_ir_slot_alloc(p->cur_k, AMDOSS_IR_U32, AMDOSS_IR_LANE, zero);
+        if (amdoss_ir_if_begin(p->cur_k, lhs) != 0) {
+            p_error(p, -EINVAL, "'&&' left operand must be boolean");
+            return 0u;
+        }
+        amdoss_ir_val rhs = parse_cmp(p);
+        if (p->err) {
+            amdoss_ir_if_end(p->cur_k);
+            return 0u;
+        }
+        amdoss_ir_val r_u32 = amdoss_ir_ternary(p->cur_k, AMDOSS_IR_OP_SELECT, rhs, one, zero);
+        if (!r_u32) {
+            amdoss_ir_if_end(p->cur_k);
+            p_error(p, -EINVAL, "'&&' right operand must be boolean");
+            return 0u;
+        }
+        amdoss_ir_slot_store(p->cur_k, res_slot, r_u32);
+        amdoss_ir_if_end(p->cur_k);
+        amdoss_ir_val loaded = amdoss_ir_slot_load(p->cur_k, res_slot);
+        lhs = amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_CMP_NE, loaded, zero);
+        (void)sc;
+    }
+    return lhs;
+}
+
+static amdoss_ir_val parse_logor(struct parser *p) {
+    amdoss_ir_val lhs = parse_logand(p);
+    while (!p->err && p->tok.kind == TOK_OROR) {
+        next_tok(p);
+        amdoss_ir_val zero = amdoss_ir_const_u32(p->cur_k, 0u);
+        amdoss_ir_val one = amdoss_ir_const_u32(p->cur_k, 1u);
+        amdoss_ir_val res_slot = amdoss_ir_slot_alloc(p->cur_k, AMDOSS_IR_U32, AMDOSS_IR_LANE, one);
+        if (amdoss_ir_if_begin(p->cur_k, lhs) != 0) {
+            p_error(p, -EINVAL, "'||' left operand must be boolean");
+            return 0u;
+        }
+        amdoss_ir_if_else(p->cur_k);
+        amdoss_ir_val rhs = parse_logand(p);
+        if (p->err) {
+            amdoss_ir_if_end(p->cur_k);
+            return 0u;
+        }
+        amdoss_ir_val r_u32 = amdoss_ir_ternary(p->cur_k, AMDOSS_IR_OP_SELECT, rhs, one, zero);
+        if (!r_u32) {
+            amdoss_ir_if_end(p->cur_k);
+            p_error(p, -EINVAL, "'||' right operand must be boolean");
+            return 0u;
+        }
+        amdoss_ir_slot_store(p->cur_k, res_slot, r_u32);
+        amdoss_ir_if_end(p->cur_k);
+        amdoss_ir_val loaded = amdoss_ir_slot_load(p->cur_k, res_slot);
+        lhs = amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_CMP_NE, loaded, zero);
+    }
+    return lhs;
+}
+
+static amdoss_ir_val parse_expr(struct parser *p) {
+    amdoss_ir_val cond = parse_logor(p);
+    if (!p->err && p->tok.kind == TOK_QMARK) {
+        next_tok(p);
+        amdoss_ir_val tval = parse_expr(p);
+        if (expect(p, TOK_COLON, "':'")) return 0u;
+        amdoss_ir_val fval = parse_expr(p);
+        return amdoss_ir_ternary(p->cur_k, AMDOSS_IR_OP_SELECT, cond, tval, fval);
+    }
+    return cond;
+}
+
+static void parse_block(struct parser *p) {
+    if (expect(p, TOK_LBRACE, "'{'")) return;
+    p->scope_depth++;
+    while (!p->err && p->tok.kind != TOK_RBRACE && p->tok.kind != TOK_EOF) {
+        parse_stmt(p);
+    }
+    expect(p, TOK_RBRACE, "'}'");
+    pop_scope(p);
+}
+
+static void parse_var_decl(struct parser *p, enum amdoss_ir_scope scope, int consume_semi) {
+    enum amdoss_ir_type ty = AMDOSS_IR_VOID;
+    if (parse_type(p, &ty) != 0) { p_error(p, -EINVAL, "expected type after uniform/lane"); return; }
+    if (p->tok.kind != TOK_IDENT) { p_error(p, -EINVAL, "expected variable name"); return; }
+    char vname[IR_MAX_NAME];
+    snprintf(vname, sizeof(vname), "%s", p->tok.text);
+    next_tok(p);
+    amdoss_ir_val init = 0u;
+    if (p->tok.kind == TOK_EQ) {
+        next_tok(p);
+        init = parse_expr(p);
+    }
+    if (consume_semi) expect(p, TOK_SEMI, "';'");
+    if (p->err) return;
+    amdoss_ir_val slot = amdoss_ir_slot_alloc(p->cur_k, ty, scope, init);
+    struct var_entry ve;
+    memset(&ve, 0, sizeof(ve));
+    snprintf(ve.name, sizeof(ve.name), "%s", vname);
+    ve.type = ty;
+    ve.scope = scope;
+    ve.val = slot;
+    ve.is_slot = 1;
+    ve.shared_id = -1;
+    ve.depth = p->scope_depth;
+    add_var(p, &ve);
+}
+
+static void parse_assign_or_call(struct parser *p, int consume_semi) {
+    char name[IR_MAX_NAME];
+    snprintf(name, sizeof(name), "%s", p->tok.text);
+    next_tok(p);
+
+    if (strcmp(name, "barrier") == 0) {
+        expect(p, TOK_LPAREN, "'('");
+        expect(p, TOK_RPAREN, "')'");
+        if (consume_semi) expect(p, TOK_SEMI, "';'");
+        amdoss_ir_barrier(p->cur_k);
+        return;
+    }
+
+    if (strcmp(name, "npu_matvec_bf16") == 0) {
+        expect(p, TOK_LPAREN, "'('");
+        amdoss_ir_val w = parse_expr(p); expect(p, TOK_COMMA, "','");
+        amdoss_ir_val x = parse_expr(p); expect(p, TOK_COMMA, "','");
+        amdoss_ir_val y = parse_expr(p); expect(p, TOK_COMMA, "','");
+        uint32_t rows = p->tok.uval;
+        if (p->tok.kind != TOK_INT && p->tok.kind != TOK_UINT) {
+            p_error(p, -EINVAL, "expected constant rows"); return;
+        }
+        next_tok(p); expect(p, TOK_COMMA, "','");
+        uint32_t cols = p->tok.uval;
+        if (p->tok.kind != TOK_INT && p->tok.kind != TOK_UINT) {
+            p_error(p, -EINVAL, "expected constant cols"); return;
+        }
+        next_tok(p); expect(p, TOK_RPAREN, "')'");
+        if (consume_semi) expect(p, TOK_SEMI, "';'");
+        if (amdoss_ir_npu_matvec_bf16(p->cur_k, w, x, y, rows, cols) != 0) {
+            p_error(p, -EINVAL, "invalid npu_matvec_bf16 dimensions (must be multiples of 32)");
+        }
+        return;
+    }
+
+    if (strcmp(name, "atomic_add") == 0 && p->tok.kind == TOK_LPAREN) {
+        next_tok(p);
+        amdoss_ir_val ptr = parse_expr(p); expect(p, TOK_COMMA, "','");
+        amdoss_ir_val idx = parse_expr(p); expect(p, TOK_COMMA, "','");
+        amdoss_ir_val val = parse_expr(p); expect(p, TOK_RPAREN, "')'");
+        if (consume_semi) expect(p, TOK_SEMI, "';'");
+        amdoss_ir_atomic_add_u32(p->cur_k, ptr, idx, val);
+        return;
+    }
+
+    struct var_entry *v = find_var(p, name);
+    if (!v) { p_error(p, -EINVAL, "undeclared identifier '%s'", name); return; }
+
+    if (p->tok.kind == TOK_LBRACK) {
+        next_tok(p);
+        amdoss_ir_val idx = parse_expr(p);
+        if (expect(p, TOK_RBRACK, "']'")) return;
+        enum tok_kind aop = p->tok.kind;
+        if (aop != TOK_EQ && aop != TOK_PLUSEQ && aop != TOK_MINUSEQ && aop != TOK_STAREQ) {
+            p_error(p, -EINVAL, "expected assignment operator");
+            return;
+        }
+        next_tok(p);
+        amdoss_ir_val rhs = parse_expr(p);
+        if (consume_semi) expect(p, TOK_SEMI, "';'");
+        if (p->err) return;
+        if (v->shared_id < 0 && v->type != AMDOSS_IR_PTR_GLOBAL) {
+            p_error(p, -EINVAL, "cannot index non-array '%s'", name);
+            return;
+        }
+        if (aop != TOK_EQ) {
+            amdoss_ir_val cur = (v->shared_id >= 0)
+                                    ? amdoss_ir_load_shared(p->cur_k, v->shared_id, idx)
+                                    : amdoss_ir_load_global(p->cur_k, v->val, idx);
+            enum amdoss_ir_op bop = (aop == TOK_PLUSEQ) ? AMDOSS_IR_OP_ADD
+                                    : (aop == TOK_MINUSEQ ? AMDOSS_IR_OP_SUB : AMDOSS_IR_OP_MUL);
+            rhs = amdoss_ir_binary(p->cur_k, bop, cur, rhs);
+        }
+        if (v->shared_id >= 0) amdoss_ir_store_shared(p->cur_k, v->shared_id, idx, rhs);
+        else amdoss_ir_store_global(p->cur_k, v->val, idx, rhs);
+        return;
+    }
+
+    if (!v->is_slot) {
+        p_error(p, -EINVAL, "cannot assign to immutable parameter '%s'", name);
+        return;
+    }
+    enum tok_kind aop = p->tok.kind;
+    if (aop != TOK_EQ && aop != TOK_PLUSEQ && aop != TOK_MINUSEQ && aop != TOK_STAREQ) {
+        p_error(p, -EINVAL, "expected '='");
+        return;
+    }
+    next_tok(p);
+    amdoss_ir_val rhs = parse_expr(p);
+    if (consume_semi) expect(p, TOK_SEMI, "';'");
+    if (p->err) return;
+    if (aop != TOK_EQ) {
+        amdoss_ir_val cur = amdoss_ir_slot_load(p->cur_k, v->val);
+        enum amdoss_ir_op bop = (aop == TOK_PLUSEQ) ? AMDOSS_IR_OP_ADD
+                                : (aop == TOK_MINUSEQ ? AMDOSS_IR_OP_SUB : AMDOSS_IR_OP_MUL);
+        rhs = amdoss_ir_binary(p->cur_k, bop, cur, rhs);
+    }
+    amdoss_ir_slot_store(p->cur_k, v->val, rhs);
+}
+
+static void parse_stmt(struct parser *p) {
+    if (p->err) return;
+    if (p->tok.kind == TOK_LBRACE) { parse_block(p); return; }
+    if (p->tok.kind == TOK_SEMI) { next_tok(p); return; }
+
+    if (is_kw(p, "shared")) {
+        next_tok(p);
+        enum amdoss_ir_type ety = AMDOSS_IR_VOID;
+        if (parse_type(p, &ety) != 0) { p_error(p, -EINVAL, "expected shared element type"); return; }
+        if (p->tok.kind != TOK_IDENT) { p_error(p, -EINVAL, "expected shared array name"); return; }
+        char sname[IR_MAX_NAME];
+        snprintf(sname, sizeof(sname), "%s", p->tok.text);
+        next_tok(p);
+        if (expect(p, TOK_LBRACK, "'['")) return;
+        if (p->tok.kind != TOK_INT && p->tok.kind != TOK_UINT) {
+            p_error(p, -EINVAL, "expected constant shared array length"); return;
+        }
+        uint32_t count = p->tok.uval;
+        next_tok(p);
+        if (expect(p, TOK_RBRACK, "']'")) return;
+        if (expect(p, TOK_SEMI, "';'")) return;
+        int sid = amdoss_ir_add_shared(p->cur_k, sname, ety, count);
+        if (sid < 0) { p_error(p, sid, "failed to declare shared array '%s'", sname); return; }
+        struct var_entry ve;
+        memset(&ve, 0, sizeof(ve));
+        snprintf(ve.name, sizeof(ve.name), "%s", sname);
+        ve.type = AMDOSS_IR_PTR_SHARED;
+        ve.elem_type = ety;
+        ve.shared_id = sid;
+        ve.depth = p->scope_depth;
+        add_var(p, &ve);
+        return;
+    }
+
+    if (is_kw(p, "uniform")) { next_tok(p); parse_var_decl(p, AMDOSS_IR_UNIFORM, 1); return; }
+    if (is_kw(p, "lane"))    { next_tok(p); parse_var_decl(p, AMDOSS_IR_LANE, 1); return; }
+
+    if (is_kw(p, "if")) {
+        next_tok(p);
+        expect(p, TOK_LPAREN, "'('");
+        amdoss_ir_val cond = parse_expr(p);
+        expect(p, TOK_RPAREN, "')'");
+        if (p->err) return;
+        if (amdoss_ir_if_begin(p->cur_k, cond) != 0) {
+            p_error(p, -EINVAL, "if condition must be boolean");
+            return;
+        }
+        parse_stmt(p);
+        if (is_kw(p, "else")) {
+            next_tok(p);
+            amdoss_ir_if_else(p->cur_k);
+            parse_stmt(p);
+        }
+        amdoss_ir_if_end(p->cur_k);
+        return;
+    }
+
+    if (is_kw(p, "while")) {
+        next_tok(p);
+        expect(p, TOK_LPAREN, "'('");
+        amdoss_ir_loop_begin(p->cur_k);
+        amdoss_ir_val cond = parse_expr(p);
+        expect(p, TOK_RPAREN, "')'");
+        if (p->err) return;
+        if (amdoss_ir_loop_cond(p->cur_k, cond) != 0) {
+            p_error(p, -EINVAL, "while condition must be boolean");
+            return;
+        }
+        parse_stmt(p);
+        amdoss_ir_loop_end(p->cur_k);
+        return;
+    }
+
+    if (is_kw(p, "for")) {
+        next_tok(p);
+        expect(p, TOK_LPAREN, "'('");
+        p->scope_depth++;
+        if (is_kw(p, "uniform")) { next_tok(p); parse_var_decl(p, AMDOSS_IR_UNIFORM, 1); }
+        else if (is_kw(p, "lane")) { next_tok(p); parse_var_decl(p, AMDOSS_IR_LANE, 1); }
+        else if (p->tok.kind == TOK_SEMI) { next_tok(p); }
+        else { parse_assign_or_call(p, 1); }
+
+        amdoss_ir_loop_begin(p->cur_k);
+        if (p->tok.kind != TOK_SEMI) {
+            amdoss_ir_val cond = parse_expr(p);
+            if (!p->err && amdoss_ir_loop_cond(p->cur_k, cond) != 0) {
+                p_error(p, -EINVAL, "for condition must be boolean");
+            }
+        }
+        expect(p, TOK_SEMI, "';'");
+
+        /* Capture step text position to emit after loop body. */
+        size_t step_pos = p->pos;
+        unsigned step_line = p->line, step_col = p->col;
+        struct token step_tok = p->tok;
+        int has_step = (p->tok.kind != TOK_RPAREN);
+        int depth = 0;
+        while (!p->err && !(p->tok.kind == TOK_RPAREN && depth == 0) && p->tok.kind != TOK_EOF) {
+            if (p->tok.kind == TOK_LPAREN) depth++;
+            else if (p->tok.kind == TOK_RPAREN) depth--;
+            next_tok(p);
+        }
+        expect(p, TOK_RPAREN, "')'");
+        parse_stmt(p);
+        if (!p->err && has_step) {
+            amdoss_ir_loop_step(p->cur_k);
+            size_t after_pos = p->pos;
+            unsigned after_line = p->line, after_col = p->col;
+            struct token after_tok = p->tok;
+            p->pos = step_pos; p->line = step_line; p->col = step_col; p->tok = step_tok;
+            parse_assign_or_call(p, 0);
+            p->pos = after_pos; p->line = after_line; p->col = after_col; p->tok = after_tok;
+        }
+        amdoss_ir_loop_end(p->cur_k);
+        pop_scope(p);
+        return;
+    }
+
+    if (is_kw(p, "break")) {
+        next_tok(p); expect(p, TOK_SEMI, "';'");
+        amdoss_ir_loop_break(p->cur_k);
+        return;
+    }
+    if (is_kw(p, "continue")) {
+        next_tok(p); expect(p, TOK_SEMI, "';'");
+        amdoss_ir_loop_continue(p->cur_k);
+        return;
+    }
+
+    if (p->tok.kind == TOK_IDENT) {
+        parse_assign_or_call(p, 1);
+        return;
+    }
+
+    p_error(p, -EINVAL, "unexpected token in statement");
+}
+
+static void parse_kernel(struct parser *p) {
+    if (!is_kw(p, "kernel")) { p_error(p, -EINVAL, "expected 'kernel'"); return; }
+    next_tok(p);
+    if (p->tok.kind != TOK_IDENT) { p_error(p, -EINVAL, "expected kernel name"); return; }
+    char kname[IR_MAX_NAME];
+    snprintf(kname, sizeof(kname), "%s", p->tok.text);
+    next_tok(p);
+
+    if (expect(p, TOK_LPAREN, "'('")) return;
+
+    /* Collect params first so workgroup(X,Y,Z) can follow parameter list. */
+    struct {
+        char name[IR_MAX_NAME];
+        enum amdoss_ir_type type;
+        enum amdoss_ir_type elem_type;
+        int is_const;
+        uint32_t buf_elems, tile_elems, fifo_depth;
+    } pspecs[IR_MAX_PARAMS];
+    uint32_t np = 0u;
+
+    if (p->tok.kind != TOK_RPAREN) {
+        for (;;) {
+            if (np >= IR_MAX_PARAMS) { p_error(p, -EINVAL, "too many parameters"); return; }
+            memset(&pspecs[np], 0, sizeof(pspecs[np]));
+            int is_global = 0;
+            if (is_kw(p, "global")) {
+                is_global = 1;
+                next_tok(p);
+                if (is_kw(p, "const")) { pspecs[np].is_const = 1; next_tok(p); }
+            } else if (is_kw(p, "uniform")) {
+                next_tok(p);
+            }
+            enum amdoss_ir_type ty = AMDOSS_IR_VOID;
+            if (parse_type(p, &ty) != 0) { p_error(p, -EINVAL, "expected parameter type"); return; }
+            if (is_global) {
+                if (expect(p, TOK_STAR, "'*'")) return;
+                pspecs[np].type = AMDOSS_IR_PTR_GLOBAL;
+                pspecs[np].elem_type = ty;
+            } else {
+                pspecs[np].type = ty;
+            }
+            if (p->tok.kind != TOK_IDENT) { p_error(p, -EINVAL, "expected parameter name"); return; }
+            snprintf(pspecs[np].name, sizeof(pspecs[np].name), "%s", p->tok.text);
+            next_tok(p);
+
+            /* Optional NPU static buffer/tile shape: [buf_elems : tile tile_elems] */
+            if (is_global && p->tok.kind == TOK_LBRACK) {
+                next_tok(p);
+                if (p->tok.kind != TOK_INT && p->tok.kind != TOK_UINT) {
+                    p_error(p, -EINVAL, "expected buffer element count"); return;
+                }
+                pspecs[np].buf_elems = p->tok.uval;
+                pspecs[np].tile_elems = p->tok.uval;
+                pspecs[np].fifo_depth = 2u;
+                next_tok(p);
+                if (p->tok.kind == TOK_COLON) {
+                    next_tok(p);
+                    if (is_kw(p, "tile")) next_tok(p);
+                    if (p->tok.kind != TOK_INT && p->tok.kind != TOK_UINT) {
+                        p_error(p, -EINVAL, "expected tile element count"); return;
+                    }
+                    pspecs[np].tile_elems = p->tok.uval;
+                    next_tok(p);
+                    if (p->tok.kind == TOK_COLON) {
+                        next_tok(p);
+                        if (is_kw(p, "depth")) next_tok(p);
+                        if (p->tok.kind != TOK_INT && p->tok.kind != TOK_UINT) {
+                            p_error(p, -EINVAL, "expected FIFO depth"); return;
+                        }
+                        pspecs[np].fifo_depth = p->tok.uval;
+                        next_tok(p);
+                    }
+                }
+                if (expect(p, TOK_RBRACK, "']'")) return;
+            }
+
+            np++;
+            if (p->tok.kind == TOK_COMMA) { next_tok(p); continue; }
+            break;
+        }
+    }
+    if (expect(p, TOK_RPAREN, "')'")) return;
+
+    uint32_t wg_x = 64u, wg_y = 1u, wg_z = 1u;
+    if (is_kw(p, "workgroup")) {
+        next_tok(p);
+        if (expect(p, TOK_LPAREN, "'('")) return;
+        if (p->tok.kind != TOK_INT && p->tok.kind != TOK_UINT) {
+            p_error(p, -EINVAL, "expected integer workgroup X dimension");
+            return;
+        }
+        wg_x = p->tok.uval; next_tok(p);
+        if (p->tok.kind == TOK_COMMA) {
+            next_tok(p);
+            if (p->tok.kind != TOK_INT && p->tok.kind != TOK_UINT) {
+                p_error(p, -EINVAL, "expected integer workgroup Y dimension");
+                return;
+            }
+            wg_y = p->tok.uval; next_tok(p);
+        }
+        if (p->tok.kind == TOK_COMMA) {
+            next_tok(p);
+            if (p->tok.kind != TOK_INT && p->tok.kind != TOK_UINT) {
+                p_error(p, -EINVAL, "expected integer workgroup Z dimension");
+                return;
+            }
+            wg_z = p->tok.uval; next_tok(p);
+        }
+        if (expect(p, TOK_RPAREN, "')'")) return;
+    }
+
+    p->cur_k = amdoss_ir_kernel_create(p->mod, kname, wg_x, wg_y, wg_z);
+    if (!p->cur_k) { p_error(p, -EINVAL, "invalid kernel '%s' or workgroup size", kname); return; }
+    p->var_count = 0u;
+    p->scope_depth = 0u;
+
+    for (uint32_t i = 0; i < np; ++i) {
+        amdoss_ir_val pv = amdoss_ir_add_param(p->cur_k, pspecs[i].name, pspecs[i].type,
+                                               pspecs[i].elem_type, pspecs[i].is_const);
+        if (!pv) { p_error(p, -EINVAL, "failed to add param '%s'", pspecs[i].name); return; }
+        if (pspecs[i].buf_elems > 0u) {
+            amdoss_ir_param_set_shape(p->cur_k, pv, pspecs[i].buf_elems,
+                                      pspecs[i].tile_elems, pspecs[i].fifo_depth);
+        }
+        struct var_entry ve;
+        memset(&ve, 0, sizeof(ve));
+        memcpy(ve.name, pspecs[i].name, sizeof(ve.name));
+        ve.name[sizeof(ve.name) - 1u] = '\0';
+        ve.type = pspecs[i].type;
+        ve.elem_type = pspecs[i].elem_type;
+        ve.scope = AMDOSS_IR_UNIFORM;
+        ve.val = pv;
+        ve.is_slot = 0;
+        ve.shared_id = -1;
+        ve.depth = 0u;
+        add_var(p, &ve);
+    }
+
+    parse_block(p);
+}
+
+int amdoss_ir_parse_source(const char *source, amdoss_ir_module **out_mod,
+                           struct amdoss_ir_diag *diag) {
+    if (!source || !out_mod) return -EINVAL;
+    *out_mod = NULL;
+    amdoss_ir_module *mod = amdoss_ir_module_create();
+    if (!mod) return -ENOMEM;
+
+    struct parser p;
+    memset(&p, 0, sizeof(p));
+    p.src = source;
+    p.line = 1u;
+    p.col = 1u;
+    p.diag = diag;
+    p.mod = mod;
+    next_tok(&p);
+
+    while (!p.err && p.tok.kind != TOK_EOF) {
+        parse_kernel(&p);
+    }
+    if (p.err) {
+        amdoss_ir_module_destroy(mod);
+        return p.err;
+    }
+    if (amdoss_ir_verify(mod, diag) != 0) {
+        amdoss_ir_module_destroy(mod);
+        return -EINVAL;
+    }
+    *out_mod = mod;
+    return 0;
+}
+
+int amdoss_ir_compile_source_gfx11(const char *source, const char *target,
+                                   unsigned char **out_co, size_t *out_co_size,
+                                   char **out_asm, struct amdoss_ir_diag *diag) {
+    amdoss_ir_module *mod = NULL;
+    int rc = amdoss_ir_parse_source(source, &mod, diag);
+    if (rc) return rc;
+    rc = amdoss_ir_optimize(mod);
+    if (rc) { amdoss_ir_module_destroy(mod); return rc; }
+    rc = amdoss_ir_compile_gfx11(mod, target, out_co, out_co_size, out_asm, diag);
+    amdoss_ir_module_destroy(mod);
+    return rc;
+}

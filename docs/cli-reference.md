@@ -1,6 +1,6 @@
 # CLI Reference
 
-`amdoss` builds and installs 12 standalone pure-C11 command-line tools covering telemetry, benchmarking, GFX11 GPU assembly, and the complete AIE2P NPU compilation and execution pipeline.
+`amdoss` builds and installs 13 standalone pure-C11 command-line tools covering telemetry, benchmarking, cleanroom multi-target kernel compilation, GFX11 GPU assembly, and the complete AIE2P NPU compilation and execution pipeline.
 
 ## Telemetry & Benchmarking
 
@@ -46,7 +46,25 @@ amdoss-bench [--iters N] [--fixtures DIR]
 | `--iters N` | Number of measured iterations per microbenchmark (default: `200`) |
 | `--fixtures DIR` | Path to generated NPU fixtures (e.g. `build/fixtures`) to include NPU DMA and 8-column bf16 GEMM benchmarks |
 
-## GPU Compiler CLI
+## GPU & Multi-Target Compiler CLIs
+
+### `amdoss-cc`
+
+Compile cleanroom `.amdoss.k` kernel source into a loadable GFX11 AMDHSA ELF64 `.co` code object or an AIE2P NPU PDI + `insts.bin` pair with zero external dependencies.
+
+```sh
+amdoss-cc [--target gfx1151|aie2p] [-o out.co] [--pdi out.pdi --insts out.insts.bin] [--emit-ir|--emit-asm|--emit-mlir] [--no-opt] kernel.k
+```
+
+| Flag | Description |
+| --- | --- |
+| `--target TARGET` | Target architecture: `gfx1151` (default), `gfx1100`..`gfx1103`, or `aie2p` |
+| `-o FILE` | Output `.co` code object (or text output path for `--emit-*`) |
+| `--pdi FILE` / `--insts FILE` | Output AIE2P PDI and runtime instruction stream (for `--target aie2p`) |
+| `--emit-ir` | Print typed SSA IR (after optimization unless `--no-opt` is set) |
+| `--emit-asm` | Print generated GFX11 or AIE2P VLIW assembly |
+| `--emit-mlir` | Print auto-generated placed `aie.device(npu2_1col)` MLIR (`--target aie2p`) |
+| `--no-opt` | Skip SSA optimization passes |
 
 ### `amdoss-as`
 
