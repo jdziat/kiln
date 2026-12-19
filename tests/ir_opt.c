@@ -118,8 +118,47 @@ static int test_optimizer_passes(void) {
     return 0;
 }
 
+static int test_reject_divergent_break_barrier(void) {
+    const char *src =
+        "kernel bad_brk_bar(global f32* out, uniform u32 n) workgroup(64) {\n"
+        "  for (uniform u32 k = 0u; k < n; k += 1u) {\n"
+        "    if (lane_id.x == k) { break; }\n"
+        "    barrier();\n"
+        "  }\n"
+        "  out[lane_id.x] = 1.0f;\n"
+        "}\n";
+    amdoss_ir_module *mod = NULL;
+    struct amdoss_ir_diag diag;
+    memset(&diag, 0, sizeof(diag));
+    int rc = amdoss_ir_parse_source(src, &mod, &diag);
+    CHECK(rc != 0 && mod == NULL, "barrier after divergent break in uniform loop must be rejected");
+    CHECK(strstr(diag.message, "barrier") != NULL, "diagnostic should mention barrier");
+    return 0;
+}
+
+static int test_reject_unroll_break(void) {
+    const char *src =
+        "kernel bad_unroll(global u32* out, uniform u32 n) workgroup(64) {\n"
+        "  lane u32 acc = 0u;\n"
+        "  unroll(4) for (uniform u32 k = 0u; k < n; k += 1u) {\n"
+        "    if (k == 2u) { break; }\n"
+        "    acc += k;\n"
+        "  }\n"
+        "  out[lane_id.x] = acc;\n"
+        "}\n";
+    amdoss_ir_module *mod = NULL;
+    struct amdoss_ir_diag diag;
+    memset(&diag, 0, sizeof(diag));
+    int rc = amdoss_ir_parse_source(src, &mod, &diag);
+    CHECK(rc != 0 && mod == NULL, "break inside unroll(N) loop must be rejected");
+    CHECK(strstr(diag.message, "unroll") != NULL, "diagnostic should mention unroll");
+    return 0;
+}
+
 int main(void) {
     if (test_reject_divergent_barrier()) return 1;
+    if (test_reject_divergent_break_barrier()) return 1;
+    if (test_reject_unroll_break()) return 1;
     if (test_reject_divergent_wmma()) return 1;
     if (test_reject_non_pow2_div()) return 1;
     if (test_reject_lane_into_uniform()) return 1;

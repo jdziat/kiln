@@ -25,6 +25,7 @@ static int is_pure_op(enum amdoss_ir_op op) {
     switch (op) {
     case AMDOSS_IR_OP_CONST_I32:
     case AMDOSS_IR_OP_CONST_U32:
+    case AMDOSS_IR_OP_CONST_U64:
     case AMDOSS_IR_OP_CONST_F32:
     case AMDOSS_IR_OP_BUILTIN:
     case AMDOSS_IR_OP_CAST:
@@ -55,8 +56,15 @@ static int is_pure_op(enum amdoss_ir_op op) {
     case AMDOSS_IR_OP_CMP_LE:
     case AMDOSS_IR_OP_CMP_GT:
     case AMDOSS_IR_OP_CMP_GE:
+    case AMDOSS_IR_OP_VEC4_MAKE:
+    case AMDOSS_IR_OP_VEC4_EXTRACT:
+    case AMDOSS_IR_OP_DOT2_F32_F16:
+    case AMDOSS_IR_OP_DOT2_F32_BF16:
+    case AMDOSS_IR_OP_DOT4_I32_I8:
+    case AMDOSS_IR_OP_DOT4_U32_U8:
     case AMDOSS_IR_OP_FRAG_ZERO_F32X8:
     case AMDOSS_IR_OP_FRAG_SPLAT_F16X16:
+    case AMDOSS_IR_OP_FRAG_SPLAT_BF16X16:
     case AMDOSS_IR_OP_FRAG_EXTRACT_F32:
         return 1;
     default:
@@ -72,7 +80,10 @@ static int has_side_effects(enum amdoss_ir_op op) {
     switch (op) {
     case AMDOSS_IR_OP_PARAM:
     case AMDOSS_IR_OP_STORE_GLOBAL:
+    case AMDOSS_IR_OP_STORE_GLOBAL_V4:
     case AMDOSS_IR_OP_STORE_SHARED:
+    case AMDOSS_IR_OP_STORE_SHARED_V4:
+    case AMDOSS_IR_OP_FRAG_STORE_F32X8:
     case AMDOSS_IR_OP_ATOMIC_ADD_U32:
     case AMDOSS_IR_OP_BARRIER:
     case AMDOSS_IR_OP_SLOT_STORE:
@@ -104,6 +115,7 @@ static void rewrite_operands(amdoss_ir_kernel *k, const amdoss_ir_val *alias) {
         if (in->a) in->a = resolve_alias(alias, in->a);
         if (in->b) in->b = resolve_alias(alias, in->b);
         if (in->c) in->c = resolve_alias(alias, in->c);
+        if (in->d) in->d = resolve_alias(alias, in->d);
     }
 }
 
@@ -289,7 +301,7 @@ static int optimize_kernel(amdoss_ir_kernel *k) {
             if (prev->dead) continue;
             if (prev->op == in->op && prev->type == in->type &&
                 prev->scope == in->scope && prev->a == in->a &&
-                prev->b == in->b && prev->c == in->c &&
+                prev->b == in->b && prev->c == in->c && prev->d == in->d &&
                 prev->imm_u32 == in->imm_u32 && prev->imm2_u32 == in->imm2_u32) {
                 alias[i + 1u] = j + 1u;
                 in->dead = 1;
@@ -306,6 +318,7 @@ static int optimize_kernel(amdoss_ir_kernel *k) {
         if (in->a) use_count[in->a]++;
         if (in->b) use_count[in->b]++;
         if (in->c) use_count[in->c]++;
+        if (in->d) use_count[in->d]++;
     }
     int changed = 1;
     while (changed) {
@@ -324,6 +337,7 @@ static int optimize_kernel(amdoss_ir_kernel *k) {
                 if (in->a && use_count[in->a] > 0u) use_count[in->a]--;
                 if (in->b && use_count[in->b] > 0u) use_count[in->b]--;
                 if (in->c && use_count[in->c] > 0u) use_count[in->c]--;
+                if (in->d && use_count[in->d] > 0u) use_count[in->d]--;
             }
         }
     }

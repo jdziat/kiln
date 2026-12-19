@@ -55,7 +55,7 @@ static int compile_gfx11_case(const char *name, const char *src, int check_speed
     return 0;
 }
 
-static int compile_aie2p_case(const char *name, const char *src) {
+static int compile_aie2p_case(const char *name, const char *src, uint32_t expected_cols) {
     struct amdoss_ir_aie2p_output out;
     struct amdoss_ir_diag diag;
     memset(&out, 0, sizeof(out));
@@ -67,18 +67,23 @@ static int compile_aie2p_case(const char *name, const char *src) {
                 name, rc, diag.line, diag.col, diag.message);
         return 1;
     }
+    const char *exp_dev = (expected_cols == 1u) ? "aie.device(npu2_1col)"
+                          : (expected_cols == 2u ? "aie.device(npu2_2col)"
+                             : (expected_cols == 4u ? "aie.device(npu2_4col)"
+                                : "aie.device(npu2)"));
     CHECK(out.pdi != NULL && out.pdi_size > 64u, "PDI must be non-empty");
     CHECK(out.insts != NULL && out.insts_size >= 16u, "insts must be non-empty");
-    CHECK(out.placed_mlir != NULL && strstr(out.placed_mlir, "aie.device(npu2_1col)") != NULL,
-          "placed MLIR generated");
+    CHECK(out.columns == expected_cols, "output columns must match expected");
+    CHECK(out.placed_mlir != NULL && strstr(out.placed_mlir, exp_dev) != NULL,
+          "placed MLIR device must match column count");
     CHECK(out.core_asm != NULL && strstr(out.core_asm, "__start:") != NULL, "core asm generated");
     CHECK(out.packed_bundles > 0u, "VLIW bundler must pack at least 1 multi-slot bundle");
 
     struct amdoss_npu_pdi_partition part;
     CHECK(amdoss_npu_pdi_decode(out.pdi, out.pdi_size, &part) == 0, "PDI must decode cleanly");
 
-    printf("  [aie2p] %-18s: %5zu B PDI, %4zu B insts, %u bundles (%u VLIW-packed), 0 hazards\n",
-           name, out.pdi_size, out.insts_size, out.bundle_count, out.packed_bundles);
+    printf("  [aie2p] %-18s: %u col, %5zu B PDI, %4zu B insts, %u bundles (%u VLIW-packed), 0 hazards\n",
+           name, out.columns, out.pdi_size, out.insts_size, out.bundle_count, out.packed_bundles);
     amdoss_ir_aie2p_output_free(&out);
     return 0;
 }
@@ -187,9 +192,64 @@ int main(void) {
     if (compile_gfx11_case("divergent_cf", src_divergent, 1)) return 1;
     if (compile_gfx11_case("bf16_roundtrip", src_bf16, 1)) return 1;
 
-    if (compile_aie2p_case("scalar_sq7", src_npu_i32)) return 1;
-    if (compile_aie2p_case("bf16_sq_add", src_npu_bf16)) return 1;
-    if (compile_aie2p_case("matvec_256x64", src_npu_matvec)) return 1;
+    if (compile_aie2p_case("scalar_sq7", src_npu_i32, 1u)) return 1;
+    if (compile_aie2p_case("bf16_sq_add", src_npu_bf16, 1u)) return 1;
+    if (compile_aie2p_case("matvec_256x64", src_npu_matvec, 1u)) return 1;
+
+    /* Track 2 multi-column AIE2P cases (2, 4, and 8 columns -> npu2_2col, npu2_4col, npu2). */
+    const char *src_npu_i32_8c =
+        "kernel npu_sq7_8c(global const i32* in_buf[8192 : tile 32 : depth 2],\n"
+        "                  global i32* out_buf[8192 : tile 32 : depth 2]) columns(8) {\n"
+        "  lane u32 i = lane_id.x;\n"
+        "  lane i32 x = in_buf[i];\n"
+        "  out_buf[i] = x * x + 7;\n"
+        "}\n";
+    const char *src_npu_bf16_4c =
+        "kernel npu_bf16_4c(global const bf16* in_buf[8192 : tile 64 : depth 2],\n"
+        "                   global bf16* out_buf[8192 : tile 64 : depth 2]) columns(4) {\n"
+        "  lane u32 i = lane_id.x;\n"
+        "  lane f32 x = f32(in_buf[i]);\n"
+        "  out_buf[i] = bf16(x * x + x);\n"
+        "}\n";
+    const char *src_npu_mv_2c =
+        "kernel npu_mv_2c(global const bf16* x[64 : tile 64 : depth 1],\n"
+        "                 global const bf16* w[32768 : tile 2048 : depth 2],\n"
+        "                 global bf16* y[512 : tile 32 : depth 2]) columns(2) {\n"
+        "  npu_matvec_bf16(w, x, y, 512, 64);\n"
+        "}\n";
+    const char *src_npu_mv_8c =
+        "kernel npu_mv_8c(global const bf16* x[64 : tile 64 : depth 1],\n"
+        "                 global const bf16* w[131072 : tile 2048 : depth 2],\n"
+        "                 global bf16* y[2048 : tile 32 : depth 2]) columns(8) {\n"
+        "  npu_matvec_bf16(w, x, y, 2048, 64);\n"
+        "}\n";
+    if (compile_aie2p_case("scalar_sq7_8col", src_npu_i32_8c, 8u)) return 1;
+    if (compile_aie2p_case("bf16_sq_add_4col", src_npu_bf16_4c, 4u)) return 1;
+    if (compile_aie2p_case("matvec_512x64_2c", src_npu_mv_2c, 2u)) return 1;
+    if (compile_aie2p_case("matvec_2048x64_8c", src_npu_mv_8c, 8u)) return 1;
+
+    /* Negative multi-column checks: indivisible shard and >32-char FIFO symbol name. */
+    const char *src_npu_bad_shard =
+        "kernel bad_sh(global const i32* a[160 : tile 32 : depth 2],\n"
+        "              global i32* b[160 : tile 32 : depth 2]) columns(8) {\n"
+        "  b[lane_id.x] = a[lane_id.x] + 1;\n"
+        "}\n";
+    struct amdoss_ir_aie2p_output bad_mc;
+    struct amdoss_ir_diag bad_mc_diag;
+    memset(&bad_mc, 0, sizeof(bad_mc));
+    memset(&bad_mc_diag, 0, sizeof(bad_mc_diag));
+    CHECK(amdoss_ir_compile_source_aie2p(src_npu_bad_shard, &bad_mc, &bad_mc_diag) != 0,
+          "non-divisible 8-column shard must be rejected");
+
+    const char *src_npu_long_name =
+        "kernel bad_nm(global const i32* this_fifo_name_is_far_too_long_for_cols[8192 : tile 32 : depth 2],\n"
+        "              global i32* out_buf[8192 : tile 32 : depth 2]) columns(8) {\n"
+        "  out_buf[lane_id.x] = this_fifo_name_is_far_too_long_for_cols[lane_id.x] + 1;\n"
+        "}\n";
+    memset(&bad_mc, 0, sizeof(bad_mc));
+    memset(&bad_mc_diag, 0, sizeof(bad_mc_diag));
+    CHECK(amdoss_ir_compile_source_aie2p(src_npu_long_name, &bad_mc, &bad_mc_diag) != 0,
+          "multi-column param name > 32 chars must be rejected");
 
     /* Negative AIE2P check: exceed 63 KiB tile RAM must fail cleanly. */
     const char *src_npu_oom =
@@ -242,6 +302,73 @@ int main(void) {
           "uniform abs(i32) should compile");
     CHECK(uasm != NULL && strstr(uasm, "s_abs_i32") != NULL,
           "uniform abs(i32) must emit s_abs_i32");
+    amdoss_ir_free(uco);
+    amdoss_ir_free(uasm);
+
+    /* GFX11 Track 1 checks: dot4_i32_i8 (neg_lo:[1,1,0]), load4 (b128), FIFO vmcnt(N),
+     * u64 64-bit VADDR, wmma_bf16 + frag_load_shared + frag_store, unroll(4), mbcnt wave_reduce. */
+    const char *src_q8_pipe =
+        "kernel q8_pipe(global const i8* w, global const i8* x, global i32* out,\n"
+        "               uniform u32 cols) workgroup(64) {\n"
+        "  lane u32 row = workgroup_id.x * 64u + lane_id.x;\n"
+        "  lane i32 acc = 0;\n"
+        "  unroll(4) for (uniform u32 k = 0u; k < cols; k += 16u) {\n"
+        "    lane u32x4 wv = load4(w, row * cols + k);\n"
+        "    lane u32x4 xv = load4(x, k);\n"
+        "    acc = dot4_i32_i8(vec4_get(wv, 0), vec4_get(xv, 0), acc);\n"
+        "    acc = dot4_i32_i8(vec4_get(wv, 1), vec4_get(xv, 1), acc);\n"
+        "    acc = dot4_i32_i8(vec4_get(wv, 2), vec4_get(xv, 2), acc);\n"
+        "    acc = dot4_i32_i8(vec4_get(wv, 3), vec4_get(xv, 3), acc);\n"
+        "  }\n"
+        "  out[row] = acc;\n"
+        "}\n";
+    CHECK(amdoss_ir_compile_source_gfx11(src_q8_pipe, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
+          "q8_pipe should compile");
+    CHECK(uasm && strstr(uasm, "global_load_b128") != NULL, "load4 must emit global_load_b128");
+    CHECK(strstr(uasm, "v_dot4_i32_iu8") != NULL && strstr(uasm, "neg_lo:[1,1,0]") != NULL,
+          "dot4_i32_i8 must emit v_dot4_i32_iu8 with neg_lo:[1,1,0]");
+    CHECK(strstr(uasm, "vmcnt(1)") != NULL, "paired loads must emit FIFO s_waitcnt vmcnt(1)");
+    amdoss_ir_free(uco);
+    amdoss_ir_free(uasm);
+
+    const char *src_u64 =
+        "kernel addr64(global const f32* a, global f32* b, uniform u64 base_off, uniform u32 n) workgroup(64) {\n"
+        "  lane u32 tid = workgroup_id.x * 64u + lane_id.x;\n"
+        "  if (tid < n) {\n"
+        "    lane u64 idx = base_off + u64(tid);\n"
+        "    b[idx] = a[idx] * 2.0f;\n"
+        "  }\n"
+        "}\n";
+    CHECK(amdoss_ir_compile_source_gfx11(src_u64, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
+          "u64 VADDR kernel should compile");
+    CHECK(uasm && strstr(uasm, "v_lshlrev_b64") != NULL &&
+          strstr(uasm, "v_add_co_u32") != NULL &&
+          strstr(uasm, "v_add_co_ci_u32_e64") != NULL &&
+          strstr(uasm, ", off") != NULL,
+          "u64 indexing must scale in 64-bit and use VADDR off mode");
+    amdoss_ir_free(uco);
+    amdoss_ir_free(uasm);
+
+    const char *src_wmma_bf16 =
+        "kernel wmma_bf16_sh(global const bf16* a, global const bf16* b, global f32* c) workgroup(32) {\n"
+        "  shared bf16 sa[256];\n"
+        "  lane u32 tid = lane_id.x;\n"
+        "  for (uniform u32 k = 0u; k < 256u; k += 32u) {\n"
+        "    sa[k + tid] = a[k + tid];\n"
+        "  }\n"
+        "  barrier();\n"
+        "  lane f16x16 fa = frag_load_shared_f16x16(sa, 0u, 16u);\n"
+        "  lane f16x16 fb = frag_load_f16x16(b, 0u, 16u);\n"
+        "  lane f32x8 acc = frag_zero_f32x8();\n"
+        "  acc = wmma_f32_16x16x16_bf16(fa, fb, acc);\n"
+        "  frag_store_f32x8(c, 0u, 16u, acc);\n"
+        "}\n";
+    CHECK(amdoss_ir_compile_source_gfx11(src_wmma_bf16, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
+          "wmma_bf16_sh should compile");
+    CHECK(uasm && strstr(uasm, "ds_load_b128") != NULL &&
+          strstr(uasm, "v_wmma_f32_16x16x16_bf16") != NULL &&
+          strstr(uasm, "v_mbcnt_lo_u32_b32") != NULL,
+          "wmma_bf16_sh must emit ds_load_b128, v_wmma_f32_16x16x16_bf16, and v_mbcnt_lo_u32_b32");
     amdoss_ir_free(uco);
     amdoss_ir_free(uasm);
 

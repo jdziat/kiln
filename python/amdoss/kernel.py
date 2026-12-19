@@ -32,26 +32,72 @@ class _ScalarType:
         return self.name
 
 
+u8 = _ScalarType("u8")
+i8 = _ScalarType("i8")
 i32 = _ScalarType("i32")
 u32 = _ScalarType("u32")
+u64 = _ScalarType("u64")
 f16 = _ScalarType("f16")
 bf16 = _ScalarType("bf16")
 f32 = _ScalarType("f32")
+f32x4 = _ScalarType("f32x4")
+u32x4 = _ScalarType("u32x4")
 f32x8 = _ScalarType("f32x8")
 f16x16 = _ScalarType("f16x16")
 
 _SCALAR_MAP = {
+    "u8": "u8",
+    "i8": "i8",
     "i32": "i32",
     "u32": "u32",
+    "u64": "u64",
     "f16": "f16",
     "bf16": "bf16",
     "f32": "f32",
     "bool": "bool",
+    "f32x4": "f32x4",
+    "u32x4": "u32x4",
     "f32x8": "f32x8",
     "f16x16": "f16x16",
     "int": "i32",
     "float": "f32",
 }
+
+_BUILTIN_SENTINELS = frozenset({
+    "workgroup_id",
+    "lane_id",
+    "workgroup_size",
+    "Global",
+    "ConstGlobal",
+    "Uniform",
+    "Lane",
+    "shared",
+    "unroll",
+    "uniform_range",
+    "range",
+    "barrier",
+    "npu_matvec_bf16",
+})
+
+
+def shared(elem_type: Any, count: int) -> Any:
+    """Compile-time sentinel for declaring LDS shared memory inside @amdoss.kernel."""
+    raise RuntimeError("shared() may only be called inside an @amdoss.kernel function")
+
+
+def uniform_range(*args: Any) -> Any:
+    """Compile-time sentinel for uniform wave-convergent loops inside @amdoss.kernel."""
+    raise RuntimeError("uniform_range() may only be called inside an @amdoss.kernel function")
+
+
+def barrier() -> None:
+    """Compile-time sentinel for workgroup LDS barrier inside @amdoss.kernel."""
+    raise RuntimeError("barrier() may only be called inside an @amdoss.kernel function")
+
+
+def unroll(factor: int, iterable: Any) -> Any:
+    """Compile-time sentinel for unrolled uniform loops inside @amdoss.kernel."""
+    raise RuntimeError("unroll() may only be called inside an @amdoss.kernel function")
 
 
 @dataclass(frozen=True)
@@ -139,11 +185,16 @@ def _eval_annotation(node: ast.AST, env: Dict[str, Any]) -> Any:
         "ConstGlobal": ConstGlobal,
         "Uniform": Uniform,
         "Lane": Lane,
+        "u8": u8,
+        "i8": i8,
         "i32": i32,
         "u32": u32,
+        "u64": u64,
         "f16": f16,
         "bf16": bf16,
         "f32": f32,
+        "f32x4": f32x4,
+        "u32x4": u32x4,
         "f32x8": f32x8,
         "f16x16": f16x16,
         "int": int,
@@ -178,9 +229,11 @@ class _AstToDsl:
         func: Callable[..., Any],
         workgroup: Tuple[int, int, int],
         env: Dict[str, Any],
+        columns: int = 1,
     ) -> None:
         self.func = func
         self.workgroup = workgroup
+        self.columns = columns
         self.env = env
         self.declared: set[str] = set()
         self.var_types: Dict[str, str] = {}
@@ -189,6 +242,15 @@ class _AstToDsl:
 
     def _emit(self, text: str) -> None:
         self.lines.append(("  " * self.indent) + text)
+
+    def _eval_const_int(self, node: ast.AST, what: str) -> int:
+        if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+            return int(node.value)
+        if isinstance(node, ast.Name) and node.id in self.env:
+            v = self.env[node.id]
+            if isinstance(v, int) and not isinstance(v, bool):
+                return int(v)
+        raise TypeError(f"{what} must be a compile-time integer constant")
 
     def lower(self) -> str:
         raw_src = inspect.getsource(self.func)
@@ -211,7 +273,8 @@ class _AstToDsl:
             self.var_types[arg.arg] = spec.elem_type
 
         wx, wy, wz = self.workgroup
-        header = f"kernel {fn.name}({', '.join(params_dsl)}) workgroup({wx}, {wy}, {wz}) {{"
+        col_mod = f" columns({self.columns})" if self.columns > 1 else ""
+        header = f"kernel {fn.name}({', '.join(params_dsl)}) workgroup({wx}, {wy}, {wz}){col_mod} {{"
         self.lines.append(header)
         for stmt in fn.body:
             self._stmt(stmt)
@@ -246,6 +309,23 @@ class _AstToDsl:
             if len(node.targets) != 1:
                 raise TypeError("chained assignments are not supported in @amdoss.kernel")
             tgt = node.targets[0]
+            # Shared LDS declaration: buf = shared(f32, 256)
+            if (
+                isinstance(tgt, ast.Name)
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == "shared"
+            ):
+                if len(node.value.args) != 2:
+                    raise TypeError("shared(elem_type, count) expects exactly 2 arguments")
+                ety = _resolve_ast_type(node.value.args[0], self.env)
+                cnt = self._eval_const_int(node.value.args[1], "shared() count")
+                if cnt <= 0:
+                    raise ValueError("shared() count must be positive")
+                self.declared.add(tgt.id)
+                self.var_types[tgt.id] = ety
+                self._emit(f"shared {ety} {tgt.id}[{cnt}];")
+                return
             rhs = self._expr(node.value)
             if isinstance(tgt, ast.Subscript):
                 base = self._expr(tgt.value)
@@ -298,16 +378,39 @@ class _AstToDsl:
             return
 
         if isinstance(node, ast.For):
+            unroll_prefix = ""
+            iter_node = node.iter
+            if (
+                isinstance(iter_node, ast.Call)
+                and isinstance(iter_node.func, ast.Name)
+                and iter_node.func.id == "unroll"
+            ):
+                if len(iter_node.args) != 2:
+                    raise TypeError("unroll(factor, uniform_range(...)) expects 2 arguments")
+                factor = self._eval_const_int(iter_node.args[0], "unroll() factor")
+                if factor < 1 or factor > 16:
+                    raise ValueError("unroll() factor must be in 1..16")
+                iter_node = iter_node.args[1]
+                if (
+                    not isinstance(iter_node, ast.Call)
+                    or not isinstance(iter_node.func, ast.Name)
+                    or iter_node.func.id != "uniform_range"
+                ):
+                    raise TypeError("unroll() requires uniform_range(...) as its second argument")
+                unroll_prefix = f"unroll({factor}) "
             if (
                 not isinstance(node.target, ast.Name)
-                or not isinstance(node.iter, ast.Call)
-                or not isinstance(node.iter.func, ast.Name)
-                or node.iter.func.id not in ("range", "uniform_range")
+                or not isinstance(iter_node, ast.Call)
+                or not isinstance(iter_node.func, ast.Name)
+                or iter_node.func.id not in ("range", "uniform_range")
             ):
-                raise TypeError("@amdoss.kernel for loops only support 'for i in range(...)' or 'uniform_range(...)'")
+                raise TypeError(
+                    "@amdoss.kernel for loops only support 'for i in range(...)', "
+                    "'uniform_range(...)', or 'unroll(N, uniform_range(...))'"
+                )
             var = node.target.id
-            scope = "uniform" if node.iter.func.id == "uniform_range" else "lane"
-            rargs = node.iter.args
+            scope = "uniform" if iter_node.func.id == "uniform_range" else "lane"
+            rargs = iter_node.args
             if len(rargs) == 1:
                 start_s, stop_s, step_s = "0u", self._expr(rargs[0]), "1u"
             elif len(rargs) == 2:
@@ -327,7 +430,9 @@ class _AstToDsl:
                 raise TypeError("range() expects 1..3 arguments")
             self.declared.add(var)
             self.var_types[var] = "u32"
-            self._emit(f"for ({scope} u32 {var} = {start_s}; {var} < {stop_s}; {var} += {step_s}) {{")
+            self._emit(
+                f"{unroll_prefix}for ({scope} u32 {var} = {start_s}; {var} < {stop_s}; {var} += {step_s}) {{"
+            )
             self.indent += 1
             for s in node.body:
                 self._stmt(s)
@@ -365,12 +470,24 @@ class _AstToDsl:
             if node.func.id in _SCALAR_MAP:
                 return _SCALAR_MAP[node.func.id]
             if node.func.id in ("sqrt", "rsq", "exp2", "log2", "rcp", "fma",
+                                "dot2_f32_f16", "dot2_f32_bf16",
                                 "wave_reduce_sum", "wave_reduce_max", "frag_extract",
                                 "frag_extract_f32"):
                 return "f32"
-            if node.func.id in ("frag_zero_f32x8", "wmma_f32_16x16x16"):
+            if node.func.id == "dot4_i32_i8":
+                return "i32"
+            if node.func.id == "dot4_u32_u8":
+                return "u32"
+            if node.func.id == "load4" and node.args and isinstance(node.args[0], ast.Name):
+                return "f32x4" if self.var_types.get(node.args[0].id) == "f32" else "u32x4"
+            if node.func.id == "vec4" and node.args:
+                return "f32x4" if self._infer_type(node.args[0]) == "f32" else "u32x4"
+            if node.func.id == "vec4_get" and node.args:
+                return "f32" if self._infer_type(node.args[0]) == "f32x4" else "u32"
+            if node.func.id in ("frag_zero_f32x8", "wmma_f32_16x16x16", "wmma_f32_16x16x16_bf16"):
                 return "f32x8"
-            if node.func.id in ("frag_splat_f16x16", "frag_load_f16x16"):
+            if node.func.id in ("frag_splat_f16x16", "frag_splat_bf16x16",
+                                "frag_load_f16x16", "frag_load_shared_f16x16"):
                 return "f16x16"
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             if node.value.id in ("workgroup_id", "lane_id", "workgroup_size"):
@@ -396,6 +513,20 @@ class _AstToDsl:
             raise TypeError(f"unsupported constant: {node.value!r}")
 
         if isinstance(node, ast.Name):
+            # CTO Condition 8: substitute captured closure/global scalar constants safely.
+            if (
+                node.id not in self.declared
+                and node.id not in _BUILTIN_SENTINELS
+                and node.id not in _SCALAR_MAP
+                and node.id in self.env
+            ):
+                val = self.env[node.id]
+                if isinstance(val, bool):
+                    return "1u" if val else "0u"
+                if isinstance(val, int):
+                    return str(val)
+                if isinstance(val, float):
+                    return f"{val!r}f"
             return node.id
 
         if isinstance(node, ast.Attribute):
@@ -473,16 +604,29 @@ class CompiledKernel:
         func: Callable[..., Any],
         target: str = "gfx1151",
         workgroup: Tuple[int, int, int] = (64, 1, 1),
+        columns: int = 1,
         lib_dir: Optional[str] = None,
     ) -> None:
         from . import compile_gpu, compile_npu
 
+        if columns not in (1, 2, 4, 8):
+            raise ValueError(f"columns must be 1, 2, 4, or 8 (got {columns})")
+        if columns != 1 and target != "aie2p":
+            raise ValueError("columns != 1 is only valid when target='aie2p'")
+
         self.name = func.__name__
         self.target = target
         self.workgroup = workgroup
+        self.columns = columns
         self.lib_dir = lib_dir
-        env = dict(func.__globals__)
-        self.source = _AstToDsl(func, workgroup, env).lower()
+        # CTO Condition 8: capture globals + closure nonlocals (nonlocals shadow globals).
+        env: Dict[str, Any] = dict(func.__globals__)
+        try:
+            cv = inspect.getclosurevars(func)
+            env.update(cv.nonlocals)
+        except (TypeError, ValueError):
+            pass
+        self.source = _AstToDsl(func, workgroup, env, columns=columns).lower()
 
         self.code_object: Optional[bytes] = None
         self.asm: str = ""
@@ -500,6 +644,7 @@ class CompiledKernel:
             self.asm = res["core_asm"]
             self.bundle_count = res["bundle_count"]
             self.packed_bundles = res["packed_bundles"]
+            self.columns = res["columns"]
         else:
             co, asm_text = compile_gpu(self.source, target=target, lib_dir=lib_dir)
             self.code_object = co
@@ -510,12 +655,13 @@ class CompiledKernel:
         hetero: Any,
         *args: Any,
         grid: Tuple[int, int, int] = (1, 1, 1),
-        columns: int = 1,
+        columns: Optional[int] = None,
         timeout_ms: int = 10000,
     ) -> None:
         if self.target == "aie2p":
             assert self.pdi is not None and self.insts is not None
-            hetero.run_npu(self.pdi, self.insts, list(args), columns=columns, timeout_ms=timeout_ms)
+            cols = self.columns if columns is None else columns
+            hetero.run_npu(self.pdi, self.insts, list(args), columns=cols, timeout_ms=timeout_ms)
         else:
             assert self.code_object is not None
             hetero.run_gpu(
@@ -526,18 +672,38 @@ class CompiledKernel:
                 workgroup=self.workgroup,
             )
 
+    def launch_async(
+        self,
+        hetero: Any,
+        *args: Any,
+        grid: Tuple[int, int, int] = (1, 1, 1),
+        barrier: int = 1,
+    ) -> None:
+        if self.target == "aie2p":
+            raise RuntimeError("launch_async() is only supported for GFX11 GPU kernels")
+        assert self.code_object is not None
+        hetero.run_gpu_async(
+            self.code_object,
+            self.name,
+            list(args),
+            grid=grid,
+            workgroup=self.workgroup,
+            barrier=barrier,
+        )
+
 
 def kernel(
     func: Optional[Callable[..., Any]] = None,
     *,
     target: str = "gfx1151",
     workgroup: Tuple[int, int, int] = (64, 1, 1),
+    columns: int = 1,
     lib_dir: Optional[str] = None,
 ) -> Union[CompiledKernel, Callable[[Callable[..., Any]], CompiledKernel]]:
     """Decorator that compiles a Python function to a native GFX11 or AIE2P kernel."""
 
     def decorator(fn: Callable[..., Any]) -> CompiledKernel:
-        return CompiledKernel(fn, target=target, workgroup=workgroup, lib_dir=lib_dir)
+        return CompiledKernel(fn, target=target, workgroup=workgroup, columns=columns, lib_dir=lib_dir)
 
     if func is not None:
         return decorator(func)

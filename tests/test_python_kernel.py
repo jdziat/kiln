@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Offline + live Strix Halo tests for Python @amdoss.kernel JIT (GPU & NPU)."""
+"""Offline + live Strix Halo tests for Python @amdoss.kernel JIT (GPU & NPU),
+Hetero code-object caching, async/graph APIs, shared LDS, closure constants,
+unroll(N, uniform_range(...)), and 8-column AIE2P NPU execution."""
 
 import os
 import pathlib
@@ -15,16 +17,24 @@ from amdoss import (  # noqa: E402
     Global,
     Lane,
     Uniform,
+    barrier,
     f32,
     i32,
     lane_id,
+    shared,
     u32,
+    uniform_range,
+    unroll,
     workgroup_id,
 )
+
+GLOBAL_SCALE = 2.0
 
 
 def main() -> int:
     lib_dir = os.environ.get("AMDOSS_LIB_DIR")
+    block_size = 64
+    unroll_n = 4
 
     @amdoss.kernel(workgroup=(64, 1, 1), target="gfx1151", lib_dir=lib_dir)
     def py_vadd(
@@ -33,29 +43,51 @@ def main() -> int:
         c: Global[f32],
         n: Uniform[u32],
     ):
-        idx: Lane[u32] = workgroup_id.x * 64 + lane_id.x
+        idx: Lane[u32] = workgroup_id.x * block_size + lane_id.x
         if idx < n:
-            c[idx] = a[idx] + b[idx]
+            c[idx] = (a[idx] + b[idx]) * GLOBAL_SCALE
 
     assert py_vadd.code_object is not None and py_vadd.code_object[:4] == b"\x7fELF"
     assert "v_add_f32" in py_vadd.asm
-    print(f"PASS [py-offline] @amdoss.kernel GFX11 vadd: {len(py_vadd.code_object)} B ELF64")
+    print(f"PASS [py-offline] @amdoss.kernel GFX11 vadd (closure/global const): {len(py_vadd.code_object)} B ELF64")
 
-    @amdoss.kernel(target="aie2p", lib_dir=lib_dir)
-    def py_npu_sq7(
-        in_buf: ConstGlobal[i32, 1024, 32, 2],
-        out_buf: Global[i32, 1024, 32, 2],
+    @amdoss.kernel(workgroup=(64, 1, 1), target="gfx1151", lib_dir=lib_dir)
+    def py_lds_unroll(
+        src: ConstGlobal[f32],
+        dst: Global[f32],
+        iters: Uniform[u32],
+    ):
+        tile = shared(f32, block_size)
+        tid: Lane[u32] = lane_id.x
+        acc: Lane[f32] = 0.0
+        for k in unroll(unroll_n, uniform_range(iters)):
+            tile[tid] = src[k * block_size + tid]
+            barrier()
+            acc += tile[tid]
+            barrier()
+        dst[tid] = acc
+
+    assert py_lds_unroll.code_object is not None and "ds_load_b32" in py_lds_unroll.asm
+    assert "s_barrier" in py_lds_unroll.asm
+    print(f"PASS [py-offline] @amdoss.kernel GFX11 shared LDS + unroll(4): {len(py_lds_unroll.code_object)} B ELF64")
+
+    @amdoss.kernel(target="aie2p", columns=8, lib_dir=lib_dir)
+    def py_npu_sq7_8c(
+        in_buf: ConstGlobal[i32, 8192, 32, 2],
+        out_buf: Global[i32, 8192, 32, 2],
     ):
         i: Lane[u32] = lane_id.x
         x: Lane[i32] = in_buf[i]
         out_buf[i] = x * x + 7
 
-    assert py_npu_sq7.pdi is not None and len(py_npu_sq7.pdi) > 64
-    assert py_npu_sq7.insts is not None and len(py_npu_sq7.insts) >= 16
-    assert py_npu_sq7.packed_bundles > 0
+    assert py_npu_sq7_8c.pdi is not None and len(py_npu_sq7_8c.pdi) > 64
+    assert py_npu_sq7_8c.insts is not None and len(py_npu_sq7_8c.insts) >= 16
+    assert py_npu_sq7_8c.columns == 8
+    assert "aie.device(npu2)" in py_npu_sq7_8c.mlir
+    assert py_npu_sq7_8c.packed_bundles > 0
     print(
-        f"PASS [py-offline] @amdoss.kernel AIE2P sq7: {len(py_npu_sq7.pdi)} B PDI, "
-        f"{py_npu_sq7.bundle_count} bundles ({py_npu_sq7.packed_bundles} VLIW-packed)"
+        f"PASS [py-offline] @amdoss.kernel AIE2P 8-col sq7: {len(py_npu_sq7_8c.pdi)} B PDI, "
+        f"{py_npu_sq7_8c.bundle_count} bundles ({py_npu_sq7_8c.packed_bundles} VLIW-packed)"
     )
 
     # Live hardware execution when GPU/NPU are available
@@ -65,6 +97,7 @@ def main() -> int:
         print(f"SKIP [py-live]: no accelerator ({exc})")
         return 0
 
+    dangling_graph = None
     with ctx:
         if ctx.has_gpu:
             n = 1024
@@ -76,25 +109,74 @@ def main() -> int:
                     va[i] = float(i) * 0.5
                     vb[i] = float(i % 13) - 6.0
                     vc[i] = 0.0
+                # Repeated launches verify code-object caching works cleanly.
+                py_vadd.launch(ctx, a, b, c, n, grid=((n + 63) // 64, 1, 1))
                 py_vadd.launch(ctx, a, b, c, n, grid=((n + 63) // 64, 1, 1))
                 for i in range(n):
-                    want = va[i] + vb[i]
+                    want = (va[i] + vb[i]) * GLOBAL_SCALE
                     assert vc[i] == want, f"GPU mismatch at {i}: got {vc[i]}, want {want}"
-            print(f"PASS [py-live] @amdoss.kernel GFX11 vadd ({n} floats bit-exact)")
+
+                # Test shared LDS + unroll(4) with non-multiple iters=5 (main + remainder).
+                with ctx.alloc(64 * 4) as d_lds:
+                    py_lds_unroll.launch(ctx, a, d_lds, 5, grid=(1, 1, 1))
+                    vlds = d_lds.view.cast("f")
+                    for tid in range(64):
+                        want = sum(va[k * 64 + tid] for k in range(5))
+                        assert abs(vlds[tid] - want) < 1e-3, f"LDS mismatch at {tid}: {vlds[tid]} vs {want}"
+
+                # Test async launch + flush + wait.
+                for i in range(n):
+                    vc[i] = 0.0
+                py_vadd.launch_async(ctx, a, b, c, n, grid=((n + 63) // 64, 1, 1), barrier=1)
+                ctx.flush_gpu()
+                ctx.wait_gpu()
+                for i in range(n):
+                    want = (va[i] + vb[i]) * GLOBAL_SCALE
+                    assert vc[i] == want, f"GPU async mismatch at {i}"
+
+                # Test exception safety inside capture_graph() (must not wedge subsequent capture!).
+                try:
+                    with ctx.capture_graph():
+                        py_vadd.launch_async(ctx, a, b, c, n, grid=((n + 63) // 64, 1, 1))
+                        raise ValueError("intentional abort")
+                except ValueError:
+                    pass
+
+                # Test graph capture + replay.
+                with ctx.capture_graph() as graph:
+                    py_vadd.launch_async(ctx, a, b, c, n, grid=((n + 63) // 64, 1, 1), barrier=1)
+                ctx.wait_gpu()
+                assert graph.count == 1
+                for i in range(n):
+                    vc[i] = -1.0
+                graph.replay()
+                ctx.wait_gpu()
+                for i in range(n):
+                    want = (va[i] + vb[i]) * GLOBAL_SCALE
+                    assert vc[i] == want, f"GPU graph replay mismatch at {i}"
+                dangling_graph = graph  # Verify Hetero.close() tears down tracked graphs safely.
+            print(f"PASS [py-live] @amdoss.kernel GFX11 vadd + LDS/unroll + async + graph replay ({n} floats)")
 
         if ctx.has_npu:
-            n = 1024
+            n = 8192
             with ctx.alloc(n * 4) as ib, ctx.alloc(n * 4) as ob:
                 vi = ib.view.cast("i")
                 vo = ob.view.cast("i")
                 for i in range(n):
                     vi[i] = (i % 31) - 15
                     vo[i] = 0
-                py_npu_sq7.launch(ctx, ib, ob)
+                py_npu_sq7_8c.launch(ctx, ib, ob)
                 for i in range(n):
                     want = vi[i] * vi[i] + 7
-                    assert vo[i] == want, f"NPU mismatch at {i}: got {vo[i]}, want {want}"
-            print(f"PASS [py-live] @amdoss.kernel AIE2P sq7 ({n} ints bit-exact)")
+                    assert vo[i] == want, f"NPU 8-col mismatch at {i}: got {vo[i]}, want {want}"
+            print(f"PASS [py-live] @amdoss.kernel AIE2P 8-col sq7 ({n} ints bit-exact)")
+
+    if dangling_graph is not None:
+        try:
+            dangling_graph.replay()
+            raise AssertionError("replaying a graph after Hetero.close() must raise RuntimeError")
+        except RuntimeError as exc:
+            assert "closed" in str(exc).lower(), f"unexpected RuntimeError message: {exc}"
 
     return 0
 

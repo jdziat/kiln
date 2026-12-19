@@ -46,8 +46,9 @@ struct ir_inst {
     amdoss_ir_val a;
     amdoss_ir_val b;
     amdoss_ir_val c;
-    uint32_t imm_u32;   /* const u32/i32/f32 bits, builtin id, shared_id, slot_id, extract idx */
-    uint32_t imm2_u32;  /* auxiliary imm (e.g., npu matvec rows/cols) */
+    amdoss_ir_val d;
+    uint32_t imm_u32;   /* const lo/u32/i32/f32 bits, builtin id, shared_id, slot_id, extract idx */
+    uint32_t imm2_u32;  /* auxiliary imm (const u64 hi, npu matvec cols) */
     unsigned line;
     uint8_t dead;       /* eliminated by optimizer */
 };
@@ -55,6 +56,7 @@ struct ir_inst {
 struct amdoss_ir_kernel {
     char name[IR_MAX_NAME];
     uint32_t wg_x, wg_y, wg_z;
+    uint32_t npu_columns;
 
     struct ir_param params[IR_MAX_PARAMS];
     uint32_t param_count;

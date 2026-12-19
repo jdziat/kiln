@@ -57,13 +57,14 @@ static int write_all(const char *path, const void *data, size_t size) {
     return 0;
 }
 
-static void usage(const char *argv0) {
-    fprintf(stderr,
+static void usage(const char *argv0, FILE *stream) {
+    fprintf(stream,
             "usage: %s [options] <input.k>\n"
             "  --target <tgt>     Target: gfx1151 (default), gfx1100..gfx1103, gfx1150, or aie2p\n"
             "  -o <file>          Output code object (.co) or text output for --emit-*\n"
             "  --pdi <file>       Output PDI file (for --target aie2p)\n"
             "  --insts <file>     Output insts.bin file (for --target aie2p)\n"
+            "  --columns <N>      Override AIE2P column count: 1, 2, 4, or 8 (--target aie2p)\n"
             "  --emit-ir          Emit SSA IR text\n"
             "  --emit-asm         Emit target assembly text\n"
             "  --emit-mlir        Emit generated placed MLIR (for --target aie2p)\n"
@@ -78,14 +79,16 @@ int main(int argc, char **argv) {
     const char *pdi_path = NULL;
     const char *insts_path = NULL;
     const char *in_path = NULL;
+    uint32_t columns_override = 0u;
     int emit_ir = 0, emit_asm = 0, emit_mlir = 0, no_opt = 0;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            usage(argv[0]);
+            usage(argv[0], stdout);
             return 0;
         } else if (strcmp(argv[i], "--target") == 0 || strcmp(argv[i], "-o") == 0 ||
-                   strcmp(argv[i], "--pdi") == 0 || strcmp(argv[i], "--insts") == 0) {
+                   strcmp(argv[i], "--pdi") == 0 || strcmp(argv[i], "--insts") == 0 ||
+                   strcmp(argv[i], "--columns") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "amdoss-cc: option '%s' requires a value\n", argv[i]);
                 return 2;
@@ -93,7 +96,16 @@ int main(int argc, char **argv) {
             if (strcmp(argv[i], "--target") == 0) target = argv[++i];
             else if (strcmp(argv[i], "-o") == 0) out_path = argv[++i];
             else if (strcmp(argv[i], "--pdi") == 0) pdi_path = argv[++i];
-            else insts_path = argv[++i];
+            else if (strcmp(argv[i], "--insts") == 0) insts_path = argv[++i];
+            else {
+                char *endp = NULL;
+                unsigned long cv = strtoul(argv[++i], &endp, 10);
+                if (!endp || *endp != '\0' || (cv != 1ul && cv != 2ul && cv != 4ul && cv != 8ul)) {
+                    fprintf(stderr, "amdoss-cc: --columns must be 1, 2, 4, or 8\n");
+                    return 2;
+                }
+                columns_override = (uint32_t)cv;
+            }
         } else if (strcmp(argv[i], "--emit-ir") == 0) {
             emit_ir = 1;
         } else if (strcmp(argv[i], "--emit-asm") == 0) {
@@ -104,7 +116,7 @@ int main(int argc, char **argv) {
             no_opt = 1;
         } else if (argv[i][0] == '-' && argv[i][1] != '\0') {
             fprintf(stderr, "amdoss-cc: unknown option '%s'\n", argv[i]);
-            usage(argv[0]);
+            usage(argv[0], stderr);
             return 2;
         } else if (!in_path) {
             in_path = argv[i];
@@ -115,7 +127,7 @@ int main(int argc, char **argv) {
     }
 
     if (!in_path) {
-        usage(argv[0]);
+        usage(argv[0], stderr);
         return 2;
     }
 
@@ -142,6 +154,17 @@ int main(int argc, char **argv) {
             fprintf(stderr, "amdoss-cc: optimizer failed: %s\n", strerror(-rc));
             amdoss_ir_module_destroy(mod);
             return 1;
+        }
+    }
+
+    if (columns_override > 0u) {
+        if (strcmp(target, "aie2p") != 0) {
+            fprintf(stderr, "amdoss-cc: --columns is only valid with --target aie2p\n");
+            amdoss_ir_module_destroy(mod);
+            return 2;
+        }
+        for (uint32_t ki = 0; ki < amdoss_ir_module_kernel_count(mod); ++ki) {
+            amdoss_ir_kernel_set_npu_columns(amdoss_ir_module_kernel(mod, ki), columns_override);
         }
     }
 

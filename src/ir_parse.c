@@ -60,6 +60,7 @@ struct parser {
     struct var_entry vars[256];
     uint32_t var_count;
     uint32_t scope_depth;
+    uint32_t unroll_depth;
 };
 
 static void p_error(struct parser *p, int code, const char *fmt, ...) {
@@ -264,12 +265,17 @@ static int expect(struct parser *p, enum tok_kind k, const char *what) {
 
 static int parse_type(struct parser *p, enum amdoss_ir_type *out) {
     if (p->tok.kind != TOK_IDENT) return -EINVAL;
-    if (strcmp(p->tok.text, "i32") == 0) *out = AMDOSS_IR_I32;
+    if (strcmp(p->tok.text, "u8") == 0) *out = AMDOSS_IR_U8;
+    else if (strcmp(p->tok.text, "i8") == 0) *out = AMDOSS_IR_I8;
+    else if (strcmp(p->tok.text, "i32") == 0) *out = AMDOSS_IR_I32;
     else if (strcmp(p->tok.text, "u32") == 0) *out = AMDOSS_IR_U32;
+    else if (strcmp(p->tok.text, "u64") == 0) *out = AMDOSS_IR_U64;
     else if (strcmp(p->tok.text, "f16") == 0) *out = AMDOSS_IR_F16;
     else if (strcmp(p->tok.text, "bf16") == 0) *out = AMDOSS_IR_BF16;
     else if (strcmp(p->tok.text, "f32") == 0) *out = AMDOSS_IR_F32;
     else if (strcmp(p->tok.text, "bool") == 0) *out = AMDOSS_IR_BOOL;
+    else if (strcmp(p->tok.text, "f32x4") == 0) *out = AMDOSS_IR_F32X4;
+    else if (strcmp(p->tok.text, "u32x4") == 0) *out = AMDOSS_IR_U32X4;
     else if (strcmp(p->tok.text, "f32x8") == 0) *out = AMDOSS_IR_F32X8;
     else if (strcmp(p->tok.text, "f16x16") == 0) *out = AMDOSS_IR_F16X16;
     else return -EINVAL;
@@ -355,6 +361,44 @@ static amdoss_ir_val parse_primary(struct parser *p) {
         /* Type casts & intrinsics */
         if (p->tok.kind == TOK_LPAREN) {
             next_tok(p);
+
+            /* Intrinsics whose first argument may be a shared LDS array name. */
+            if (strcmp(name, "load4") == 0) {
+                if (p->tok.kind == TOK_IDENT) {
+                    struct var_entry *sv = find_var(p, p->tok.text);
+                    if (sv && sv->shared_id >= 0) {
+                        next_tok(p);
+                        if (expect(p, TOK_COMMA, "','")) return 0u;
+                        amdoss_ir_val idx = parse_expr(p);
+                        if (expect(p, TOK_RPAREN, "')'")) return 0u;
+                        return amdoss_ir_load_shared_v4(p->cur_k, sv->shared_id, idx);
+                    }
+                }
+                amdoss_ir_val ptr = parse_expr(p);
+                if (expect(p, TOK_COMMA, "','")) return 0u;
+                amdoss_ir_val idx = parse_expr(p);
+                if (expect(p, TOK_RPAREN, "')'")) return 0u;
+                return amdoss_ir_load_global_v4(p->cur_k, ptr, idx);
+            }
+            if (strcmp(name, "frag_load_shared_f16x16") == 0) {
+                if (p->tok.kind != TOK_IDENT) {
+                    p_error(p, -EINVAL, "frag_load_shared_f16x16 expects shared array as first arg");
+                    return 0u;
+                }
+                struct var_entry *sv = find_var(p, p->tok.text);
+                if (!sv || sv->shared_id < 0) {
+                    p_error(p, -EINVAL, "'%s' is not a shared LDS array", p->tok.text);
+                    return 0u;
+                }
+                next_tok(p);
+                if (expect(p, TOK_COMMA, "','")) return 0u;
+                amdoss_ir_val base = parse_expr(p);
+                if (expect(p, TOK_COMMA, "','")) return 0u;
+                amdoss_ir_val stride = parse_expr(p);
+                if (expect(p, TOK_RPAREN, "')'")) return 0u;
+                return amdoss_ir_frag_load_shared_f16x16(p->cur_k, sv->shared_id, base, stride);
+            }
+
             amdoss_ir_val args[4] = { 0, 0, 0, 0 };
             uint32_t nargs = 0u;
             if (p->tok.kind != TOK_RPAREN) {
@@ -368,11 +412,35 @@ static amdoss_ir_val parse_primary(struct parser *p) {
             }
             if (expect(p, TOK_RPAREN, "')'")) return 0u;
 
+            if (strcmp(name, "u8") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_U8);
+            if (strcmp(name, "i8") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_I8);
             if (strcmp(name, "f32") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_F32);
             if (strcmp(name, "i32") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_I32);
             if (strcmp(name, "u32") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_U32);
+            if (strcmp(name, "u64") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_U64);
             if (strcmp(name, "f16") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_F16);
             if (strcmp(name, "bf16") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_BF16);
+
+            if (strcmp(name, "vec4") == 0 && nargs == 4u)
+                return amdoss_ir_vec4_make(p->cur_k, args[0], args[1], args[2], args[3]);
+            if (strcmp(name, "vec4_get") == 0 && nargs == 2u) {
+                const struct ir_inst *ii = val_inst(p, args[1]);
+                if (!ii || (ii->op != AMDOSS_IR_OP_CONST_I32 && ii->op != AMDOSS_IR_OP_CONST_U32) ||
+                    ii->imm_u32 >= 4u) {
+                    p_error(p, -EINVAL, "vec4_get index must be constant 0..3");
+                    return 0u;
+                }
+                return amdoss_ir_vec4_extract(p->cur_k, args[0], ii->imm_u32);
+            }
+
+            if (strcmp(name, "dot2_f32_f16") == 0 && nargs == 3u)
+                return amdoss_ir_dot(p->cur_k, AMDOSS_IR_OP_DOT2_F32_F16, args[0], args[1], args[2]);
+            if (strcmp(name, "dot2_f32_bf16") == 0 && nargs == 3u)
+                return amdoss_ir_dot(p->cur_k, AMDOSS_IR_OP_DOT2_F32_BF16, args[0], args[1], args[2]);
+            if (strcmp(name, "dot4_i32_i8") == 0 && nargs == 3u)
+                return amdoss_ir_dot(p->cur_k, AMDOSS_IR_OP_DOT4_I32_I8, args[0], args[1], args[2]);
+            if (strcmp(name, "dot4_u32_u8") == 0 && nargs == 3u)
+                return amdoss_ir_dot(p->cur_k, AMDOSS_IR_OP_DOT4_U32_U8, args[0], args[1], args[2]);
 
             if (strcmp(name, "sqrt") == 0 && nargs == 1u) return amdoss_ir_unary(p->cur_k, AMDOSS_IR_OP_SQRT, args[0]);
             if (strcmp(name, "rsq") == 0 && nargs == 1u) return amdoss_ir_unary(p->cur_k, AMDOSS_IR_OP_RSQ, args[0]);
@@ -399,6 +467,8 @@ static amdoss_ir_val parse_primary(struct parser *p) {
                 return amdoss_ir_frag_zero_f32x8(p->cur_k);
             if (strcmp(name, "frag_splat_f16x16") == 0 && nargs == 1u)
                 return amdoss_ir_frag_splat_f16x16(p->cur_k, args[0]);
+            if (strcmp(name, "frag_splat_bf16x16") == 0 && nargs == 1u)
+                return amdoss_ir_frag_splat_bf16x16(p->cur_k, args[0]);
             if (strcmp(name, "frag_load_f16x16") == 0 && nargs == 3u)
                 return amdoss_ir_frag_load_f16x16(p->cur_k, args[0], args[1], args[2]);
             if ((strcmp(name, "frag_extract_f32") == 0 || strcmp(name, "frag_extract") == 0) &&
@@ -413,6 +483,8 @@ static amdoss_ir_val parse_primary(struct parser *p) {
             }
             if (strcmp(name, "wmma_f32_16x16x16") == 0 && nargs == 3u)
                 return amdoss_ir_wmma_f32_16x16x16(p->cur_k, args[0], args[1], args[2]);
+            if (strcmp(name, "wmma_f32_16x16x16_bf16") == 0 && nargs == 3u)
+                return amdoss_ir_wmma_f32_16x16x16_bf16(p->cur_k, args[0], args[1], args[2]);
 
             p_error(p, -EINVAL, "unknown intrinsic or wrong arity: %s(%u)", name, nargs);
             return 0u;
@@ -743,6 +815,43 @@ static void parse_assign_or_call(struct parser *p, int consume_semi) {
         return;
     }
 
+    if (strcmp(name, "store4") == 0 && p->tok.kind == TOK_LPAREN) {
+        next_tok(p);
+        int sh_id = -1;
+        amdoss_ir_val ptr = 0u;
+        if (p->tok.kind == TOK_IDENT) {
+            struct var_entry *sv = find_var(p, p->tok.text);
+            if (sv && sv->shared_id >= 0) {
+                sh_id = sv->shared_id;
+                next_tok(p);
+            }
+        }
+        if (sh_id < 0) ptr = parse_expr(p);
+        expect(p, TOK_COMMA, "','");
+        amdoss_ir_val idx = parse_expr(p); expect(p, TOK_COMMA, "','");
+        amdoss_ir_val val = parse_expr(p); expect(p, TOK_RPAREN, "')'");
+        if (consume_semi) expect(p, TOK_SEMI, "';'");
+        if (!p->err) {
+            int rc = (sh_id >= 0) ? amdoss_ir_store_shared_v4(p->cur_k, sh_id, idx, val)
+                                  : amdoss_ir_store_global_v4(p->cur_k, ptr, idx, val);
+            if (rc) p_error(p, rc, "store4 requires f32x4 or u32x4 value");
+        }
+        return;
+    }
+
+    if (strcmp(name, "frag_store_f32x8") == 0 && p->tok.kind == TOK_LPAREN) {
+        next_tok(p);
+        amdoss_ir_val ptr = parse_expr(p); expect(p, TOK_COMMA, "','");
+        amdoss_ir_val base = parse_expr(p); expect(p, TOK_COMMA, "','");
+        amdoss_ir_val stride = parse_expr(p); expect(p, TOK_COMMA, "','");
+        amdoss_ir_val frag = parse_expr(p); expect(p, TOK_RPAREN, "')'");
+        if (consume_semi) expect(p, TOK_SEMI, "';'");
+        if (!p->err && amdoss_ir_frag_store_f32x8(p->cur_k, ptr, base, stride, frag) != 0) {
+            p_error(p, -EINVAL, "invalid frag_store_f32x8 arguments");
+        }
+        return;
+    }
+
     struct var_entry *v = find_var(p, name);
     if (!v) { p_error(p, -EINVAL, "undeclared identifier '%s'", name); return; }
 
@@ -871,6 +980,192 @@ static void parse_stmt(struct parser *p) {
         return;
     }
 
+    if (is_kw(p, "unroll")) {
+        next_tok(p);
+        if (expect(p, TOK_LPAREN, "'('")) return;
+        if (p->tok.kind != TOK_INT && p->tok.kind != TOK_UINT) {
+            p_error(p, -EINVAL, "expected constant unroll factor");
+            return;
+        }
+        uint32_t factor = p->tok.uval;
+        next_tok(p);
+        if (expect(p, TOK_RPAREN, "')'")) return;
+        if (factor < 1u || factor > 16u) {
+            p_error(p, -EINVAL, "unroll factor must be in 1..16");
+            return;
+        }
+        if (factor == 1u) {
+            parse_stmt(p);
+            return;
+        }
+        if (!is_kw(p, "for")) {
+            p_error(p, -EINVAL, "unroll(N) must be followed by a uniform 'for' loop");
+            return;
+        }
+        next_tok(p);
+        if (expect(p, TOK_LPAREN, "'('")) return;
+        if (!is_kw(p, "uniform")) {
+            p_error(p, -EINVAL, "unroll(N) requires a 'uniform' induction variable");
+            return;
+        }
+        next_tok(p);
+        enum amdoss_ir_type ity = AMDOSS_IR_VOID;
+        if (parse_type(p, &ity) != 0 || (ity != AMDOSS_IR_U32 && ity != AMDOSS_IR_I32)) {
+            p_error(p, -EINVAL, "unroll(N) requires uniform u32 or i32 induction variable");
+            return;
+        }
+        if (p->tok.kind != TOK_IDENT) {
+            p_error(p, -EINVAL, "expected induction variable name");
+            return;
+        }
+        char ivar[IR_MAX_NAME];
+        snprintf(ivar, sizeof(ivar), "%s", p->tok.text);
+        next_tok(p);
+        if (expect(p, TOK_EQ, "'='")) return;
+        amdoss_ir_val init_val = parse_expr(p);
+        if (expect(p, TOK_SEMI, "';'")) return;
+        if (p->err) return;
+
+        /* Condition: <ivar> < <bound_expr> */
+        if (p->tok.kind != TOK_IDENT || strcmp(p->tok.text, ivar) != 0) {
+            p_error(p, -EINVAL, "unroll(N) condition must start with '%s < bound'", ivar);
+            return;
+        }
+        next_tok(p);
+        if (expect(p, TOK_LT, "'<'")) return;
+        amdoss_ir_val bound_val = parse_expr(p);
+        if (expect(p, TOK_SEMI, "';'")) return;
+        if (p->err) return;
+        const struct ir_inst *bi = val_inst(p, bound_val);
+        if (!bi || bi->scope != AMDOSS_IR_UNIFORM) {
+            p_error(p, -EINVAL, "unroll(N) loop bound must be uniform");
+            return;
+        }
+
+        /* Step: <ivar> += <step_const> */
+        if (p->tok.kind != TOK_IDENT || strcmp(p->tok.text, ivar) != 0) {
+            p_error(p, -EINVAL, "unroll(N) step must update '%s'", ivar);
+            return;
+        }
+        next_tok(p);
+        if (expect(p, TOK_PLUSEQ, "'+='")) return;
+        if (p->tok.kind != TOK_INT && p->tok.kind != TOK_UINT) {
+            p_error(p, -EINVAL, "unroll(N) step must be a positive integer constant");
+            return;
+        }
+        uint32_t step = p->tok.uval;
+        next_tok(p);
+        if (expect(p, TOK_RPAREN, "')'")) return;
+        uint64_t stride64 = (uint64_t)factor * (uint64_t)step;
+        uint64_t max_stride = (ity == AMDOSS_IR_I32) ? (uint64_t)INT32_MAX : (uint64_t)UINT32_MAX;
+        if (step == 0u || stride64 > max_stride) {
+            p_error(p, -EINVAL, "unroll(N) stride overflow or zero step");
+            return;
+        }
+
+        /* Allocate induction slot in a fresh outer scope. */
+        p->scope_depth++;
+        amdoss_ir_val islot = amdoss_ir_slot_alloc(p->cur_k, ity, AMDOSS_IR_UNIFORM, init_val);
+        struct var_entry ve;
+        memset(&ve, 0, sizeof(ve));
+        snprintf(ve.name, sizeof(ve.name), "%s", ivar);
+        ve.type = ity;
+        ve.scope = AMDOSS_IR_UNIFORM;
+        ve.val = islot;
+        ve.is_slot = 1;
+        ve.shared_id = -1;
+        ve.depth = p->scope_depth;
+        if (add_var(p, &ve) != 0) { pop_scope(p); return; }
+
+        /* Save body start position for N replays + optional remainder loop. */
+        size_t body_pos = p->pos;
+        unsigned body_line = p->line, body_col = p->col;
+        struct token body_tok = p->tok;
+        size_t after_pos = 0u;
+        unsigned after_line = 0u, after_col = 0u;
+        struct token after_tok;
+        memset(&after_tok, 0, sizeof(after_tok));
+
+        amdoss_ir_val step_v = (ity == AMDOSS_IR_I32)
+                                   ? amdoss_ir_const_i32(p->cur_k, (int32_t)step)
+                                   : amdoss_ir_const_u32(p->cur_k, step);
+        amdoss_ir_val stride_v = (ity == AMDOSS_IR_I32)
+                                     ? amdoss_ir_const_i32(p->cur_k, (int32_t)stride64)
+                                     : amdoss_ir_const_u32(p->cur_k, (uint32_t)stride64);
+
+        /* Overflow-safe main unrolled loop: if (bound >= stride) { limit = bound - stride; ... } */
+        amdoss_ir_val has_main = amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_CMP_GE, bound_val, stride_v);
+        amdoss_ir_if_begin(p->cur_k, has_main);
+        amdoss_ir_val limit_v = amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_SUB, bound_val, stride_v);
+        amdoss_ir_loop_begin(p->cur_k);
+        amdoss_ir_val cur_k = amdoss_ir_slot_load(p->cur_k, islot);
+        amdoss_ir_val main_cond = amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_CMP_LE, cur_k, limit_v);
+        amdoss_ir_loop_cond(p->cur_k, main_cond);
+
+        p->unroll_depth++;
+        for (uint32_t u = 0u; u < factor && !p->err; ++u) {
+            p->pos = body_pos; p->line = body_line; p->col = body_col; p->tok = body_tok;
+            /* CTO Condition 5: fresh nested scope per replayed iteration. */
+            p->scope_depth++;
+            parse_stmt(p);
+            pop_scope(p);
+            if (u == 0u) {
+                after_pos = p->pos; after_line = p->line; after_col = p->col; after_tok = p->tok;
+            }
+            if (!p->err) {
+                amdoss_ir_val kv = amdoss_ir_slot_load(p->cur_k, islot);
+                amdoss_ir_val kn = amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_ADD, kv, step_v);
+                amdoss_ir_slot_store(p->cur_k, islot, kn);
+            }
+        }
+        p->unroll_depth--;
+        amdoss_ir_loop_end(p->cur_k);
+        amdoss_ir_if_end(p->cur_k);
+
+        /* Check if trip count is statically divisible by stride (skip remainder loop if so). */
+        int skip_rem = 0;
+        const struct ir_inst *ii = val_inst(p, init_val);
+        const struct ir_inst *bi2 = val_inst(p, bound_val);
+        if (ii && bi2 &&
+            (ii->op == AMDOSS_IR_OP_CONST_I32 || ii->op == AMDOSS_IR_OP_CONST_U32) &&
+            (bi2->op == AMDOSS_IR_OP_CONST_I32 || bi2->op == AMDOSS_IR_OP_CONST_U32)) {
+            if (ity == AMDOSS_IR_U32 && bi2->imm_u32 >= ii->imm_u32 &&
+                ((bi2->imm_u32 - ii->imm_u32) % (uint32_t)stride64) == 0u) {
+                skip_rem = 1;
+            } else if (ity == AMDOSS_IR_I32) {
+                int32_t sv = 0, bv = 0;
+                memcpy(&sv, &ii->imm_u32, sizeof(sv));
+                memcpy(&bv, &bi2->imm_u32, sizeof(bv));
+                if (bv >= sv && ((uint64_t)((int64_t)bv - (int64_t)sv) % stride64) == 0u) {
+                    skip_rem = 1;
+                }
+            }
+        }
+
+        if (!p->err && !skip_rem) {
+            amdoss_ir_loop_begin(p->cur_k);
+            amdoss_ir_val rk = amdoss_ir_slot_load(p->cur_k, islot);
+            amdoss_ir_val rcond = amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_CMP_LT, rk, bound_val);
+            amdoss_ir_loop_cond(p->cur_k, rcond);
+            p->unroll_depth++;
+            p->pos = body_pos; p->line = body_line; p->col = body_col; p->tok = body_tok;
+            p->scope_depth++;
+            parse_stmt(p);
+            pop_scope(p);
+            p->unroll_depth--;
+            if (!p->err) {
+                amdoss_ir_val kv = amdoss_ir_slot_load(p->cur_k, islot);
+                amdoss_ir_val kn = amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_ADD, kv, step_v);
+                amdoss_ir_slot_store(p->cur_k, islot, kn);
+            }
+            amdoss_ir_loop_end(p->cur_k);
+        }
+
+        p->pos = after_pos; p->line = after_line; p->col = after_col; p->tok = after_tok;
+        pop_scope(p);
+        return;
+    }
+
     if (is_kw(p, "for")) {
         next_tok(p);
         expect(p, TOK_LPAREN, "'('");
@@ -917,11 +1212,19 @@ static void parse_stmt(struct parser *p) {
     }
 
     if (is_kw(p, "break")) {
+        if (p->unroll_depth > 0u) {
+            p_error(p, -EINVAL, "break is forbidden inside unroll(N) loop");
+            return;
+        }
         next_tok(p); expect(p, TOK_SEMI, "';'");
         amdoss_ir_loop_break(p->cur_k);
         return;
     }
     if (is_kw(p, "continue")) {
+        if (p->unroll_depth > 0u) {
+            p_error(p, -EINVAL, "continue is forbidden inside unroll(N) loop");
+            return;
+        }
         next_tok(p); expect(p, TOK_SEMI, "';'");
         amdoss_ir_loop_continue(p->cur_k);
         return;
@@ -1019,35 +1322,52 @@ static void parse_kernel(struct parser *p) {
     if (expect(p, TOK_RPAREN, "')'")) return;
 
     uint32_t wg_x = 64u, wg_y = 1u, wg_z = 1u;
-    if (is_kw(p, "workgroup")) {
-        next_tok(p);
-        if (expect(p, TOK_LPAREN, "'('")) return;
-        if (p->tok.kind != TOK_INT && p->tok.kind != TOK_UINT) {
-            p_error(p, -EINVAL, "expected integer workgroup X dimension");
-            return;
-        }
-        wg_x = p->tok.uval; next_tok(p);
-        if (p->tok.kind == TOK_COMMA) {
+    uint32_t npu_cols = 1u;
+    while (is_kw(p, "workgroup") || is_kw(p, "columns")) {
+        if (is_kw(p, "workgroup")) {
             next_tok(p);
+            if (expect(p, TOK_LPAREN, "'('")) return;
             if (p->tok.kind != TOK_INT && p->tok.kind != TOK_UINT) {
-                p_error(p, -EINVAL, "expected integer workgroup Y dimension");
+                p_error(p, -EINVAL, "expected integer workgroup X dimension");
                 return;
             }
-            wg_y = p->tok.uval; next_tok(p);
-        }
-        if (p->tok.kind == TOK_COMMA) {
+            wg_x = p->tok.uval; next_tok(p);
+            if (p->tok.kind == TOK_COMMA) {
+                next_tok(p);
+                if (p->tok.kind != TOK_INT && p->tok.kind != TOK_UINT) {
+                    p_error(p, -EINVAL, "expected integer workgroup Y dimension");
+                    return;
+                }
+                wg_y = p->tok.uval; next_tok(p);
+            }
+            if (p->tok.kind == TOK_COMMA) {
+                next_tok(p);
+                if (p->tok.kind != TOK_INT && p->tok.kind != TOK_UINT) {
+                    p_error(p, -EINVAL, "expected integer workgroup Z dimension");
+                    return;
+                }
+                wg_z = p->tok.uval; next_tok(p);
+            }
+            if (expect(p, TOK_RPAREN, "')'")) return;
+        } else {
             next_tok(p);
+            if (expect(p, TOK_LPAREN, "'('")) return;
             if (p->tok.kind != TOK_INT && p->tok.kind != TOK_UINT) {
-                p_error(p, -EINVAL, "expected integer workgroup Z dimension");
+                p_error(p, -EINVAL, "expected integer column count (1, 2, 4, or 8)");
                 return;
             }
-            wg_z = p->tok.uval; next_tok(p);
+            npu_cols = p->tok.uval;
+            next_tok(p);
+            if (expect(p, TOK_RPAREN, "')'")) return;
         }
-        if (expect(p, TOK_RPAREN, "')'")) return;
     }
 
     p->cur_k = amdoss_ir_kernel_create(p->mod, kname, wg_x, wg_y, wg_z);
     if (!p->cur_k) { p_error(p, -EINVAL, "invalid kernel '%s' or workgroup size", kname); return; }
+    if (amdoss_ir_kernel_set_npu_columns(p->cur_k, npu_cols) != 0) {
+        p_error(p, -EINVAL, "invalid NPU columns(%u): must be 1, 2, 4, or 8", npu_cols);
+        return;
+    }
     p->var_count = 0u;
     p->scope_depth = 0u;
 

@@ -78,13 +78,31 @@ static int starts_with(const char *s, const char *pfx) {
     return strncmp(s, pfx, strlen(pfx)) == 0;
 }
 
+struct vmcnt_entry {
+    unsigned lo;
+    unsigned hi;
+    uint32_t reported_mask;
+};
+
+static void vmcnt_fifo_trim(struct vmcnt_entry *q, size_t *qlen, unsigned keep) {
+    if (keep >= 63u) return;
+    if (*qlen > (size_t)keep) {
+        size_t drop = *qlen - (size_t)keep;
+        if (keep > 0u) {
+            memmove(q, q + drop, (size_t)keep * sizeof(*q));
+        }
+        *qlen = (size_t)keep;
+    }
+}
+
 int amdoss_gfx11_check_hazards(const char *asm_source,
                                struct amdoss_gfx11_hazard *out_hazards,
                                size_t max_hazards, size_t *out_count) {
     if (!asm_source || !out_count) return -EINVAL;
     *out_count = 0u;
 
-    uint8_t vmcnt_pending[256];
+    struct vmcnt_entry vmcnt_q[64];
+    size_t vmcnt_q_len = 0u;
     uint8_t lgkm_v_pending[256];
     uint8_t lgkm_s_pending[128];
     uint8_t valu_s_pending[128];
@@ -94,7 +112,7 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
     unsigned max_sgprs = 128u;
     int in_kernel = 0;
 
-    memset(vmcnt_pending, 0, sizeof(vmcnt_pending));
+    memset(vmcnt_q, 0, sizeof(vmcnt_q));
     memset(lgkm_v_pending, 0, sizeof(lgkm_v_pending));
     memset(lgkm_s_pending, 0, sizeof(lgkm_s_pending));
     memset(valu_s_pending, 0, sizeof(valu_s_pending));
@@ -133,7 +151,7 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
                 in_kernel = 1;
                 max_vgprs = 256u;
                 max_sgprs = 128u;
-                memset(vmcnt_pending, 0, sizeof(vmcnt_pending));
+                vmcnt_q_len = 0u;
                 memset(lgkm_v_pending, 0, sizeof(lgkm_v_pending));
                 memset(lgkm_s_pending, 0, sizeof(lgkm_s_pending));
                 memset(valu_s_pending, 0, sizeof(valu_s_pending));
@@ -162,10 +180,29 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
 
         /* Wait instructions clear pending trackers. */
         if (strcmp(mnem, "s_waitcnt") == 0) {
-            if (strstr(rest, "vmcnt(0)")) memset(vmcnt_pending, 0, sizeof(vmcnt_pending));
+            const char *vm = strstr(rest, "vmcnt(");
+            if (vm) {
+                char *endp = NULL;
+                unsigned long keep = strtoul(vm + 6, &endp, 10);
+                if (endp && *endp == ')') {
+                    vmcnt_fifo_trim(vmcnt_q, &vmcnt_q_len, (unsigned)keep);
+                }
+            }
             if (strstr(rest, "lgkmcnt(0)")) {
                 memset(lgkm_v_pending, 0, sizeof(lgkm_v_pending));
                 memset(lgkm_s_pending, 0, sizeof(lgkm_s_pending));
+            }
+            continue;
+        }
+        if (strcmp(mnem, "s_waitcnt_vmcnt") == 0) {
+            const char *comma = strchr(rest, ',');
+            if (comma) {
+                const char *val = comma + 1;
+                while (*val && isspace((unsigned char)*val)) val++;
+                if (isdigit((unsigned char)*val)) {
+                    unsigned keep = (unsigned)strtoul(val, NULL, 10);
+                    vmcnt_fifo_trim(vmcnt_q, &vmcnt_q_len, keep);
+                }
             }
             continue;
         }
@@ -195,7 +232,7 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
             continue;
         }
 
-        /* Tokenize comma-separated operands. */
+        /* Tokenize comma-separated operands (bracket-aware for neg_lo:[1,1,0], etc.). */
         char *ops[8];
         int nops = 0;
         char *cur = rest;
@@ -203,7 +240,13 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
             while (*cur && isspace((unsigned char)*cur)) cur++;
             if (!*cur) break;
             ops[nops++] = cur;
-            char *comma = strchr(cur, ',');
+            int brk = 0;
+            char *comma = NULL;
+            for (char *scan = cur; *scan; ++scan) {
+                if (*scan == '[') brk++;
+                else if (*scan == ']' && brk > 0) brk--;
+                else if (*scan == ',' && brk == 0) { comma = scan; break; }
+            }
             if (!comma) break;
             *comma = '\0';
             cur = comma + 1;
@@ -270,23 +313,37 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
                          strcmp(mnem, "ds_bpermute_b32") == 0;
         int is_cmp = starts_with(mnem, "s_cmp_") || starts_with(mnem, "v_cmp_");
         int is_fmac = starts_with(mnem, "v_fmac_");
+        int is_carry_2dst = starts_with(mnem, "v_add_co_") ||
+                            starts_with(mnem, "v_sub_co_") ||
+                            starts_with(mnem, "v_subrev_co_");
 
         /* Check source reads against pending trackers. */
-        int first_src = (is_store || starts_with(mnem, "s_cmp_")) ? 0 : 1;
+        int first_src = (is_store || starts_with(mnem, "s_cmp_")) ? 0 : (is_carry_2dst ? 2 : 1);
         for (int i = 0; i < nops; ++i) {
             if (!has_r[i]) continue;
             int is_read = (i >= first_src) || (is_fmac && i == 0);
             if (!is_read) continue;
             if (r[i].bank == 'v') {
                 for (unsigned reg = r[i].lo; reg <= r[i].hi; ++reg) {
-                    if (vmcnt_pending[reg]) {
-                        char rname[24];
-                        snprintf(rname, sizeof(rname), "v%u", reg);
-                        record_hazard(out_hazards, max_hazards, out_count,
-                                      AMDOSS_GFX11_HAZARD_VMCNT, line_no, rname,
-                                      "%s reads v%u with pending VMEM load (missing s_waitcnt vmcnt(0))",
-                                      mnem, reg);
-                        vmcnt_pending[reg] = 0;
+                    int hit = -1;
+                    for (int qi = (int)vmcnt_q_len - 1; qi >= 0; --qi) {
+                        if (reg >= vmcnt_q[qi].lo && reg <= vmcnt_q[qi].hi) {
+                            hit = qi;
+                            break;
+                        }
+                    }
+                    if (hit >= 0) {
+                        unsigned bit_idx = reg - vmcnt_q[hit].lo;
+                        uint32_t bit = (bit_idx < 32u) ? (1u << bit_idx) : 0u;
+                        if (bit == 0u || !(vmcnt_q[hit].reported_mask & bit)) {
+                            char rname[24];
+                            snprintf(rname, sizeof(rname), "v%u", reg);
+                            record_hazard(out_hazards, max_hazards, out_count,
+                                          AMDOSS_GFX11_HAZARD_VMCNT, line_no, rname,
+                                          "%s reads v%u with pending VMEM load (missing s_waitcnt vmcnt(%zu))",
+                                          mnem, reg, vmcnt_q_len - 1u - (size_t)hit);
+                            vmcnt_q[hit].reported_mask |= bit;
+                        }
                     }
                     if (lgkm_v_pending[reg]) {
                         char rname[24];
@@ -330,8 +387,23 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
         }
         if (!is_store && !starts_with(mnem, "s_cmp_") && nops > 0 && has_r[0]) {
             if (r[0].bank == 'v') {
+                if (is_global_load) {
+                    if (vmcnt_q_len == 64u) {
+                        char rname[24];
+                        snprintf(rname, sizeof(rname), "v%u", r[0].lo);
+                        record_hazard(out_hazards, max_hazards, out_count,
+                                      AMDOSS_GFX11_HAZARD_VMCNT, line_no, rname,
+                                      "%s exceeds 64-entry VMEM FIFO without s_waitcnt",
+                                      mnem);
+                        memmove(vmcnt_q, vmcnt_q + 1, 63u * sizeof(*vmcnt_q));
+                        vmcnt_q_len = 63u;
+                    }
+                    vmcnt_q[vmcnt_q_len].lo = r[0].lo;
+                    vmcnt_q[vmcnt_q_len].hi = r[0].hi;
+                    vmcnt_q[vmcnt_q_len].reported_mask = 0u;
+                    vmcnt_q_len++;
+                }
                 for (unsigned reg = r[0].lo; reg <= r[0].hi; ++reg) {
-                    vmcnt_pending[reg] = is_global_load ? 1u : 0u;
                     lgkm_v_pending[reg] = is_ds_load ? 1u : 0u;
                 }
             } else if (r[0].bank == 's') {
@@ -343,6 +415,13 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
                         valu_s_pending[reg] = 0u;
                     }
                 }
+            }
+        }
+        /* Secondary carry SGPR destination on v_add_co_* / v_sub_co_* (CTO Condition 2). */
+        if (is_carry_2dst && nops > 1 && has_r[1] && r[1].bank == 's') {
+            for (unsigned reg = r[1].lo; reg <= r[1].hi && reg < 128u; ++reg) {
+                lgkm_s_pending[reg] = 0u;
+                valu_s_pending[reg] = 1u;
             }
         }
     }
