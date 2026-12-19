@@ -35,29 +35,62 @@ Measured with `./build/amdoss-bench` and `./build/amdoss-gpu-xgmi-p2p-test`:
 
 ## 2. Head-to-Head CDNA3 Benchmark: `amdoss` vs Stock ROCm 7.14 / PyTorch 2.12 (MI325X)
 
-Measured back-to-back on the exact same **AMD Instinct MI325X** (`gfx942`, 304 CUs / 8 XCCs, 256 GiB HBM3E, 256 MiB Infinity Cache / MALL) against stock **ROCm `7.14.60850` / PyTorch `2.12.0+rocm7.14.0` / `hipcc` (AMD Clang 23) / `torch.compile` (Triton) / `rocBLAS`**. Every `amdoss` kernel is assembled and static hazard-checked in-memory by `libamdoss_asm` / `libamdoss_ir` with zero LLVM/ROCm/HIP runtime dependencies and verified against CPU references on live silicon:
+Measured back-to-back on the exact same **AMD Instinct MI325X** (`gfx942`, 304 CUs / 8 XCCs, 256 GiB HBM3E, 256 MiB Infinity Cache / MALL) against stock **ROCm `7.14.60850` / PyTorch `2.12.0+rocm7.14.0` / `hipcc` (AMD Clang 23) / `torch.compile` (Triton) / `rocBLAS` / `hipGraph` / `CUDAGraph`**. Every `amdoss` kernel is assembled and static hazard-checked in-memory by `libamdoss_asm` / `libamdoss_ir` with zero LLVM/ROCm/HIP runtime dependencies and verified against CPU references on live silicon.
+
+### Runtime, Compiler & Graph Replay (`amdoss_gpu_graph` AQL `PM4_IB`)
 
 | Workload (`gfx942`, MI325X) | Stock ROCm / PyTorch Best | `amdoss` (Pure C11) | Speedup |
 | --- | ---: | ---: | ---: |
-| **Cold JIT compile (`RMSNorm`)** | `353,000 µs` (`hipcc -O3 --genco`, 10,128 B) | **`161.65 µs`** (2,384 B ELF64) | **2,184×** |
-| **Sync kernel launch (`noop`)** | `11.48 µs` (`hipLaunchKernel`) | **`9.01 µs`** (KFD AQL) | **1.27×** |
-| **RMSNorm `[4096, 4096]` f32** | `124.68 µs` eager / `44.64 µs` `F.rms_norm` / `36.15 µs` `torch.compile` | **`29.49 µs`** (**4,551 GB/s**) | **1.23× vs `torch.compile`** (`4.23×` eager, `1.51×` `F.rms_norm`) |
-| **RMSNorm `[8192, 4096]` f32** | `226.45 µs` eager / `88.58 µs` `F.rms_norm` / `61.31 µs` `torch.compile` | **`59.76 µs`** (**4,493 GB/s**) | **1.03× vs `torch.compile`** (`3.79×` eager, `1.48×` `F.rms_norm`) |
-| **Softmax `[4096, 4096]` f32** | `38.85 µs` `F.softmax` / `52.18 µs` `torch.compile` | **`28.39 µs`** (**4,728 GB/s**) | **1.37× vs `F.softmax`** (`1.84×` `torch.compile`) |
-| **Softmax `[8192, 4096]` f32** | `72.98 µs` `F.softmax` / `100.40 µs` `torch.compile` | **`58.90 µs`** (**4,558 GB/s**) | **1.24× vs `F.softmax`** (`1.70×` `torch.compile`) |
-| **FP16 GEMV `8192×8192`** | `40.36 µs` `torch.matmul` / `39.24 µs` `F.linear` (rocBLAS) | **`29.57 µs`** (**4,541 GB/s**) | **1.33× vs `F.linear`** (`1.36×` `torch.matmul`) |
-| **FP16 GEMV `4096×14336`** | `38.94 µs` `torch.matmul` / `28.39 µs` `F.linear` (rocBLAS) | **`26.11 µs`** (**4,501 GB/s**) | **1.09× vs `F.linear`** (`1.49×` `torch.matmul`) |
-| **Q8 Int8 GEMV `8192×8192`** | `39.24 µs` (FP16 rocBLAS; no native PyTorch W8A8 GEMV) | **`10.16 µs`** (**6,610 GB/s**) | **3.86× vs FP16 rocBLAS** |
-| **Q8 Int8 GEMV `4096×14336`** | `28.39 µs` (FP16 rocBLAS) | **`8.63 µs`** (**6,808 GB/s**) | **3.29× vs FP16 rocBLAS** |
-| **256 MiB HBM3E STREAM copy** | `131.04 µs` `hipMemcpyAsync` / `119.86 µs` PyTorch `.copy_()` | **`106.73 µs`** (**5,030 GB/s**) | **1.12× vs PyTorch** (`1.23×` `hipMemcpyAsync`) |
-| **512-kernel empty graph replay** | **`790.87 µs`** (`1.545 µs/k`, `hipGraph`) / `874.41 µs` (`CUDAGraph`) | `1,091.83 µs` (`2.132 µs/k`, AQL ring) | `0.72×` (MEC AQL packet rate vs HIP PM4 IB) |
+| **Cold JIT compile (`RMSNorm`)** | `345,503 µs` (`hipcc -O3 --genco`, 10,128 B) | **`161.65 µs`** (2,384 B ELF64) | **2,137×** |
+| **Sync kernel launch (`noop`)** | `11.35 µs` (`hipLaunchKernel`) | **`9.01 µs`** (KFD AQL) | **1.26×** |
+| **512-kernel graph (cached `barrier=1`)** | `789.27 µs` (`hipGraph`) / `874.41 µs` (`CUDAGraph`) | **`334.54 µs`** (`0.653 µs/k`, AQL `PM4_IB` + L1/L2 `ACQUIRE_MEM`) | **2.36× vs `hipGraph`** (`2.61×` `CUDAGraph`) |
+| **512-kernel graph (serialized `barrier=3`)** | `789.27 µs` (`hipGraph`) / `874.41 µs` (`CUDAGraph`) | **`97.88 µs`** (`0.191 µs/k`, AQL `PM4_IB` + `CS_PARTIAL_FLUSH`) | **8.06× vs `hipGraph`** (`8.93×` `CUDAGraph`) |
+| **512-kernel graph (concurrent `barrier=0`)** | `789.27 µs` (`hipGraph`) / `874.41 µs` (`CUDAGraph`) | **`57.44 µs`** (`0.112 µs/k`, AQL `PM4_IB` concurrent) | **13.74× vs `hipGraph`** (`15.22×` `CUDAGraph`) |
+| **256 MiB HBM3E STREAM copy** | `130.44 µs` `hipMemcpyAsync` / `119.86 µs` PyTorch `.copy_()` | **`104.69 µs`** (**5,128 GB/s**) | **1.14× vs PyTorch** (`1.25×` `hipMemcpyAsync`) |
+
+### Inference Workloads (Transformer Layers, Decode GEMV & Fused FFN)
+
+| Workload (`gfx942`, MI325X) | Stock ROCm / PyTorch Best | `amdoss` (Pure C11) | Speedup |
+| --- | ---: | ---: | ---: |
+| **RMSNorm `[4096, 4096]` f32** | `121.39 µs` eager / `44.86 µs` `F.rms_norm` / `31.26 µs` `torch.compile` | **`29.22 µs`** (**4,594 GB/s**) | **1.07× vs `torch.compile`** (`4.15×` eager, `1.54×` `F.rms_norm`) |
+| **RMSNorm `[8192, 4096]` f32** | `219.39 µs` eager / `87.83 µs` `F.rms_norm` / `59.97 µs` `torch.compile` | **`59.66 µs`** (**4,500 GB/s**) | **1.01× vs `torch.compile`** (`3.68×` eager, `1.47×` `F.rms_norm`) |
+| **Fused Residual + RMSNorm `[4096, 4096]` f32** | `159.45 µs` eager / `76.40 µs` `torch.compile` | **`62.02 µs`** (**4,328 GB/s**) | **1.23× vs `torch.compile`** (`2.57×` eager) |
+| **Fused Residual + RMSNorm `[8192, 4096]` f32** | `303.76 µs` eager / `147.00 µs` `torch.compile` | **`120.17 µs`** (**4,468 GB/s**) | **1.22× vs `torch.compile`** (`2.53×` eager) |
+| **Softmax `[4096, 4096]` f32** | `40.93 µs` `F.softmax` / `52.18 µs` `torch.compile` | **`28.20 µs`** (**4,759 GB/s**) | **1.45× vs `F.softmax`** (`1.85×` `torch.compile`) |
+| **Softmax `[8192, 4096]` f32** | `71.13 µs` `F.softmax` / `100.40 µs` `torch.compile` | **`58.89 µs`** (**4,559 GB/s**) | **1.21× vs `F.softmax`** (`1.70×` `torch.compile`) |
+| **Fused SwiGLU `[4096, 14336]` f32** | `238.50 µs` eager / `173.85 µs` `torch.compile` | **`145.16 µs`** (**4,854 GB/s**) | **1.20× vs `torch.compile`** (`1.64×` eager) |
+| **Fused SwiGLU `[8192, 14336]` f32** | `525.79 µs` eager / `338.48 µs` `torch.compile` | **`283.03 µs`** (**4,979 GB/s**) | **1.20× vs `torch.compile`** (`1.86×` eager) |
+| **FP16 GEMV `8192×8192`** | `38.95 µs` `F.linear` (rocBLAS) | **`29.43 µs`** (**4,563 GB/s**) | **1.32× vs rocBLAS** |
+| **FP16 GEMV `4096×14336`** | `28.13 µs` `F.linear` (rocBLAS) | **`26.11 µs`** (**4,501 GB/s**) | **1.08× vs rocBLAS** |
+| **Q8 Int8 GEMV `8192×8192`** | `38.95 µs` (FP16 rocBLAS) | **`10.08 µs`** (**6,662 GB/s**) | **3.86× vs FP16 rocBLAS** |
+| **Q8 Int8 GEMV `4096×14336`** | `28.13 µs` (FP16 rocBLAS) | **`8.62 µs`** (**6,817 GB/s**) | **3.26× vs FP16 rocBLAS** |
+| **Fused FFN Gate+Up+SwiGLU `14336×4096` (FP16)** | `69.51 µs` eager / `63.99 µs` cat-`Wgu` / `61.49 µs` `torch.compile` | **`44.81 µs`** (**5,243 GB/s**) | **1.37× vs `torch.compile`** (`1.55×` eager) |
+| **Fused FFN Gate+Up+SwiGLU `14336×4096` (Q8)** | `61.49 µs` (FP16 `torch.compile`/rocBLAS) | **`20.43 µs`** (**5,752 GB/s**) | **3.01× vs FP16 `torch.compile`** (`3.40×` eager) |
+
+### Training Workloads (Matrix Core BF16 GEMM, Backward Passes & Fused Optimizers)
+
+| Workload (`gfx942`, MI325X) | Stock ROCm / PyTorch Best | `amdoss` (Pure C11) | Speedup |
+| --- | ---: | ---: | ---: |
+| **BF16 GEMM `4096×14336×4096` (Llama-3 8B FFN)** | `656.65 µs` (`732.6 TF/s`, rocBLAS) | **`590.83 µs`** (**814.2 TF/s**, 8-wave `256×256×64` MFMA) | **1.11× vs rocBLAS** (`+81.6 TF/s`) |
+| **BF16 GEMM + Bias + SiLU `4096×14336×4096`** | `711.14 µs` (`676.4 TF/s`, PyTorch/rocBLAS) | **`595.90 µs`** (**807.3 TF/s**, fused epilogue) | **1.19× vs PyTorch/rocBLAS** (`+130.9 TF/s`) |
+| **BF16 GEMM `4096×4096×4096`** | `227.63 µs` (`603.8 TF/s`, rocBLAS) | **`208.54 µs`** (**659.0 TF/s**, 8-wave `256×256×64` MFMA) | **1.09× vs rocBLAS** (`+55.2 TF/s`) |
+| **BF16 GEMM + Bias + SiLU `4096×4096×4096`** | `246.32 µs` (`558.0 TF/s`, PyTorch/rocBLAS) | **`213.59 µs`** (**643.5 TF/s**, fused epilogue) | **1.15× vs PyTorch/rocBLAS** (`+85.5 TF/s`) |
+| **BF16 GEMM + Bias + SiLU `8192×8192×8192`** | `1,606.64 µs` (`684.4 TF/s`, PyTorch/rocBLAS) | **`1,482.84 µs`** (**741.5 TF/s**, fused epilogue) | **1.08× vs PyTorch/rocBLAS** (`+57.1 TF/s`) |
+| **RMSNorm Backward (`dx` only) `[4096, 4096]`** | `73.64 µs` (PyTorch autograd) | **`43.78 µs`** (**4,599 GB/s**, 1-pass dual DPP) | **1.68×** |
+| **RMSNorm Backward (`dx` only) `[8192, 4096]`** | `135.05 µs` (PyTorch autograd) | **`88.24 µs`** (**4,563 GB/s**, 1-pass dual DPP) | **1.53×** |
+| **RMSNorm Backward (full `dx + dw`) `[4096, 4096]`** | `110.19 µs` (`1,827 GB/s`, PyTorch autograd) | **`68.49 µs`** (**2,940 GB/s**, 2-stage `sc0 sc1`) | **1.61×** |
+| **RMSNorm Backward (full `dx + dw`) `[8192, 4096]`** | `243.15 µs` (`1,656 GB/s`, PyTorch autograd) | **`120.32 µs`** (**3,347 GB/s**, 2-stage `sc0 sc1`) | **2.02×** |
+| **CrossEntropy Fwd+Bwd `[4096, 4096]` f32** | `135.63 µs` eager / `193.71 µs` `torch.compile` | **`29.52 µs`** (**4,546 GB/s**, 1-pass fused) | **4.59× vs eager** (`6.56×` `torch.compile`) |
+| **CrossEntropy Fwd+Bwd `[8192, 4096]` f32** | `248.71 µs` eager / `205.05 µs` `torch.compile` | **`60.96 µs`** (**4,404 GB/s**, 1-pass fused) | **3.36× vs `torch.compile`** (`4.08×` eager) |
+| **AdamW Optimizer Step `16M` params (f32)** | `358.22 µs` unfused / `220.78 µs` `fused=True` | **`97.20 µs`** (**4,833 GB/s**) | **2.27× vs `fused=True`** (`3.69×` unfused) |
+| **AdamW Optimizer Step `64M` params (f32)** | `1,222.23 µs` unfused / `688.40 µs` `fused=True` | **`372.36 µs`** (**5,046 GB/s**) | **1.85× vs `fused=True`** (`3.28×` unfused) |
 
 ### What Drove the CDNA3 Gains
 
-1. **VRAM Kernarg Ring & Graph Pool (`src/gpu.c`):** Placing `gpu->kernarg_ring` and `graph->ka_bo` in CPU-visible HBM3E (`AMDOSS_GPU_HEAP_VRAM` with automatic `GTT` fallback) eliminated 8-XCC PCIe kernarg fan-out reads, cutting ~3.5–5.5 µs off every kernel dispatch and pushing effective bandwidth by +15–30% across the board.
-2. **CDNA3 `nt` Streaming + L1/MALL Residency:** Marking streaming matrices/activations (`W` in GEMV, `X`/`Y` in RMSNorm/Softmax/STREAM) with `nt` avoids polluting the 32 KiB L1 vector caches so shared vectors (`X` in GEMV, `w` in RMSNorm) stay 100% L1-resident while still hitting the MI325X's 256 MiB Infinity Cache (MALL) — driving Q8 GEMV to **6.61–6.81 TB/s** and 256 MiB STREAM copy to **5.03 TB/s**.
-3. **Zero-LDS DPP Wave64 Reductions & Interleaved DLOP Software Pipelining:** Replacing 6-stage `ds_bpermute_b32` with 6-stage `v_{add,max}_f32_dpp` + `v_readlane_b32`, keeping VGPR budgets at `24–32` (maximum 32 waves/CU occupancy), double-buffering `global_load_dwordx4` with `s_waitcnt vmcnt(2|3)`, and interleaving 4 independent `v_dot2_f32_f16` / `v_dot4_i32_i8` accumulators hides 100% of CDNA3's 3-cycle DLOP latency with zero `s_nop` stalls inside the inner loop.
-4. **Empty-Kernel Graph Replay Tradeoff:** Stock `hipGraphLaunch` (`1.545 µs/kernel`) replays a pre-built PM4 indirect buffer directly, whereas `amdoss_gpu_graph_replay` submits standard 64-byte AQL packets through the MEC AQL ring (`2.132 µs/kernel`, `2.59 µs` total CPU submit time for 512 kernels). For compute kernels (8–60+ µs each), `amdoss` leads end-to-end.
+1. **Single-Packet AQL `PM4_IB` Graph Replay (`src/kfd.c`, `src/gpu.c`):** On CDNA3 (`gfx942`), `amdoss_gpu_graph_end()` compiles captured graphs into a state-deduplicated VRAM PM4 indirect buffer and replays the entire graph via a single 64-byte `AMD_AQL_FORMAT_PM4_IB` (`VENDOR_SPECIFIC`) packet on the existing KFD AQL queue. General cached graphs (`barrier=1`, full 8-XCC L1/L2 `PACKET3_ACQUIRE_MEM` per kernel) replay at **`0.653 µs/kernel`** (**2.36×** faster than `hipGraphLaunch`), shader-coherent serialized graphs (`barrier=3`, `CS_PARTIAL_FLUSH`) replay at **`0.191 µs/kernel`** (**8.06×** faster than `hipGraphLaunch`, **8.93×** faster than PyTorch `CUDAGraph`), and concurrent fan-outs (`barrier=0`) replay at **`0.112 µs/kernel`** (**13.74×** faster).
+2. **8-Wave `256×256×64` CDNA3 Matrix Core BF16 GEMM (`814.2 TF/s`):** Pairing 8 wave64s (`2 waves/SIMD`, 128 AccVGPRs + 120 ArchVGPRs = 248 unified VGPRs) with a 64 KiB XOR-swizzled bank-conflict-free LDS tile (`col16 ^ (row & 7)`), exact 128-byte HBM3E/L2 cache-line loads, and `global_load_dwordx4` / `ds_read_b64` interleaved directly inside the `v_mfma_f32_16x16x16bf16_1k` stream outperforms stock rocBLAS (`732.6 TF/s`) by **+11.1%** on plain `4096×14336×4096` and by **+19.4%** (**807.3 TF/s**) when fusing Bias+SiLU into the AccVGPR epilogue at near-zero overhead.
+3. **VRAM Kernarg Ring & CDNA3 `nt` / `sc0 sc1` Cache Discipline (`src/gpu.c`, `src/asm_gfx9.c`):** Placing `gpu->kernarg_ring`, `graph->ka_bo`, and `graph->ib_bo` in CPU-visible HBM3E (`AMDOSS_GPU_HEAP_VRAM` with automatic `GTT` fallback) eliminated 8-XCC PCIe kernarg fan-out reads (~3.5–5.5 µs/launch). Streaming with `nt` keeps shared vectors L1-resident while hitting the 256 MiB Infinity Cache (MALL) at up to **6.82 TB/s** (Q8 GEMV) and **5.13 TB/s** (256 MiB STREAM copy); device-coherent `sc0 sc1` stores eliminate cross-XCC L2 flush barriers between stages of fused training kernels (`RMSNorm Backward dx+dw`).
+4. **Single-Pass Training & Inference Fusions + Dual-DPP Wave64 Reductions:** Fusing CrossEntropy forward+backward into a single VGPR-resident pass eliminates 5+ intermediate HBM3E round-trips (**4.59×** vs eager, **6.56×** vs `torch.compile`); fusing `AdamW` with vectorized 128-bit `nt` loads/stores reaches **5.05 TB/s** (**2.27×** vs PyTorch `fused=True`); and fusing `FFN Gate+Up+SwiGLU` cuts Llama-3 8B FFN decode latency to **`44.81 µs`** FP16 (**1.37×** vs `torch.compile`) and **`20.43 µs`** Q8 (**3.01×**).
 
 ## 3. End-to-End LLM Inference (`AMDOSS0` Backend in `llama.cpp`)
 
