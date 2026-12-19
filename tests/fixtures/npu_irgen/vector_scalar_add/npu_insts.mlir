@@ -25,7 +25,7 @@ module {
     %in_cons_lock_0 = aie.lock(%shim_noc_tile_0_0, 1) {init = 0 : i32, sym_name = "in_cons_lock_0"}
     %core_0_2 = aie.core(%tile_0_2) {
       aie.end
-    } {elf_file = "/home/jdziat/code/mlir-aie/programming_examples/basic/vector_scalar_add/build/aie.mlir.prj/main_core_0_2.elf"}
+    } {elf_file = "main_core_0_2.elf"}
     memref.global "private" constant @blockwrite_data_0 : memref<8xi32> = dense<[1024, 0, 0, 0, -1073741824, 33554432, 0, 33554432]>
     aie.runtime_sequence(%arg0: memref<1024xi32>, %arg1: memref<1024xi32>) {
       %0 = memref.get_global @blockwrite_data_0 : memref<8xi32>
