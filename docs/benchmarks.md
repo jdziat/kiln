@@ -113,7 +113,42 @@ Measured back-to-back on the exact same **AMD Instinct MI325X** (`gfx942`, 304 C
 3. **End-to-End `PM4_IB` Llama-3 8B Decode (`538.6 tok/s` Q4, `293.9 tok/s` FP16 cold-8L):** Combining 4-wave cooperative Split-K=64 GQA FlashDecoding (4 Q heads sharing K/V in 2 KiB LDS for 4× less KV traffic), single-pass register-resident dynamic quantizers (`4096` & `14336`), double-buffered Q4 FFN Gate+Up+SwiGLU (`11.05 µs`, **5,315 GB/s**), 7-wave single-shot `DownProj` (`block=448`, zero K-loop), and hybrid `barrier=3`/`barrier=1` `PM4_IB` replay achieves **`106.34 µs/layer`** in FP16 (**2.33×** vs `torch.compile`, **2.90×** vs eager at the exact same FP16 precision) and **`58.02 µs/layer`** in Q4 (**4.27×** vs `torch.compile`, **5.31×** vs eager) on cold multi-layer HBM3E weights (`872 MB`–`3.49 GB`).
 4. **VRAM Kernarg Ring, Zero-LDS DPP Reductions & Single-Pass Training Fusions:** Placing `gpu->kernarg_ring`, `graph->ka_bo`, and `graph->ib_bo` in CPU-visible HBM3E (`AMDOSS_GPU_HEAP_VRAM` with automatic `GTT` fallback) eliminated 8-XCC PCIe kernarg fan-out reads. Single-pass BF16 CrossEntropy Fwd+Bwd hits **`12.68 µs`** (**5,293 GB/s**, **7.32×** vs BF16 `torch.compile`, **8.38×** vs eager), zero-LDS 128-bit 8-bit blockwise AdamW hits **`40.24 µs`** (`16M`) / **`149.99 µs`** (`64M`, **4.59×–5.49×** vs FP32 `fused=True`), and 256-wave Stage-2 RMSNorm Backward (`dx+dw`) reaches **`62.75 µs`** / **`114.85 µs`** (**1.76×–2.12×** vs PyTorch autograd).
 
-## 3. End-to-End LLM Inference (`AMDOSS0` Backend in `llama.cpp`)
+## 3. Frontier Training, QAT & RLVR Primitives (`libamdoss_coll` & `libamdoss_ops`)
+
+Measured live on **2× AMD Instinct MI325X** (`gfx942`, `64,000 MB/s` direct XGMI mesh, `hive=0x9e850546694c991b`, `KFD_IOC_QUEUE_TYPE_SDMA_XGMI` + CDNA3 peer-load GPU reduction active). All 54 embedded CDNA3 kernels (`2` collective + `52` training/QAT/RLVR) assemble cleanly with `0` static hazards and pass `117/117` CTests (including `512/512` bit-exact `SplitMix64` `BF16+SR` parity against Salamander's `ggml-opt-step.h` reference).
+
+### 2× MI325X Direct XGMI P2P Collectives (`libamdoss_coll`)
+
+| Collective (`2× MI325X`, XGMI P2P) | Payload | Measured Latency (Median) | Bandwidth |
+| --- | ---: | ---: | ---: |
+| `amdoss_coll_allreduce_f32_p2p` (zero-copy peer-mapped) | `16 MiB` | **`675.4 µs`** | **`24.84 GB/s`** busbw |
+| `amdoss_coll_allreduce_f32_p2p` (zero-copy peer-mapped) | `64 MiB` | **`2,648.5 µs`** | **`25.34 GB/s`** algbw / busbw |
+| `amdoss_coll_allgather` (parallel `SDMA_XGMI`) | `64 MiB / rank` | **`3,709.5 µs`** | **`18.09 GB/s`** peer bw |
+| `amdoss_coll_ep_alltoall_v` (32 MiB local + 32 MiB remote/rank) | `64 MiB / rank` | **`1,842.6 µs`** | **`36.42 GB/s`** algbw |
+
+### CDNA3 Training, Optimizer, QAT & RLVR Primitives (`libamdoss_ops`)
+
+| Primitive (`gfx942`, MI325X) | Problem Shape | Measured Latency (Median) | Throughput / Notes |
+| --- | --- | ---: | --- |
+| `amdoss_ops_gemm_fp8` (8-wave MFMA → BF16) | `4096 × 4096 × 4096` | **`145.8 µs`** | **`942.4 TFLOP/s`** |
+| `amdoss_ops_gemm_fp8` (fused `+Bias+SiLU` → BF16) | `4096 × 4096 × 4096` | **`123.1 µs`** | **`1,116.7 TFLOP/s`** |
+| `amdoss_ops_gemm_sparse_fp8` (2:4 `v_smfmac` → BF16) | `4096 × 4096 × 4096` | **`110.5 µs`** | **`1,243.8 eff TFLOP/s`** (**1.32×** vs dense) |
+| `amdoss_ops_gemm_sparse_fp8` (2:4 `+Bias+SiLU` → BF16) | `4096 × 4096 × 4096` | **`109.8 µs`** | **`1,251.2 eff TFLOP/s`** |
+| `amdoss_ops_prune_2to4_fp8` (GPU 2:4 magnitude pruner) | `4096 × 4096` FP8 | **`29.3 µs`** | **`931.7 GB/s`** |
+| `amdoss_ops_moe_plan` (3-stage GPU planner) | `T=4096, k=8, E=128` (`32,768` slots) | **`83.2 µs`** | **Zero CPU sync**, zero scratch |
+| `amdoss_ops_hadamard_fht` (FHT-128, `ds_bpermute_b32`) | `4096 × 4096` BF16 (`16.8M`) | **`77.1 µs`** | **`870.0 GB/s`** (zero LDS, self-inverse) |
+| `amdoss_ops_repack_bf16_to_q4` (in-VRAM RLVR repack) | `4096 × 4096` (`16.8M` weights) | **`140.3 µs`** | **`313.9 GB/s`** (`~66.9 ms` extrap. for 8B) |
+| `amdoss_ops_opt_step_ex` (`ADAMW` F32 state + BF16+SR + CWD) | `16.8M` params | **`146.0 µs`** | **`2,528.5 GB/s`** eff (bit-exact `SplitMix64`) |
+| `amdoss_ops_opt_step_ex` (`ADAMW8BIT` + BF16+SR + CWD) | `16.8M` params | **`97.1 µs`** | **`1,728.1 GB/s`** eff |
+| `amdoss_ops_opt_step_ex` (`ADAMW4BIT` NF4 + ZIP-SR) | `16.8M` params | **`137.9 µs`** | **`973.3 GB/s`** eff |
+| `amdoss_ops_opt_step_ex` (`LION4BIT` NF4 + BF16+SR) | `16.8M` params | **`94.8 µs`** | **`1,238.9 GB/s`** eff |
+| `amdoss_ops_opt_step_ex` (`DION3` 7-step Polar Express) | `512 × 512` matrix | **`5,334.1 µs`** | On-GPU Gram NS + error-feedback (`||UU^T-I||_∞=0.045`) |
+| `amdoss_ops_decode_q4_gemv` (`PM4_IB` graph replay) | `4096 × 4096` Q4 | **`25.5 µs`** | **`411.5 GB/s`** |
+| `amdoss_ops_decode_ffn_q4_swiglu` (`PM4_IB` graph replay) | `14336 × 4096` Q4 Gate+Up+SwiGLU | **`75.4 µs`** | **`973.1 GB/s`** |
+
+See [Training Primitives](training-primitives.md) for the full API reference and Salamander / Zephra integration mapping.
+
+## 4. End-to-End LLM Inference (`AMDOSS0` Backend in `llama.cpp`)
 
 To validate `amdoss` on real production workloads, the `AMDOSS0` ggml backend builds its GFX11 kernels entirely through `libamdoss_asm`, stores weights and KV cache zero-copy in `AMDOSS_GPU_HEAP_GTT`, and replays decode graphs through `amdoss_gpu_graph`.
 
