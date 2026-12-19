@@ -600,6 +600,7 @@ amdoss_ir_val amdoss_ir_load_shared_v4(amdoss_ir_kernel *k, int shared_id,
     if (!k || shared_id < 0 || (uint32_t)shared_id >= k->shared_count) return 0u;
     const struct ir_inst *ii = ir_get(k, elem_idx);
     if (!ii) return 0u;
+    if (ii->op == AMDOSS_IR_OP_CONST_I32 && (int32_t)ii->imm_u32 < 0) return 0u;
     if ((ii->op == AMDOSS_IR_OP_CONST_U32 || ii->op == AMDOSS_IR_OP_CONST_I32) &&
         ((uint64_t)ii->imm_u32 * ir_type_bytes(k->shared[shared_id].elem_type)) % 16u != 0u)
         return 0u;
@@ -621,6 +622,7 @@ int amdoss_ir_store_shared_v4(amdoss_ir_kernel *k, int shared_id,
     const struct ir_inst *vi = ir_get(k, val);
     if (!ii || !vi) return -EINVAL;
     if (vi->type != AMDOSS_IR_F32X4 && vi->type != AMDOSS_IR_U32X4) return -EINVAL;
+    if (ii->op == AMDOSS_IR_OP_CONST_I32 && (int32_t)ii->imm_u32 < 0) return -EINVAL;
     if ((ii->op == AMDOSS_IR_OP_CONST_U32 || ii->op == AMDOSS_IR_OP_CONST_I32) &&
         ((uint64_t)ii->imm_u32 * ir_type_bytes(k->shared[shared_id].elem_type)) % 16u != 0u)
         return -EINVAL;
@@ -824,6 +826,9 @@ amdoss_ir_val amdoss_ir_frag_load_shared_f16x16(amdoss_ir_kernel *k, int shared_
     const struct ir_inst *bi = ir_get(k, base_elem_idx);
     const struct ir_inst *si = ir_get(k, stride_elems);
     if (!bi || !si) return 0u;
+    if ((bi->op == AMDOSS_IR_OP_CONST_I32 && (int32_t)bi->imm_u32 < 0) ||
+        (si->op == AMDOSS_IR_OP_CONST_I32 && (int32_t)si->imm_u32 < 0))
+        return 0u;
     if ((bi->op == AMDOSS_IR_OP_CONST_U32 || bi->op == AMDOSS_IR_OP_CONST_I32) &&
         (bi->imm_u32 % 8u) != 0u)
         return 0u;

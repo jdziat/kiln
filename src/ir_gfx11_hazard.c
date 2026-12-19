@@ -210,7 +210,7 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
                 const char *val = comma + 1;
                 while (*val && isspace((unsigned char)*val)) val++;
                 if (isdigit((unsigned char)*val)) {
-                    unsigned keep = (unsigned)strtoul(val, NULL, 10);
+                    unsigned keep = (unsigned)strtoul(val, NULL, 0);
                     vmcnt_fifo_trim(vmcnt_q, &vmcnt_q_len, keep);
                 }
             }

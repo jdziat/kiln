@@ -373,14 +373,18 @@ static amdoss_ir_val parse_primary(struct parser *p) {
                         if (expect(p, TOK_COMMA, "','")) return 0u;
                         amdoss_ir_val idx = parse_expr(p);
                         if (expect(p, TOK_RPAREN, "')'")) return 0u;
-                        return amdoss_ir_load_shared_v4(p->cur_k, sv->shared_id, idx);
+                        amdoss_ir_val res = amdoss_ir_load_shared_v4(p->cur_k, sv->shared_id, idx);
+                        if (!res) p_error(p, -EINVAL, "invalid arguments or misaligned constant index to load4()");
+                        return res;
                     }
                 }
                 amdoss_ir_val ptr = parse_expr(p);
                 if (expect(p, TOK_COMMA, "','")) return 0u;
                 amdoss_ir_val idx = parse_expr(p);
                 if (expect(p, TOK_RPAREN, "')'")) return 0u;
-                return amdoss_ir_load_global_v4(p->cur_k, ptr, idx);
+                amdoss_ir_val res = amdoss_ir_load_global_v4(p->cur_k, ptr, idx);
+                if (!res) p_error(p, -EINVAL, "invalid arguments to load4()");
+                return res;
             }
             if (strcmp(name, "frag_load_shared_f16x16") == 0) {
                 if (p->tok.kind != TOK_IDENT) {
@@ -398,7 +402,9 @@ static amdoss_ir_val parse_primary(struct parser *p) {
                 if (expect(p, TOK_COMMA, "','")) return 0u;
                 amdoss_ir_val stride = parse_expr(p);
                 if (expect(p, TOK_RPAREN, "')'")) return 0u;
-                return amdoss_ir_frag_load_shared_f16x16(p->cur_k, sv->shared_id, base, stride);
+                amdoss_ir_val res = amdoss_ir_frag_load_shared_f16x16(p->cur_k, sv->shared_id, base, stride);
+                if (!res) p_error(p, -EINVAL, "invalid shared array type or misaligned arguments to frag_load_shared_f16x16()");
+                return res;
             }
 
             amdoss_ir_val args[4] = { 0, 0, 0, 0 };
@@ -424,8 +430,11 @@ static amdoss_ir_val parse_primary(struct parser *p) {
             if (strcmp(name, "f16") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_F16);
             if (strcmp(name, "bf16") == 0 && nargs == 1u) return amdoss_ir_cast(p->cur_k, args[0], AMDOSS_IR_BF16);
 
-            if (strcmp(name, "vec4") == 0 && nargs == 4u)
-                return amdoss_ir_vec4_make(p->cur_k, args[0], args[1], args[2], args[3]);
+            if (strcmp(name, "vec4") == 0 && nargs == 4u) {
+                amdoss_ir_val res = amdoss_ir_vec4_make(p->cur_k, args[0], args[1], args[2], args[3]);
+                if (!res) p_error(p, -EINVAL, "vec4() requires 4 matching f32 or 32-bit integer operands");
+                return res;
+            }
             if (strcmp(name, "vec4_get") == 0 && nargs == 2u) {
                 const struct ir_inst *ii = val_inst(p, args[1]);
                 if (!ii || (ii->op != AMDOSS_IR_OP_CONST_I32 && ii->op != AMDOSS_IR_OP_CONST_U32) ||
@@ -433,17 +442,31 @@ static amdoss_ir_val parse_primary(struct parser *p) {
                     p_error(p, -EINVAL, "vec4_get index must be constant 0..3");
                     return 0u;
                 }
-                return amdoss_ir_vec4_extract(p->cur_k, args[0], ii->imm_u32);
+                amdoss_ir_val res = amdoss_ir_vec4_extract(p->cur_k, args[0], ii->imm_u32);
+                if (!res) p_error(p, -EINVAL, "vec4_get() requires f32x4 or u32x4 first argument");
+                return res;
             }
 
-            if (strcmp(name, "dot2_f32_f16") == 0 && nargs == 3u)
-                return amdoss_ir_dot(p->cur_k, AMDOSS_IR_OP_DOT2_F32_F16, args[0], args[1], args[2]);
-            if (strcmp(name, "dot2_f32_bf16") == 0 && nargs == 3u)
-                return amdoss_ir_dot(p->cur_k, AMDOSS_IR_OP_DOT2_F32_BF16, args[0], args[1], args[2]);
-            if (strcmp(name, "dot4_i32_i8") == 0 && nargs == 3u)
-                return amdoss_ir_dot(p->cur_k, AMDOSS_IR_OP_DOT4_I32_I8, args[0], args[1], args[2]);
-            if (strcmp(name, "dot4_u32_u8") == 0 && nargs == 3u)
-                return amdoss_ir_dot(p->cur_k, AMDOSS_IR_OP_DOT4_U32_U8, args[0], args[1], args[2]);
+            if (strcmp(name, "dot2_f32_f16") == 0 && nargs == 3u) {
+                amdoss_ir_val res = amdoss_ir_dot(p->cur_k, AMDOSS_IR_OP_DOT2_F32_F16, args[0], args[1], args[2]);
+                if (!res) p_error(p, -EINVAL, "invalid operand types for dot2_f32_f16()");
+                return res;
+            }
+            if (strcmp(name, "dot2_f32_bf16") == 0 && nargs == 3u) {
+                amdoss_ir_val res = amdoss_ir_dot(p->cur_k, AMDOSS_IR_OP_DOT2_F32_BF16, args[0], args[1], args[2]);
+                if (!res) p_error(p, -EINVAL, "invalid operand types for dot2_f32_bf16()");
+                return res;
+            }
+            if (strcmp(name, "dot4_i32_i8") == 0 && nargs == 3u) {
+                amdoss_ir_val res = amdoss_ir_dot(p->cur_k, AMDOSS_IR_OP_DOT4_I32_I8, args[0], args[1], args[2]);
+                if (!res) p_error(p, -EINVAL, "invalid operand types for dot4_i32_i8()");
+                return res;
+            }
+            if (strcmp(name, "dot4_u32_u8") == 0 && nargs == 3u) {
+                amdoss_ir_val res = amdoss_ir_dot(p->cur_k, AMDOSS_IR_OP_DOT4_U32_U8, args[0], args[1], args[2]);
+                if (!res) p_error(p, -EINVAL, "invalid operand types for dot4_u32_u8()");
+                return res;
+            }
 
             if (strcmp(name, "sqrt") == 0 && nargs == 1u) return amdoss_ir_unary(p->cur_k, AMDOSS_IR_OP_SQRT, args[0]);
             if (strcmp(name, "rsq") == 0 && nargs == 1u) return amdoss_ir_unary(p->cur_k, AMDOSS_IR_OP_RSQ, args[0]);

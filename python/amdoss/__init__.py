@@ -330,6 +330,7 @@ class GpuGraph:
         self._libs = libs
         self._handle: Optional[C.c_void_p] = handle
         self._finalized = False
+        self.pinned_code_objects: set[Tuple[int, bytes]] = set()
 
     @property
     def handle(self) -> Optional[C.c_void_p]:
@@ -365,6 +366,7 @@ class GpuGraph:
         if self._handle and self._hetero:
             self._libs.gpu.amdoss_gpu_graph_destroy(self._handle)
             self._handle = None
+            self.pinned_code_objects.clear()
             self._hetero.untrack_graph(self)
             self._hetero = None
 
@@ -388,11 +390,13 @@ class _GpuGraphCapture:
             raise AmdossError("amdoss_gpu_graph_begin", rc)
         self._graph = GpuGraph(self._hetero, self._libs, gh)
         self._hetero.track_graph(self._graph)
+        self._hetero.set_capturing_graph(self._graph)
         return self._graph
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         graph = self._graph
         self._graph = None
+        self._hetero.set_capturing_graph(None)
         if graph is None or not graph.handle:
             return
         if exc_type is not None:
@@ -420,6 +424,7 @@ class Hetero:
         self._handle: Optional[C.c_void_p] = None
         self._co_cache: Dict[Tuple[int, bytes], C.c_void_p] = {}
         self._graphs: List[GpuGraph] = []
+        self._capturing_graph: Optional[GpuGraph] = None
         self._max_co_cache = max(1, int(max_cached_code_objects))
         self._libs = _Libs(lib_dir)
         handle = C.c_void_p()
@@ -440,6 +445,9 @@ class Hetero:
     def track_graph(self, graph: GpuGraph) -> None:
         self._graphs.append(graph)
 
+    def set_capturing_graph(self, graph: Optional[GpuGraph]) -> None:
+        self._capturing_graph = graph
+
     def untrack_graph(self, graph: GpuGraph) -> None:
         try:
             self._graphs.remove(graph)
@@ -455,17 +463,21 @@ class Hetero:
         return gpu
 
     def _get_code_object(self, gpu: C.c_void_p, code_object: bytes) -> C.c_void_p:
-        # Cache loaded GPU code objects by (len, sha256) with bounded FIFO eviction
-        # whenever no live GpuGraphs pin cached code VAs.
+        # Cache loaded GPU code objects by (len, sha256) with FIFO eviction of unpinned entries.
         key = (len(code_object), hashlib.sha256(code_object).digest())
+        if self._capturing_graph is not None:
+            self._capturing_graph.pinned_code_objects.add(key)
         cached = self._co_cache.get(key)
         if cached is not None:
             return cached
-        if len(self._co_cache) >= self._max_co_cache and not self._graphs:
-            self.wait_gpu()
-            oldest_key = next(iter(self._co_cache))
-            oldest_handle = self._co_cache.pop(oldest_key)
-            self._libs.gpu.amdoss_gpu_code_object_free(oldest_handle)
+        if len(self._co_cache) >= self._max_co_cache:
+            pinned = {k for g in self._graphs for k in g.pinned_code_objects}
+            evict_key = next((k for k in self._co_cache if k not in pinned), None)
+            if evict_key is not None:
+                self.flush_gpu()
+                self.wait_gpu()
+                oldest_handle = self._co_cache.pop(evict_key)
+                self._libs.gpu.amdoss_gpu_code_object_free(oldest_handle)
         co_handle = C.c_void_p()
         rc = self._libs.gpu.amdoss_gpu_code_object_load(
             gpu, code_object, len(code_object), C.byref(co_handle)
