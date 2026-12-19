@@ -35,7 +35,7 @@ NPU  /dev/accel/accel0  |  PCI 0000:c7:00.1 (1022:17f0)  |  FW 1.5.5.391
 
 ### `amdoss-bench`
 
-Reproducible latency and bandwidth benchmark suite covering in-memory GFX11 assembly, KFD AQL sync and chained async dispatch, DRM PM4 CS, batched SDMA 6.0 copy, and NPU DMA/GEMM fixtures.
+Reproducible latency and bandwidth benchmark suite covering in-memory GFX11 / GFX942 assembly (ISA auto-detected from KFD), KFD AQL sync and chained async dispatch, DRM PM4 CS (GFX11), batched SDMA 4.x / 6.0 copy, and NPU DMA/GEMM fixtures.
 
 ```sh
 amdoss-bench [--iters N] [--fixtures DIR]
@@ -50,15 +50,15 @@ amdoss-bench [--iters N] [--fixtures DIR]
 
 ### `amdoss-cc`
 
-Compile cleanroom `.amdoss.k` kernel source into a loadable GFX11 AMDHSA ELF64 `.co` code object or an AIE2P NPU PDI + `insts.bin` pair with zero external dependencies.
+Compile cleanroom `.amdoss.k` kernel source into a loadable GFX11 or Instinct CDNA3 (`gfx942`) AMDHSA ELF64 `.co` code object or an AIE2P NPU PDI + `insts.bin` pair with zero external dependencies.
 
 ```sh
-amdoss-cc [--target gfx1151|aie2p] [--columns 1|2|4|8] [-o out.co] [--pdi out.pdi --insts out.insts.bin] [--emit-ir|--emit-asm|--emit-mlir] [--no-opt] kernel.k
+amdoss-cc [--target gfx1151|gfx942|aie2p] [--columns 1|2|4|8] [-o out.co] [--pdi out.pdi --insts out.insts.bin] [--emit-ir|--emit-asm|--emit-mlir] [--no-opt] kernel.k
 ```
 
 | Flag | Description |
 | --- | --- |
-| `--target TARGET` | Target architecture: `gfx1151` (default), `gfx1100`..`gfx1103`, `gfx1150`, or `aie2p` |
+| `--target TARGET` | Target architecture: `gfx1151` (default), `gfx1100`..`gfx1103`, `gfx1150`, `gfx942` (`gfx908`/`gfx90a`/`gfx950`), or `aie2p` |
 | `--columns N` | Override AIE2P data-parallel column count (`1`, `2`, `4`, or `8`; valid only with `--target aie2p`) |
 | `-o FILE` | Output `.co` code object (or text output path for `--emit-*`) |
 | `--pdi FILE` / `--insts FILE` | Output AIE2P PDI and runtime instruction stream (for `--target aie2p`) |
@@ -69,7 +69,7 @@ amdoss-cc [--target gfx1151|aie2p] [--columns 1|2|4|8] [-o out.co] [--pdi out.pd
 
 ### `amdoss-as`
 
-Assemble GFX11 `.amdoss.s` source directly into a loadable AMDHSA ELF64 `.co` code object with `.rodata` descriptors and `NT_AMDGPU_METADATA` MessagePack note.
+Assemble GFX11 or GFX942 (`.target gfx942`) `.amdoss.s` source directly into a loadable AMDHSA ELF64 `.co` code object with `.rodata` descriptors and `NT_AMDGPU_METADATA` MessagePack note.
 
 ```sh
 amdoss-as [-o out.co] kernel.s

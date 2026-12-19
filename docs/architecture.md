@@ -1,6 +1,6 @@
 # Architecture Overview
 
-`amdoss` is organized into five layered pure-C11 libraries, two standalone compiler toolchains, and two optional out-of-tree Linux kernel modules. Each library has minimal coupling so applications link only the layers they need.
+`amdoss` is organized into six layered pure-C11 libraries, three standalone compiler toolchains (GFX11, GFX942, and AIE2P), and two optional out-of-tree Linux kernel modules. Each library has minimal coupling so applications link only the layers they need.
 
 ## 1. Layered System Diagram
 
@@ -33,11 +33,12 @@
 
 | Library | CMake Target | Public Headers | Responsibilities |
 | --- | --- | --- | --- |
-| `libamdoss_kfd` | `amdoss::kfd` | `include/amdoss/kfd.h` | Direct `/dev/kfd` ABI: process VM binding (`ACQUIRE_VM`), topology-derived CWSR sizing (Linux 6.x & 7.x), coalescing GPUVM VA allocator, user-mode HSA signals, zero-syscall sync/async/batch AQL compute queues, multi-arch scratch SRD (GFX9/10/11/12), and SDMA user queues. |
-| `libamdoss_gpu` | `amdoss::gpu` | `include/amdoss/gpu.h` | Direct AMDGPU DRM render-node ABI: device discovery, coalescing VA allocator, GTT/VRAM/VRAM-device buffers, DMA-BUF export/import, persistent DRM context + batched SDMA 6.0 copy/fill IBs, AMDHSA ELF64 loader + MessagePack metadata parser, persistent mapped kernarg ring, hybrid KFD AQL / GFX11 PM4 launching, and `amdoss_gpu_graph` capture & replay. |
+| `libamdoss_kfd` | `amdoss::kfd` | `include/amdoss/kfd.h` | Direct `/dev/kfd` ABI: shared per-process `/dev/kfd` fd & multi-GPU `ACQUIRE_VM`, topology-derived CWSR & multi-XCC scratch sizing (Linux 6.x & 7.x), partitioned GPUVM VA allocator, `EXT_COHERENT` HBM/VRAM + XGMI peer mapping, user-mode HSA signals, zero-syscall sync/async/batch AQL compute queues, multi-arch scratch SRD (GFX9/10/11/12), and SDMA / `SDMA_XGMI` user queues. |
+| `libamdoss_gpu` | `amdoss::gpu` | `include/amdoss/gpu.h` | Direct AMDGPU DRM render-node ABI: multi-GPU device enumeration, coalescing VA allocator, GTT/VRAM/VRAM-device buffers, DMA-BUF export/import, persistent DRM context + batched SDMA 4.x & 6.0 copy/fill IBs, AMDHSA ELF64 loader (with ISA-major validation & unified CDNA3 AccVGPR decoding) + MessagePack metadata parser, persistent mapped kernarg ring, hybrid KFD AQL / GFX11 PM4 launching, and `amdoss_gpu_graph` capture & replay. |
 | `libamdoss_npu` | `amdoss::npu` | `include/amdoss/npu.h`, `npu_*.h` | Direct `/dev/accel/accel*` AMDXDNA ABI: SHMEM/DEVICE/DEVICE\_HEAP/COMMAND BOs, DMA-BUF export/import, hardware contexts, KMQ CU configuration, `ERT_START_NPU` & `ERT_CMD_CHAIN` packet builders, DDR patch resolution, timeline syncobj waits, telemetry/status queries, plus the full AIE2P compiler pipeline. |
 | `libamdoss_hetero` | `amdoss::hetero` | `include/amdoss/hetero.h` | Unified CPU + GPU + NPU abstraction: single zero-copy DMA-BUF buffer handles mapped into host, GPU VM, and NPU PASID spaces simultaneously, plus asynchronous NPU submission designed to overlap with `amdoss_gpu_launch_kernel_async()`. |
-| `libamdoss_asm` | `amdoss::asm` | `include/amdoss/asm.h`, `codeobj.h` | Table-driven GFX11 ISA assembler (SOP/VOP/VOP3/VOP3P/DPP/WMMA/SMEM/FLAT/MUBUF/DS) and AMDHSA ELF64 + MessagePack code-object writer. |
+| `libamdoss_asm` | `amdoss::asm` | `include/amdoss/asm.h`, `codeobj.h` | Table-driven GFX11 (RDNA3/3.5) and GFX942 (CDNA3 / Instinct MI300X/MI325X, including MFMA & AccVGPRs) ISA assemblers and AMDHSA ELF64 + MessagePack code-object writer. |
+| `libamdoss_ir` | `amdoss::ir` | `include/amdoss/ir.h` | Cleanroom typed-SSA multi-target kernel compiler lowering `.amdoss.k` and Python `@amdoss.kernel` directly to GFX11 (wave32 + WMMA), GFX942 (wave64 + CDNA3 Matrix Core MFMA + AccVGPRs), and multi-column AIE2P NPU (`npu2_1col`..`npu2`) with static hazard verification. |
 
 ## 3. Kernel Dispatch and Graph Replay Fast Paths
 

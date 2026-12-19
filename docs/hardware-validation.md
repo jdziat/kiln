@@ -1,12 +1,17 @@
 # Hardware Validation
 
-Live hardware validation was performed on **AMD Ryzen AI Max+ 395 (Strix Halo)**:
+Live hardware validation was performed across two AMD silicon families:
 
-- **GPU:** Radeon 8060S (`1002:1586`, `gfx1151`), 40 CUs @ 2900 MHz
-- **NPU:** AMD XDNA2 (`1022:17f0`, AIE2P `8×6` array), firmware `1.1.2.65` and `1.5.5.391`
-- **Memory & OS:** 128 GB unified LPDDR5X-8000, Linux `6.17.0-14-generic` and `7.0.0-30-generic`
+1. **AMD Ryzen AI Max+ 395 (Strix Halo):**
+   - **GPU:** Radeon 8060S (`1002:1586`, `gfx1151`), 40 CUs @ 2900 MHz
+   - **NPU:** AMD XDNA2 (`1022:17f0`, AIE2P `8×6` array), firmware `1.1.2.65` and `1.5.5.391`
+   - **Memory & OS:** 128 GB unified LPDDR5X-8000, Linux `6.17.0-14-generic` and `7.0.0-30-generic`
+2. **2× AMD Instinct MI325X (CDNA3):**
+   - **GPUs:** `2×` AMD Instinct MI325X (`1002:74a5`, `gfx942`), 304 CUs / 8 XCCs @ 2100 MHz each, SDMA 4.4.2, 14 XGMI SDMA engines
+   - **Memory & Interconnect:** `256 GiB` CPU-visible large-BAR HBM3E per GPU (`512 GiB` total), direct XGMI P2P hive (`64,000 MB/s` topology link)
+   - **OS:** Ubuntu 24.04 / Linux DRM `3.64` (zero ROCm/LLVM runtime dependencies)
 
-Hardware-dependent tests return CTest's skip code (`77`) when no AMD GPU or XDNA NPU is present, so the offline compiler, ABI, and driver-logic tests run cleanly in CI on any Linux host.
+Hardware-dependent tests return CTest's skip code (`77`) when no matching AMD GPU, XGMI pair, or XDNA NPU is present, so the offline compiler, ABI, and driver-logic tests run cleanly in CI on any Linux host.
 
 ## 1. In-Tree NPU Design Matrix
 
@@ -33,7 +38,8 @@ From-scratch AIE2P assembly kernels under `tests/aie2p/` (`vector_scalar_add3.s`
 
 | Area | CTest Targets | Verified Behavior |
 | --- | --- | --- |
-| **GPU DRM & SDMA** | `gpu-smoke`, `gpu-fill`, `gpu-dispatch` | Firmware/IP/sensor queries, batched SDMA 6.0 `CONSTANT_FILL` & linear copy with sentinel guards, PM4 compute fallback |
+| **GPU DRM & SDMA** | `gpu-smoke`, `gpu-fill`, `gpu-dispatch` | Firmware/IP/sensor queries (including headless compute-only Instinct GPUs), batched SDMA 4.x & 6.0 `CONSTANT_FILL` & linear copy with sentinel guards, GFX11 PM4 compute fallback |
+| **Instinct CDNA3 & XGMI** | `asm-gfx9-encode`, `ir-gfx9-hazard`, `ir-gfx9-live`, `gpu-xgmi-p2p` | 232/232 byte-exact `gfx942` encodings vs `llvm-mc`, wave64 `vadd`, `q8_matvec` (`load4`+`v_dot4_i32_i8`), 2D 8×8 `softmax64` (`u64` VADDR), asymmetric Matrix Core `MFMA 16×16×16 f16`/`bf16` (AccVGPRs + LDS), `49.03 GB/s` XGMI HBM3E→HBM3E P2P, and live 2× GPU cross-GPU compute kernel (GPU0 wave64 reading GPU1 HBM3E) |
 | **GPU KFD AQL & Graphs** | `gpu-kfd-queue`, `gpu-kfd-dispatch`, `gpu-kfd-scratch`, `gpu-kfd-sdma`, `gpu-async`, `gpu-graph` | Zero-syscall sync/async/chained AQL dispatch, 296 B/thread private scratch execution, KFD SDMA user queue, persistent-pool graph capture & replay |
 | **AMDHSA Code Objects** | `gpu-kernel`, `gpu-multi-kernel`, `gpu-local-kernel`, `gpu-grid2d`, `gpu-matvec`, `gpu-code-object-v4`, `gpu-code-object-v5`, `gpu-scratch-guard` | ELF64 v4/v5 loading, MessagePack kernarg packing, LDS sizing, 2D grids, oversized-workgroup `-EINVAL`, PM4 scratch `-ENOTSUP` guard |
 | **Zero-Copy DMA-BUF** | `gpu-npu-dmabuf`, `gpu-npu-pipeline`, `hetero-pipeline` | Bidirectional GPU↔NPU DMA-BUF export/import (`AMDGPU` + `AMDXDNA` PASID), zero-copy GPU→NPU→GPU compute, concurrent async overlap |
@@ -47,6 +53,11 @@ From-scratch AIE2P assembly kernels under `tests/aie2p/` (`vector_scalar_add3.s`
 Findings verified directly against live Strix Halo hardware and Linux kernel sources:
 
 - **KFD AQL control block (`amd_queue_t`):** The 256-byte control block places `write_dispatch_id` at offset `56`, `read_dispatch_id` at `128`, `compute_tmpring_size` at `140`, scratch SRD at `144`, and `queue_properties` at `180`; the CP derives the block base from `read_ptr - 128`. `amd_signal_t.value` sits at offset `8` (`kind` is at offset `0`).
+- **CDNA3 (`gfx942`) silicon hazards & ABI invariants (verified live on MI325X):**
+  - **DLOP (`v_dot*`) RAW hazard:** `v_dot4_i32_i8`, `v_dot4_u32_u8`, and `v_dot2_f32_f16` require **3 wait states (`s_nop 2`)** before a subsequent VALU instruction reads `vdst` (`s_nop 0` and `s_nop 1` read stale VGPR values on MI325X silicon).
+  - **`VALUTransUseHazard`:** Transcendental VALU ops (`v_rcp_f32`, `v_rsq_f32`, `v_exp_f32`, `v_log_f32`, `v_sqrt_f32`) require **1 wait state (`s_nop 0`)** before a subsequent non-trans VALU reads `vdst` (without it, 16/64 lanes read stale values).
+  - **Packed `v0` workitem IDs:** Like GFX11, CDNA3 `gfx942` packs 2D/3D workitem IDs into `v0` (`[9:0]=x`, `[19:10]=y`, `[29:20]=z`); `v1` is not initialized to `lane_id.y`.
+  - **Per-process KFD VM binding & VA partitioning:** Linux `amdkfd` permits one `/dev/kfd` fd per process and binds `AMDKFD_IOC_ACQUIRE_VM` once per `mm`; `libamdoss_kfd` shares `/dev/kfd`, tracks per-GPU VM bindings, and partitions GPUVM VA into 16 GiB slots per `(gpu, handle)` so multi-GPU XGMI peer maps never collide.
 - **SDMA 6.0 `CONSTANT_FILL`:** `fillsize` must be `2` (32-bit dword fill) and the count field is `byte_count - 1`, capped at 4 MiB per packet.
 - **AMDXDNA SHMEM alignment & PASID addresses:** Host heap VMAs must be aligned to a 64 MiB boundary (otherwise `aie2_hwctx_start` fails with `-EINVAL`/`-EIO`). Fresh SHMEM and imported DMA-BUF BOs return `UINT64_MAX` for `xdna_addr` until `mmap()` establishes a process virtual address under PASID, so `libamdoss_npu` re-queries `AMDXDNA_GET_BO_INFO` after mapping.
 - **Stock `amdxdna` 2.23.0 driver quirks:**

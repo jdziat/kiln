@@ -1,6 +1,6 @@
 # Python Bindings
 
-`python/amdoss/` provides zero-dependency Python 3 bindings over `ctypes` covering the `@amdoss.kernel` JIT compiler (GFX11 GPU & AIE2P NPU), in-memory GFX11 kernel assembly, zero-copy unified `HeteroBuffer` allocations, and GPU/NPU execution.
+`python/amdoss/` provides zero-dependency Python 3 bindings over `ctypes` covering the `@amdoss.kernel` JIT compiler (GFX11 RDNA3/3.5 GPU, Instinct CDNA3 `gfx942` GPU, & AIE2P NPU), in-memory GFX11/GFX942 kernel assembly, zero-copy unified `HeteroBuffer` allocations, and GPU/NPU execution.
 
 ## Installation
 
@@ -19,9 +19,9 @@ The loader locates `libamdoss_{kfd,gpu,npu,asm,ir,hetero}.so` by searching:
 2. The `AMDOSS_LIB_DIR` environment variable
 3. Repository build directories (`build-shared/`, `build/`, `build/lib/`) and standard system paths (`/usr/local/lib`, `/usr/lib`)
 
-## Cleanroom `@amdoss.kernel` JIT (GFX11 GPU & AIE2P NPU)
+## Cleanroom `@amdoss.kernel` JIT (GFX11 / GFX942 GPU & AIE2P NPU)
 
-`@amdoss.kernel` lowers a typed Python function directly via Python's stdlib `ast` into `libamdoss_ir`, emitting a native GFX11 ELF64 code object or AIE2P PDI + `insts.bin` in memory with zero external dependencies:
+`@amdoss.kernel` lowers a typed Python function directly via Python's stdlib `ast` into `libamdoss_ir`, emitting a native GFX11 or Instinct CDNA3 (`gfx942`) ELF64 code object or AIE2P PDI + `insts.bin` in memory with zero external dependencies:
 
 ```python
 import amdoss
@@ -103,12 +103,12 @@ with amdoss.Hetero(flags=amdoss.Hetero.REQUIRE_BOTH) as ctx:
 
 | Symbol | Description |
 | --- | --- |
-| `@amdoss.kernel(target=..., workgroup=..., columns=1)` | Compile a Python function AST via `libamdoss_ir` to a `CompiledKernel` (supports `shared()` LDS, closure/global constants, `unroll(N, uniform_range(...))`, and `columns=1|2|4|8` on AIE2P) |
+| `@amdoss.kernel(target=..., workgroup=..., columns=1)` | Compile a Python function AST via `libamdoss_ir` to a `CompiledKernel` (`target="gfx1151"`, `"gfx942"`, or `"aie2p"`; supports `shared()` LDS, closure/global constants, `unroll(N, uniform_range(...))`, and `columns=1|2|4|8` on AIE2P) |
 | `CompiledKernel.launch(ctx, *args, grid=(1,1,1), columns=None, timeout_ms=10000)` | Execute a compiled GPU or NPU kernel via `ctx.run_gpu()` / `ctx.run_npu()` (defaults `columns` to kernel's compiled column count) |
 | `CompiledKernel.launch_async(ctx, *args, grid=(1,1,1), with_barrier=True)` | Enqueue a compiled GPU kernel onto the persistent KFD AQL queue (compatible with `ctx.capture_graph()`) |
-| `compile_gpu(source, target="gfx1151", lib_dir=None)` | Compile `.amdoss.k` source into `(elf64_bytes, gfx11_asm)` |
+| `compile_gpu(source, target="gfx1151", lib_dir=None)` | Compile `.amdoss.k` source into `(elf64_bytes, gpu_asm)` for GFX11 or GFX942 (`target="gfx942"`) |
 | `compile_npu(source, lib_dir=None)` | Compile `.amdoss.k` source into AIE2P `pdi`, `insts`, `placed_mlir`, `core_asm`, `columns`, and VLIW bundle stats |
-| `assemble_gpu(source, lib_dir=None)` | Assemble GFX11 `.amdoss.s` source into ELF64 `.co` `bytes` |
+| `assemble_gpu(source, lib_dir=None)` | Assemble GFX11 or GFX942 (`.target gfx942`) `.amdoss.s` source into ELF64 `.co` `bytes` |
 | `Hetero(gpu_node=None, npu_node=None, flags=0, lib_dir=None)` | Open unified GPU/NPU context (`REQUIRE_GPU=1`, `REQUIRE_NPU=2`, `REQUIRE_BOTH=3`) with `(len, sha256)` GPU code-object caching |
 | `Hetero.alloc(size, flags=0)` | Allocate a `HeteroBuffer` (`0` = shared DMA-BUF, `1` = GPU-only, `2` = NPU-only) |
 | `Hetero.run_gpu(code_object, kernel_name, args, grid=..., workgroup=...)` | Load (cached) ELF64 code object, pack kernargs via AMDGPU metadata, and launch on GPU |
