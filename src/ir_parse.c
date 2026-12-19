@@ -860,7 +860,7 @@ static void parse_assign_or_call(struct parser *p, int consume_semi) {
         if (!p->err) {
             int rc = (sh_id >= 0) ? amdoss_ir_store_shared_v4(p->cur_k, sh_id, idx, val)
                                   : amdoss_ir_store_global_v4(p->cur_k, ptr, idx, val);
-            if (rc) p_error(p, rc, "store4 requires f32x4 or u32x4 value");
+            if (rc) p_error(p, rc, "store4 requires an f32x4 or u32x4 value and a 16-byte-aligned constant index");
         }
         return;
     }

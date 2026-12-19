@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import math
 import textwrap
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple, Union
@@ -549,6 +550,8 @@ class _AstToDsl:
                         f"captured int constant {node.id}={val} exceeds 32-bit kernel literal range"
                     )
                 if isinstance(val, float):
+                    if not math.isfinite(val):
+                        raise ValueError(f"captured float constant {node.id}={val!r} must be finite")
                     return f"{val!r}f"
             return node.id
 

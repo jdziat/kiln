@@ -367,6 +367,8 @@ class GpuGraph:
             self._libs.gpu.amdoss_gpu_graph_destroy(self._handle)
             self._handle = None
             self.pinned_code_objects.clear()
+            if self._hetero.capturing_graph is self:
+                self._hetero.set_capturing_graph(None)
             self._hetero.untrack_graph(self)
             self._hetero = None
 
@@ -396,9 +398,10 @@ class _GpuGraphCapture:
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         graph = self._graph
         self._graph = None
-        self._hetero.set_capturing_graph(None)
         if graph is None or not graph.handle:
             return
+        if self._hetero.capturing_graph is graph:
+            self._hetero.set_capturing_graph(None)
         if exc_type is not None:
             # CTO Condition 8: always abort capture on exception so gpu->capturing_graph never wedges.
             graph.close()
@@ -445,6 +448,10 @@ class Hetero:
     def track_graph(self, graph: GpuGraph) -> None:
         self._graphs.append(graph)
 
+    @property
+    def capturing_graph(self) -> Optional[GpuGraph]:
+        return self._capturing_graph
+
     def set_capturing_graph(self, graph: Optional[GpuGraph]) -> None:
         self._capturing_graph = graph
 
@@ -463,7 +470,9 @@ class Hetero:
         return gpu
 
     def _get_code_object(self, gpu: C.c_void_p, code_object: bytes) -> C.c_void_p:
-        # Cache loaded GPU code objects by (len, sha256) with FIFO eviction of unpinned entries.
+        # Cache loaded GPU code objects by (len, sha256). Unpinned entries are evicted
+        # in FIFO order once max_cached_code_objects is reached; entries pinned by live
+        # GpuGraphs remain resident until their graphs close or clear_code_object_cache().
         key = (len(code_object), hashlib.sha256(code_object).digest())
         if self._capturing_graph is not None:
             self._capturing_graph.pinned_code_objects.add(key)
