@@ -77,6 +77,56 @@ static const char k_coll_reduce_f32_src[] =
     "  s_endpgm\n"
     ".end_kernel\n";
 
+/* 128-bit vectorized deterministic rank-order F32 reduction (4 floats / thread). */
+static const char k_coll_reduce_f32_vec4_src[] =
+    ".target gfx942\n"
+    ".kernel coll_reduce_f32_vec4\n"
+    "  .wave64\n"
+    "  .workgroup_id x\n"
+    "  .vgprs 16\n"
+    "  .sgprs 36\n"
+    "  .kernarg_size 96\n"
+    "  .max_workgroup_size 256\n"
+    "  s_load_dwordx4 s[4:7], s[0:1], 0x40\n"
+    "  s_load_dword s8, s[0:1], 0x50\n"
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  ; s[4:5]=dst_va, s6=vec4_count (count/4), s7=world_size, s8=scale\n"
+    "  s_lshl_b32 s9, s2, 8\n"
+    "  v_add_u32_e32 v1, s9, v0\n"
+    "  v_cmp_gt_u32_e32 vcc, s6, v1\n"
+    "  s_and_saveexec_b64 s[10:11], vcc\n"
+    "  s_cbranch_execz .Ldone\n"
+    "  v_lshlrev_b32_e32 v2, 4, v1\n"
+    "  v_mov_b32_e32 v4, 0\n"
+    "  v_mov_b32_e32 v5, 0\n"
+    "  v_mov_b32_e32 v6, 0\n"
+    "  v_mov_b32_e32 v7, 0\n"
+    "  s_mov_b32 s12, 0\n"
+    ".Lrank_loop:\n"
+    "  s_cmp_lt_u32 s12, s7\n"
+    "  s_cbranch_scc0 .Lrank_done\n"
+    "  s_lshl_b32 s13, s12, 3\n"
+    "  s_load_dwordx2 s[14:15], s[0:1], s13\n"
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  global_load_dwordx4 v[8:11], v2, s[14:15]\n"
+    "  s_waitcnt vmcnt(0)\n"
+    "  v_add_f32_e32 v4, v4, v8\n"
+    "  v_add_f32_e32 v5, v5, v9\n"
+    "  v_add_f32_e32 v6, v6, v10\n"
+    "  v_add_f32_e32 v7, v7, v11\n"
+    "  s_add_u32 s12, s12, 1\n"
+    "  s_branch .Lrank_loop\n"
+    ".Lrank_done:\n"
+    "  v_mul_f32_e32 v4, s8, v4\n"
+    "  v_mul_f32_e32 v5, s8, v5\n"
+    "  v_mul_f32_e32 v6, s8, v6\n"
+    "  v_mul_f32_e32 v7, s8, v7\n"
+    "  global_store_dwordx4 v2, v[4:7], s[4:5] nt\n"
+    "  s_waitcnt vmcnt(0)\n"
+    ".Ldone:\n"
+    "  s_endpgm\n"
+    ".end_kernel\n";
+
 static const char k_coll_reduce_bf16_src[] =
     ".target gfx942\n"
     ".kernel coll_reduce_bf16\n"
@@ -131,6 +181,7 @@ struct amdoss_coll_group {
     amdoss_kfd_queue *sdma_q[AMDOSS_COLL_MAX_RANKS];
     amdoss_kfd_buffer *staging[AMDOSS_COLL_MAX_RANKS];
     amdoss_gpu_code_object *co_f32[AMDOSS_COLL_MAX_RANKS];
+    amdoss_gpu_code_object *co_f32_vec4[AMDOSS_COLL_MAX_RANKS];
     amdoss_gpu_code_object *co_bf16[AMDOSS_COLL_MAX_RANKS];
     uint64_t staging_bytes;
     uint64_t hive_id;
@@ -166,12 +217,14 @@ static int verify_one_kernel(const char *src, uint32_t *hazards_out) {
 
 int amdoss_coll_verify_kernels(uint32_t *out_kernel_count, uint32_t *out_hazard_count) {
     uint32_t hz = 0;
-    if (out_kernel_count) *out_kernel_count = 2u;
+    if (out_kernel_count) *out_kernel_count = 3u;
     int r0 = verify_one_kernel(k_coll_reduce_f32_src, &hz);
-    int r1 = verify_one_kernel(k_coll_reduce_bf16_src, &hz);
+    int r1 = verify_one_kernel(k_coll_reduce_f32_vec4_src, &hz);
+    int r2 = verify_one_kernel(k_coll_reduce_bf16_src, &hz);
     if (out_hazard_count) *out_hazard_count = hz;
     if (r0 != 0) return r0;
     if (r1 != 0) return r1;
+    if (r2 != 0) return r2;
     return hz == 0 ? 0 : -EINVAL;
 }
 
@@ -287,6 +340,7 @@ int amdoss_coll_group_create(amdoss_gpu *const *gpus, uint32_t world_size,
         g->using_gpu_reduce = 1;
         for (uint32_t i = 0; i < world_size; ++i) {
             if (compile_and_load(g->gpus[i], k_coll_reduce_f32_src, &g->co_f32[i]) != 0 ||
+                compile_and_load(g->gpus[i], k_coll_reduce_f32_vec4_src, &g->co_f32_vec4[i]) != 0 ||
                 compile_and_load(g->gpus[i], k_coll_reduce_bf16_src, &g->co_bf16[i]) != 0) {
                 g->using_gpu_reduce = 0;
                 break;
@@ -302,6 +356,7 @@ void amdoss_coll_group_destroy(amdoss_coll_group *g) {
     if (!g) return;
     for (uint32_t i = 0; i < g->world_size; ++i) {
         if (g->co_f32[i]) amdoss_gpu_code_object_free(g->co_f32[i]);
+        if (g->co_f32_vec4[i]) amdoss_gpu_code_object_free(g->co_f32_vec4[i]);
         if (g->co_bf16[i]) amdoss_gpu_code_object_free(g->co_bf16[i]);
         if (g->sdma_q[i]) amdoss_kfd_queue_destroy(g->sdma_q[i]);
         if (g->staging[i]) amdoss_kfd_buffer_free(g->staging[i]);
@@ -398,18 +453,25 @@ static float bf16_to_f32_local(uint16_t h) {
     return c.f;
 }
 
-static int launch_gpu_reduce(amdoss_coll_group *g, uint32_t rank, int is_bf16,
-                             const uint64_t *src_vas, uint64_t dst_va,
-                             uint32_t count, float scale) {
+static int launch_gpu_reduce_n(amdoss_coll_group *g, uint32_t rank, int is_bf16,
+                               const uint64_t *src_vas, uint32_t src_count,
+                               uint64_t dst_va, uint32_t count, float scale) {
     struct coll_reduce_ka ka;
     memset(&ka, 0, sizeof(ka));
-    for (uint32_t i = 0; i < g->world_size; ++i) ka.src_vas[i] = src_vas[i];
+    for (uint32_t i = 0; i < src_count; ++i) ka.src_vas[i] = src_vas[i];
     ka.dst_va = dst_va;
-    ka.count = count;
-    ka.world_size = g->world_size;
+    ka.world_size = src_count;
     ka.scale = scale;
 
-    uint32_t wg = (count + 255u) / 256u;
+    int use_vec4 = (!is_bf16 && ((count & 3u) == 0u) && ((dst_va & 15ULL) == 0ULL));
+    if (use_vec4) {
+        for (uint32_t i = 0; i < src_count; ++i) {
+            if ((src_vas[i] & 15ULL) != 0ULL) { use_vec4 = 0; break; }
+        }
+    }
+    uint32_t items = use_vec4 ? (count >> 2) : count;
+    ka.count = items;
+    uint32_t wg = (items + 255u) / 256u;
     struct amdoss_gpu_kernel k = {
         .kernel_index = 0,
         .workgroup_size = { 256u, 1u, 1u },
@@ -418,8 +480,20 @@ static int launch_gpu_reduce(amdoss_coll_group *g, uint32_t rank, int is_bf16,
         .buffers = NULL,
         .buffer_count = 0,
     };
-    amdoss_gpu_code_object *co = is_bf16 ? g->co_bf16[rank] : g->co_f32[rank];
+    amdoss_gpu_code_object *co = is_bf16 ? g->co_bf16[rank]
+                                         : (use_vec4 ? g->co_f32_vec4[rank] : g->co_f32[rank]);
     return amdoss_gpu_launch_kernel_async(g->gpus[rank], co, &k, 1);
+}
+
+static int launch_gpu_reduce(amdoss_coll_group *g, uint32_t rank, int is_bf16,
+                             const uint64_t *src_vas, uint64_t dst_va,
+                             uint32_t count, float scale) {
+    return launch_gpu_reduce_n(g, rank, is_bf16, src_vas, g->world_size, dst_va, count, scale);
+}
+
+static int launch_gpu_copy_dwords(amdoss_coll_group *g, uint32_t rank,
+                                  uint64_t src_va, uint64_t dst_va, uint32_t dwords) {
+    return launch_gpu_reduce_n(g, rank, 0, &src_va, 1u, dst_va, dwords, 1.0f);
 }
 
 int amdoss_coll_allreduce_f32(amdoss_coll_group *g,
@@ -446,18 +520,20 @@ int amdoss_coll_allreduce_f32(amdoss_coll_group *g,
 
         for (uint64_t off = 0; off < count; off += chunk_elems) {
             uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
-            uint32_t nb = (uint32_t)(n * sizeof(float));
             uint64_t boff = off * sizeof(float);
 
-            /* Phase A: parallel local VRAM -> peer-mapped staging copy on all GPUs. */
+            /* Phase A: 5 TB/s local HBM3E -> peer-mapped staging copy on all GPUs. */
             for (uint32_t i = 0; i < g->world_size; ++i) {
-                r = amdoss_kfd_sdma_copy_async(
-                    g->sdma_q[i],
-                    amdoss_gpu_buffer_address(bufs[i]) + boff,
-                    src_vas[i], nb);
+                r = launch_gpu_copy_dwords(g, i,
+                                           amdoss_gpu_buffer_address(bufs[i]) + boff,
+                                           src_vas[i], (uint32_t)n);
                 if (r != 0) return r;
             }
-            r = wait_all_sdma(g);
+            for (uint32_t i = 0; i < g->world_size; ++i) {
+                r = amdoss_gpu_flush(g->gpus[i]);
+                if (r != 0) return r;
+            }
+            r = wait_all_gpu(g);
             if (r != 0) return r;
 
             /* Phase B: parallel CDNA3 deterministic XGMI peer-load reduction. */
@@ -589,7 +665,6 @@ int amdoss_coll_allreduce_f32_p2p(amdoss_coll_group *g,
         uint64_t chunk_elems = g->staging_bytes / sizeof(float);
         for (uint64_t off = 0; off < count; off += chunk_elems) {
             uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
-            uint32_t nb = (uint32_t)(n * sizeof(float));
             uint64_t boff = off * sizeof(float);
             uint64_t src_vas[AMDOSS_COLL_MAX_RANKS];
             for (uint32_t i = 0; i < g->world_size; ++i)
@@ -609,14 +684,18 @@ int amdoss_coll_allreduce_f32_p2p(amdoss_coll_group *g,
             r = wait_all_gpu(g);
             if (r != 0) return r;
 
-            /* Local HBM writeback on all ranks in parallel. */
+            /* Local 5 TB/s HBM3E writeback on all ranks in parallel. */
             for (uint32_t i = 0; i < g->world_size; ++i) {
-                r = amdoss_kfd_sdma_copy_async(g->sdma_q[i],
-                                               amdoss_kfd_buffer_address(g->staging[i]),
-                                               src_vas[i], nb);
+                r = launch_gpu_copy_dwords(g, i,
+                                           amdoss_kfd_buffer_address(g->staging[i]),
+                                           src_vas[i], (uint32_t)n);
                 if (r != 0) return r;
             }
-            r = wait_all_sdma(g);
+            for (uint32_t i = 0; i < g->world_size; ++i) {
+                r = amdoss_gpu_flush(g->gpus[i]);
+                if (r != 0) return r;
+            }
+            r = wait_all_gpu(g);
             if (r != 0) return r;
         }
         return 0;
