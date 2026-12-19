@@ -167,6 +167,12 @@ target_compile_options(amdoss-coll-live-test PRIVATE -Wall -Wextra -Wpedantic -W
 add_test(NAME coll-live COMMAND amdoss-coll-live-test)
 set_tests_properties(coll-live PROPERTIES SKIP_RETURN_CODE 77)
 
+add_executable(amdoss-ops-train-e2e-test tests/ops_train_e2e.c)
+target_link_libraries(amdoss-ops-train-e2e-test PRIVATE amdoss_ops amdoss_coll amdoss_kfd m)
+target_compile_options(amdoss-ops-train-e2e-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME ops-train-e2e COMMAND amdoss-ops-train-e2e-test)
+set_tests_properties(ops-train-e2e PROPERTIES SKIP_RETURN_CODE 77)
+
 add_executable(amdoss-aie2p-as tools/amdoss_aie2p_as.c)
 target_link_libraries(amdoss-aie2p-as PRIVATE amdoss_npu)
 target_compile_options(amdoss-aie2p-as PRIVATE -Wall -Wextra -Wpedantic -Werror)

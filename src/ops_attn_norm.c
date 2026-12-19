@@ -880,6 +880,251 @@ static const char k_mod_scatter_add_src[] =
     "  global_store_short v2, v4, s[10:11]\n"
     ".Lwt:\n  s_waitcnt vmcnt(0)\n.Ldone:\n  s_endpgm\n.end_kernel\n";
 
+/* ---- 6. Embedding Fwd/Bwd, Elem Add/Cast/Scale/Norm, Transpose BSHD ---- */
+struct ka_emb {
+    uint64_t ids_va, tbl_va, io_va;
+    uint32_t num_tokens, vocab_size, hidden_dim, flags; /* bit0: bf16 */
+};
+
+static const char k_embedding_fwd_src[] =
+    ".target gfx942\n.kernel ops_embedding_fwd\n"
+    "  .wave64\n  .workgroup_id x y\n"
+    "  .vgprs 8\n  .sgprs 28\n  .kernarg_size 40\n  .max_workgroup_size 256\n"
+    "  s_load_dwordx4 s[4:7], s[0:1], 0x0\n"    /* ids, tbl */
+    "  s_load_dwordx4 s[8:11], s[0:1], 0x10\n"  /* out, T, V */
+    "  s_load_dwordx2 s[12:13], s[0:1], 0x20\n" /* D, flags */
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  s_lshl_b32 s14, s2, 8\n  v_add_u32_e32 v1, s14, v0\n" /* col */
+    "  v_cmp_gt_u32_e32 vcc, s12, v1\n  s_and_saveexec_b64 s[16:17], vcc\n"
+    "  s_cbranch_execz .Ldone\n"
+    "  s_lshl_b32 s18, s3, 2\n  s_load_dword s19, s[4:5], s18\n  s_waitcnt lgkmcnt(0)\n" /* tok_id */
+    "  s_cmp_lt_u32 s19, s11\n  s_cbranch_scc0 .Ldone\n"
+    "  s_and_b32 s20, s13, 1\n  s_cmp_eq_u32 s20, 0\n  s_cbranch_scc0 .L16\n"
+    "  s_lshl_b32 s21, s12, 2\n"
+    "  s_mul_i32 s22, s19, s21\n  s_mul_hi_u32 s23, s19, s21\n"
+    "  s_add_u32 s6, s6, s22\n    s_addc_u32 s7, s7, s23\n"
+    "  s_mul_i32 s22, s3, s21\n   s_mul_hi_u32 s23, s3, s21\n"
+    "  s_add_u32 s8, s8, s22\n    s_addc_u32 s9, s9, s23\n"
+    "  v_lshlrev_b32_e32 v2, 2, v1\n"
+    "  global_load_dword v3, v2, s[6:7]\n  s_waitcnt vmcnt(0)\n"
+    "  global_store_dword v2, v3, s[8:9]\n  s_branch .Lwt\n"
+    ".L16:\n"
+    "  s_lshl_b32 s21, s12, 1\n"
+    "  s_mul_i32 s22, s19, s21\n  s_mul_hi_u32 s23, s19, s21\n"
+    "  s_add_u32 s6, s6, s22\n    s_addc_u32 s7, s7, s23\n"
+    "  s_mul_i32 s22, s3, s21\n   s_mul_hi_u32 s23, s3, s21\n"
+    "  s_add_u32 s8, s8, s22\n    s_addc_u32 s9, s9, s23\n"
+    "  v_lshlrev_b32_e32 v2, 1, v1\n"
+    "  global_load_ushort v3, v2, s[6:7]\n  s_waitcnt vmcnt(0)\n"
+    "  global_store_short v2, v3, s[8:9]\n"
+    ".Lwt:\n  s_waitcnt vmcnt(0)\n.Ldone:\n  s_endpgm\n.end_kernel\n";
+
+/* Deterministic embedding backward: grid=(ceil(D/256), V, 1). Zero atomics! */
+static const char k_embedding_bwd_src[] =
+    ".target gfx942\n.kernel ops_embedding_bwd\n"
+    "  .wave64\n  .workgroup_id x y\n"
+    "  .vgprs 10\n  .sgprs 32\n  .kernarg_size 40\n  .max_workgroup_size 256\n"
+    "  s_load_dwordx4 s[4:7], s[0:1], 0x0\n"    /* ids, d_tbl_f32 */
+    "  s_load_dwordx4 s[8:11], s[0:1], 0x10\n"  /* d_out, T, V */
+    "  s_load_dwordx2 s[12:13], s[0:1], 0x20\n" /* D, flags(bit0:dout_bf16, bit1:zero) */
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  s_lshl_b32 s14, s2, 8\n  v_add_u32_e32 v1, s14, v0\n" /* col */
+    "  v_cmp_gt_u32_e32 vcc, s12, v1\n  s_and_saveexec_b64 s[16:17], vcc\n"
+    "  s_cbranch_execz .Ldone\n"
+    "  ; d_tbl row s3 (v), byte stride = D*4\n"
+    "  s_lshl_b32 s18, s12, 2\n"
+    "  s_mul_i32 s20, s3, s18\n  s_mul_hi_u32 s21, s3, s18\n"
+    "  s_add_u32 s6, s6, s20\n   s_addc_u32 s7, s7, s21\n"
+    "  v_lshlrev_b32_e32 v2, 2, v1\n"
+    "  v_mov_b32_e32 v3, 0\n"
+    "  s_and_b32 s22, s13, 2\n  s_cmp_eq_u32 s22, 0\n  s_cbranch_scc0 .Lz_ok\n"
+    "  global_load_dword v3, v2, s[6:7]\n  s_waitcnt vmcnt(0)\n"
+    ".Lz_ok:\n"
+    "  s_and_b32 s23, s13, 1\n" /* dout_bf16 */
+    "  s_cmp_eq_u32 s23, 0\n  s_cbranch_scc0 .Lds16\n"
+    "  s_lshl_b32 s24, s12, 2\n  v_lshlrev_b32_e32 v4, 2, v1\n  s_branch .Lds_ok\n"
+    ".Lds16:\n  s_lshl_b32 s24, s12, 1\n  v_lshlrev_b32_e32 v4, 1, v1\n"
+    ".Lds_ok:\n"
+    "  s_mov_b32 s25, 0\n" /* t = 0 */
+    ".Ltloop:\n"
+    "  s_cmp_lt_u32 s25, s10\n  s_cbranch_scc0 .Ltdone\n"
+    "  s_lshl_b32 s26, s25, 2\n  s_load_dword s27, s[4:5], s26\n  s_waitcnt lgkmcnt(0)\n"
+    "  s_cmp_eq_u32 s27, s3\n  s_cbranch_scc0 .Ltnext\n"
+    "  s_cmp_eq_u32 s23, 0\n  s_cbranch_scc0 .Lld16\n"
+    "  global_load_dword v5, v4, s[8:9]\n  s_waitcnt vmcnt(0)\n  s_branch .Lacc\n"
+    ".Lld16:\n"
+    "  global_load_ushort v5, v4, s[8:9]\n  s_waitcnt vmcnt(0)\n  v_lshlrev_b32_e32 v5, 16, v5\n"
+    ".Lacc:\n  v_add_f32_e32 v3, v3, v5\n"
+    ".Ltnext:\n"
+    "  s_add_u32 s8, s8, s24\n  s_addc_u32 s9, s9, 0\n"
+    "  s_add_u32 s25, s25, 1\n  s_branch .Ltloop\n"
+    ".Ltdone:\n"
+    "  global_store_dword v2, v3, s[6:7]\n  s_waitcnt vmcnt(0)\n"
+    ".Ldone:\n  s_endpgm\n.end_kernel\n";
+
+struct ka_elem_arith {
+    uint64_t a_va, b_va, dst_va;
+    uint32_t count, flags;
+    float alpha, beta;
+};
+
+static const char k_elem_add_src[] =
+    ".target gfx942\n.kernel ops_elem_add\n"
+    "  .wave64\n  .workgroup_id x\n"
+    "  .vgprs 8\n  .sgprs 24\n  .kernarg_size 40\n  .max_workgroup_size 256\n"
+    "  s_load_dwordx4 s[4:7], s[0:1], 0x0\n"    /* a, b */
+    "  s_load_dwordx4 s[8:11], s[0:1], 0x10\n"  /* dst, count, flags(bit0:bf16) */
+    "  s_load_dwordx2 s[12:13], s[0:1], 0x20\n" /* alpha, beta */
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  s_lshl_b32 s14, s2, 8\n  v_add_u32_e32 v1, s14, v0\n"
+    "  v_cmp_gt_u32_e32 vcc, s10, v1\n  s_and_saveexec_b64 s[16:17], vcc\n"
+    "  s_cbranch_execz .Ldone\n"
+    "  s_and_b32 s15, s11, 1\n  s_cmp_eq_u32 s15, 0\n  s_cbranch_scc0 .L16\n"
+    "  v_lshlrev_b32_e32 v2, 2, v1\n"
+    "  global_load_dword v3, v2, s[4:5]\n  global_load_dword v4, v2, s[6:7]\n"
+    "  s_waitcnt vmcnt(0)\n"
+    "  v_mul_f32_e32 v3, s12, v3\n  v_mul_f32_e32 v4, s13, v4\n  v_add_f32_e32 v3, v3, v4\n"
+    "  global_store_dword v2, v3, s[8:9]\n  s_branch .Lwt\n"
+    ".L16:\n"
+    "  v_lshlrev_b32_e32 v2, 1, v1\n"
+    "  global_load_ushort v3, v2, s[4:5]\n  global_load_ushort v4, v2, s[6:7]\n"
+    "  s_waitcnt vmcnt(0)\n  v_lshlrev_b32_e32 v3, 16, v3\n  v_lshlrev_b32_e32 v4, 16, v4\n"
+    "  v_mul_f32_e32 v3, s12, v3\n  v_mul_f32_e32 v4, s13, v4\n  v_add_f32_e32 v3, v3, v4\n"
+    "  v_lshrrev_b32_e32 v5, 16, v3\n  v_and_b32_e32 v5, 1, v5\n"
+    "  v_add_u32_e32 v5, 0x7fff, v5\n  v_add_u32_e32 v3, v3, v5\n  v_lshrrev_b32_e32 v3, 16, v3\n"
+    "  global_store_short v2, v3, s[8:9]\n"
+    ".Lwt:\n  s_waitcnt vmcnt(0)\n.Ldone:\n  s_endpgm\n.end_kernel\n";
+
+static const char k_elem_cast_src[] =
+    ".target gfx942\n.kernel ops_elem_cast\n"
+    "  .wave64\n  .workgroup_id x\n"
+    "  .vgprs 8\n  .sgprs 20\n  .kernarg_size 40\n  .max_workgroup_size 256\n"
+    "  s_load_dwordx4 s[4:7], s[0:1], 0x0\n"    /* src, pad */
+    "  s_load_dwordx4 s[8:11], s[0:1], 0x10\n"  /* dst, count, flags(bit0:src_bf16, bit1:dst_bf16) */
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  s_lshl_b32 s14, s2, 8\n  v_add_u32_e32 v1, s14, v0\n"
+    "  v_cmp_gt_u32_e32 vcc, s10, v1\n  s_and_saveexec_b64 s[16:17], vcc\n"
+    "  s_cbranch_execz .Ldone\n"
+    "  s_and_b32 s12, s11, 1\n  s_cmp_eq_u32 s12, 0\n  s_cbranch_scc0 .Lld16\n"
+    "  v_lshlrev_b32_e32 v2, 2, v1\n  global_load_dword v3, v2, s[4:5]\n  s_waitcnt vmcnt(0)\n"
+    "  s_branch .Lst\n"
+    ".Lld16:\n"
+    "  v_lshlrev_b32_e32 v2, 1, v1\n  global_load_ushort v3, v2, s[4:5]\n  s_waitcnt vmcnt(0)\n"
+    "  v_lshlrev_b32_e32 v3, 16, v3\n"
+    ".Lst:\n"
+    "  s_and_b32 s13, s11, 2\n  s_cmp_eq_u32 s13, 0\n  s_cbranch_scc0 .Lst16\n"
+    "  v_lshlrev_b32_e32 v2, 2, v1\n  global_store_dword v2, v3, s[8:9]\n  s_branch .Lwt\n"
+    ".Lst16:\n"
+    "  v_lshrrev_b32_e32 v4, 16, v3\n  v_and_b32_e32 v4, 1, v4\n"
+    "  v_add_u32_e32 v4, 0x7fff, v4\n  v_add_u32_e32 v3, v3, v4\n  v_lshrrev_b32_e32 v3, 16, v3\n"
+    "  v_lshlrev_b32_e32 v2, 1, v1\n  global_store_short v2, v3, s[8:9]\n"
+    ".Lwt:\n  s_waitcnt vmcnt(0)\n.Ldone:\n  s_endpgm\n.end_kernel\n";
+
+static char *gen_grad_norm_sq(void) {
+    /* Grid = {num_partials, 1, 1}, WG = {64, 1, 1}. Each wave grid-strides over
+     * count elements, accumulates sum(x^2) with wave64 DPP, writes out[wgid_x]. */
+    struct ops_sb s = {0};
+    ops_sb_add(&s,
+        ".target gfx942\n.kernel ops_grad_norm_sq\n"
+        "  .wave64\n  .workgroup_id x\n"
+        "  .vgprs 8\n  .sgprs 24\n  .kernarg_size 40\n  .max_workgroup_size 64\n"
+        "  s_load_dwordx4 s[4:7], s[0:1], 0x0\n"    /* grad, out_partial */
+        "  s_load_dwordx4 s[8:11], s[0:1], 0x10\n"  /* unused, count=s10, flags=s11(bit0:bf16) */
+        "  s_load_dword s12, s[0:1], 0x20\n"        /* stride = num_partials * 64 */
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_lshl_b32 s14, s2, 6\n  v_add_u32_e32 v1, s14, v0\n" /* idx */
+        "  v_mov_b32_e32 v3, 0\n"
+        "  s_and_b32 s15, s11, 1\n"
+        ".Llp:\n"
+        "  v_cmp_gt_u32_e32 vcc, s10, v1\n  s_and_saveexec_b64 s[16:17], vcc\n"
+        "  s_cbranch_execz .Ldn\n"
+        "  s_cmp_eq_u32 s15, 0\n  s_cbranch_scc0 .L16\n"
+        "  v_lshlrev_b32_e32 v2, 2, v1\n  global_load_dword v4, v2, s[4:5]\n  s_waitcnt vmcnt(0)\n"
+        "  s_branch .Lfma\n"
+        ".L16:\n"
+        "  v_lshlrev_b32_e32 v2, 1, v1\n  global_load_ushort v4, v2, s[4:5]\n  s_waitcnt vmcnt(0)\n"
+        "  v_lshlrev_b32_e32 v4, 16, v4\n"
+        ".Lfma:\n  v_fma_f32 v3, v4, v4, v3\n"
+        "  s_mov_b64 exec, s[16:17]\n  v_add_u32_e32 v1, s12, v1\n  s_branch .Llp\n"
+        ".Ldn:\n  s_mov_b64 exec, s[16:17]\n");
+    ops_emit_wave64_sum_f32(&s, 3, 18);
+    ops_sb_add(&s,
+        "  v_cmp_eq_u32_e32 vcc, 0, v0\n  s_and_saveexec_b64 s[16:17], vcc\n"
+        "  s_lshl_b32 s19, s2, 2\n  v_mov_b32_e32 v2, s19\n"
+        "  global_store_dword v2, v3, s[6:7]\n  s_waitcnt vmcnt(0)\n"
+        "  s_endpgm\n.end_kernel\n");
+    return s.err ? (ops_sb_free(&s), NULL) : s.buf;
+}
+
+static const char k_elem_scale_src[] =
+    ".target gfx942\n.kernel ops_elem_scale\n"
+    "  .wave64\n  .workgroup_id x\n"
+    "  .vgprs 8\n  .sgprs 20\n  .kernarg_size 40\n  .max_workgroup_size 256\n"
+    "  s_load_dwordx4 s[4:7], s[0:1], 0x0\n"    /* buf */
+    "  s_load_dwordx4 s[8:11], s[0:1], 0x10\n"  /* unused, count=s10, flags=s11(bit0:bf16) */
+    "  s_load_dword s12, s[0:1], 0x20\n"        /* scale */
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  s_lshl_b32 s14, s2, 8\n  v_add_u32_e32 v1, s14, v0\n"
+    "  v_cmp_gt_u32_e32 vcc, s10, v1\n  s_and_saveexec_b64 s[16:17], vcc\n"
+    "  s_cbranch_execz .Ldone\n"
+    "  s_and_b32 s15, s11, 1\n  s_cmp_eq_u32 s15, 0\n  s_cbranch_scc0 .L16\n"
+    "  v_lshlrev_b32_e32 v2, 2, v1\n  global_load_dword v3, v2, s[4:5]\n  s_waitcnt vmcnt(0)\n"
+    "  v_mul_f32_e32 v3, s12, v3\n  global_store_dword v2, v3, s[4:5]\n  s_branch .Lwt\n"
+    ".L16:\n"
+    "  v_lshlrev_b32_e32 v2, 1, v1\n  global_load_ushort v3, v2, s[4:5]\n  s_waitcnt vmcnt(0)\n"
+    "  v_lshlrev_b32_e32 v3, 16, v3\n  v_mul_f32_e32 v3, s12, v3\n"
+    "  v_lshrrev_b32_e32 v4, 16, v3\n  v_and_b32_e32 v4, 1, v4\n"
+    "  v_add_u32_e32 v4, 0x7fff, v4\n  v_add_u32_e32 v3, v3, v4\n  v_lshrrev_b32_e32 v3, 16, v3\n"
+    "  global_store_short v2, v3, s[4:5]\n"
+    ".Lwt:\n  s_waitcnt vmcnt(0)\n.Ldone:\n  s_endpgm\n.end_kernel\n";
+
+struct ka_transpose_bshd {
+    uint64_t src_va, dst_va;
+    uint32_t batch, seq_len, num_heads, head_dim, flags, pad; /* bit0:bf16, bit1:to_bhsd */
+};
+
+static const char k_transpose_bshd_src[] =
+    ".target gfx942\n.kernel ops_transpose_bshd\n"
+    "  .wave64\n  .workgroup_id x y z\n"
+    "  .vgprs 8\n  .sgprs 32\n  .kernarg_size 40\n  .max_workgroup_size 256\n"
+    "  ; wgid_x=s2 (seq s), wgid_y=s3 (head h), wgid_z=s4 (batch b), tid=v0 (dim d)\n"
+    "  s_load_dwordx2 s[6:7], s[0:1], 0x0\n"    /* src=s[6:7] */
+    "  s_load_dwordx2 s[8:9], s[0:1], 0x8\n"    /* dst=s[8:9] */
+    "  s_load_dwordx2 s[10:11], s[0:1], 0x10\n" /* B=s10, S=s11 */
+    "  s_load_dwordx2 s[12:13], s[0:1], 0x18\n" /* H=s12, D=s13 */
+    "  s_load_dword s14, s[0:1], 0x20\n"        /* flags */
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  v_cmp_gt_u32_e32 vcc, s13, v0\n  s_and_saveexec_b64 s[16:17], vcc\n"
+    "  s_cbranch_execz .Ldone\n"
+    "  ; bshd_row = (b * S + s) * H + h; bhsd_row = (b * H + h) * S + s\n"
+    "  s_mul_i32 s18, s4, s11\n  s_add_u32 s18, s18, s2\n  s_mul_i32 s18, s18, s12\n  s_add_u32 s18, s18, s3\n"
+    "  s_mul_i32 s19, s4, s12\n  s_add_u32 s19, s19, s3\n  s_mul_i32 s19, s19, s11\n  s_add_u32 s19, s19, s2\n"
+    "  s_and_b32 s20, s14, 2\n  s_cmp_eq_u32 s20, 0\n  s_cbranch_scc0 .Lto_bhsd\n"
+    "  ; bhsd -> bshd: src_row = s19, dst_row = s18\n"
+    "  s_mov_b32 s21, s19\n  s_mov_b32 s22, s18\n  s_branch .Lrows_ok\n"
+    ".Lto_bhsd:\n"
+    "  s_mov_b32 s21, s18\n  s_mov_b32 s22, s19\n"
+    ".Lrows_ok:\n"
+    "  s_and_b32 s23, s14, 1\n  s_cmp_eq_u32 s23, 0\n  s_cbranch_scc0 .L16\n"
+    "  s_lshl_b32 s24, s13, 2\n"
+    "  s_mul_i32 s25, s21, s24\n  s_mul_hi_u32 s26, s21, s24\n"
+    "  s_add_u32 s6, s6, s25\n    s_addc_u32 s7, s7, s26\n"
+    "  s_mul_i32 s25, s22, s24\n  s_mul_hi_u32 s26, s22, s24\n"
+    "  s_add_u32 s8, s8, s25\n    s_addc_u32 s9, s9, s26\n"
+    "  v_lshlrev_b32_e32 v1, 2, v0\n"
+    "  global_load_dword v2, v1, s[6:7]\n  s_waitcnt vmcnt(0)\n"
+    "  global_store_dword v1, v2, s[8:9]\n  s_branch .Lwt\n"
+    ".L16:\n"
+    "  s_lshl_b32 s24, s13, 1\n"
+    "  s_mul_i32 s25, s21, s24\n  s_mul_hi_u32 s26, s21, s24\n"
+    "  s_add_u32 s6, s6, s25\n    s_addc_u32 s7, s7, s26\n"
+    "  s_mul_i32 s25, s22, s24\n  s_mul_hi_u32 s26, s22, s24\n"
+    "  s_add_u32 s8, s8, s25\n    s_addc_u32 s9, s9, s26\n"
+    "  v_lshlrev_b32_e32 v1, 1, v0\n"
+    "  global_load_ushort v2, v1, s[6:7]\n  s_waitcnt vmcnt(0)\n"
+    "  global_store_short v1, v2, s[8:9]\n"
+    ".Lwt:\n  s_waitcnt vmcnt(0)\n.Ldone:\n  s_endpgm\n.end_kernel\n";
+
 /* ---- Module Lookup & Public Entry Points ------------------------------- */
 
 const char *ops_attn_norm_kernel_src(enum amdoss_ops_kid kid, char **owned_out) {
@@ -899,6 +1144,13 @@ const char *ops_attn_norm_kernel_src(enum amdoss_ops_kid kid, char **owned_out) 
     case OPS_KID_RELU2_BWD:          return k_relu2_bwd_src;
     case OPS_KID_MOD_COMPACT:        return k_mod_compact_src;
     case OPS_KID_MOD_SCATTER_ADD:    return k_mod_scatter_add_src;
+    case OPS_KID_EMBEDDING_FWD:      return k_embedding_fwd_src;
+    case OPS_KID_EMBEDDING_BWD:      return k_embedding_bwd_src;
+    case OPS_KID_ELEM_ADD:           return k_elem_add_src;
+    case OPS_KID_ELEM_CAST:          return k_elem_cast_src;
+    case OPS_KID_GRAD_NORM_SQ:       *owned_out = gen_grad_norm_sq(); return *owned_out;
+    case OPS_KID_ELEM_SCALE:         return k_elem_scale_src;
+    case OPS_KID_TRANSPOSE_BSHD:     return k_transpose_bshd_src;
     default: return NULL;
     }
 }
@@ -1115,4 +1367,128 @@ int amdoss_ops_mod_scatter_add(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *y_c
     };
     return ops_launch(ctx, OPS_KID_MOD_SCATTER_ADD, 256u, 1u, 1u,
                       (hidden_dim + 255u) / 256u, k_active, 1u, &ka, 1);
+}
+
+int amdoss_ops_embedding_fwd(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *token_ids_u32,
+                             const amdoss_gpu_buffer *table, amdoss_gpu_buffer *out,
+                             uint32_t num_tokens, uint32_t vocab_size, uint32_t hidden_dim,
+                             enum amdoss_ops_dtype io_dtype) {
+    if (!ctx || !token_ids_u32 || !table || !out || !num_tokens || !vocab_size || !hidden_dim)
+        return -EINVAL;
+    if (io_dtype != AMDOSS_DTYPE_F32 && io_dtype != AMDOSS_DTYPE_BF16) return -EINVAL;
+    struct ka_emb ka = {
+        .ids_va = amdoss_gpu_buffer_address(token_ids_u32),
+        .tbl_va = amdoss_gpu_buffer_address(table),
+        .io_va = amdoss_gpu_buffer_address(out),
+        .num_tokens = num_tokens, .vocab_size = vocab_size, .hidden_dim = hidden_dim,
+        .flags = (io_dtype == AMDOSS_DTYPE_BF16) ? 1u : 0u,
+    };
+    return ops_launch(ctx, OPS_KID_EMBEDDING_FWD, 256u, 1u, 1u,
+                      (hidden_dim + 255u) / 256u, num_tokens, 1u, &ka, 1);
+}
+
+int amdoss_ops_embedding_bwd(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *token_ids_u32,
+                             const amdoss_gpu_buffer *d_out, amdoss_gpu_buffer *d_table_f32,
+                             uint32_t num_tokens, uint32_t vocab_size, uint32_t hidden_dim,
+                             enum amdoss_ops_dtype dout_dtype, int zero_d_table) {
+    if (!ctx || !token_ids_u32 || !d_out || !d_table_f32 || !num_tokens || !vocab_size || !hidden_dim)
+        return -EINVAL;
+    if (dout_dtype != AMDOSS_DTYPE_F32 && dout_dtype != AMDOSS_DTYPE_BF16) return -EINVAL;
+    struct ka_emb ka = {
+        .ids_va = amdoss_gpu_buffer_address(token_ids_u32),
+        .tbl_va = amdoss_gpu_buffer_address(d_table_f32),
+        .io_va = amdoss_gpu_buffer_address(d_out),
+        .num_tokens = num_tokens, .vocab_size = vocab_size, .hidden_dim = hidden_dim,
+        .flags = (dout_dtype == AMDOSS_DTYPE_BF16 ? 1u : 0u) | (zero_d_table ? 2u : 0u),
+    };
+    return ops_launch(ctx, OPS_KID_EMBEDDING_BWD, 256u, 1u, 1u,
+                      (hidden_dim + 255u) / 256u, vocab_size, 1u, &ka, 1);
+}
+
+int amdoss_ops_add(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *a, const amdoss_gpu_buffer *b,
+                   amdoss_gpu_buffer *dst, uint64_t count, float alpha, float beta,
+                   enum amdoss_ops_dtype io_dtype) {
+    if (!ctx || !a || !b || !dst || !count || count > UINT32_MAX) return -EINVAL;
+    if (io_dtype != AMDOSS_DTYPE_F32 && io_dtype != AMDOSS_DTYPE_BF16) return -EINVAL;
+    struct ka_elem_arith ka = {
+        .a_va = amdoss_gpu_buffer_address(a),
+        .b_va = amdoss_gpu_buffer_address(b),
+        .dst_va = amdoss_gpu_buffer_address(dst),
+        .count = (uint32_t)count,
+        .flags = (io_dtype == AMDOSS_DTYPE_BF16) ? 1u : 0u,
+        .alpha = alpha, .beta = beta,
+    };
+    return ops_launch(ctx, OPS_KID_ELEM_ADD, 256u, 1u, 1u,
+                      ((uint32_t)count + 255u) / 256u, 1u, 1u, &ka, 1);
+}
+
+int amdoss_ops_cast(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *src,
+                    enum amdoss_ops_dtype src_dtype, amdoss_gpu_buffer *dst,
+                    enum amdoss_ops_dtype dst_dtype, uint64_t count) {
+    if (!ctx || !src || !dst || !count || count > UINT32_MAX) return -EINVAL;
+    if ((src_dtype != AMDOSS_DTYPE_F32 && src_dtype != AMDOSS_DTYPE_BF16) ||
+        (dst_dtype != AMDOSS_DTYPE_F32 && dst_dtype != AMDOSS_DTYPE_BF16))
+        return -EINVAL;
+    struct ka_elem_arith ka = {
+        .a_va = amdoss_gpu_buffer_address(src),
+        .dst_va = amdoss_gpu_buffer_address(dst),
+        .count = (uint32_t)count,
+        .flags = (src_dtype == AMDOSS_DTYPE_BF16 ? 1u : 0u) |
+                 (dst_dtype == AMDOSS_DTYPE_BF16 ? 2u : 0u),
+    };
+    return ops_launch(ctx, OPS_KID_ELEM_CAST, 256u, 1u, 1u,
+                      ((uint32_t)count + 255u) / 256u, 1u, 1u, &ka, 1);
+}
+
+int amdoss_ops_grad_norm_sq(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *grad,
+                            uint64_t count, enum amdoss_ops_dtype dtype,
+                            amdoss_gpu_buffer *out_partial_f32,
+                            uint32_t max_partials, uint32_t *out_num_partials) {
+    if (!ctx || !grad || !out_partial_f32 || !count || count > UINT32_MAX || !max_partials)
+        return -EINVAL;
+    if (dtype != AMDOSS_DTYPE_F32 && dtype != AMDOSS_DTYPE_BF16) return -EINVAL;
+    uint32_t np = ((uint32_t)count + 255u) / 256u;
+    if (np > max_partials) np = max_partials;
+    if (np == 0u) np = 1u;
+    if (out_num_partials) *out_num_partials = np;
+    struct ka_elem_arith ka;
+    memset(&ka, 0, sizeof(ka));
+    ka.a_va = amdoss_gpu_buffer_address(grad);
+    ka.b_va = amdoss_gpu_buffer_address(out_partial_f32);
+    ka.count = (uint32_t)count;
+    ka.flags = (dtype == AMDOSS_DTYPE_BF16) ? 1u : 0u;
+    uint32_t stride = np * 64u;
+    memcpy(&ka.alpha, &stride, sizeof(stride));
+    return ops_launch(ctx, OPS_KID_GRAD_NORM_SQ, 64u, 1u, 1u, np, 1u, 1u, &ka, 1);
+}
+
+int amdoss_ops_scale(amdoss_ops_ctx *ctx, amdoss_gpu_buffer *buf, uint64_t count,
+                     float scale, enum amdoss_ops_dtype io_dtype) {
+    if (!ctx || !buf || !count || count > UINT32_MAX) return -EINVAL;
+    if (io_dtype != AMDOSS_DTYPE_F32 && io_dtype != AMDOSS_DTYPE_BF16) return -EINVAL;
+    struct ka_elem_arith ka;
+    memset(&ka, 0, sizeof(ka));
+    ka.a_va = amdoss_gpu_buffer_address(buf);
+    ka.count = (uint32_t)count;
+    ka.flags = (io_dtype == AMDOSS_DTYPE_BF16) ? 1u : 0u;
+    ka.alpha = scale;
+    return ops_launch(ctx, OPS_KID_ELEM_SCALE, 256u, 1u, 1u,
+                      ((uint32_t)count + 255u) / 256u, 1u, 1u, &ka, 1);
+}
+
+int amdoss_ops_transpose_bshd(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *src,
+                              amdoss_gpu_buffer *dst, uint32_t batch, uint32_t seq_len,
+                              uint32_t num_heads, uint32_t head_dim, int to_bhsd,
+                              enum amdoss_ops_dtype io_dtype) {
+    if (!ctx || !src || !dst || !batch || !seq_len || !num_heads || !head_dim || head_dim > 256u)
+        return -EINVAL;
+    if (io_dtype != AMDOSS_DTYPE_F32 && io_dtype != AMDOSS_DTYPE_BF16) return -EINVAL;
+    struct ka_transpose_bshd ka = {
+        .src_va = amdoss_gpu_buffer_address(src),
+        .dst_va = amdoss_gpu_buffer_address(dst),
+        .batch = batch, .seq_len = seq_len, .num_heads = num_heads, .head_dim = head_dim,
+        .flags = (io_dtype == AMDOSS_DTYPE_BF16 ? 1u : 0u) | (to_bhsd ? 2u : 0u),
+    };
+    return ops_launch(ctx, OPS_KID_TRANSPOSE_BSHD, 256u, 1u, 1u,
+                      seq_len, num_heads, batch, &ka, 1);
 }

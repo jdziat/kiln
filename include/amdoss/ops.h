@@ -331,7 +331,7 @@ struct amdoss_ops_moe_gemm_desc {
     const amdoss_gpu_buffer *lora_a;         /* optional [E, R, K] BF16, or NULL */
     const amdoss_gpu_buffer *lora_b;         /* optional [E, N, R] BF16, or NULL */
     const amdoss_gpu_buffer *expert_offsets; /* [E + 1] uint32 from moe_plan */
-    const amdoss_gpu_buffer *sorted_tokens;  /* [total_slots] uint32 from moe_plan */
+    const amdoss_gpu_buffer *sorted_tokens;  /* [total_slots] uint32 from moe_plan, or NULL for identity slot index */
     amdoss_gpu_buffer *y;                    /* [total_slots, N] F32 or BF16 */
     uint32_t num_tokens;
     uint32_t total_slots;
@@ -346,6 +346,57 @@ struct amdoss_ops_moe_gemm_desc {
 
 int amdoss_ops_grouped_moe_gemm(amdoss_ops_ctx *ctx,
                                 const struct amdoss_ops_moe_gemm_desc *desc);
+
+/* Deterministic Top-K weighted MoE output combine Fwd & Bwd (zero atomics).
+ * Forward:  out[t, n] = sum_{s: sorted_tokens[s] == t} w[s] * y_routed[s, n]
+ * Backward: d_y_routed[s, n] = w[s] * d_out[sorted_tokens[s], n] */
+int amdoss_ops_moe_combine_fwd(amdoss_ops_ctx *ctx,
+                               const amdoss_gpu_buffer *y_routed,
+                               const amdoss_gpu_buffer *sorted_tokens,
+                               const amdoss_gpu_buffer *sorted_weights, /* optional */
+                               amdoss_gpu_buffer *out,
+                               uint32_t num_tokens, uint32_t total_slots,
+                               uint32_t hidden_dim,
+                               enum amdoss_ops_dtype io_dtype);
+
+int amdoss_ops_moe_combine_bwd(amdoss_ops_ctx *ctx,
+                               const amdoss_gpu_buffer *d_out,
+                               const amdoss_gpu_buffer *sorted_tokens,
+                               const amdoss_gpu_buffer *sorted_weights, /* optional */
+                               amdoss_gpu_buffer *d_y_routed,
+                               uint32_t num_tokens, uint32_t total_slots,
+                               uint32_t hidden_dim,
+                               enum amdoss_ops_dtype io_dtype);
+
+/* Zero-CPU-sync Grouped MoE + Fused LoRA Backward (dX, dW, dLoRA_A, dLoRA_B).
+ * All output gradient buffers are optional (NULL skips that gradient) and
+ * stored in F32. When zero_grads != 0, non-NULL output grads are zeroed first. */
+struct amdoss_ops_moe_bwd_desc {
+    const amdoss_gpu_buffer *x;              /* [T, K] BF16 or F32 */
+    const amdoss_gpu_buffer *w;              /* [E, N, K] BF16 */
+    const amdoss_gpu_buffer *lora_a;         /* optional [E, R, K] BF16 */
+    const amdoss_gpu_buffer *lora_b;         /* optional [E, N, R] BF16 */
+    const amdoss_gpu_buffer *d_y;            /* [total_slots, N] F32 or BF16 */
+    const amdoss_gpu_buffer *expert_offsets; /* [E + 1] uint32 */
+    const amdoss_gpu_buffer *sorted_tokens;  /* [total_slots] uint32, or NULL for identity slot index */
+    amdoss_gpu_buffer *d_x;                  /* optional [T, K] F32 */
+    amdoss_gpu_buffer *d_w;                  /* optional [E, N, K] F32 */
+    amdoss_gpu_buffer *d_lora_a;             /* optional [E, R, K] F32 */
+    amdoss_gpu_buffer *d_lora_b;             /* optional [E, N, R] F32 */
+    uint32_t num_tokens;
+    uint32_t total_slots;
+    uint32_t num_experts;
+    uint32_t n;
+    uint32_t k;
+    uint32_t lora_rank;
+    float lora_scale;
+    enum amdoss_ops_dtype x_dtype;           /* F32 or BF16 */
+    enum amdoss_ops_dtype dy_dtype;          /* F32 or BF16 */
+    int zero_grads;
+};
+
+int amdoss_ops_grouped_moe_bwd(amdoss_ops_ctx *ctx,
+                               const struct amdoss_ops_moe_bwd_desc *desc);
 
 /* ---- 2. Cut-Cross-Entropy (CCE) + Top-K JSD/Self-KL + Rho-1 ------------ */
 
@@ -512,6 +563,61 @@ int amdoss_ops_mod_scatter_add(amdoss_ops_ctx *ctx,
                                amdoss_gpu_buffer *y_full,
                                uint32_t k_active, uint32_t hidden_dim,
                                enum amdoss_ops_dtype io_dtype);
+
+/* Token Embedding Lookup Fwd + Deterministic Scatter-Add Bwd (zero atomics). */
+int amdoss_ops_embedding_fwd(amdoss_ops_ctx *ctx,
+                             const amdoss_gpu_buffer *token_ids_u32, /* [T] */
+                             const amdoss_gpu_buffer *table,         /* [V, D] */
+                             amdoss_gpu_buffer *out,                 /* [T, D] */
+                             uint32_t num_tokens, uint32_t vocab_size,
+                             uint32_t hidden_dim,
+                             enum amdoss_ops_dtype io_dtype);
+
+int amdoss_ops_embedding_bwd(amdoss_ops_ctx *ctx,
+                             const amdoss_gpu_buffer *token_ids_u32, /* [T] */
+                             const amdoss_gpu_buffer *d_out,         /* [T, D] F32 or BF16 */
+                             amdoss_gpu_buffer *d_table_f32,         /* [V, D] F32 */
+                             uint32_t num_tokens, uint32_t vocab_size,
+                             uint32_t hidden_dim,
+                             enum amdoss_ops_dtype dout_dtype,
+                             int zero_d_table);
+
+/* Elementwise linear combination dst[i] = alpha * a[i] + beta * b[i] (F32 or BF16). */
+int amdoss_ops_add(amdoss_ops_ctx *ctx,
+                   const amdoss_gpu_buffer *a,
+                   const amdoss_gpu_buffer *b,
+                   amdoss_gpu_buffer *dst,
+                   uint64_t count, float alpha, float beta,
+                   enum amdoss_ops_dtype io_dtype);
+
+/* Precision cast between F32 and BF16 (round-to-nearest-even). */
+int amdoss_ops_cast(amdoss_ops_ctx *ctx,
+                    const amdoss_gpu_buffer *src, enum amdoss_ops_dtype src_dtype,
+                    amdoss_gpu_buffer *dst, enum amdoss_ops_dtype dst_dtype,
+                    uint64_t count);
+
+/* Partial sum-of-squares reduction for global L2 gradient norm clipping:
+ * writes num_partials F32 partial sums (num_partials = ceil(count / 256), capped
+ * to max_partials). */
+int amdoss_ops_grad_norm_sq(amdoss_ops_ctx *ctx,
+                            const amdoss_gpu_buffer *grad,
+                            uint64_t count, enum amdoss_ops_dtype dtype,
+                            amdoss_gpu_buffer *out_partial_f32,
+                            uint32_t max_partials, uint32_t *out_num_partials);
+
+/* In-place scalar multiply buf[i] *= scale (F32 or BF16). */
+int amdoss_ops_scale(amdoss_ops_ctx *ctx,
+                     amdoss_gpu_buffer *buf, uint64_t count,
+                     float scale, enum amdoss_ops_dtype io_dtype);
+
+/* Attention layout transpose: [B, S, H, D] -> [B, H, S, D] (to_bhsd=1) or
+ * [B, H, S, D] -> [B, S, H, D] (to_bhsd=0), in F32 or BF16. */
+int amdoss_ops_transpose_bshd(amdoss_ops_ctx *ctx,
+                              const amdoss_gpu_buffer *src,
+                              amdoss_gpu_buffer *dst,
+                              uint32_t batch, uint32_t seq_len,
+                              uint32_t num_heads, uint32_t head_dim,
+                              int to_bhsd, enum amdoss_ops_dtype io_dtype);
 
 /* ---- 4. Bit-Exact GGML_OP_OPT_STEP_EX Optimizers + Polar Express ------- */
 

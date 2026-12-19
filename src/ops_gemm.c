@@ -1102,8 +1102,10 @@ static char *gen_moe_grouped_gemm(void) {
         "  s_mov_b32 s28, s29\n  s_cmp_lt_u32 s28, s21\n  s_cbranch_scc1 .Lfind_e\n"
         "  s_endpgm\n"
         ".Lfound_e:\n"
-        "  ; tok = sorted_tokens[slot]\n"
+        "  s_mov_b32 s30, s3\n"
+        "  s_and_b32 s31, s26, 4\n  s_cmp_eq_u32 s31, 0\n  s_cbranch_scc1 .Ltok_ok\n"
         "  s_lshl_b32 s29, s3, 2\n  s_load_dword s30, s[14:15], s29\n  s_waitcnt lgkmcnt(0)\n"
+        ".Ltok_ok:\n"
         "  ; Advance x to x[tok, 0]\n"
         "  s_and_b32 s31, s26, 1\n" /* x_bf16 */
         "  s_cmp_eq_u32 s31, 0\n  s_cbranch_scc0 .Lx_is_16\n"
@@ -1193,6 +1195,393 @@ static char *gen_moe_grouped_gemm(void) {
     return s.err ? (ops_sb_free(&s), NULL) : s.buf;
 }
 
+/* ---- 9. Deterministic MoE Top-K Combine Fwd/Bwd & Grouped MoE+LoRA Bwd -- */
+struct ka_moe_combine {
+    uint64_t src_va, st_va, sw_va, dst_va;
+    uint32_t num_tokens, total_slots, hidden_dim, flags; /* bit0: bf16, bit1: has_sw */
+};
+
+static const char k_moe_combine_fwd_src[] =
+    ".target gfx942\n.kernel ops_moe_combine_fwd\n"
+    "  .wave64\n  .workgroup_id x y\n"
+    "  .vgprs 10\n  .sgprs 32\n  .kernarg_size 48\n  .max_workgroup_size 256\n"
+    "  s_load_dwordx4 s[4:7], s[0:1], 0x0\n"    /* y_routed, sorted_tok */
+    "  s_load_dwordx4 s[8:11], s[0:1], 0x10\n"  /* sorted_w, out */
+    "  s_load_dwordx4 s[12:15], s[0:1], 0x20\n" /* T, S, D, flags */
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  s_lshl_b32 s16, s2, 8\n  v_add_u32_e32 v1, s16, v0\n" /* col */
+    "  v_cmp_gt_u32_e32 vcc, s14, v1\n  s_and_saveexec_b64 s[18:19], vcc\n"
+    "  s_cbranch_execz .Ldone\n"
+    "  s_and_b32 s20, s15, 1\n" /* is_bf16 */
+    "  s_cmp_eq_u32 s20, 0\n  s_cbranch_scc0 .Ls16\n"
+    "  s_lshl_b32 s21, s14, 2\n  v_lshlrev_b32_e32 v2, 2, v1\n  s_branch .Ls_ok\n"
+    ".Ls16:\n  s_lshl_b32 s21, s14, 1\n  v_lshlrev_b32_e32 v2, 1, v1\n"
+    ".Ls_ok:\n"
+    "  v_mov_b32_e32 v3, 0\n  s_mov_b32 s22, 0\n" /* s = 0 */
+    ".Lsloop:\n"
+    "  s_cmp_lt_u32 s22, s13\n  s_cbranch_scc0 .Lsdone\n"
+    "  s_lshl_b32 s23, s22, 2\n  s_load_dword s24, s[6:7], s23\n  s_waitcnt lgkmcnt(0)\n"
+    "  s_cmp_eq_u32 s24, s3\n  s_cbranch_scc0 .Lsnext\n"
+    "  s_mov_b32 s25, 0x3f800000\n"
+    "  s_and_b32 s26, s15, 2\n  s_cmp_eq_u32 s26, 0\n  s_cbranch_scc1 .Lwok\n"
+    "  s_load_dword s25, s[8:9], s23\n  s_waitcnt lgkmcnt(0)\n"
+    ".Lwok:\n"
+    "  s_cmp_eq_u32 s20, 0\n  s_cbranch_scc0 .Lld16\n"
+    "  global_load_dword v4, v2, s[4:5]\n  s_waitcnt vmcnt(0)\n  s_branch .Lfma\n"
+    ".Lld16:\n"
+    "  global_load_ushort v4, v2, s[4:5]\n  s_waitcnt vmcnt(0)\n  v_lshlrev_b32_e32 v4, 16, v4\n"
+    ".Lfma:\n  v_mul_f32_e32 v4, s25, v4\n  v_add_f32_e32 v3, v3, v4\n"
+    ".Lsnext:\n"
+    "  s_add_u32 s4, s4, s21\n  s_addc_u32 s5, s5, 0\n"
+    "  s_add_u32 s22, s22, 1\n  s_branch .Lsloop\n"
+    ".Lsdone:\n"
+    "  s_mul_i32 s26, s3, s21\n  s_mul_hi_u32 s27, s3, s21\n"
+    "  s_add_u32 s10, s10, s26\n  s_addc_u32 s11, s11, s27\n"
+    "  s_cmp_eq_u32 s20, 0\n  s_cbranch_scc0 .Lst16\n"
+    "  global_store_dword v2, v3, s[10:11]\n  s_branch .Lwt\n"
+    ".Lst16:\n"
+    "  v_lshrrev_b32_e32 v5, 16, v3\n  v_and_b32_e32 v5, 1, v5\n"
+    "  v_add_u32_e32 v5, 0x7fff, v5\n  v_add_u32_e32 v3, v3, v5\n  v_lshrrev_b32_e32 v3, 16, v3\n"
+    "  global_store_short v2, v3, s[10:11]\n"
+    ".Lwt:\n  s_waitcnt vmcnt(0)\n.Ldone:\n  s_endpgm\n.end_kernel\n";
+
+static const char k_moe_combine_bwd_src[] =
+    ".target gfx942\n.kernel ops_moe_combine_bwd\n"
+    "  .wave64\n  .workgroup_id x y\n"
+    "  .vgprs 8\n  .sgprs 32\n  .kernarg_size 48\n  .max_workgroup_size 256\n"
+    "  s_load_dwordx4 s[4:7], s[0:1], 0x0\n"    /* d_out, sorted_tok */
+    "  s_load_dwordx4 s[8:11], s[0:1], 0x10\n"  /* sorted_w, d_y_routed */
+    "  s_load_dwordx4 s[12:15], s[0:1], 0x20\n" /* T, S, D, flags */
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  s_lshl_b32 s16, s2, 8\n  v_add_u32_e32 v1, s16, v0\n"
+    "  v_cmp_gt_u32_e32 vcc, s14, v1\n  s_and_saveexec_b64 s[18:19], vcc\n"
+    "  s_cbranch_execz .Ldone\n"
+    "  s_lshl_b32 s20, s3, 2\n  s_load_dword s21, s[6:7], s20\n" /* tok */
+    "  s_mov_b32 s22, 0x3f800000\n"
+    "  s_and_b32 s23, s15, 2\n  s_cmp_eq_u32 s23, 0\n  s_cbranch_scc1 .Lwok\n"
+    "  s_load_dword s22, s[8:9], s20\n"
+    ".Lwok:\n  s_waitcnt lgkmcnt(0)\n"
+    "  s_and_b32 s24, s15, 1\n  s_cmp_eq_u32 s24, 0\n  s_cbranch_scc0 .L16\n"
+    "  s_lshl_b32 s25, s14, 2\n"
+    "  s_mul_i32 s26, s21, s25\n  s_mul_hi_u32 s27, s21, s25\n"
+    "  s_add_u32 s4, s4, s26\n    s_addc_u32 s5, s5, s27\n"
+    "  s_mul_i32 s26, s3, s25\n   s_mul_hi_u32 s27, s3, s25\n"
+    "  s_add_u32 s10, s10, s26\n  s_addc_u32 s11, s11, s27\n"
+    "  v_lshlrev_b32_e32 v2, 2, v1\n"
+    "  global_load_dword v3, v2, s[4:5]\n  s_waitcnt vmcnt(0)\n"
+    "  v_mul_f32_e32 v3, s22, v3\n"
+    "  global_store_dword v2, v3, s[10:11]\n  s_branch .Lwt\n"
+    ".L16:\n"
+    "  s_lshl_b32 s25, s14, 1\n"
+    "  s_mul_i32 s26, s21, s25\n  s_mul_hi_u32 s27, s21, s25\n"
+    "  s_add_u32 s4, s4, s26\n    s_addc_u32 s5, s5, s27\n"
+    "  s_mul_i32 s26, s3, s25\n   s_mul_hi_u32 s27, s3, s25\n"
+    "  s_add_u32 s10, s10, s26\n  s_addc_u32 s11, s11, s27\n"
+    "  v_lshlrev_b32_e32 v2, 1, v1\n"
+    "  global_load_ushort v3, v2, s[4:5]\n  s_waitcnt vmcnt(0)\n"
+    "  v_lshlrev_b32_e32 v3, 16, v3\n  v_mul_f32_e32 v3, s22, v3\n"
+    "  v_lshrrev_b32_e32 v4, 16, v3\n  v_and_b32_e32 v4, 1, v4\n"
+    "  v_add_u32_e32 v4, 0x7fff, v4\n  v_add_u32_e32 v3, v3, v4\n  v_lshrrev_b32_e32 v3, 16, v3\n"
+    "  global_store_short v2, v3, s[10:11]\n"
+    ".Lwt:\n  s_waitcnt vmcnt(0)\n.Ldone:\n  s_endpgm\n.end_kernel\n";
+
+struct ka_moe_bwd {
+    uint64_t x_va, w_va, la_va, lb_va, dy_va, off_va, stok_va, out_va;
+    uint32_t num_tokens, total_slots, num_experts, n, k, lora_rank;
+    float lora_scale;
+    uint32_t flags; /* bit0: x_bf16, bit1: dy_bf16, bit2: zero_out, bit3: dlora_is_a */
+};
+
+static char *gen_moe_bwd_dx(void) {
+    struct ops_sb s = {0};
+    ops_sb_add(&s,
+        ".target gfx942\n.kernel ops_moe_bwd_dx\n"
+        "  .wave64\n  .workgroup_id x y\n"
+        "  .vgprs 20\n  .sgprs 52\n  .kernarg_size 96\n  .max_workgroup_size 64\n"
+        "  s_load_dwordx4 s[4:7], s[0:1], 0x0\n"
+        "  s_load_dwordx4 s[8:11], s[0:1], 0x10\n"
+        "  s_load_dwordx4 s[12:15], s[0:1], 0x20\n"
+        "  s_load_dwordx4 s[16:19], s[0:1], 0x30\n"
+        "  s_load_dwordx4 s[20:23], s[0:1], 0x40\n"
+        "  s_load_dwordx4 s[24:27], s[0:1], 0x50\n"
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_lshl_b32 s28, s2, 6\n  v_add_u32_e32 v1, s28, v0\n"
+        "  v_cmp_gt_u32_e32 vcc, s24, v1\n  s_and_saveexec_b64 s[46:47], vcc\n"
+        "  s_cbranch_execz .Ldone\n"
+        "  s_lshl_b32 s29, s24, 2\n"
+        "  s_mul_i32 s30, s3, s29\n  s_mul_hi_u32 s31, s3, s29\n"
+        "  s_add_u32 s18, s18, s30\n  s_addc_u32 s19, s19, s31\n"
+        "  v_lshlrev_b32_e32 v2, 2, v1\n"
+        "  v_mov_b32_e32 v3, 0\n"
+        "  s_and_b32 s30, s27, 4\n  s_cmp_eq_u32 s30, 0\n  s_cbranch_scc0 .Lz_ok\n"
+        "  global_load_dword v3, v2, s[18:19]\n  s_waitcnt vmcnt(0)\n"
+        ".Lz_ok:\n"
+        "  s_and_b32 s32, s27, 2\n"
+        "  s_cmp_eq_u32 s32, 0\n  s_cbranch_scc0 .Ldy16\n"
+        "  s_lshl_b32 s33, s23, 2\n  s_branch .Ldy_ok\n"
+        ".Ldy16:\n  s_lshl_b32 s33, s23, 1\n"
+        ".Ldy_ok:\n"
+        "  s_mov_b32 s34, 0\n"
+        ".Leloop:\n"
+        "  s_cmp_lt_u32 s34, s22\n  s_cbranch_scc0 .Ledone\n"
+        "  s_lshl_b32 s35, s34, 2\n"
+        "  s_load_dwordx2 s[36:37], s[14:15], s35\n  s_waitcnt lgkmcnt(0)\n"
+        ".Lsloop:\n"
+        "  s_cmp_lt_u32 s36, s37\n  s_cbranch_scc0 .Lenext\n"
+        "  s_mov_b32 s38, s36\n"
+        "  s_and_b32 s35, s27, 16\n  s_cmp_eq_u32 s35, 0\n  s_cbranch_scc1 .Ldx_tok\n"
+        "  s_lshl_b32 s35, s36, 2\n  s_load_dword s38, s[16:17], s35\n  s_waitcnt lgkmcnt(0)\n"
+        ".Ldx_tok:\n"
+        "  s_cmp_eq_u32 s38, s3\n  s_cbranch_scc0 .Lsnext\n"
+        "  s_mul_i32 s40, s36, s33\n  s_mul_hi_u32 s41, s36, s33\n"
+        "  s_add_u32 s40, s12, s40\n  s_addc_u32 s41, s13, s41\n"
+        "  s_mul_i32 s39, s23, s24\n  s_lshl_b32 s39, s39, 1\n"
+        "  s_mul_i32 s42, s34, s39\n  s_mul_hi_u32 s43, s34, s39\n"
+        "  s_add_u32 s42, s6, s42\n  s_addc_u32 s43, s7, s43\n"
+        "  s_lshl_b32 s44, s24, 1\n"
+        "  v_lshlrev_b32_e32 v4, 1, v1\n"
+        "  s_mov_b32 s45, 0\n"
+        ".Lnloop:\n"
+        "  s_cmp_lt_u32 s45, s23\n  s_cbranch_scc0 .Lndone\n"
+        "  s_cmp_eq_u32 s32, 0\n  s_cbranch_scc0 .Lldy16\n"
+        "  s_lshl_b32 s35, s45, 2\n  v_mov_b32_e32 v5, s35\n"
+        "  global_load_dword v6, v5, s[40:41]\n  s_branch .Lldw\n"
+        ".Lldy16:\n"
+        "  s_lshl_b32 s35, s45, 1\n  v_mov_b32_e32 v5, s35\n"
+        "  global_load_ushort v6, v5, s[40:41]\n"
+        ".Lldw:\n"
+        "  global_load_ushort v7, v4, s[42:43]\n  s_waitcnt vmcnt(0)\n"
+        "  s_cmp_eq_u32 s32, 0\n  s_cbranch_scc1 .Ldy_f32\n"
+        "  v_lshlrev_b32_e32 v6, 16, v6\n"
+        ".Ldy_f32:\n"
+        "  v_lshlrev_b32_e32 v7, 16, v7\n"
+        "  v_fma_f32 v3, v6, v7, v3\n"
+        "  s_add_u32 s42, s42, s44\n  s_addc_u32 s43, s43, 0\n"
+        "  s_add_u32 s45, s45, 1\n  s_branch .Lnloop\n"
+        ".Lndone:\n");
+    ops_sb_add(&s,
+        "  s_cmp_eq_u32 s25, 0\n  s_cbranch_scc1 .Lsnext\n"
+        "  s_mul_i32 s39, s25, s24\n  s_lshl_b32 s39, s39, 1\n"
+        "  s_mul_i32 s42, s34, s39\n  s_mul_hi_u32 s43, s34, s39\n"
+        "  s_add_u32 s42, s8, s42\n  s_addc_u32 s43, s9, s43\n"
+        "  s_mov_b32 s45, 0\n"
+        ".Lrloop:\n"
+        "  s_cmp_lt_u32 s45, s25\n  s_cbranch_scc0 .Lsnext\n"
+        "  s_mul_i32 s39, s23, s25\n  s_lshl_b32 s39, s39, 1\n"
+        "  s_mul_i32 s48, s34, s39\n  s_mul_hi_u32 s49, s34, s39\n"
+        "  s_add_u32 s48, s10, s48\n  s_addc_u32 s49, s11, s49\n"
+        "  s_lshl_b32 s35, s45, 1\n  s_add_u32 s48, s48, s35\n  s_addc_u32 s49, s49, 0\n"
+        "  s_lshl_b32 s39, s25, 1\n"
+        "  v_mov_b32_e32 v8, 0\n  s_mov_b32 s50, 0\n"
+        ".Lrnloop:\n"
+        "  s_cmp_lt_u32 s50, s23\n  s_cbranch_scc0 .Lrndone\n"
+        "  s_cmp_eq_u32 s32, 0\n  s_cbranch_scc0 .Lrn16\n"
+        "  s_lshl_b32 s35, s50, 2\n  v_mov_b32_e32 v5, s35\n"
+        "  global_load_dword v6, v5, s[40:41]\n  s_branch .Lrnb\n"
+        ".Lrn16:\n"
+        "  s_lshl_b32 s35, s50, 1\n  v_mov_b32_e32 v5, s35\n"
+        "  global_load_ushort v6, v5, s[40:41]\n"
+        ".Lrnb:\n"
+        "  v_mov_b32_e32 v9, 0\n  global_load_ushort v7, v9, s[48:49]\n  s_waitcnt vmcnt(0)\n"
+        "  s_cmp_eq_u32 s32, 0\n  s_cbranch_scc1 .Lrnf32\n"
+        "  v_lshlrev_b32_e32 v6, 16, v6\n"
+        ".Lrnf32:\n"
+        "  v_lshlrev_b32_e32 v7, 16, v7\n  v_fma_f32 v8, v6, v7, v8\n"
+        "  s_add_u32 s48, s48, s39\n  s_addc_u32 s49, s49, 0\n"
+        "  s_add_u32 s50, s50, 1\n  s_branch .Lrnloop\n"
+        ".Lrndone:\n"
+        "  global_load_ushort v7, v4, s[42:43]\n  s_waitcnt vmcnt(0)\n"
+        "  v_lshlrev_b32_e32 v7, 16, v7\n"
+        "  v_mul_f32_e32 v8, s26, v8\n"
+        "  v_fma_f32 v3, v8, v7, v3\n"
+        "  s_add_u32 s42, s42, s44\n  s_addc_u32 s43, s43, 0\n"
+        "  s_add_u32 s45, s45, 1\n  s_branch .Lrloop\n"
+        ".Lsnext:\n  s_add_u32 s36, s36, 1\n  s_branch .Lsloop\n"
+        ".Lenext:\n  s_add_u32 s34, s34, 1\n  s_branch .Leloop\n"
+        ".Ledone:\n"
+        "  global_store_dword v2, v3, s[18:19]\n  s_waitcnt vmcnt(0)\n"
+        ".Ldone:\n  s_endpgm\n.end_kernel\n");
+    return s.err ? (ops_sb_free(&s), NULL) : s.buf;
+}
+
+static char *gen_moe_bwd_dw(void) {
+    struct ops_sb s = {0};
+    ops_sb_add(&s,
+        ".target gfx942\n.kernel ops_moe_bwd_dw\n"
+        "  .wave64\n  .workgroup_id x y z\n"
+        "  .vgprs 14\n  .sgprs 44\n  .kernarg_size 96\n  .max_workgroup_size 256\n"
+        "  s_load_dwordx2 s[6:7], s[0:1], 0x0\n"
+        "  s_load_dwordx4 s[12:15], s[0:1], 0x20\n"
+        "  s_load_dwordx4 s[16:19], s[0:1], 0x30\n"
+        "  s_load_dwordx4 s[20:23], s[0:1], 0x40\n"
+        "  s_load_dwordx4 s[24:27], s[0:1], 0x50\n"
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  v_lshrrev_b32_e32 v1, 4, v0\n  v_and_b32_e32 v2, 15, v0\n"
+        "  s_lshl_b32 s28, s3, 4\n  s_lshl_b32 s29, s2, 4\n"
+        "  v_add_u32_e32 v1, s28, v1\n"
+        "  v_add_u32_e32 v2, s29, v2\n"
+        "  v_cmp_gt_u32_e32 vcc, s23, v1\n  s_and_saveexec_b64 s[40:41], vcc\n"
+        "  v_cmp_gt_u32_e32 vcc, s24, v2\n  s_and_b64 exec, exec, vcc\n"
+        "  s_cbranch_execz .Ldone\n"
+        "  s_mul_i32 s30, s23, s24\n  s_lshl_b32 s30, s30, 2\n"
+        "  s_mul_i32 s31, s4, s30\n  s_mul_hi_u32 s32, s4, s30\n"
+        "  s_add_u32 s18, s18, s31\n  s_addc_u32 s19, s19, s32\n"
+        "  v_mov_b32_e32 v3, s24\n  v_mul_lo_u32 v3, v1, v3\n  v_add_u32_e32 v3, v3, v2\n"
+        "  v_lshlrev_b32_e32 v3, 2, v3\n"
+        "  v_mov_b32_e32 v4, 0\n"
+        "  s_and_b32 s30, s27, 4\n  s_cmp_eq_u32 s30, 0\n  s_cbranch_scc0 .Lz_ok\n"
+        "  global_load_dword v4, v3, s[18:19]\n  s_waitcnt vmcnt(0)\n"
+        ".Lz_ok:\n"
+        "  s_lshl_b32 s30, s4, 2\n  s_load_dwordx2 s[32:33], s[14:15], s30\n  s_waitcnt lgkmcnt(0)\n"
+        "  s_and_b32 s34, s27, 1\n  s_and_b32 s35, s27, 2\n"
+        "  s_cmp_eq_u32 s34, 0\n  s_cbranch_scc0 .Lx16\n"
+        "  s_lshl_b32 s36, s24, 2\n  v_lshlrev_b32_e32 v5, 2, v2\n  s_branch .Lx_ok\n"
+        ".Lx16:\n  s_lshl_b32 s36, s24, 1\n  v_lshlrev_b32_e32 v5, 1, v2\n"
+        ".Lx_ok:\n"
+        "  s_cmp_eq_u32 s35, 0\n  s_cbranch_scc0 .Ldy16\n"
+        "  s_lshl_b32 s37, s23, 2\n  v_lshlrev_b32_e32 v6, 2, v1\n  s_branch .Ldy_ok\n"
+        ".Ldy16:\n  s_lshl_b32 s37, s23, 1\n  v_lshlrev_b32_e32 v6, 1, v1\n"
+        ".Ldy_ok:\n"
+        ".Lsloop:\n"
+        "  s_cmp_lt_u32 s32, s33\n  s_cbranch_scc0 .Lsdone\n"
+        "  s_mov_b32 s38, s32\n"
+        "  s_and_b32 s30, s27, 16\n  s_cmp_eq_u32 s30, 0\n  s_cbranch_scc1 .Ldw_tok\n"
+        "  s_lshl_b32 s30, s32, 2\n  s_load_dword s38, s[16:17], s30\n  s_waitcnt lgkmcnt(0)\n"
+        ".Ldw_tok:\n"
+        "  s_mul_i32 s30, s38, s36\n  s_mul_hi_u32 s31, s38, s36\n"
+        "  s_add_u32 s30, s6, s30\n   s_addc_u32 s31, s7, s31\n"
+        "  s_mul_i32 s38, s32, s37\n  s_mul_hi_u32 s39, s32, s37\n"
+        "  s_add_u32 s38, s12, s38\n  s_addc_u32 s39, s13, s39\n"
+        "  s_cmp_eq_u32 s34, 0\n  s_cbranch_scc0 .Lldx16\n"
+        "  global_load_dword v7, v5, s[30:31]\n  s_branch .Lldy\n"
+        ".Lldx16:\n  global_load_ushort v7, v5, s[30:31]\n"
+        ".Lldy:\n"
+        "  s_cmp_eq_u32 s35, 0\n  s_cbranch_scc0 .Lldy16\n"
+        "  global_load_dword v8, v6, s[38:39]\n  s_branch .Lwt\n"
+        ".Lldy16:\n  global_load_ushort v8, v6, s[38:39]\n"
+        ".Lwt:\n  s_waitcnt vmcnt(0)\n"
+        "  s_cmp_eq_u32 s34, 0\n  s_cbranch_scc1 .Lx_f\n  v_lshlrev_b32_e32 v7, 16, v7\n"
+        ".Lx_f:\n"
+        "  s_cmp_eq_u32 s35, 0\n  s_cbranch_scc1 .Ly_f\n  v_lshlrev_b32_e32 v8, 16, v8\n"
+        ".Ly_f:\n"
+        "  v_fma_f32 v4, v8, v7, v4\n"
+        "  s_add_u32 s32, s32, 1\n  s_branch .Lsloop\n"
+        ".Lsdone:\n"
+        "  global_store_dword v3, v4, s[18:19]\n  s_waitcnt vmcnt(0)\n"
+        ".Ldone:\n  s_endpgm\n.end_kernel\n");
+    return s.err ? (ops_sb_free(&s), NULL) : s.buf;
+}
+
+static char *gen_moe_bwd_dlora(void) {
+    struct ops_sb s = {0};
+    ops_sb_add(&s,
+        ".target gfx942\n.kernel ops_moe_bwd_dlora\n"
+        "  .wave64\n  .workgroup_id x y z\n"
+        "  .vgprs 18\n  .sgprs 52\n  .kernarg_size 96\n  .max_workgroup_size 256\n"
+        "  s_load_dwordx2 s[6:7], s[0:1], 0x0\n"
+        "  s_load_dwordx4 s[8:11], s[0:1], 0x10\n"
+        "  s_load_dwordx4 s[12:15], s[0:1], 0x20\n"
+        "  s_load_dwordx4 s[16:19], s[0:1], 0x30\n"
+        "  s_load_dwordx4 s[20:23], s[0:1], 0x40\n"
+        "  s_load_dwordx4 s[24:27], s[0:1], 0x50\n"
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  v_lshrrev_b32_e32 v1, 4, v0\n  v_and_b32_e32 v2, 15, v0\n"
+        "  s_lshl_b32 s28, s3, 4\n  s_lshl_b32 s29, s2, 4\n"
+        "  v_add_u32_e32 v1, s28, v1\n  v_add_u32_e32 v2, s29, v2\n"
+        "  s_and_b32 s30, s27, 8\n  s_cmp_eq_u32 s30, 0\n  s_cbranch_scc0 .Lis_a\n"
+        "  s_mov_b32 s31, s23\n  s_mov_b32 s32, s25\n  s_branch .Ldim_ok\n"
+        ".Lis_a:\n  s_mov_b32 s31, s25\n  s_mov_b32 s32, s24\n"
+        ".Ldim_ok:\n"
+        "  v_cmp_gt_u32_e32 vcc, s31, v1\n  s_and_saveexec_b64 s[46:47], vcc\n"
+        "  v_cmp_gt_u32_e32 vcc, s32, v2\n  s_and_b64 exec, exec, vcc\n"
+        "  s_cbranch_execz .Ldone\n"
+        "  s_mul_i32 s33, s31, s32\n  s_lshl_b32 s33, s33, 2\n"
+        "  s_mul_i32 s34, s4, s33\n  s_mul_hi_u32 s35, s4, s33\n"
+        "  s_add_u32 s18, s18, s34\n  s_addc_u32 s19, s19, s35\n"
+        "  v_mov_b32_e32 v3, s32\n  v_mul_lo_u32 v3, v1, v3\n  v_add_u32_e32 v3, v3, v2\n"
+        "  v_lshlrev_b32_e32 v3, 2, v3\n"
+        "  v_mov_b32_e32 v4, 0\n"
+        "  s_and_b32 s33, s27, 4\n  s_cmp_eq_u32 s33, 0\n  s_cbranch_scc0 .Lz_ok\n"
+        "  global_load_dword v4, v3, s[18:19]\n  s_waitcnt vmcnt(0)\n"
+        ".Lz_ok:\n"
+        "  s_lshl_b32 s33, s4, 2\n  s_load_dwordx2 s[34:35], s[14:15], s33\n  s_waitcnt lgkmcnt(0)\n"
+        "  s_and_b32 s36, s27, 1\n  s_and_b32 s37, s27, 2\n"
+        "  s_cmp_eq_u32 s36, 0\n  s_cbranch_scc0 .Lx16\n  s_lshl_b32 s38, s24, 2\n  s_branch .Lx_ok\n"
+        ".Lx16:\n  s_lshl_b32 s38, s24, 1\n"
+        ".Lx_ok:\n"
+        "  s_cmp_eq_u32 s37, 0\n  s_cbranch_scc0 .Ldy16\n  s_lshl_b32 s39, s23, 2\n  s_branch .Ldy_ok\n"
+        ".Ldy16:\n  s_lshl_b32 s39, s23, 1\n"
+        ".Ldy_ok:\n"
+        "  s_mul_i32 s40, s25, s24\n  s_lshl_b32 s40, s40, 1\n"
+        "  s_mul_i32 s41, s4, s40\n  s_mul_hi_u32 s42, s4, s40\n"
+        "  s_add_u32 s8, s8, s41\n   s_addc_u32 s9, s9, s42\n"
+        "  s_mul_i32 s40, s23, s25\n  s_lshl_b32 s40, s40, 1\n"
+        "  s_mul_i32 s41, s4, s40\n  s_mul_hi_u32 s42, s4, s40\n"
+        "  s_add_u32 s10, s10, s41\n  s_addc_u32 s11, s11, s42\n"
+        "  v_mov_b32_e32 v12, 0\n"
+        ".Lsloop:\n"
+        "  s_cmp_lt_u32 s34, s35\n  s_cbranch_scc0 .Lsdone\n"
+        "  s_mov_b32 s40, s34\n"
+        "  s_and_b32 s33, s27, 16\n  s_cmp_eq_u32 s33, 0\n  s_cbranch_scc1 .Ldl_tok\n"
+        "  s_lshl_b32 s33, s34, 2\n  s_load_dword s40, s[16:17], s33\n  s_waitcnt lgkmcnt(0)\n"
+        ".Ldl_tok:\n"
+        "  s_mul_i32 s42, s40, s38\n  s_mul_hi_u32 s43, s40, s38\n"
+        "  s_add_u32 s42, s6, s42\n   s_addc_u32 s43, s7, s43\n"
+        "  s_mul_i32 s44, s34, s39\n  s_mul_hi_u32 s45, s34, s39\n"
+        "  s_add_u32 s44, s12, s44\n  s_addc_u32 s45, s13, s45\n"
+        "  s_cmp_eq_u32 s30, 0\n  s_cbranch_scc0 .Ldo_a\n"
+        "  v_mov_b32_e32 v5, s24\n  v_mul_lo_u32 v5, v2, v5\n  v_lshlrev_b32_e32 v5, 1, v5\n"
+        "  v_mov_b32_e32 v6, 0\n  s_mov_b32 s48, 0\n"
+        ".Lbk:\n"
+        "  s_cmp_lt_u32 s48, s24\n  s_cbranch_scc0 .Lbk_dn\n"
+        "  s_cmp_eq_u32 s36, 0\n  s_cbranch_scc0 .Lbk16\n"
+        "  s_lshl_b32 s49, s48, 2\n  v_mov_b32_e32 v7, s49\n  global_load_dword v8, v7, s[42:43]\n  s_branch .Lbka\n"
+        ".Lbk16:\n"
+        "  s_lshl_b32 s49, s48, 1\n  v_mov_b32_e32 v7, s49\n  global_load_ushort v8, v7, s[42:43]\n"
+        ".Lbka:\n"
+        "  global_load_ushort v9, v5, s[8:9]\n  s_waitcnt vmcnt(0)\n"
+        "  s_cmp_eq_u32 s36, 0\n  s_cbranch_scc1 .Lbk_f\n  v_lshlrev_b32_e32 v8, 16, v8\n"
+        ".Lbk_f:\n  v_lshlrev_b32_e32 v9, 16, v9\n  v_fma_f32 v6, v8, v9, v6\n"
+        "  v_add_u32_e32 v5, 2, v5\n  s_add_u32 s48, s48, 1\n  s_branch .Lbk\n"
+        ".Lbk_dn:\n"
+        "  s_cmp_eq_u32 s37, 0\n  s_cbranch_scc0 .Lbdy16\n"
+        "  v_lshlrev_b32_e32 v7, 2, v1\n  global_load_dword v8, v7, s[44:45]\n  s_waitcnt vmcnt(0)\n  s_branch .Lbacc\n"
+        ".Lbdy16:\n"
+        "  v_lshlrev_b32_e32 v7, 1, v1\n  global_load_ushort v8, v7, s[44:45]\n  s_waitcnt vmcnt(0)\n"
+        "  v_lshlrev_b32_e32 v8, 16, v8\n"
+        ".Lbacc:\n  v_fma_f32 v12, v8, v6, v12\n  s_branch .Lsnext\n");
+    ops_sb_add(&s,
+        ".Ldo_a:\n"
+        "  v_lshlrev_b32_e32 v5, 1, v1\n"
+        "  s_lshl_b32 s50, s25, 1\n"
+        "  v_mov_b32_e32 v6, 0\n  s_mov_b32 s48, 0\n"
+        ".Lan:\n"
+        "  s_cmp_lt_u32 s48, s23\n  s_cbranch_scc0 .Lan_dn\n"
+        "  s_cmp_eq_u32 s37, 0\n  s_cbranch_scc0 .Lan16\n"
+        "  s_lshl_b32 s49, s48, 2\n  v_mov_b32_e32 v7, s49\n  global_load_dword v8, v7, s[44:45]\n  s_branch .Lanb\n"
+        ".Lan16:\n"
+        "  s_lshl_b32 s49, s48, 1\n  v_mov_b32_e32 v7, s49\n  global_load_ushort v8, v7, s[44:45]\n"
+        ".Lanb:\n"
+        "  global_load_ushort v9, v5, s[10:11]\n  s_waitcnt vmcnt(0)\n"
+        "  s_cmp_eq_u32 s37, 0\n  s_cbranch_scc1 .Lan_f\n  v_lshlrev_b32_e32 v8, 16, v8\n"
+        ".Lan_f:\n  v_lshlrev_b32_e32 v9, 16, v9\n  v_fma_f32 v6, v8, v9, v6\n"
+        "  v_add_u32_e32 v5, s50, v5\n  s_add_u32 s48, s48, 1\n  s_branch .Lan\n"
+        ".Lan_dn:\n"
+        "  s_cmp_eq_u32 s36, 0\n  s_cbranch_scc0 .Lax16\n"
+        "  v_lshlrev_b32_e32 v7, 2, v2\n  global_load_dword v8, v7, s[42:43]\n  s_waitcnt vmcnt(0)\n  s_branch .Laacc\n"
+        ".Lax16:\n"
+        "  v_lshlrev_b32_e32 v7, 1, v2\n  global_load_ushort v8, v7, s[42:43]\n  s_waitcnt vmcnt(0)\n"
+        "  v_lshlrev_b32_e32 v8, 16, v8\n"
+        ".Laacc:\n  v_fma_f32 v12, v6, v8, v12\n"
+        ".Lsnext:\n  s_add_u32 s34, s34, 1\n  s_branch .Lsloop\n"
+        ".Lsdone:\n"
+        "  v_mul_f32_e32 v12, s26, v12\n"
+        "  v_add_f32_e32 v4, v4, v12\n"
+        "  global_store_dword v3, v4, s[18:19]\n  s_waitcnt vmcnt(0)\n"
+        ".Ldone:\n  s_endpgm\n.end_kernel\n");
+    return s.err ? (ops_sb_free(&s), NULL) : s.buf;
+}
+
 /* ---- Module kernel source lookup --------------------------------------- */
 
 const char *ops_gemm_kernel_src(enum amdoss_ops_kid kid, char **owned_out) {
@@ -1211,6 +1600,11 @@ const char *ops_gemm_kernel_src(enum amdoss_ops_kid kid, char **owned_out) {
     case OPS_KID_MOE_PLAN_SCAN:         return k_moe_plan_scan_src;
     case OPS_KID_MOE_PLAN_SCATTER:      return k_moe_plan_scatter_src;
     case OPS_KID_MOE_GROUPED_GEMM:      *owned_out = gen_moe_grouped_gemm(); return *owned_out;
+    case OPS_KID_MOE_COMBINE_FWD:       return k_moe_combine_fwd_src;
+    case OPS_KID_MOE_COMBINE_BWD:       return k_moe_combine_bwd_src;
+    case OPS_KID_MOE_BWD_DX:            *owned_out = gen_moe_bwd_dx(); return *owned_out;
+    case OPS_KID_MOE_BWD_DW:            *owned_out = gen_moe_bwd_dw(); return *owned_out;
+    case OPS_KID_MOE_BWD_DLORA:         *owned_out = gen_moe_bwd_dlora(); return *owned_out;
     default: return NULL;
     }
 }
@@ -1392,7 +1786,7 @@ int amdoss_ops_moe_plan(amdoss_ops_ctx *ctx,
 
 int amdoss_ops_grouped_moe_gemm(amdoss_ops_ctx *ctx,
                                 const struct amdoss_ops_moe_gemm_desc *d) {
-    if (!ctx || !d || !d->x || !d->w || !d->expert_offsets || !d->sorted_tokens || !d->y ||
+    if (!ctx || !d || !d->x || !d->w || !d->expert_offsets || !d->y ||
         !d->total_slots || !d->num_experts || !d->n || !d->k)
         return -EINVAL;
     if (d->lora_rank > 64u) return -EINVAL;
@@ -1405,7 +1799,7 @@ int amdoss_ops_grouped_moe_gemm(amdoss_ops_ctx *ctx,
     ka.lora_a_va = d->lora_a ? amdoss_gpu_buffer_address(d->lora_a) : 0ULL;
     ka.lora_b_va = d->lora_b ? amdoss_gpu_buffer_address(d->lora_b) : 0ULL;
     ka.offsets_va = amdoss_gpu_buffer_address(d->expert_offsets);
-    ka.sorted_tok_va = amdoss_gpu_buffer_address(d->sorted_tokens);
+    ka.sorted_tok_va = d->sorted_tokens ? amdoss_gpu_buffer_address(d->sorted_tokens) : 0ULL;
     ka.y_va = amdoss_gpu_buffer_address(d->y);
     ka.total_slots = d->total_slots;
     ka.num_experts = d->num_experts;
@@ -1414,8 +1808,111 @@ int amdoss_ops_grouped_moe_gemm(amdoss_ops_ctx *ctx,
     ka.lora_rank = d->lora_rank;
     ka.lora_scale = d->lora_scale;
     ka.flags = (d->x_dtype == AMDOSS_DTYPE_BF16 ? 1u : 0u) |
-               (d->y_dtype == AMDOSS_DTYPE_BF16 ? 2u : 0u);
+               (d->y_dtype == AMDOSS_DTYPE_BF16 ? 2u : 0u) |
+               (d->sorted_tokens ? 4u : 0u);
 
     return ops_launch(ctx, OPS_KID_MOE_GROUPED_GEMM, 64u, 1u, 1u,
                       (d->n + 63u) / 64u, d->total_slots, 1u, &ka, 1);
+}
+
+int amdoss_ops_moe_combine_fwd(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *y_routed,
+                               const amdoss_gpu_buffer *sorted_tokens,
+                               const amdoss_gpu_buffer *sorted_weights,
+                               amdoss_gpu_buffer *out, uint32_t num_tokens,
+                               uint32_t total_slots, uint32_t hidden_dim,
+                               enum amdoss_ops_dtype io_dtype) {
+    if (!ctx || !y_routed || !sorted_tokens || !out || !num_tokens || !total_slots || !hidden_dim)
+        return -EINVAL;
+    if (io_dtype != AMDOSS_DTYPE_F32 && io_dtype != AMDOSS_DTYPE_BF16) return -EINVAL;
+    struct ka_moe_combine ka = {
+        .src_va = amdoss_gpu_buffer_address(y_routed),
+        .st_va = amdoss_gpu_buffer_address(sorted_tokens),
+        .sw_va = sorted_weights ? amdoss_gpu_buffer_address(sorted_weights) : 0ULL,
+        .dst_va = amdoss_gpu_buffer_address(out),
+        .num_tokens = num_tokens, .total_slots = total_slots, .hidden_dim = hidden_dim,
+        .flags = (io_dtype == AMDOSS_DTYPE_BF16 ? 1u : 0u) | (sorted_weights ? 2u : 0u),
+    };
+    return ops_launch(ctx, OPS_KID_MOE_COMBINE_FWD, 256u, 1u, 1u,
+                      (hidden_dim + 255u) / 256u, num_tokens, 1u, &ka, 1);
+}
+
+int amdoss_ops_moe_combine_bwd(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *d_out,
+                               const amdoss_gpu_buffer *sorted_tokens,
+                               const amdoss_gpu_buffer *sorted_weights,
+                               amdoss_gpu_buffer *d_y_routed, uint32_t num_tokens,
+                               uint32_t total_slots, uint32_t hidden_dim,
+                               enum amdoss_ops_dtype io_dtype) {
+    if (!ctx || !d_out || !sorted_tokens || !d_y_routed || !num_tokens || !total_slots || !hidden_dim)
+        return -EINVAL;
+    if (io_dtype != AMDOSS_DTYPE_F32 && io_dtype != AMDOSS_DTYPE_BF16) return -EINVAL;
+    struct ka_moe_combine ka = {
+        .src_va = amdoss_gpu_buffer_address(d_out),
+        .st_va = amdoss_gpu_buffer_address(sorted_tokens),
+        .sw_va = sorted_weights ? amdoss_gpu_buffer_address(sorted_weights) : 0ULL,
+        .dst_va = amdoss_gpu_buffer_address(d_y_routed),
+        .num_tokens = num_tokens, .total_slots = total_slots, .hidden_dim = hidden_dim,
+        .flags = (io_dtype == AMDOSS_DTYPE_BF16 ? 1u : 0u) | (sorted_weights ? 2u : 0u),
+    };
+    return ops_launch(ctx, OPS_KID_MOE_COMBINE_BWD, 256u, 1u, 1u,
+                      (hidden_dim + 255u) / 256u, total_slots, 1u, &ka, 1);
+}
+
+int amdoss_ops_grouped_moe_bwd(amdoss_ops_ctx *ctx,
+                               const struct amdoss_ops_moe_bwd_desc *d) {
+    if (!ctx || !d || !d->x || !d->w || !d->d_y || !d->expert_offsets ||
+        !d->num_tokens || !d->total_slots || !d->num_experts || !d->n || !d->k)
+        return -EINVAL;
+    if (d->lora_rank > 64u) return -EINVAL;
+    if (d->lora_rank > 0 && (!d->lora_a || !d->lora_b)) return -EINVAL;
+
+    struct ka_moe_bwd ka;
+    memset(&ka, 0, sizeof(ka));
+    ka.x_va = amdoss_gpu_buffer_address(d->x);
+    ka.w_va = amdoss_gpu_buffer_address(d->w);
+    ka.la_va = d->lora_a ? amdoss_gpu_buffer_address(d->lora_a) : 0ULL;
+    ka.lb_va = d->lora_b ? amdoss_gpu_buffer_address(d->lora_b) : 0ULL;
+    ka.dy_va = amdoss_gpu_buffer_address(d->d_y);
+    ka.off_va = amdoss_gpu_buffer_address(d->expert_offsets);
+    ka.stok_va = d->sorted_tokens ? amdoss_gpu_buffer_address(d->sorted_tokens) : 0ULL;
+    ka.num_tokens = d->num_tokens;
+    ka.total_slots = d->total_slots;
+    ka.num_experts = d->num_experts;
+    ka.n = d->n;
+    ka.k = d->k;
+    ka.lora_rank = d->lora_rank;
+    ka.lora_scale = d->lora_scale;
+    uint32_t base_flags = (d->x_dtype == AMDOSS_DTYPE_BF16 ? 1u : 0u) |
+                          (d->dy_dtype == AMDOSS_DTYPE_BF16 ? 2u : 0u) |
+                          (d->zero_grads ? 4u : 0u) |
+                          (d->sorted_tokens ? 16u : 0u);
+
+    if (d->d_x) {
+        ka.out_va = amdoss_gpu_buffer_address(d->d_x);
+        ka.flags = base_flags;
+        int r = ops_launch(ctx, OPS_KID_MOE_BWD_DX, 64u, 1u, 1u,
+                           (d->k + 63u) / 64u, d->num_tokens, 1u, &ka, 1);
+        if (r != 0) return r;
+    }
+    if (d->d_w) {
+        ka.out_va = amdoss_gpu_buffer_address(d->d_w);
+        ka.flags = base_flags;
+        int r = ops_launch(ctx, OPS_KID_MOE_BWD_DW, 256u, 1u, 1u,
+                           (d->k + 15u) / 16u, (d->n + 15u) / 16u, d->num_experts, &ka, 1);
+        if (r != 0) return r;
+    }
+    if (d->lora_rank > 0 && d->d_lora_b) {
+        ka.out_va = amdoss_gpu_buffer_address(d->d_lora_b);
+        ka.flags = base_flags;
+        int r = ops_launch(ctx, OPS_KID_MOE_BWD_DLORA, 256u, 1u, 1u,
+                           (d->lora_rank + 15u) / 16u, (d->n + 15u) / 16u, d->num_experts, &ka, 1);
+        if (r != 0) return r;
+    }
+    if (d->lora_rank > 0 && d->d_lora_a) {
+        ka.out_va = amdoss_gpu_buffer_address(d->d_lora_a);
+        ka.flags = base_flags | 8u;
+        int r = ops_launch(ctx, OPS_KID_MOE_BWD_DLORA, 256u, 1u, 1u,
+                           (d->k + 15u) / 16u, (d->lora_rank + 15u) / 16u, d->num_experts, &ka, 1);
+        if (r != 0) return r;
+    }
+    return 0;
 }

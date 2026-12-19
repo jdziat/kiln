@@ -27,6 +27,11 @@ enum amdoss_ops_kid {
     OPS_KID_MOE_PLAN_SCAN,
     OPS_KID_MOE_PLAN_SCATTER,
     OPS_KID_MOE_GROUPED_GEMM,
+    OPS_KID_MOE_COMBINE_FWD,
+    OPS_KID_MOE_COMBINE_BWD,
+    OPS_KID_MOE_BWD_DX,
+    OPS_KID_MOE_BWD_DW,
+    OPS_KID_MOE_BWD_DLORA,
 
     /* Module 2: Cut-Cross-Entropy + Top-K JSD/KL + Rho-1 (src/ops_loss.c) */
     OPS_KID_CCE_LSE,
@@ -50,6 +55,13 @@ enum amdoss_ops_kid {
     OPS_KID_RELU2_BWD,
     OPS_KID_MOD_COMPACT,
     OPS_KID_MOD_SCATTER_ADD,
+    OPS_KID_EMBEDDING_FWD,
+    OPS_KID_EMBEDDING_BWD,
+    OPS_KID_ELEM_ADD,
+    OPS_KID_ELEM_CAST,
+    OPS_KID_GRAD_NORM_SQ,
+    OPS_KID_ELEM_SCALE,
+    OPS_KID_TRANSPOSE_BSHD,
 
     /* Module 4: Bit-Exact Salamander Optimizers + Polar Express (src/ops_opt.c) */
     OPS_KID_OPT_ADAMW,
