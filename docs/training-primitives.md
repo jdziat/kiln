@@ -3,7 +3,7 @@
 `amdoss` ships two pure ISO C11 primitive libraries with zero ROCm, HIP, or LLVM runtime dependencies targeting AMD Instinct CDNA3 (`gfx942`) and multi-GPU XGMI systems:
 
 - **`libamdoss_coll` (`amdoss::coll`, [include/amdoss/coll.h](../include/amdoss/coll.h)):** Direct GPU-to-GPU XGMI P2P collectives over peer-mapped HBM staging buffers, full-duplex asynchronous KFD `SDMA_XGMI` queues (`amdoss_kfd_sdma_copy_async` / `amdoss_kfd_sdma_wait_idle`), and deterministic rank-order CDNA3 reduction kernels.
-- **`libamdoss_ops` (`amdoss::ops`, [include/amdoss/ops.h](../include/amdoss/ops.h)):** 52 cleanroom CDNA3 (`gfx942`) kernels covering dense/2:4-sparse FP8/BF16 GEMM, zero-CPU-sync MoE + fused LoRA, Cut-Cross-Entropy + Top-K distillation + Rho-1 selective backprop, FlashAttention Fwd+Bwd, bit-exact Salamander `GGML_OP_OPT_STEP_EX` optimizers (including on-GPU Polar Express Muon/Dion3), QuEST/GSQ QAT, and in-VRAM RLVR rollout turbochargers.
+- **`libamdoss_ops` (`amdoss::ops`, [include/amdoss/ops.h](../include/amdoss/ops.h)):** 64 cleanroom CDNA3 (`gfx942`) kernels covering dense/2:4-sparse FP8/BF16 GEMM, zero-CPU-sync MoE + fused LoRA Fwd+Bwd, Cut-Cross-Entropy + Top-K distillation + Rho-1 selective backprop, FlashAttention Fwd+Bwd, Embedding/Norm/RoPE/SwiGLU/ReLU²/Transpose/GradClip autograd primitives, bit-exact Salamander `GGML_OP_OPT_STEP_EX` optimizers (including on-GPU Polar Express Muon/Dion3), QuEST/GSQ QAT, and in-VRAM RLVR rollout turbochargers.
 
 Every `libamdoss_ops` operation submits through `amdoss_gpu_launch_kernel_async()`, so complete training steps and autoregressive rollout loops capture transparently into single-packet `amdoss_gpu_graph` (`PM4_IB`) replays.
 
@@ -21,14 +21,14 @@ cc -O2 trainer.c $(pkg-config --cflags --libs amdoss) -o trainer
 ```
 
 ### Offline Kernel Verification (No GPU Required)
-All 54 embedded CDNA3 kernels (`2` in `libamdoss_coll` + `52` in `libamdoss_ops`) can be assembled and statically checked by `amdoss_gfx9_check_hazards()` on any CPU host:
+All 66 embedded CDNA3 kernels (`2` in `libamdoss_coll` + `64` in `libamdoss_ops`) can be assembled and statically checked by `amdoss_gfx9_check_hazards()` on any CPU host:
 
 ```c
 uint32_t coll_k = 0, coll_h = 0;
 amdoss_coll_verify_kernels(&coll_k, &coll_h); /* 2 kernels, 0 hazards */
 
 struct amdoss_ops_verify_report rep;
-amdoss_ops_verify_all_kernels(&rep); /* 52/52 assembled, 0 hazards */
+amdoss_ops_verify_all_kernels(&rep); /* 64/64 assembled, 0 hazards */
 ```
 
 ## 2. `libamdoss_coll` — Direct XGMI P2P Collectives
@@ -52,7 +52,8 @@ Replaces host-bounced TCP/IPC collectives for multi-GPU Data Parallel (DP), ZeRO
 - **`amdoss_ops_gemm_fp8`:** 8-wave `256×256×128` `v_mfma_f32_16x16x32_fp8_fp8` fast path (BF16 output, optional fused Bias+SiLU) plus arbitrary-shape general kernel.
 - **`amdoss_ops_prune_2to4_fp8` & `amdoss_ops_gemm_sparse_fp8`:** On-GPU 2:4 structured magnitude pruner + 2-bit index metadata packer paired with 8-wave `v_smfmac_f32_16x16x64_fp8_fp8` weight-sparse GEMM (activations stay 100% dense).
 - **`amdoss_ops_moe_plan`:** Zero-CPU-sync 3-stage GPU Token-to-Expert Planner (atomic histogram -> exclusive prefix sum + zero-scratch counter reset -> atomic scatter) that eliminates host synchronizations from `torch.nonzero` / `argsort` routing loops.
-- **`amdoss_ops_grouped_moe_gemm`:** Executes grouped expert projections plus optional fused LoRA `A`/`B` adapters (`y = x @ W[e]^T + scale * ((x @ A[e]^T) @ B[e]^T)`) directly from GPU `expert_offsets` and `sorted_tokens`.
+- **`amdoss_ops_grouped_moe_gemm` & `amdoss_ops_grouped_moe_bwd`:** Executes grouped expert projections plus optional fused LoRA `A`/`B` adapters Fwd (`y = x @ W[e]^T + scale * ((x @ A[e]^T) @ B[e]^T)`) and deterministic Bwd (`dX`, `dW`, `dLoRA_A`, `dLoRA_B`) directly from GPU `expert_offsets` and optional `sorted_tokens` (`NULL` uses identity slot indexing for zero-sync Down projections).
+- **`amdoss_ops_moe_combine_fwd` / `bwd`:** Deterministic top-K weighted combine and scatter-gradient (zero atomics).
 
 ### Module 2: Cut-Cross-Entropy (CCE), Top-K Distillation & Rho-1 Selective Backprop
 - **`amdoss_ops_cut_cross_entropy_fb`:** Tiled vocabulary Fwd+Bwd with **zero `[T, V]` HBM logits materialization** (supports `262k+` vocabularies with `O(T)` scratch), fused Top-K teacher KL/JSD distillation, and Rho-1 token-weight early-out skipping.
@@ -64,6 +65,7 @@ Replaces host-bounced TCP/IPC collectives for multi-GPU Data Parallel (DP), ZeRO
 - **`amdoss_ops_rmsnorm_fwd` / `bwd`:** Fused RMSNorm Fwd + 2-stage `dx` + `dw` Bwd.
 - **`amdoss_ops_rope_fwd` / `bwd`**, **`amdoss_ops_swiglu_fwd` / `bwd`**, **`amdoss_ops_relu2_fwd` / `bwd`**.
 - **`amdoss_ops_mod_compact` / `scatter_add`:** Mixture-of-Depths token compaction and router-weighted residual scatter-add.
+- **Autograd & Tensor Glue:** `amdoss_ops_embedding_fwd` / `bwd` (deterministic scatter-add), `amdoss_ops_add` (residual / grad accumulation), `amdoss_ops_cast` (`F32` ↔ `BF16` RNE), `amdoss_ops_grad_norm_sq` & `amdoss_ops_scale` (GPU L2 gradient clipping), and `amdoss_ops_transpose_bshd` (`[B, S, H, D]` ↔ `[B, H, S, D]`).
 
 ### Module 4: Bit-Exact Salamander Optimizers (`amdoss_ops_opt_step_ex`)
 Exports inline CPU reference helpers matching `salamander/ggml/src/ggml-opt-step.h` bit-for-bit (`SplitMix64` stateless RNG, `BF16+SR`, 8-bit sqrt-companded SR, NF4, 4-bit ZIP-SR, Polar Express 5-step + asymptotic coefficients, Cautious Weight Decay) and executes them natively on CDNA3:

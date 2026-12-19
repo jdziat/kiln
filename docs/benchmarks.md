@@ -115,7 +115,17 @@ Measured back-to-back on the exact same **AMD Instinct MI325X** (`gfx942`, 304 C
 
 ## 3. Frontier Training, QAT & RLVR Primitives (`libamdoss_coll` & `libamdoss_ops`)
 
-Measured live on **2× AMD Instinct MI325X** (`gfx942`, `64,000 MB/s` direct XGMI mesh, `hive=0x9e850546694c991b`, `KFD_IOC_QUEUE_TYPE_SDMA_XGMI` + CDNA3 peer-load GPU reduction active). All 54 embedded CDNA3 kernels (`2` collective + `52` training/QAT/RLVR) assemble cleanly with `0` static hazards and pass `117/117` CTests (including `512/512` bit-exact `SplitMix64` `BF16+SR` parity against Salamander's `ggml-opt-step.h` reference).
+Measured live on **2× AMD Instinct MI325X** (`gfx942`, `64,000 MB/s` direct XGMI mesh, `hive=0x9e850546694c991b`, `KFD_IOC_QUEUE_TYPE_SDMA_XGMI` + CDNA3 peer-load GPU reduction active). All 66 embedded CDNA3 kernels (`2` collective + `64` training/QAT/RLVR) assemble cleanly with `0` static hazards and pass `118/118` CTests (including `512/512` bit-exact `SplitMix64` `BF16+SR` parity against Salamander's `ggml-opt-step.h` reference and `ops-train-e2e`).
+
+### End-to-End 2× MI325X Training, QAT & RLVR Validation (`ops-train-e2e`)
+
+Validates a complete GPU-resident Transformer-MoE+LoRA LM (`V=64, D=128, Hq=4, Hkv=2, Dh=32, E=4, top_k=2, LoRA r=8, S=32` packed 2-doc sequences, zero CPU syncs inside Fwd+Bwd) trained end-to-end across 2× MI325X GPUs using pure C11 `libamdoss_ops` + `libamdoss_coll` (`tests/ops_train_e2e.c`):
+
+| Phase (`2× MI325X`, Pure C11) | Configuration | Measured Result |
+| --- | --- | --- |
+| **Phase 1: 2× DP Pre-Training (40 steps)** | CCE (zero `[T, V]` HBM logits), FlashAttn GQA+Window+DocID, Zero-Sync MoE+LoRA Fwd+Bwd, XGMI P2P AllReduce (`MEAN`), Dion3 Polar Express + 4-bit ZIP-SR + 8-bit AdamW + CWD + BF16+SR | Loss **`4.2828 → 0.3358`** (**12.75× drop**) in **`620.3 ms`** (`15.5 ms/step`), **`18/18` params bit-identical** across both GPUs; trained `W_q` pruned 2:4 + `v_smfmac` verified finite |
+| **Phase 2: QuEST + GSQ QAT (10 steps)** | Hadamard FHT-64 + QuEST INT4 & GSQ SmoothSign STE on `W_o` | Loss **`0.0931 → 0.1010`**, **`18/18` params bit-identical** across both GPUs |
+| **Phase 3: In-VRAM RLVR (8 steps)** | In-VRAM `BF16→Q4` repack + `PM4_IB` Q4/GQA decode rollout + tiled CISPO + Schulman K3-KL policy-gradient updates | Rewarded `mean_logp` **`-0.1368 → -0.0820`**, **`18/18` params bit-identical** across both GPUs |
 
 ### 2× MI325X Direct XGMI P2P Collectives (`libamdoss_coll`)
 
