@@ -51,9 +51,11 @@ int main(void)
   const size_t count = (size_t)rows * cols;
   const size_t bytes = count * sizeof(uint16_t);
   const size_t float_bytes = count * sizeof(float);
-  float *input = malloc(float_bytes);
-  float *expected = malloc(float_bytes);
-  uint16_t *packed = malloc(bytes);
+  float *input = NULL;
+  float *expected = NULL;
+  uint16_t *packed = NULL;
+  uint8_t *amdoss_test_npu_softmax_pdi = NULL;
+  uint8_t *amdoss_test_npu_softmax_insts = NULL;
   amdoss_npu *npu = NULL;
   amdoss_npu_buffer *pdi = NULL, *instruction = NULL, *command = NULL;
   amdoss_npu_buffer *x_bo = NULL, *y_bo = NULL;
@@ -69,19 +71,22 @@ int main(void)
   if (check_rc(rc, "open"))
     return 1;
   size_t amdoss_test_npu_softmax_pdi_len = 0;
-  uint8_t *amdoss_test_npu_softmax_pdi = amdoss_test_read_named_fixture("npu_softmax.pdi", &amdoss_test_npu_softmax_pdi_len);
+  amdoss_test_npu_softmax_pdi = amdoss_test_read_named_fixture("npu_softmax.pdi", &amdoss_test_npu_softmax_pdi_len);
   size_t amdoss_test_npu_softmax_insts_len = 0;
-  uint8_t *amdoss_test_npu_softmax_insts = amdoss_test_read_named_fixture("npu_softmax.insts.bin", &amdoss_test_npu_softmax_insts_len);
+  amdoss_test_npu_softmax_insts = amdoss_test_read_named_fixture("npu_softmax.insts.bin", &amdoss_test_npu_softmax_insts_len);
   if (!amdoss_test_npu_softmax_pdi || !amdoss_test_npu_softmax_insts ||
       amdoss_test_npu_softmax_insts_len % 4) {
     fprintf(stderr, "FAIL: generated NPU fixtures not found\n");
-    free(amdoss_test_npu_softmax_pdi);
-    free(amdoss_test_npu_softmax_insts);
-    amdoss_npu_close(npu);
-    return 1;
+    goto out;
   }
 
-  CHECK(input && expected && packed);
+  input = malloc(float_bytes);
+  expected = malloc(float_bytes);
+  packed = malloc(bytes);
+  if (!input || !expected || !packed) {
+    fprintf(stderr, "FAIL: out of memory allocating host buffers\n");
+    goto out;
+  }
   /* Small integers are exact in bf16, and the design defines each row as one
    * independent 1024-element softmax. */
   for (unsigned i = 0; i < rows; ++i) {

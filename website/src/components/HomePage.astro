@@ -219,28 +219,28 @@ import BuildTabs from './BuildTabs.astro';
   <section class="ao-split" aria-labelledby="ao-llm-heading">
     <div class="ao-panel">
       <p class="ao-section-kicker">Production workload validation</p>
-      <h3 id="ao-llm-heading">LLM inference on Strix Halo (AMDOSS0)</h3>
+      <h3 id="ao-llm-heading">Strix Halo runtime &amp; LLM benchmarks</h3>
       <p>
-        Tested end-to-end as the pure-<code>amdoss</code> backend in <code>llama.cpp</code> (133 GFX11 kernels
-        assembled at startup via <code>libamdoss_asm</code>, zero-copy GTT weights, and
-        <code>amdoss_gpu_graph</code> decode replay on Radeon 8060S):
+        Validated both through standalone <code>amdoss-bench</code> microbenchmarks and as a
+        pure-<code>amdoss</code> <code>llama.cpp</code> backend (in-memory <code>libamdoss_asm</code>
+        GFX11 kernels, zero-copy GTT weights, and <code>amdoss_gpu_graph</code> decode replay):
       </p>
       <div class="ao-bench-list">
-        <div class="ao-bench-row">
-          <span class="ao-bench-model">Zaya 1.5 FLUTE4B <code>max-q4k</code></span>
-          <span class="ao-bench-nums"><strong>2,415 t/s</strong> pp512 &middot; <strong>114.7 t/s</strong> tg32</span>
-        </div>
         <div class="ao-bench-row">
           <span class="ao-bench-model">Qwen3.5-35B-A3B <code>Q8_0</code> (34 GiB)</span>
           <span class="ao-bench-nums"><strong>1,211 t/s</strong> pp512 &middot; <strong>50.5 t/s</strong> tg32</span>
         </div>
         <div class="ao-bench-row">
-          <span class="ao-bench-model">Qwen4-35B-A3B <code>QTIP2B</code></span>
-          <span class="ao-bench-nums"><strong>805 t/s</strong> pp512 &middot; <strong>42.7 t/s</strong> tg32</span>
+          <span class="ao-bench-model">KFD AQL chained dispatch (512 kernels)</span>
+          <span class="ao-bench-nums"><strong>2.15 &micro;s</strong>/kernel &middot; <strong>465k/s</strong></span>
         </div>
         <div class="ao-bench-row">
-          <span class="ao-bench-model">Inkling2-Mini-v3 <code>BitCos</code></span>
-          <span class="ao-bench-nums"><strong>555 t/s</strong> pp512 &middot; <strong>23.8 t/s</strong> tg32</span>
+          <span class="ao-bench-model">AIE2P 8-column bf16 GEMM (<code>512&sup3;</code>)</span>
+          <span class="ao-bench-nums"><strong>1.41 TFLOPS</strong> &middot; <strong>190 &micro;s</strong></span>
+        </div>
+        <div class="ao-bench-row">
+          <span class="ao-bench-model">SDMA 6.0 copy &amp; GPU&harr;NPU DMA-BUF</span>
+          <span class="ao-bench-nums"><strong>73.98 GB/s</strong> &middot; <strong>8.66 GB/s</strong></span>
         </div>
       </div>
       <p class="ao-footnote">

@@ -44,11 +44,7 @@ Measured on **AMD Ryzen AI Max+ 395** (Radeon 8060S `1002:1586`, 40 CUs @ 2900 M
 
 | Model | Size | `pp512` | `tg32` (`-p 0` peak) |
 | --- | ---: | ---: | ---: |
-| **Zaya 1.5 FLUTE4B `max-q4k`** | 6.15 GiB | **2,415.0 t/s** | **112.6 t/s** (`114.7 t/s`) |
-| **Zaya 1.5 FLUTE4B `rlvr`** | 6.70 GiB | **2,459.9 t/s** | **101.7 t/s** (`105.5 t/s`) |
 | **Qwen3.5-35B-A3B `Q8_0`** | 34.36 GiB | **1,210.7 t/s** | **48.5 t/s** (`50.5 t/s`) |
-| **Qwen4-35B-A3B `modelD` (QTIP2B)** | 20.55 GiB | **805.5 t/s** | **39.2 t/s** (`42.7 t/s`) |
-| **Inkling2-Mini-v3 `BitCos`** | 8.99 GiB | **522.3 t/s** (`555.2 t/s`) | **22.8 t/s** (`23.8 t/s`) |
 
 See [Benchmarks](docs/benchmarks.md) for methodology, baselines, and Strix Halo unified-memory findings.
 

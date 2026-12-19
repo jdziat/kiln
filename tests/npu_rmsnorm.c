@@ -52,8 +52,11 @@ int main(void)
   const unsigned columns = AMDOSS_TEST_NPU_RMSNORM_COLUMNS;
   const size_t bytes = (size_t)rows * cols * sizeof(uint16_t);
   const size_t float_bytes = (size_t)rows * cols * sizeof(float);
-  float *input = malloc(float_bytes);
-  float *expected = malloc(float_bytes);
+  float *input = NULL;
+  float *expected = NULL;
+  uint16_t *packed = NULL;
+  uint8_t *amdoss_test_npu_rmsnorm_pdi = NULL;
+  uint8_t *amdoss_test_npu_rmsnorm_insts = NULL;
   amdoss_npu *npu = NULL;
   amdoss_npu_buffer *pdi = NULL, *instruction = NULL, *command = NULL;
   amdoss_npu_buffer *x_bo = NULL, *y_bo = NULL;
@@ -69,19 +72,22 @@ int main(void)
   if (check_rc(rc, "open"))
     return 1;
   size_t amdoss_test_npu_rmsnorm_pdi_len = 0;
-  uint8_t *amdoss_test_npu_rmsnorm_pdi = amdoss_test_read_named_fixture("npu_rmsnorm_bf16.pdi", &amdoss_test_npu_rmsnorm_pdi_len);
+  amdoss_test_npu_rmsnorm_pdi = amdoss_test_read_named_fixture("npu_rmsnorm_bf16.pdi", &amdoss_test_npu_rmsnorm_pdi_len);
   size_t amdoss_test_npu_rmsnorm_insts_len = 0;
-  uint8_t *amdoss_test_npu_rmsnorm_insts = amdoss_test_read_named_fixture("npu_rmsnorm_bf16.insts.bin", &amdoss_test_npu_rmsnorm_insts_len);
+  amdoss_test_npu_rmsnorm_insts = amdoss_test_read_named_fixture("npu_rmsnorm_bf16.insts.bin", &amdoss_test_npu_rmsnorm_insts_len);
   if (!amdoss_test_npu_rmsnorm_pdi || !amdoss_test_npu_rmsnorm_insts ||
       amdoss_test_npu_rmsnorm_insts_len % 4) {
     fprintf(stderr, "FAIL: generated NPU fixtures not found\n");
-    free(amdoss_test_npu_rmsnorm_pdi);
-    free(amdoss_test_npu_rmsnorm_insts);
-    amdoss_npu_close(npu);
-    return 1;
+    goto out;
   }
 
-  CHECK(input && expected);
+  input = malloc(float_bytes);
+  expected = malloc(float_bytes);
+  packed = malloc(bytes);
+  if (!input || !expected || !packed) {
+    fprintf(stderr, "FAIL: out of memory allocating host buffers\n");
+    goto out;
+  }
   /* Inputs are multiples of 1/64 with magnitude at most 1, which bf16
    * represents exactly, so the comparison exercises the design's arithmetic
    * rather than the host's input rounding. */
@@ -100,8 +106,6 @@ int main(void)
       expected[i * cols + j] = (float)(input[i * cols + j] * inv_rms);
   }
 
-  uint16_t *packed = malloc(bytes);
-  CHECK(packed);
   for (size_t i = 0; i < (size_t)rows * cols; ++i)
     packed[i] = to_bf16(input[i]);
 

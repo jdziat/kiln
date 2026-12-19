@@ -43,16 +43,26 @@ int main(int argc, char **argv) {
     if (argc != 2) { fprintf(stderr, "usage: %s code-object\n", argv[0]); return 2; }
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror("open code object"); return 2; }
-    fseek(f, 0, SEEK_END); long size = ftell(f); fseek(f, 0, SEEK_SET);
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    if (size <= 0) { fclose(f); return 2; }
+    fseek(f, 0, SEEK_SET);
     void *image = malloc((size_t)size);
-    if (!image || fread(image, 1, (size_t)size, f) != (size_t)size) return 2;
+    if (!image || fread(image, 1, (size_t)size, f) != (size_t)size) {
+        free(image);
+        fclose(f);
+        return 2;
+    }
     fclose(f);
 
     amdoss_gpu *gpu = NULL;
     amdoss_gpu_code_object *object = NULL;
     amdoss_gpu_buffer *c = NULL;
     int r = amdoss_gpu_open(NULL, &gpu);
-    if (r) return r == -ENOENT || r == -EACCES || r == -ENODEV ? 77 : 1;
+    if (r) {
+        free(image);
+        return r == -ENOENT || r == -EACCES || r == -ENODEV ? 77 : 1;
+    }
     if ((r = amdoss_gpu_code_object_load(gpu, image, (uint64_t)size, &object))) goto fail;
     free(image); image = NULL;
     if (amdoss_gpu_code_object_kernel_count(object) != 2) { r = -EIO; goto fail; }

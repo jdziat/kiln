@@ -16,9 +16,14 @@ int main(int argc, char **argv) {
     if (!f) { perror("open code object"); return 2; }
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
+    if (size <= 0) { fclose(f); return 2; }
     fseek(f, 0, SEEK_SET);
     void *image = malloc((size_t)size);
-    if (!image || fread(image, 1, (size_t)size, f) != (size_t)size) return 2;
+    if (!image || fread(image, 1, (size_t)size, f) != (size_t)size) {
+        free(image);
+        fclose(f);
+        return 2;
+    }
     fclose(f);
 
     amdoss_gpu *gpu = NULL;
@@ -26,7 +31,10 @@ int main(int argc, char **argv) {
     amdoss_gpu_buffer *a = NULL, *b = NULL, *c = NULL;
     void *map = NULL;
     int r = amdoss_gpu_open(NULL, &gpu);
-    if (r) return r == -ENOENT || r == -EACCES || r == -ENODEV ? 77 : 1;
+    if (r) {
+        free(image);
+        return r == -ENOENT || r == -EACCES || r == -ENODEV ? 77 : 1;
+    }
     if ((r = amdoss_gpu_code_object_load(gpu, image, (uint64_t)size, &object))) goto fail;
     free(image); image = NULL;
 
