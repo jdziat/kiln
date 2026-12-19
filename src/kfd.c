@@ -509,95 +509,58 @@ int amdoss_kfd_open(const char *node, int drm_fd, amdoss_kfd **out) {
   kfd->aperture.gpuvm_limit = selected->gpuvm_limit;
 
   /* Bind the process to the DRM VM so KFD and render-node buffers share one VA space.
-   * Reserve/locate a bookkeeping entry before issuing AMDKFD_IOC_ACQUIRE_VM so an
-   * out-of-slots condition cannot leak a kernel VM binding. */
+   * Hold g_kfd_fd_lock across slot lookup, ACQUIRE_VM, and slot reservation so
+   * concurrent opens cannot race or leak a kernel VM binding. */
   uint32_t slot_bit = 0u;
   pthread_mutex_lock(&g_kfd_fd_lock);
-  unsigned existing = g_kfd_acquired_vm_count;
-  unsigned free_idx = g_kfd_acquired_vm_count;
+  unsigned idx = g_kfd_acquired_vm_count;
+  unsigned reuse = g_kfd_acquired_vm_count;
   for (unsigned i = 0; i < g_kfd_acquired_vm_count; ++i) {
     if (g_kfd_acquired_vms[i].gpu_id == kfd->gpu_id &&
         g_kfd_acquired_vms[i].drm_fd == drm_fd) {
-      existing = i;
+      idx = i;
       break;
     }
-    if (free_idx == g_kfd_acquired_vm_count &&
+    if (reuse == g_kfd_acquired_vm_count &&
         g_kfd_acquired_vms[i].active_slots == 0u) {
-      free_idx = i;
+      reuse = i;
     }
   }
-  if (existing == g_kfd_acquired_vm_count && free_idx == g_kfd_acquired_vm_count &&
+  if (idx == g_kfd_acquired_vm_count && reuse == g_kfd_acquired_vm_count &&
       g_kfd_acquired_vm_count >= 64u) {
     pthread_mutex_unlock(&g_kfd_fd_lock);
     rc = -ENOSPC;
     goto fail;
   }
-  pthread_mutex_unlock(&g_kfd_fd_lock);
+  if (idx < g_kfd_acquired_vm_count &&
+      g_kfd_acquired_vms[idx].active_slots == UINT64_MAX) {
+    pthread_mutex_unlock(&g_kfd_fd_lock);
+    rc = -ENOSPC;
+    goto fail;
+  }
 
   struct kfd_ioctl_acquire_vm_args acquire = {
       .drm_fd = (uint32_t)drm_fd, .gpu_id = kfd->gpu_id};
   rc = call_ioctl(kfd->fd, AMDKFD_IOC_ACQUIRE_VM, &acquire);
-  if (rc == 0) {
-    pthread_mutex_lock(&g_kfd_fd_lock);
-    unsigned idx = g_kfd_acquired_vm_count;
-    unsigned reuse = g_kfd_acquired_vm_count;
-    for (unsigned i = 0; i < g_kfd_acquired_vm_count; ++i) {
-      if (g_kfd_acquired_vms[i].gpu_id == kfd->gpu_id &&
-          g_kfd_acquired_vms[i].drm_fd == drm_fd) {
-        idx = i;
-        break;
-      }
-      if (reuse == g_kfd_acquired_vm_count &&
-          g_kfd_acquired_vms[i].active_slots == 0u) {
-        reuse = i;
-      }
-    }
+  if (rc == 0 || rc == -EBUSY) {
     if (idx == g_kfd_acquired_vm_count) {
       if (reuse < g_kfd_acquired_vm_count) {
         idx = reuse;
       } else {
-        if (g_kfd_acquired_vm_count >= 64u) {
-          pthread_mutex_unlock(&g_kfd_fd_lock);
-          rc = -ENOSPC;
-          goto fail;
-        }
-        g_kfd_acquired_vm_count++;
+        idx = g_kfd_acquired_vm_count++;
       }
       g_kfd_acquired_vms[idx].gpu_id = kfd->gpu_id;
       g_kfd_acquired_vms[idx].drm_fd = drm_fd;
       g_kfd_acquired_vms[idx].active_slots = 0u;
     }
     uint64_t used = g_kfd_acquired_vms[idx].active_slots;
-    if (used == UINT64_MAX) {
-      pthread_mutex_unlock(&g_kfd_fd_lock);
-      rc = -ENOSPC;
-      goto fail;
-    }
     while ((used >> slot_bit) & 1ULL) slot_bit++;
     g_kfd_acquired_vms[idx].active_slots |= (1ULL << slot_bit);
     kfd->has_va_slot = 1;
     kfd->va_slot_bit = slot_bit;
-    pthread_mutex_unlock(&g_kfd_fd_lock);
-  } else if (rc == -EBUSY) {
-    pthread_mutex_lock(&g_kfd_fd_lock);
-    for (unsigned i = 0; i < g_kfd_acquired_vm_count; ++i) {
-      if (g_kfd_acquired_vms[i].gpu_id == kfd->gpu_id &&
-          g_kfd_acquired_vms[i].drm_fd == drm_fd) {
-        uint64_t used = g_kfd_acquired_vms[i].active_slots;
-        if (used == UINT64_MAX) {
-          rc = -ENOSPC;
-          break;
-        }
-        while ((used >> slot_bit) & 1ULL) slot_bit++;
-        g_kfd_acquired_vms[i].active_slots |= (1ULL << slot_bit);
-        kfd->has_va_slot = 1;
-        kfd->va_slot_bit = slot_bit;
-        rc = 0;
-        break;
-      }
-    }
-    pthread_mutex_unlock(&g_kfd_fd_lock);
+    rc = 0;
   }
+  pthread_mutex_unlock(&g_kfd_fd_lock);
   if (rc) goto fail;
 
   rc = kfd_va_init(kfd, selected_idx * 64u + slot_bit);
@@ -826,10 +789,17 @@ int amdoss_kfd_buffer_alloc_vram(amdoss_kfd *kfd, uint64_t size, amdoss_kfd_buff
 int amdoss_kfd_buffer_map_peer(amdoss_kfd_buffer *buffer, amdoss_kfd *peer) {
   if (!buffer || !buffer->kfd || check_kfd(peer)) return -EINVAL;
   if (buffer->kfd->gpu_id == peer->gpu_id) return 0;
+  pthread_mutex_lock(&g_kfd_fd_lock);
   for (uint32_t i = 0; i < buffer->peer_count; ++i) {
-    if (buffer->peer_gpu_ids[i] == peer->gpu_id) return 0;
+    if (buffer->peer_gpu_ids[i] == peer->gpu_id) {
+      pthread_mutex_unlock(&g_kfd_fd_lock);
+      return 0;
+    }
   }
-  if (buffer->peer_count >= KFD_MAX_PEER_GPUS) return -ENOSPC;
+  if (buffer->peer_count >= KFD_MAX_PEER_GPUS) {
+    pthread_mutex_unlock(&g_kfd_fd_lock);
+    return -ENOSPC;
+  }
   uint32_t device = peer->gpu_id;
   struct kfd_ioctl_map_memory_to_gpu_args map;
   memset(&map, 0, sizeof(map));
@@ -837,8 +807,12 @@ int amdoss_kfd_buffer_map_peer(amdoss_kfd_buffer *buffer, amdoss_kfd *peer) {
   map.device_ids_array_ptr = (uint64_t)(uintptr_t)&device;
   map.n_devices = 1;
   int rc = call_ioctl(buffer->kfd->fd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &map);
-  if (rc || map.n_success != 1) return rc ? rc : -EIO;
+  if (rc || map.n_success != 1) {
+    pthread_mutex_unlock(&g_kfd_fd_lock);
+    return rc ? rc : -EIO;
+  }
   buffer->peer_gpu_ids[buffer->peer_count++] = peer->gpu_id;
+  pthread_mutex_unlock(&g_kfd_fd_lock);
   return 0;
 }
 

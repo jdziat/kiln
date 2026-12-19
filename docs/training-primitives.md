@@ -1,9 +1,9 @@
-# Frontier Training, QAT, and RLVR Primitives (`libamdoss_coll` & `libamdoss_ops`)
+# CDNA3 Training, QAT, and RLVR Primitives (`libamdoss_coll` & `libamdoss_ops`)
 
 `amdoss` ships two pure ISO C11 primitive libraries with zero ROCm, HIP, or LLVM runtime dependencies targeting AMD Instinct CDNA3 (`gfx942`) and multi-GPU XGMI systems:
 
 - **`libamdoss_coll` (`amdoss::coll`, [include/amdoss/coll.h](../include/amdoss/coll.h)):** Direct GPU-to-GPU XGMI P2P collectives over peer-mapped HBM staging buffers, full-duplex asynchronous KFD `SDMA_XGMI` queues (`amdoss_kfd_sdma_copy_async` / `amdoss_kfd_sdma_wait_idle`), and deterministic rank-order CDNA3 reduction kernels.
-- **`libamdoss_ops` (`amdoss::ops`, [include/amdoss/ops.h](../include/amdoss/ops.h)):** 67 cleanroom CDNA3 (`gfx942`) kernels covering dense/2:4-sparse FP8/BF16 GEMM (BF16 & F32 outputs, `NT`/`NN`/`TN` MFMA), zero-CPU-sync MoE + fused LoRA Fwd+Bwd, Cut-Cross-Entropy + Top-K distillation + Rho-1 selective backprop, FlashAttention Fwd+Bwd, Embedding/Norm/RoPE/SwiGLU/ReLU²/Transpose/GradClip autograd primitives, bit-exact Salamander `GGML_OP_OPT_STEP_EX` optimizers (including FP32-MFMA Polar Express Muon/Dion3), QuEST/GSQ QAT, and in-VRAM RLVR rollout turbochargers.
+- **`libamdoss_ops` (`amdoss::ops`, [include/amdoss/ops.h](../include/amdoss/ops.h)):** 67 cleanroom CDNA3 (`gfx942`) kernels covering dense/2:4-sparse FP8/BF16 GEMM (BF16 & F32 outputs, `NT`/`NN`/`TN` MFMA), zero-CPU-sync MoE + fused LoRA Fwd+Bwd, Cut-Cross-Entropy + Top-K distillation + Rho-1 selective backprop, FlashAttention Fwd+Bwd, Embedding/Norm/RoPE/SwiGLU/ReLU²/Transpose/GradClip autograd primitives, bit-exact Salamander `GGML_OP_OPT_STEP_EX` optimizers (including FP32-MFMA Polar Express Muon/Dion3), QuEST/GSQ QAT, and in-VRAM RLVR rollout kernels.
 
 Every `libamdoss_ops` operation submits through `amdoss_gpu_launch_kernel_async()`, so complete training steps and autoregressive rollout loops capture transparently into single-packet `amdoss_gpu_graph` (`PM4_IB`) replays.
 

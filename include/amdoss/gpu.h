@@ -46,7 +46,7 @@ struct amdoss_gpu_memory {
 int amdoss_gpu_open(const char *path, amdoss_gpu **out_gpu);
 /* Enumerate usable amdgpu render-node paths (e.g. "/dev/dri/renderD128") in
  * ascending numeric order. Writes up to max_count entries into paths and sets
- * *out_count to the total number of AMD GPUs discovered. */
+ * *out_count to the number of AMD GPUs discovered (capped at 64). */
 int amdoss_gpu_enumerate(char (*paths)[64], uint32_t max_count, uint32_t *out_count);
 /* Free all buffers before closing their owning device. Calls on the same
  * device/buffer require caller-side synchronization. */

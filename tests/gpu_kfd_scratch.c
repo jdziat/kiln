@@ -99,7 +99,7 @@ int main(int argc, char **argv) {
     }
   }
   if (words[COUNT] != 0xcdcdcdcdu) {
-    fprintf(stderr, "kernel wrote past c[%u]\n", COUNT - 1);
+    fprintf(stderr, "kernel wrote past c[%u]\n", (unsigned)(COUNT - 1));
     r = -EIO;
   }
   int unmap = amdoss_gpu_buffer_unmap(c);

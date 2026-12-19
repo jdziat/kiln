@@ -104,13 +104,13 @@ int main(int argc, char **argv) {
   /* The grid is rounded up to whole workgroups; vadd.cl guards i < n, so the
    * word past the last element must be untouched. */
   if (out[COUNT] != 0xcdcdcdcdu) {
-    fprintf(stderr, "kernel wrote past c[%u]\n", COUNT - 1);
+    fprintf(stderr, "kernel wrote past c[%u]\n", (unsigned)(COUNT - 1));
     r = -EIO;
   }
   int unmap = amdoss_gpu_buffer_unmap(c);
   if (!r) r = unmap;
   if (r) goto out;
-  printf("PASS: KFD AQL dispatch ran '%s' over %u elements\n", info.name, COUNT);
+  printf("PASS: KFD AQL dispatch ran '%s' over %u elements\n", info.name, (unsigned)COUNT);
   result = 0;
 
 out:

@@ -17,8 +17,12 @@ int main(int argc, char **argv) {
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror("open code object"); return 2; }
     fseek(f, 0, SEEK_END); long size = ftell(f); fseek(f, 0, SEEK_SET);
-    void *image = malloc((size_t)size);
-    if (!image || fread(image, 1, (size_t)size, f) != (size_t)size) return 2;
+    void *image = size > 0 ? malloc((size_t)size) : NULL;
+    if (!image || fread(image, 1, (size_t)size, f) != (size_t)size) {
+        free(image);
+        fclose(f);
+        return 2;
+    }
     fclose(f);
 
     amdoss_gpu *gpu = NULL;
