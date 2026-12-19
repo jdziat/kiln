@@ -75,8 +75,8 @@ int main(void) {
     amdoss_gpu_buffer_free(code); amdoss_gpu_close(gpu);
     return 0;
 fail:
-    fprintf(stderr, "gpu dispatch failed: %d\n", r);
+    if (r != -ENOTSUP) fprintf(stderr, "gpu dispatch failed: %d\n", r);
     amdoss_gpu_buffer_free(c); amdoss_gpu_buffer_free(b); amdoss_gpu_buffer_free(a);
     amdoss_gpu_buffer_free(code); amdoss_gpu_close(gpu);
-    return 1;
+    return r == -ENOTSUP ? 77 : 1;
 }

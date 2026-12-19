@@ -1,0 +1,150 @@
+/* SPDX-License-Identifier: MIT */
+/* Internal shared definitions for libamdoss_ops modules. */
+#ifndef AMDOSS_OPS_INTERNAL_H
+#define AMDOSS_OPS_INTERNAL_H
+
+#include <amdoss/codeobj.h>
+#include <amdoss/gpu.h>
+#include <amdoss/ir.h>
+#include <amdoss/ops.h>
+
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+
+enum amdoss_ops_kid {
+    /* Module 1: GEMM, 2:4 Sparse FP8, Grouped MoE + LoRA (src/ops_gemm.c) */
+    OPS_KID_GEMM_BF16_GEN = 0,
+    OPS_KID_GEMM_BF16_MFMA,
+    OPS_KID_GEMM_FP8_GEN,
+    OPS_KID_GEMM_FP8_FAST,
+    OPS_KID_GEMM_FP8_FAST_BS,
+    OPS_KID_GEMM_FP8_FAST_F32,
+    OPS_KID_PRUNE_2TO4_FP8,
+    OPS_KID_GEMM_SPARSE_FP8_GEN,
+    OPS_KID_GEMM_SPARSE_FP8_FAST,
+    OPS_KID_GEMM_SPARSE_FP8_FAST_BS,
+    OPS_KID_GEMM_SPARSE_FP8_FAST_F32,
+    OPS_KID_MOE_PLAN_HIST,
+    OPS_KID_MOE_PLAN_SCAN,
+    OPS_KID_MOE_PLAN_SCATTER,
+    OPS_KID_MOE_GROUPED_GEMM,
+    OPS_KID_MOE_COMBINE_FWD,
+    OPS_KID_MOE_COMBINE_BWD,
+    OPS_KID_MOE_BWD_DX,
+    OPS_KID_MOE_BWD_DW,
+    OPS_KID_MOE_BWD_DLORA,
+
+    /* Module 2: Cut-Cross-Entropy + Top-K JSD/KL + Rho-1 (src/ops_loss.c) */
+    OPS_KID_CCE_LSE,
+    OPS_KID_CCE_DHIDDEN,
+    OPS_KID_CCE_DWEIGHT,
+    OPS_KID_CE_BF16_FB,
+    OPS_KID_RHO1_MASK,
+
+    /* Module 3: FlashAttention, RMSNorm, RoPE, Activations, MoD (src/ops_attn_norm.c) */
+    OPS_KID_FLASH_ATTN_FWD,
+    OPS_KID_FLASH_ATTN_BWD_D,
+    OPS_KID_FLASH_ATTN_BWD_DQ,
+    OPS_KID_FLASH_ATTN_BWD_DKV,
+    OPS_KID_RMSNORM_FWD,
+    OPS_KID_RMSNORM_BWD_DX,
+    OPS_KID_RMSNORM_BWD_DW,
+    OPS_KID_ROPE_FB,
+    OPS_KID_SWIGLU_FWD,
+    OPS_KID_SWIGLU_BWD,
+    OPS_KID_RELU2_FWD,
+    OPS_KID_RELU2_BWD,
+    OPS_KID_MOD_COMPACT,
+    OPS_KID_MOD_SCATTER_ADD,
+    OPS_KID_EMBEDDING_FWD,
+    OPS_KID_EMBEDDING_BWD,
+    OPS_KID_ELEM_ADD,
+    OPS_KID_ELEM_CAST,
+    OPS_KID_GRAD_NORM_SQ,
+    OPS_KID_ELEM_SCALE,
+    OPS_KID_TRANSPOSE_BSHD,
+
+    /* Module 4: Bit-Exact Salamander Optimizers + Polar Express (src/ops_opt.c) */
+    OPS_KID_OPT_ADAMW,
+    OPS_KID_OPT_ADAMW8BIT,
+    OPS_KID_OPT_ADAMW4BIT,
+    OPS_KID_OPT_LION_Q,
+    OPS_KID_OPT_MUON_MOM,
+    OPS_KID_OPT_MAT_GEMM_F32,
+    OPS_KID_OPT_MAT_GEMM_F32_MFMA,
+    OPS_KID_OPT_GRAM_POLY,
+    OPS_KID_OPT_MUON_APPLY,
+    OPS_KID_OPT_DION3_NORM,
+
+    /* Module 5: QAT (FHT/QuEST/GSQ) & RLVR (Repack/CISPO/Decode) (src/ops_qat_rlvr.c) */
+    OPS_KID_HADAMARD_FHT,
+    OPS_KID_QUEST_GSQ_FWD,
+    OPS_KID_QUEST_GSQ_BWD,
+    OPS_KID_REPACK_BF16_Q4,
+    OPS_KID_REPACK_BF16_FP8,
+    OPS_KID_CISPO_LSE,
+    OPS_KID_CISPO_DHIDDEN,
+    OPS_KID_DECODE_Q4_GEMV,
+    OPS_KID_DECODE_FFN_Q4,
+    OPS_KID_DECODE_GQA_S1,
+    OPS_KID_DECODE_GQA_S2,
+
+    OPS_KID_COUNT
+};
+
+struct amdoss_ops_ctx {
+    amdoss_gpu *gpu;
+    amdoss_gpu_code_object *cache[OPS_KID_COUNT];
+};
+
+/* Dynamic assembly string builder with clean OOM tracking. */
+struct ops_sb {
+    char *buf;
+    size_t len;
+    size_t cap;
+    int err;
+};
+
+void ops_sb_add(struct ops_sb *s, const char *fmt, ...);
+void ops_sb_free(struct ops_sb *s);
+
+/* Per-module kernel source generators. Return either a static string literal
+ * (*owned_out = NULL) or a malloc'd string (*owned_out = ptr). Return NULL
+ * if kid does not belong to that module. */
+const char *ops_gemm_kernel_src(enum amdoss_ops_kid kid, char **owned_out);
+const char *ops_loss_kernel_src(enum amdoss_ops_kid kid, char **owned_out);
+const char *ops_attn_norm_kernel_src(enum amdoss_ops_kid kid, char **owned_out);
+const char *ops_opt_kernel_src(enum amdoss_ops_kid kid, char **owned_out);
+const char *ops_qat_rlvr_kernel_src(enum amdoss_ops_kid kid, char **owned_out);
+
+/* Resolve, lazily compile + hazard-check + cache a kernel code object. */
+int ops_get_co(amdoss_ops_ctx *ctx, enum amdoss_ops_kid kid,
+               amdoss_gpu_code_object **out_co);
+
+/* Launch helper through amdoss_gpu_launch_kernel_async (PM4_IB graph-safe!). */
+int ops_launch(amdoss_ops_ctx *ctx, enum amdoss_ops_kid kid,
+               uint32_t wg_x, uint32_t wg_y, uint32_t wg_z,
+               uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+               const void *kernarg, int barrier);
+
+/* Common assembly helper: emit wave64 DPP sum reduction on VGPR vreg, leaving
+ * full-wave sum in all lanes (uses s_tmp as scratch SGPR). */
+void ops_emit_wave64_sum_f32(struct ops_sb *s, int vreg, int s_tmp);
+/* Common assembly helper: emit wave64 DPP max reduction on VGPR vreg, leaving
+ * full-wave max in all lanes (uses s_tmp as scratch SGPR). */
+void ops_emit_wave64_max_f32(struct ops_sb *s, int vreg, int s_tmp);
+
+/* Common assembly helper: emit exact 64-bit SplitMix64 counter RNG
+ * matching amdoss_opt_sr_rand(seed, salt, step, stream, idx) bit-for-bit!
+ * Inputs:
+ *   s_klo, s_khi : precomputed 64-bit mix64(k) in scalar pair (computed on host!)
+ *   v_idx_lo, v_idx_hi : 64-bit global element index (elem_offset + i)
+ * Outputs:
+ *   v_out : 32-bit random word (upper 32 bits of mix64(k_mixed + idx * GOLDEN))
+ * Scratch VGPRs: v_t0..v_t5 (6 VGPRs, distinct from inputs/output). */
+void ops_emit_splitmix64_u32(struct ops_sb *s, int s_klo, int s_khi,
+                             int v_idx_lo, int v_idx_hi, int v_out,
+                             int v_t0, int v_t1, int v_t2, int v_t3, int v_t4, int v_t5);
+
+#endif

@@ -507,9 +507,11 @@ static amdoss_ir_val parse_primary(struct parser *p) {
                 }
                 return amdoss_ir_frag_extract_f32(p->cur_k, args[0], ii->imm_u32);
             }
-            if (strcmp(name, "wmma_f32_16x16x16") == 0 && nargs == 3u)
+            if ((strcmp(name, "wmma_f32_16x16x16") == 0 ||
+                 strcmp(name, "mfma_f32_16x16x16_f16") == 0) && nargs == 3u)
                 return amdoss_ir_wmma_f32_16x16x16(p->cur_k, args[0], args[1], args[2]);
-            if (strcmp(name, "wmma_f32_16x16x16_bf16") == 0 && nargs == 3u)
+            if ((strcmp(name, "wmma_f32_16x16x16_bf16") == 0 ||
+                 strcmp(name, "mfma_f32_16x16x16_bf16") == 0) && nargs == 3u)
                 return amdoss_ir_wmma_f32_16x16x16_bf16(p->cur_k, args[0], args[1], args[2]);
 
             p_error(p, -EINVAL, "unknown intrinsic or wrong arity: %s(%u)", name, nargs);
@@ -1483,4 +1485,44 @@ int amdoss_ir_compile_source_gfx11(const char *source, const char *target,
     rc = amdoss_ir_compile_gfx11(mod, target, out_co, out_co_size, out_asm, diag);
     amdoss_ir_module_destroy(mod);
     return rc;
+}
+
+int amdoss_ir_compile_source_gfx9(const char *source, const char *target,
+                                  unsigned char **out_co, size_t *out_co_size,
+                                  char **out_asm, struct amdoss_ir_diag *diag) {
+    amdoss_ir_module *mod = NULL;
+    int rc = amdoss_ir_parse_source(source, &mod, diag);
+    if (rc) return rc;
+    rc = amdoss_ir_optimize(mod);
+    if (rc) { amdoss_ir_module_destroy(mod); return rc; }
+    rc = amdoss_ir_compile_gfx9(mod, target, out_co, out_co_size, out_asm, diag);
+    amdoss_ir_module_destroy(mod);
+    return rc;
+}
+
+static int target_is_gfx9(const char *target) {
+    return target && strncmp(target, "gfx9", 4) == 0;
+}
+
+int amdoss_ir_emit_gpu_asm(const amdoss_ir_module *mod, const char *target,
+                           char **out_asm, struct amdoss_ir_diag *diag) {
+    if (target_is_gfx9(target))
+        return amdoss_ir_emit_gfx9_asm(mod, target, out_asm, diag);
+    return amdoss_ir_emit_gfx11_asm(mod, target, out_asm, diag);
+}
+
+int amdoss_ir_compile_gpu(const amdoss_ir_module *mod, const char *target,
+                          unsigned char **out_co, size_t *out_co_size,
+                          char **out_asm, struct amdoss_ir_diag *diag) {
+    if (target_is_gfx9(target))
+        return amdoss_ir_compile_gfx9(mod, target, out_co, out_co_size, out_asm, diag);
+    return amdoss_ir_compile_gfx11(mod, target, out_co, out_co_size, out_asm, diag);
+}
+
+int amdoss_ir_compile_source_gpu(const char *source, const char *target,
+                                 unsigned char **out_co, size_t *out_co_size,
+                                 char **out_asm, struct amdoss_ir_diag *diag) {
+    if (target_is_gfx9(target))
+        return amdoss_ir_compile_source_gfx9(source, target, out_co, out_co_size, out_asm, diag);
+    return amdoss_ir_compile_source_gfx11(source, target, out_co, out_co_size, out_asm, diag);
 }

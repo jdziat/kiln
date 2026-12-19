@@ -15,7 +15,7 @@
 #include "amdoss/kfd.h"
 #include "amdoss/uapi/kfd_ioctl.h"
 
-#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s (errno %d)\n", __FILE__, __LINE__, #x, errno); return 1; } } while (0)
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s (errno %d)\n", __FILE__, __LINE__, #x, errno); result = 1; goto out; } } while (0)
 
 #define WORDS 4096u
 
@@ -42,8 +42,13 @@ int main(void) {
 
     /* Rejected types and arguments. */
     amdoss_kfd_queue *none = NULL;
-    CHECK(amdoss_kfd_queue_create_type(kfd, KFD_IOC_QUEUE_TYPE_SDMA_XGMI, 64, &none) == -ENOTSUP);
+    CHECK(amdoss_kfd_queue_create_type(kfd, 99u, 64, &none) == -ENOTSUP);
     CHECK(none == NULL);
+    if (amdoss_kfd_sdma_xgmi_engines(kfd) == 0) {
+        amdoss_kfd_queue *xgmi = NULL;
+        CHECK(amdoss_kfd_queue_create_type(kfd, KFD_IOC_QUEUE_TYPE_SDMA_XGMI, 256, &xgmi) < 0);
+        CHECK(xgmi == NULL);
+    }
 
     const uint64_t bytes = WORDS * 4;
     CHECK(amdoss_gpu_buffer_alloc(gpu, bytes, AMDOSS_GPU_HEAP_GTT, &src) == 0);
@@ -68,6 +73,18 @@ int main(void) {
     const uint32_t *out = dst_map;
     for (uint32_t i = 0; i < WORDS; i++)
         CHECK(out[i] == 0x9e3779b9u * i + 7u);
+
+    if (amdoss_kfd_sdma_xgmi_engines(kfd) > 0) {
+        amdoss_kfd_queue *xgmi = NULL;
+        CHECK(amdoss_kfd_queue_create_type(kfd, KFD_IOC_QUEUE_TYPE_SDMA_XGMI, 256, &xgmi) == 0);
+        memset(dst_map, 0, bytes);
+        int xr = amdoss_kfd_sdma_copy(xgmi, amdoss_gpu_buffer_address(src),
+                                      amdoss_gpu_buffer_address(dst), (uint32_t)bytes);
+        amdoss_kfd_queue_destroy(xgmi);
+        CHECK(xr == 0);
+        for (uint32_t i = 0; i < WORDS; i++)
+            CHECK(out[i] == 0x9e3779b9u * i + 7u);
+    }
 
     printf("PASS: SDMA copy of %u bytes through KFD matched the CPU model\n", (unsigned)bytes);
     result = 0;

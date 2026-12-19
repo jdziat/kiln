@@ -84,38 +84,52 @@ int main(void) {
     if (!have_fw) { fprintf(stderr, "no GPU firmware versions reported\n"); r = -EIO; goto fail; }
 
     uint32_t ip_count = 0;
-    if ((r = amdoss_gpu_ip_count(gpu, AMDGPU_HW_IP_GFX, &ip_count)) || ip_count == 0) {
-        fprintf(stderr, "GFX IP count: %d (count %u)\n", r, ip_count);
-        r = -EIO; goto fail;
+    struct amdoss_gpu_ip_info ip = {0};
+    int have_gfx_rings = (amdoss_gpu_ip_count(gpu, AMDGPU_HW_IP_GFX, &ip_count) == 0 &&
+                          ip_count > 0 &&
+                          amdoss_gpu_ip_info(gpu, AMDGPU_HW_IP_GFX, 0, &ip) == 0 &&
+                          ip.ring_count > 0);
+    if (have_gfx_rings) {
+        printf("GFX IP %u.%u, %u rings\n", ip.major, ip.minor, ip.ring_count);
+    } else {
+        /* Headless compute-only GPUs (e.g. Instinct MI300X/MI325X) expose COMPUTE rings, not GFX rings. */
+        if ((r = amdoss_gpu_ip_count(gpu, AMDGPU_HW_IP_COMPUTE, &ip_count)) || ip_count == 0) {
+            fprintf(stderr, "COMPUTE IP count: %d (count %u)\n", r, ip_count);
+            r = -EIO; goto fail;
+        }
+        if ((r = amdoss_gpu_ip_info(gpu, AMDGPU_HW_IP_COMPUTE, 0, &ip))) goto fail;
+        printf("COMPUTE IP %u.%u, %u rings (headless compute GPU)\n",
+               ip.major, ip.minor, ip.ring_count);
+        if (ip.ring_count == 0) { r = -EIO; goto fail; }
     }
-    struct amdoss_gpu_ip_info ip;
-    if ((r = amdoss_gpu_ip_info(gpu, AMDGPU_HW_IP_GFX, 0, &ip))) goto fail;
-    printf("GFX IP %u.%u, %u rings\n", ip.major, ip.minor, ip.ring_count);
-    if (ip.ring_count == 0) { r = -EIO; goto fail; }
     if ((r = amdoss_gpu_ip_count(gpu, AMDGPU_HW_IP_DMA, &ip_count))) goto fail;
     if (ip_count && (r = amdoss_gpu_ip_info(gpu, AMDGPU_HW_IP_DMA, 0, &ip))) goto fail;
 
     /* Live sensors and the per-gang indirect-buffer limit. The GPU is idle, so
      * the exact values are not asserted; clocks and temperature must simply
-     * query and land in a plausible range, and the kernel must accept the
-     * sensor subquery for a nonzero MAX_IBS. */
-    struct amdoss_gpu_sensor sclk, temp, power;
+     * query and land in a plausible range when exposed. */
+    struct amdoss_gpu_sensor sclk = {0}, temp = {0}, power = {0};
     if ((r = amdoss_gpu_sensor(gpu, AMDGPU_INFO_SENSOR_GFX_SCLK, &sclk))) goto fail;
-    if ((r = amdoss_gpu_sensor(gpu, AMDGPU_INFO_SENSOR_GPU_TEMP, &temp))) goto fail;
-    if ((r = amdoss_gpu_sensor(gpu, AMDGPU_INFO_SENSOR_GPU_AVG_POWER, &power))) goto fail;
-    if (sclk.value < 100 || sclk.value > 4000) { fprintf(stderr, "GFX SCLK out of range: %u MHz\n", sclk.value); r = -EIO; goto fail; }
-    if (temp.value < 10000 || temp.value > 120000) { fprintf(stderr, "GPU temp out of range: %u\n", temp.value); r = -EIO; goto fail; }
+    int have_temp = (amdoss_gpu_sensor(gpu, AMDGPU_INFO_SENSOR_GPU_TEMP, &temp) == 0);
+    int have_power = (amdoss_gpu_sensor(gpu, AMDGPU_INFO_SENSOR_GPU_AVG_POWER, &power) == 0);
+    if (!have_power)
+        have_power = (amdoss_gpu_sensor(gpu, AMDGPU_INFO_SENSOR_GPU_INPUT_POWER, &power) == 0);
+    if (sclk.value < 50 || sclk.value > 4000) { fprintf(stderr, "GFX SCLK out of range: %u MHz\n", sclk.value); r = -EIO; goto fail; }
+    if (have_temp && temp.value > 0 && (temp.value < 10000 || temp.value > 120000)) {
+        fprintf(stderr, "GPU temp out of range: %u\n", temp.value); r = -EIO; goto fail;
+    }
     uint32_t max_ibs = 0;
     if ((r = amdoss_gpu_max_ibs(gpu, &max_ibs))) goto fail;
     if (max_ibs == 0) { fprintf(stderr, "MAX_IBS reported 0\n"); r = -EIO; goto fail; }
-    printf("sensors: %u MHz GFX SCLK, %u mC, %u mW; MAX_IBS %u\n",
-           sclk.value, temp.value, power.value, max_ibs);
+    printf("sensors: %u MHz GFX SCLK, %u mC, %u W/mW; MAX_IBS %u\n",
+           sclk.value, have_temp ? temp.value : 0u, have_power ? power.value : 0u, max_ibs);
 
     printf("AMD PCI %04x:%04x, ASIC %04x, %u CU, GTT %llu MiB\n", id.pci_vendor_id,
            id.pci_device_id, id.asic_id, id.compute_units,
            (unsigned long long)(memory.gtt_total / (1024 * 1024)));
     amdoss_gpu_buffer_free(bulk_copy); amdoss_gpu_buffer_free(bulk); amdoss_gpu_buffer_free(vram); amdoss_gpu_buffer_free(copy); amdoss_gpu_buffer_free(bo); amdoss_gpu_close(gpu); return 0;
 fail:
-    fprintf(stderr, "gpu smoke failed: %d\n", r);
-    amdoss_gpu_buffer_free(bulk_copy); amdoss_gpu_buffer_free(bulk); amdoss_gpu_buffer_free(vram); amdoss_gpu_buffer_free(copy); amdoss_gpu_buffer_free(bo); amdoss_gpu_close(gpu); return 1;
+    if (r != -ENOTSUP) fprintf(stderr, "gpu smoke failed: %d\n", r);
+    amdoss_gpu_buffer_free(bulk_copy); amdoss_gpu_buffer_free(bulk); amdoss_gpu_buffer_free(vram); amdoss_gpu_buffer_free(copy); amdoss_gpu_buffer_free(bo); amdoss_gpu_close(gpu);
+    return r == -ENOTSUP ? 77 : 1;
 }

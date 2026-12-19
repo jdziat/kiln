@@ -16,8 +16,12 @@ int main(int argc, char **argv) {
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror("open code object"); return 2; }
     fseek(f, 0, SEEK_END); long size = ftell(f); fseek(f, 0, SEEK_SET);
-    void *image = malloc((size_t)size);
-    if (!image || fread(image, 1, (size_t)size, f) != (size_t)size) return 2;
+    void *image = size > 0 ? malloc((size_t)size) : NULL;
+    if (!image || fread(image, 1, (size_t)size, f) != (size_t)size) {
+        free(image);
+        fclose(f);
+        return 2;
+    }
     fclose(f);
 
     amdoss_gpu *gpu = NULL;
@@ -67,8 +71,8 @@ int main(int argc, char **argv) {
     amdoss_gpu_buffer_free(out); amdoss_gpu_close(gpu);
     return 0;
 fail:
-    fprintf(stderr, "gpu 2D kernel failed: %d\n", r);
+    if (r != -ENOTSUP) fprintf(stderr, "gpu 2D kernel failed: %d\n", r);
     free(image); amdoss_gpu_code_object_free(object);
     amdoss_gpu_buffer_free(out); amdoss_gpu_close(gpu);
-    return 1;
+    return r == -ENOTSUP ? 77 : 1;
 }

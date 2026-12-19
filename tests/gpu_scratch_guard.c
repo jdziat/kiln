@@ -64,7 +64,10 @@ int main(int argc, char **argv) {
     r = amdoss_gpu_open(NULL, &gpu);
     if (r == -ENOENT || r == -EACCES || r == -ENODEV) { result = 77; goto out; }
     if (r) goto out;
-    if ((r = amdoss_gpu_code_object_load(gpu, image, image_size, &object))) goto out;
+    if ((r = amdoss_gpu_code_object_load(gpu, image, image_size, &object))) {
+        if (r == -ENOTSUP) result = 77;
+        goto out;
+    }
     int index = amdoss_gpu_code_object_find_kernel(object, "scratch");
     if (index < 0) { r = index; goto out; }
     struct amdoss_gpu_kernel_info info;
@@ -108,7 +111,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!r && words[COUNT] != 0xcdcdcdcdu) {
-        fprintf(stderr, "kernel wrote past c[%u]\n", COUNT - 1);
+        fprintf(stderr, "kernel wrote past c[%u]\n", (unsigned)(COUNT - 1));
         r = -EIO;
     }
     int unmap = amdoss_gpu_buffer_unmap(c);

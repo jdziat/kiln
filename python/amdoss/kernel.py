@@ -502,7 +502,10 @@ class _AstToDsl:
                 return "f32x4" if self._infer_type(node.args[0]) == "f32" else "u32x4"
             if node.func.id == "vec4_get" and node.args:
                 return "f32" if self._infer_type(node.args[0]) == "f32x4" else "u32"
-            if node.func.id in ("frag_zero_f32x8", "wmma_f32_16x16x16", "wmma_f32_16x16x16_bf16"):
+            if node.func.id in (
+                "frag_zero_f32x8", "wmma_f32_16x16x16", "wmma_f32_16x16x16_bf16",
+                "mfma_f32_16x16x16_f16", "mfma_f32_16x16x16_bf16",
+            ):
                 return "f32x8"
             if node.func.id in ("frag_splat_f16x16", "frag_splat_bf16x16",
                                 "frag_load_f16x16", "frag_load_shared_f16x16"):

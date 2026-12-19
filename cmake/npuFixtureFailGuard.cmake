@@ -44,8 +44,12 @@ if(rc_real EQUAL 77)
     message(FATAL_ERROR
       "no accelerator, so a missing fixture must still skip with 77, got ${rc_empty}\n${out_empty}${err_empty}")
   endif()
-  message(STATUS "SKIP: no usable accelerator; a missing fixture must skip too")
-  cmake_language(EXIT 77)
+  message(STATUS "SKIP: no usable accelerator; a missing fixture skips")
+  if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.29")
+    cmake_language(EXIT 77)
+  endif()
+  # Older CMake lacks cmake_language(EXIT 77); returning exits 0 without failing.
+  return()
 elseif(rc_real EQUAL 0)
   if(NOT rc_empty EQUAL 1)
     message(FATAL_ERROR

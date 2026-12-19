@@ -13,17 +13,22 @@
 extern "C" {
 #endif
 
-/* Encode one instruction into up to two 32-bit words. Returns the number of
- * words (1 or 2), or a negative errno on an unknown mnemonic or bad operand.
- * The text is a single instruction, e.g. "v_mov_b32_e32 v1, 0". */
-int amdoss_asm_encode(const char *text, uint32_t words[3]);
+/* Target ISA for the cleanroom AMDGCN assembler. */
+enum amdoss_isa {
+    AMDOSS_ISA_GFX11 = 0,   /* RDNA3 / RDNA3.5 (gfx1100..gfx1153) */
+    AMDOSS_ISA_GFX942 = 1   /* CDNA3 (MI300X / MI325X gfx942, and CDNA2/3 GFX9) */
+};
 
-/* Assemble newline-separated instructions. Writes little-endian machine code
- * into out (capacity out_size) and returns the byte count, or a negative
- * errno. Labels of the form ".Lname:" and "name:" are accepted; branch
- * mnemonics take a label name, and the displacement is resolved in a second
- * pass. */
+/* Encode one instruction into up to three 32-bit words (GFX11 default).
+ * Returns the number of words (1, 2 or 3), or a negative errno. */
+int amdoss_asm_encode(const char *text, uint32_t words[3]);
+/* Encode one instruction for an explicit AMDGCN ISA. */
+int amdoss_asm_encode_isa(enum amdoss_isa isa, const char *text, uint32_t words[3]);
+
+/* Assemble newline-separated instructions (GFX11 default). */
 int amdoss_asm_assemble(const char *text, unsigned char *out, size_t out_size);
+int amdoss_asm_assemble_isa(enum amdoss_isa isa, const char *text,
+                            unsigned char *out, size_t out_size);
 
 /* Where assembly stopped: the 1-based source line and the offending text. */
 struct amdoss_asm_diag {
@@ -40,6 +45,9 @@ const char *amdoss_asm_last_error(void);
  * any other directive is rejected rather than ignored. */
 int amdoss_asm_assemble_diag(const char *text, unsigned char *out, size_t out_size,
                              struct amdoss_asm_diag *diag);
+int amdoss_asm_assemble_diag_isa(enum amdoss_isa isa, const char *text,
+                                 unsigned char *out, size_t out_size,
+                                 struct amdoss_asm_diag *diag);
 
 #ifdef __cplusplus
 }

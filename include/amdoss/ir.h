@@ -174,6 +174,25 @@ struct amdoss_gfx11_hazard {
     char message[128];
 };
 
+/* GFX9 / CDNA3 (gfx942) static hazard check finding. */
+enum amdoss_gfx9_hazard_kind {
+    AMDOSS_GFX9_HAZARD_VMCNT = 1,
+    AMDOSS_GFX9_HAZARD_LGKMCNT = 2,
+    AMDOSS_GFX9_HAZARD_STORE_BARRIER = 3,
+    AMDOSS_GFX9_HAZARD_VALU_SGPR_WAIT = 4,
+    AMDOSS_GFX9_HAZARD_MFMA_WAIT = 5,
+    AMDOSS_GFX9_HAZARD_REG_BOUNDS = 6,
+    AMDOSS_GFX9_HAZARD_DLOP_WAIT = 7,
+    AMDOSS_GFX9_HAZARD_TRANS_WAIT = 8
+};
+
+struct amdoss_gfx9_hazard {
+    enum amdoss_gfx9_hazard_kind kind;
+    unsigned line;
+    char reg[24];
+    char message[128];
+};
+
 /* Output bundle for AIE2P compilation (caller releases via amdoss_ir_aie2p_output_free). */
 struct amdoss_ir_aie2p_output {
     uint8_t *pdi;
@@ -336,6 +355,36 @@ int amdoss_ir_compile_gfx11(const amdoss_ir_module *mod, const char *target,
 int amdoss_ir_compile_source_gfx11(const char *source, const char *target,
                                    unsigned char **out_co, size_t *out_co_size,
                                    char **out_asm, struct amdoss_ir_diag *diag);
+
+/* ---- Layer 1 (CDNA3 / Instinct): GFX942 Wave64 Backend & Hazard Checker ---- */
+
+int amdoss_gfx9_check_hazards(const char *asm_source,
+                              struct amdoss_gfx9_hazard *out_hazards,
+                              size_t max_hazards, size_t *out_count);
+
+int amdoss_ir_emit_gfx9_asm(const amdoss_ir_module *mod, const char *target,
+                            char **out_asm, struct amdoss_ir_diag *diag);
+
+int amdoss_ir_compile_gfx9(const amdoss_ir_module *mod, const char *target,
+                           unsigned char **out_co, size_t *out_co_size,
+                           char **out_asm, struct amdoss_ir_diag *diag);
+
+int amdoss_ir_compile_source_gfx9(const char *source, const char *target,
+                                  unsigned char **out_co, size_t *out_co_size,
+                                  char **out_asm, struct amdoss_ir_diag *diag);
+
+/* Unified GPU target dispatch: routes gfx908/gfx90a/gfx942/gfx950 to the
+ * wave64 CDNA backend and gfx11* targets to the wave32 RDNA3 backend. */
+int amdoss_ir_emit_gpu_asm(const amdoss_ir_module *mod, const char *target,
+                           char **out_asm, struct amdoss_ir_diag *diag);
+
+int amdoss_ir_compile_gpu(const amdoss_ir_module *mod, const char *target,
+                          unsigned char **out_co, size_t *out_co_size,
+                          char **out_asm, struct amdoss_ir_diag *diag);
+
+int amdoss_ir_compile_source_gpu(const char *source, const char *target,
+                                 unsigned char **out_co, size_t *out_co_size,
+                                 char **out_asm, struct amdoss_ir_diag *diag);
 
 /* ---- Layer 3: AIE2P NPU Backend ---- */
 

@@ -162,6 +162,11 @@ class _Libs:
         a.amdoss_co_assemble_source.restype = C.c_int
 
         ir = self.ir
+        ir.amdoss_ir_compile_source_gpu.argtypes = [
+            C.c_char_p, C.c_char_p, C.POINTER(C.c_void_p), C.POINTER(C.c_size_t),
+            C.POINTER(C.c_void_p), C.POINTER(_IrDiag),
+        ]
+        ir.amdoss_ir_compile_source_gpu.restype = C.c_int
         ir.amdoss_ir_compile_source_gfx11.argtypes = [
             C.c_char_p, C.c_char_p, C.POINTER(C.c_void_p), C.POINTER(C.c_size_t),
             C.POINTER(C.c_void_p), C.POINTER(_IrDiag),
@@ -175,6 +180,8 @@ class _Libs:
         ir.amdoss_ir_aie2p_output_free.argtypes = [C.POINTER(_IrAie2pOutput)]
 
         g = self.gpu
+        g.amdoss_gpu_enumerate.argtypes = [C.c_void_p, C.c_uint32, C.POINTER(C.c_uint32)]
+        g.amdoss_gpu_enumerate.restype = C.c_int
         g.amdoss_gpu_code_object_load.argtypes = [C.c_void_p, C.c_void_p, C.c_uint64, C.POINTER(C.c_void_p)]
         g.amdoss_gpu_code_object_load.restype = C.c_int
         g.amdoss_gpu_code_object_free.argtypes = [C.c_void_p]
@@ -231,16 +238,29 @@ def assemble_gpu(source: str, lib_dir: Optional[str] = None) -> bytes:
         libs.libc.free(img)
 
 
+def list_gpus(lib_dir: Optional[str] = None) -> List[str]:
+    """Return up to 64 usable amdgpu render-node paths from amdoss_gpu_enumerate()."""
+    libs = _Libs(lib_dir)
+    buf = (C.c_char * 64 * 64)()
+    count = C.c_uint32(0)
+    rc = libs.gpu.amdoss_gpu_enumerate(C.byref(buf), 64, C.byref(count))
+    if rc != 0:
+        raise AmdossError(f"amdoss_gpu_enumerate failed ({rc})", rc)
+    n = min(count.value, 64)
+    return [bytes(buf[i]).split(b"\x00", 1)[0].decode("utf-8", errors="replace") for i in range(n)]
+
+
 def compile_gpu(
     source: str, target: str = "gfx1151", lib_dir: Optional[str] = None
 ) -> Tuple[bytes, str]:
-    """Compile .amdoss.k kernel source into (ELF64 code object bytes, GFX11 asm text)."""
+    """Compile .amdoss.k kernel source into (ELF64 code object bytes, GPU asm text).
+    Supports RDNA3/3.5 (gfx1100..gfx1151) and Instinct CDNA (gfx908/gfx90a/gfx942/gfx950)."""
     libs = _Libs(lib_dir)
     co = C.c_void_p()
     co_sz = C.c_size_t()
     asm_ptr = C.c_void_p()
     diag = _IrDiag()
-    rc = libs.ir.amdoss_ir_compile_source_gfx11(
+    rc = libs.ir.amdoss_ir_compile_source_gpu(
         source.encode("utf-8"),
         target.encode("utf-8"),
         C.byref(co),
@@ -762,6 +782,7 @@ __all__ = [
     "Lane",
     "Uniform",
     "assemble_gpu",
+    "list_gpus",
     "barrier",
     "bf16",
     "compile_gpu",

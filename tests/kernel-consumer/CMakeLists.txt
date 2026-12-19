@@ -30,6 +30,13 @@ if(NOT consumer_cc_gpu_kernel_CODE_OBJECT)
   message(FATAL_ERROR "amdoss_compile_kernel (GPU) did not report its code object")
 endif()
 
+amdoss_compile_kernel(consumer_cc_gfx9_kernel
+  SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/vadd.amdoss.k"
+  TARGET gfx942)
+if(NOT consumer_cc_gfx9_kernel_CODE_OBJECT)
+  message(FATAL_ERROR "amdoss_compile_kernel (GFX942) did not report its code object")
+endif()
+
 amdoss_compile_kernel(consumer_cc_npu_kernel
   SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/npu_sq7_8c.amdoss.k"
   TARGET aie2p
@@ -72,7 +79,10 @@ endif()
 add_executable(consumer_kernel_check "${CMAKE_CURRENT_SOURCE_DIR}/check.c")
 target_include_directories(consumer_kernel_check PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 add_dependencies(consumer_kernel_check
-  consumer_npu_kernel consumer_gpu_kernel consumer_cc_gpu_kernel consumer_cc_npu_kernel)
+  consumer_npu_kernel consumer_gpu_kernel consumer_cc_gpu_kernel consumer_cc_gfx9_kernel consumer_cc_npu_kernel)
 add_custom_command(TARGET consumer_kernel_check POST_BUILD
-  COMMAND consumer_kernel_check "${consumer_gpu_kernel_CODE_OBJECT}" "${consumer_cc_gpu_kernel_CODE_OBJECT}"
+  COMMAND consumer_kernel_check
+    "${consumer_gpu_kernel_CODE_OBJECT}"
+    "${consumer_cc_gpu_kernel_CODE_OBJECT}"
+    "${consumer_cc_gfx9_kernel_CODE_OBJECT}"
   VERBATIM)

@@ -59,9 +59,20 @@ struct amdoss_gpu {
     struct amdoss_gpu_graph *capturing_graph;
 };
 
+struct gpu_graph_pm4_node {
+    uint64_t pc;
+    uint32_t rsrc1;
+    uint32_t rsrc2;
+    uint32_t rsrc3;
+    uint32_t grid_wg[3];
+    uint32_t block[3];
+    uint32_t pm4_ok;
+};
+
 struct amdoss_gpu_graph {
     amdoss_gpu *gpu;
     struct amdoss_kfd_batch_item *items;
+    struct gpu_graph_pm4_node *pm4_nodes;
     uint32_t count;
     uint32_t capacity;
     /* Staging host kernarg buffer during capture; freed on graph_end(). */
@@ -70,6 +81,9 @@ struct amdoss_gpu_graph {
     uint64_t ka_cap;
     /* Persistent GPU kernarg buffer populated on graph_end(). */
     amdoss_gpu_buffer *ka_bo;
+    /* Pre-compiled GFX942 PM4 indirect buffer for single-packet AQL PM4_IB replay. */
+    amdoss_gpu_buffer *ib_bo;
+    uint32_t ib_dwords;
     int finalized;
     int failed;
 };
@@ -102,8 +116,22 @@ struct amdoss_gpu_buffer { amdoss_gpu *gpu; uint32_t handle; uint64_t size; void
 #define PM4_TYPE3(op, count) ((3u << 30) | (((count) - 1u) << 16) | ((op) << 8) | 2u)
 #define PM4_NOP 0x10u
 #define PM4_DISPATCH_DIRECT 0x15u
+#define PM4_EVENT_WRITE 0x46u
+#define PM4_ACQUIRE_MEM 0x58u
 #define PM4_SET_SH_REG 0x76u
 #define PM4_SH_REG(reg) ((reg) + 0x1260u - 0x2c00u)
+/* GFX942 (CDNA3) compute SH register offsets (relative to 0x2c00 SH base). */
+#define GFX9_SH_COMPUTE_START_X       0x204u
+#define GFX9_SH_COMPUTE_PGM_LO        0x20Cu
+#define GFX9_SH_COMPUTE_PGM_RSRC1     0x212u
+#define GFX9_SH_COMPUTE_RESOURCE_LIM  0x215u
+#define GFX9_SH_COMPUTE_PGM_RSRC3     0x228u
+#define GFX9_SH_COMPUTE_USER_DATA_0   0x240u
+#define GFX9_EVENT_CS_PARTIAL_FLUSH   (0x07u | (4u << 8))
+/* GFX942 (CDNA3) PACKET3_ACQUIRE_MEM (6 payload dwords, shader_type=0):
+ * full L1/L2/NC/WC/MD/K$ writeback+invalidate across all XCCs. */
+#define GFX942_PM4_ACQUIRE_MEM_HDR    0xC0055800u
+#define GFX942_COHER_CNTL_FULL_SYNC   0x1FFC0000u
 #define GFX11_COMPUTE_START_X 0x1ba4u
 #define GFX11_COMPUTE_PGM_LO 0x1bacu
 #define GFX11_COMPUTE_PGM_RSRC1 0x1bb2u
@@ -187,21 +215,40 @@ static int amdoss_gpu_mach_is_gfx11(uint32_t mach) {
     }
 }
 
-/* Non-zero when the ELF AMDGPU machine id names a target supported by either
- * the GFX11 PM4+AQL path or the multi-arch KFD AQL path (GFX12 RDNA4, GFX9 CDNA). */
-static int amdoss_gpu_code_object_target_supported(uint32_t mach) {
-    if (amdoss_gpu_mach_is_gfx11(mach)) return 1;
+static uint32_t amdoss_gpu_mach_major(uint32_t mach) {
+    if (amdoss_gpu_mach_is_gfx11(mach)) return 11u;
     switch (mach) {
     case EF_AMDGPU_MACH_AMDGCN_GFX1200:
     case EF_AMDGPU_MACH_AMDGCN_GFX1201:
+        return 12u;
     case EF_AMDGPU_MACH_AMDGCN_GFX908:
     case EF_AMDGPU_MACH_AMDGCN_GFX90A:
     case EF_AMDGPU_MACH_AMDGCN_GFX942:
     case EF_AMDGPU_MACH_AMDGCN_GFX950:
-        return 1;
+        return 9u;
     default:
-        return 0;
+        return 0u;
     }
+}
+
+static uint32_t amdoss_gpu_mach_gfx9_minor(uint32_t mach) {
+    switch (mach) {
+    case EF_AMDGPU_MACH_AMDGCN_GFX908:
+    case EF_AMDGPU_MACH_AMDGCN_GFX90A:
+        return 0u;
+    case EF_AMDGPU_MACH_AMDGCN_GFX942:
+        return 4u;
+    case EF_AMDGPU_MACH_AMDGCN_GFX950:
+        return 5u;
+    default:
+        return UINT32_MAX;
+    }
+}
+
+/* Non-zero when the ELF AMDGPU machine id names a target supported by either
+ * the GFX11 PM4+AQL path or the multi-arch KFD AQL path (GFX12 RDNA4, GFX9 CDNA). */
+static int amdoss_gpu_code_object_target_supported(uint32_t mach) {
+    return amdoss_gpu_mach_major(mach) != 0u;
 }
 
 /* The render-node's sysfs device is the authoritative PCI identity. */
@@ -267,10 +314,71 @@ static int open_gpu_node(const char *path, amdoss_gpu **out_gpu) {
     return 0;
 }
 
+static int cmp_render_path(const void *a, const void *b) {
+    const char *sa = (const char *)a;
+    const char *sb = (const char *)b;
+    unsigned na = 0, nb = 0;
+    const char *pa = strstr(sa, "renderD");
+    const char *pb = strstr(sb, "renderD");
+    int has_a = (pa != NULL && sscanf(pa + 7, "%u", &na) == 1);
+    int has_b = (pb != NULL && sscanf(pb + 7, "%u", &nb) == 1);
+    if (has_a && has_b) {
+        if (na != nb) return (na > nb) - (na < nb);
+        return strcmp(sa, sb);
+    }
+    if (has_a != has_b) return has_b - has_a;
+    return strcmp(sa, sb);
+}
+
+int amdoss_gpu_enumerate(char (*paths)[64], uint32_t max_count, uint32_t *out_count) {
+    if (!out_count) return -EINVAL;
+    *out_count = 0;
+    DIR *dir = opendir("/dev/dri");
+    if (!dir) return -errno;
+    char found[64][64];
+    uint32_t stored = 0;
+    for (struct dirent *entry; (entry = readdir(dir)) != NULL;) {
+        if (strncmp(entry->d_name, "renderD", 7) != 0) continue;
+        char node[64];
+        if (snprintf(node, sizeof(node), "/dev/dri/%s", entry->d_name) >= (int)sizeof(node))
+            continue;
+        int fd = open(node, O_RDWR | O_CLOEXEC);
+        if (fd < 0) continue;
+        int is_amd = (drm_driver_is_amdgpu(fd, NULL, NULL) == 0);
+        close(fd);
+        if (is_amd && stored < 64u) {
+            memcpy(found[stored], node, sizeof(found[stored]));
+            ++stored;
+        }
+    }
+    closedir(dir);
+    if (stored > 1u) qsort(found, stored, sizeof(found[0]), cmp_render_path);
+    *out_count = stored;
+    if (paths && max_count > 0) {
+        uint32_t copy = stored < max_count ? stored : max_count;
+        for (uint32_t i = 0; i < copy; ++i)
+            memcpy(paths[i], found[i], sizeof(paths[i]));
+    }
+    return 0;
+}
+
 int amdoss_gpu_open(const char *path, amdoss_gpu **out_gpu) {
     if (!out_gpu) return -EINVAL;
     *out_gpu = NULL;
     if (path) return open_gpu_node(path, out_gpu);
+
+    char nodes[64][64];
+    uint32_t count = 0;
+    if (amdoss_gpu_enumerate(nodes, 64, &count) == 0 && count > 0) {
+        if (count > 64u) count = 64u;
+        int rc = -ENODEV;
+        for (uint32_t i = 0; i < count; ++i) {
+            int candidate = open_gpu_node(nodes[i], out_gpu);
+            if (!candidate) return 0;
+            if (candidate != -ENODEV && candidate != -ENOTTY) rc = candidate;
+        }
+        return rc;
+    }
 
     const char *render_dir = "/dev/dri/by-path";
     int rc = -ENODEV;
@@ -875,21 +983,29 @@ static int submit_ib(amdoss_gpu *gpu, unsigned ip_type,
     return r;
 }
 
+static int sdma_version_supported(const struct drm_amdgpu_info_hw_ip *ip) {
+    if (!(ip->available_rings & 1u)) return 0;
+    /* SDMA 4.x (CDNA/Instinct MI100/MI200/MI300/MI325X) and SDMA 6.0 (RDNA3/Strix Halo)
+     * share the identical 7-dword COPY_LINEAR (header, count-1, param=0, src_lo/hi, dst_lo/hi)
+     * and 5-dword CONST_FILL packet layouts (see Linux sdma_v4_4_2.c and sdma_v6_0.c). */
+    return ip->hw_ip_version_major == 4 ||
+           (ip->hw_ip_version_major == 6 && ip->hw_ip_version_minor == 0);
+}
+
 int amdoss_gpu_sdma_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset,
                          amdoss_gpu_buffer *src, uint64_t src_offset, uint64_t bytes) {
     if (check_gpu(gpu) || !dst || !src || dst->gpu != gpu || src->gpu != gpu ||
         dst_offset > dst->size || src_offset > src->size || bytes > dst->size - dst_offset ||
         bytes > src->size - src_offset) return -EINVAL;
     if (!bytes) return 0;
-    /* Match the kernel SDMA 6.0 copy_max_bytes per packet. */
+    /* Match SDMA 4.x/6.0 copy_max_bytes per packet (4 MiB). */
     if (bytes > 0x400000) return -E2BIG;
     if (src == dst && src_offset < dst_offset + bytes &&
         dst_offset < src_offset + bytes) return -EINVAL;
     struct drm_amdgpu_info_hw_ip ip = {0};
     int query = gpu_get_cached_ip(gpu, AMDGPU_HW_IP_DMA, &ip);
     if (query) return query;
-    if (ip.hw_ip_version_major != 6 || ip.hw_ip_version_minor != 0 ||
-        !(ip.available_rings & 1)) return -ENOTSUP;
+    if (!sdma_version_supported(&ip)) return -ENOTSUP;
 
     uint32_t packet[SDMA6_COPY_LINEAR_DWORDS];
     uint64_t src_address = src->va.address + src_offset;
@@ -915,8 +1031,7 @@ int amdoss_gpu_fill(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset
     struct drm_amdgpu_info_hw_ip ip = {0};
     int query = gpu_get_cached_ip(gpu, AMDGPU_HW_IP_DMA, &ip);
     if (query) return query;
-    if (ip.hw_ip_version_major != 6 || ip.hw_ip_version_minor != 0 ||
-        !(ip.available_rings & 1)) return -ENOTSUP;
+    if (!sdma_version_supported(&ip)) return -ENOTSUP;
 
     /* Batch up to 128 4-MiB constant-fill packets (512 MiB) into a single IB. */
     uint32_t packets[128 * SDMA6_CONST_FILL_DWORDS];
@@ -954,8 +1069,7 @@ int amdoss_gpu_copy(amdoss_gpu *gpu, amdoss_gpu_buffer *dst, uint64_t dst_offset
     struct drm_amdgpu_info_hw_ip ip = {0};
     int query = gpu_get_cached_ip(gpu, AMDGPU_HW_IP_DMA, &ip);
     if (query) return query;
-    if (ip.hw_ip_version_major != 6 || ip.hw_ip_version_minor != 0 ||
-        !(ip.available_rings & 1)) return -ENOTSUP;
+    if (!sdma_version_supported(&ip)) return -ENOTSUP;
 
     /* Batch up to 128 4-MiB linear copies (512 MiB) into a single IB & fence. */
     uint32_t packets[128 * SDMA6_COPY_LINEAR_DWORDS];
@@ -1391,6 +1505,15 @@ int amdoss_gpu_code_object_load(amdoss_gpu *gpu, const void *image, uint64_t siz
     uint32_t mach = read_le32((const unsigned char *)&eh->flags) & ELF_AMDGPU_MACH_MASK;
     if (!amdoss_gpu_code_object_target_supported(mach))
         return -ENOTSUP;
+    uint32_t mach_major = amdoss_gpu_mach_major(mach);
+    struct drm_amdgpu_info_hw_ip comp_ip = {0};
+    if (gpu_get_cached_ip(gpu, AMDGPU_HW_IP_COMPUTE, &comp_ip) == 0 &&
+        comp_ip.hw_ip_version_major) {
+        if (comp_ip.hw_ip_version_major != mach_major) return -ENOTSUP;
+        if (mach_major == 9u &&
+            amdoss_gpu_mach_gfx9_minor(mach) != comp_ip.hw_ip_version_minor)
+            return -ENOTSUP;
+    }
 
     uint64_t shoff = read_le64((const unsigned char *)&eh->shoff);
     uint16_t shnum = read_le16((const unsigned char *)&eh->shnum);
@@ -1794,9 +1917,19 @@ static int gpu_kfd_queue_get(amdoss_gpu *gpu, amdoss_kfd_queue **out) {
 static int gpu_kernarg_alloc(amdoss_gpu *gpu, const void *src, uint64_t size,
                              uint64_t *out_va) {
     if (!gpu->kernarg_ring) {
+        /* Prefer CPU-visible VRAM (HBM3E on Instinct Large-BAR GPUs) so all XCCs
+         * read kernargs locally instead of fanning out over PCIe into host GTT.
+         * Use MTYPE_UC so consecutive 64-byte CPU writes to adjacent slots in
+         * the same 128-byte L2 cache line are never masked by stale GPU L2
+         * lines during back-to-back async dispatches. */
         int r = gpu_buffer_alloc_mtype(gpu, AMDOSS_GPU_KERNARG_RING_SIZE,
-                                       AMDOSS_GPU_HEAP_GTT, AMDGPU_VM_MTYPE_DEFAULT,
+                                       AMDOSS_GPU_HEAP_VRAM, AMDGPU_VM_MTYPE_UC,
                                        &gpu->kernarg_ring);
+        if (r) {
+            r = gpu_buffer_alloc_mtype(gpu, AMDOSS_GPU_KERNARG_RING_SIZE,
+                                       AMDOSS_GPU_HEAP_GTT, AMDGPU_VM_MTYPE_UC,
+                                       &gpu->kernarg_ring);
+        }
         if (r) return r;
         r = amdoss_gpu_buffer_map(gpu->kernarg_ring, &gpu->kernarg_map);
         if (r) {
@@ -1821,6 +1954,9 @@ static int gpu_kernarg_alloc(amdoss_gpu *gpu, const void *src, uint64_t size,
     unsigned char *dst = (unsigned char *)gpu->kernarg_map + gpu->kernarg_offset;
     memcpy(dst, src, size);
     if (slot_size > size) memset(dst + size, 0, slot_size - size);
+    /* Flush x86 write-combining (WC) buffers for CPU-visible VRAM before
+     * publishing the AQL packet header or ringing the doorbell. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     *out_va = amdoss_gpu_buffer_address(gpu->kernarg_ring) + gpu->kernarg_offset;
     gpu->kernarg_offset += slot_size;
     return 0;
@@ -1828,6 +1964,7 @@ static int gpu_kernarg_alloc(amdoss_gpu *gpu, const void *src, uint64_t size,
 
 static int gpu_graph_record(struct amdoss_gpu_graph *g,
                             const struct amdoss_kfd_dispatch *dispatch,
+                            const struct gpu_graph_pm4_node *pm4_node,
                             int barrier,
                             const void *kernarg,
                             uint64_t kernarg_size) {
@@ -1839,6 +1976,9 @@ static int gpu_graph_record(struct amdoss_gpu_graph *g,
         struct amdoss_kfd_batch_item *ni = realloc(g->items, (size_t)new_cap * sizeof(*ni));
         if (!ni) { g->failed = -ENOMEM; return -ENOMEM; }
         g->items = ni;
+        struct gpu_graph_pm4_node *np = realloc(g->pm4_nodes, (size_t)new_cap * sizeof(*np));
+        if (!np) { g->failed = -ENOMEM; return -ENOMEM; }
+        g->pm4_nodes = np;
         g->capacity = new_cap;
     }
     if (g->ka_used + slot_size > g->ka_cap) {
@@ -1853,10 +1993,12 @@ static int gpu_graph_record(struct amdoss_gpu_graph *g,
     memcpy(g->ka_host + off, kernarg, (size_t)kernarg_size);
     if (slot_size > kernarg_size) memset(g->ka_host + off + kernarg_size, 0, (size_t)(slot_size - kernarg_size));
     g->ka_used += slot_size;
-    struct amdoss_kfd_batch_item *item = &g->items[g->count++];
+    uint32_t idx = g->count++;
+    struct amdoss_kfd_batch_item *item = &g->items[idx];
     item->dispatch = *dispatch;
     item->dispatch.kernarg_address = off; /* relative offset until graph_end() */
     item->barrier = barrier;
+    g->pm4_nodes[idx] = *pm4_node;
     return 0;
 }
 
@@ -1886,7 +2028,26 @@ static int launch_kernel_kfd(amdoss_gpu *gpu, const amdoss_gpu_code_object *obje
     if (async) {
         int arc = amdoss_kfd_dispatch_async(queue, &dispatch, NULL, barrier);
         if (arc == 0 && gpu->capturing_graph) {
-            (void)gpu_graph_record(gpu->capturing_graph, &dispatch, barrier, kernel->kernarg, kernarg_size);
+            uint32_t lds_blocks = (k->group_segment_size + 511u) / 512u;
+            uint32_t rsrc2 = (k->compute_pgm_rsrc2 & ~(0x1ffu << 15)) |
+                             ((lds_blocks & 0x1ffu) << 15);
+            /* Eligible for direct GFX942 PM4_IB emission when no scratch and
+             * user SGPRs are solely the 64-bit kernarg pointer (bit 3). */
+            uint32_t simple_user_sgpr = ((k->kernel_code_properties & 0x7eu) == (1u << 3)) &&
+                                        (k->kernarg_preload == 0u);
+            struct gpu_graph_pm4_node pm4 = {
+                .pc = object->buffer->va.address + k->entry_offset,
+                .rsrc1 = k->compute_pgm_rsrc1,
+                .rsrc2 = rsrc2,
+                .rsrc3 = k->compute_pgm_rsrc3,
+                .grid_wg = { kernel->grid_workgroups[0], kernel->grid_workgroups[1],
+                             kernel->grid_workgroups[2] },
+                .block = { kernel->workgroup_size[0], kernel->workgroup_size[1],
+                           kernel->workgroup_size[2] },
+                .pm4_ok = (k->private_segment_size == 0u && simple_user_sgpr) ? 1u : 0u,
+            };
+            (void)gpu_graph_record(gpu->capturing_graph, &dispatch, &pm4, barrier,
+                                   kernel->kernarg, kernarg_size);
         }
         return arc;
     }
@@ -2012,6 +2173,156 @@ int amdoss_gpu_graph_begin(amdoss_gpu *gpu, amdoss_gpu_graph **out) {
     return 0;
 }
 
+/* Compile a captured GFX942 graph into a single state-deduplicated PM4 indirect
+ * buffer so replay executes in ONE 64-byte AQL VENDOR_SPECIFIC PM4_IB packet.
+ * Non-fatal: leaves graph->ib_bo == NULL on unsupported hardware or OOM so
+ * amdoss_gpu_graph_replay() transparently falls back to AQL batch replay. */
+static void gpu_graph_compile_pm4_ib(amdoss_gpu *gpu, amdoss_gpu_graph *graph) {
+    const char *disable = getenv("AMDOSS_GRAPH_NO_PM4_IB");
+    if (disable && disable[0] == '1') return;
+
+    struct drm_amdgpu_info_hw_ip comp_ip = {0};
+    if (gpu_get_cached_ip(gpu, AMDGPU_HW_IP_COMPUTE, &comp_ip) != 0) return;
+    if (comp_ip.hw_ip_version_major != 9u || comp_ip.hw_ip_version_minor != 4u) return;
+
+    for (uint32_t i = 0; i < graph->count; ++i) {
+        if (!graph->pm4_nodes[i].pm4_ok) return;
+    }
+
+    /* Upper bound: at most 42 dwords per dispatch (full state + flush + acquire + dispatch). */
+    uint64_t max_dw = (uint64_t)graph->count * 42u + 16u;
+    if (max_dw > 0xFFFFFu) return;
+    uint32_t *tmp = malloc((size_t)max_dw * sizeof(uint32_t));
+    if (!tmp) return;
+
+    uint32_t n = 0;
+    uint64_t last_pc = 0;
+    uint64_t last_ka = 0;
+    uint32_t last_r1 = 0, last_r2 = 0, last_r3 = 0;
+    uint32_t last_blk[3] = {0, 0, 0};
+    int have_state = 0;
+
+    /* Initial full cache invalidate before dispatch 0 so any CPU writes made
+     * between graph replays are visible across all XCCs. */
+    tmp[n++] = GFX942_PM4_ACQUIRE_MEM_HDR;
+    tmp[n++] = GFX942_COHER_CNTL_FULL_SYNC;
+    tmp[n++] = 0xFFFFFFFFu;
+    tmp[n++] = 0x000000FFu;
+    tmp[n++] = 0u;
+    tmp[n++] = 0u;
+    tmp[n++] = 10u;
+
+    for (uint32_t i = 0; i < graph->count; ++i) {
+        const struct gpu_graph_pm4_node *nd = &graph->pm4_nodes[i];
+        uint64_t ka = graph->items[i].dispatch.kernarg_address;
+        int barrier = graph->items[i].barrier;
+
+        if (i > 0 && barrier != 0) {
+            tmp[n++] = PM4_TYPE3(PM4_EVENT_WRITE, 1);
+            tmp[n++] = GFX9_EVENT_CS_PARTIAL_FLUSH;
+            /* barrier == 1 or 2: full L1/L2 writeback+invalidate across XCCs;
+             * barrier == 3: opt-in shader-coherent (sc0/sc1) kernels need CS_PARTIAL_FLUSH only. */
+            if (barrier == 1 || barrier == 2) {
+                tmp[n++] = GFX942_PM4_ACQUIRE_MEM_HDR;
+                tmp[n++] = GFX942_COHER_CNTL_FULL_SYNC;
+                tmp[n++] = 0xFFFFFFFFu;
+                tmp[n++] = 0x000000FFu;
+                tmp[n++] = 0u;
+                tmp[n++] = 0u;
+                tmp[n++] = 10u;
+            }
+        }
+
+        if (!have_state || nd->block[0] != last_blk[0] ||
+            nd->block[1] != last_blk[1] || nd->block[2] != last_blk[2]) {
+            tmp[n++] = PM4_TYPE3(PM4_SET_SH_REG, 7);
+            tmp[n++] = GFX9_SH_COMPUTE_START_X;
+            tmp[n++] = 0u; tmp[n++] = 0u; tmp[n++] = 0u;
+            tmp[n++] = nd->block[0];
+            tmp[n++] = nd->block[1];
+            tmp[n++] = nd->block[2];
+            last_blk[0] = nd->block[0];
+            last_blk[1] = nd->block[1];
+            last_blk[2] = nd->block[2];
+        }
+        if (!have_state || nd->pc != last_pc) {
+            tmp[n++] = PM4_TYPE3(PM4_SET_SH_REG, 3);
+            tmp[n++] = GFX9_SH_COMPUTE_PGM_LO;
+            tmp[n++] = (uint32_t)(nd->pc >> 8);
+            tmp[n++] = (uint32_t)(nd->pc >> 40);
+            last_pc = nd->pc;
+        }
+        if (!have_state || nd->rsrc1 != last_r1 || nd->rsrc2 != last_r2) {
+            tmp[n++] = PM4_TYPE3(PM4_SET_SH_REG, 3);
+            tmp[n++] = GFX9_SH_COMPUTE_PGM_RSRC1;
+            tmp[n++] = nd->rsrc1;
+            tmp[n++] = nd->rsrc2;
+            last_r1 = nd->rsrc1;
+            last_r2 = nd->rsrc2;
+        }
+        if (!have_state) {
+            tmp[n++] = PM4_TYPE3(PM4_SET_SH_REG, 2);
+            tmp[n++] = GFX9_SH_COMPUTE_RESOURCE_LIM;
+            tmp[n++] = 0u;
+        }
+        if (!have_state || nd->rsrc3 != last_r3) {
+            tmp[n++] = PM4_TYPE3(PM4_SET_SH_REG, 2);
+            tmp[n++] = GFX9_SH_COMPUTE_PGM_RSRC3;
+            tmp[n++] = nd->rsrc3;
+            last_r3 = nd->rsrc3;
+        }
+        if (!have_state || ka != last_ka) {
+            tmp[n++] = PM4_TYPE3(PM4_SET_SH_REG, 3);
+            tmp[n++] = GFX9_SH_COMPUTE_USER_DATA_0;
+            tmp[n++] = (uint32_t)ka;
+            tmp[n++] = (uint32_t)(ka >> 32);
+            last_ka = ka;
+        }
+        have_state = 1;
+
+        tmp[n++] = PM4_TYPE3(PM4_DISPATCH_DIRECT, 4);
+        tmp[n++] = nd->grid_wg[0];
+        tmp[n++] = nd->grid_wg[1];
+        tmp[n++] = nd->grid_wg[2];
+        tmp[n++] = 0x00000001u;
+    }
+
+    /* Final drain + cache writeback so host reads after wait_idle see all GPU stores. */
+    tmp[n++] = PM4_TYPE3(PM4_EVENT_WRITE, 1);
+    tmp[n++] = GFX9_EVENT_CS_PARTIAL_FLUSH;
+    tmp[n++] = GFX942_PM4_ACQUIRE_MEM_HDR;
+    tmp[n++] = GFX942_COHER_CNTL_FULL_SYNC;
+    tmp[n++] = 0xFFFFFFFFu;
+    tmp[n++] = 0x000000FFu;
+    tmp[n++] = 0u;
+    tmp[n++] = 0u;
+    tmp[n++] = 10u;
+
+    if (n == 0 || n > 0xFFFFFu) {
+        free(tmp);
+        return;
+    }
+
+    uint64_t ib_bytes = ((uint64_t)n * sizeof(uint32_t) + 4095u) & ~4095ull;
+    amdoss_gpu_buffer *ib_bo = NULL;
+    int r = gpu_buffer_alloc_mtype(gpu, ib_bytes, AMDOSS_GPU_HEAP_VRAM, AMDGPU_VM_MTYPE_DEFAULT, &ib_bo);
+    if (r) {
+        r = gpu_buffer_alloc_mtype(gpu, ib_bytes, AMDOSS_GPU_HEAP_GTT, AMDGPU_VM_MTYPE_DEFAULT, &ib_bo);
+    }
+    if (r == 0) {
+        void *ib_map = NULL;
+        if (amdoss_gpu_buffer_map(ib_bo, &ib_map) == 0) {
+            memcpy(ib_map, tmp, (size_t)n * sizeof(uint32_t));
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            graph->ib_bo = ib_bo;
+            graph->ib_dwords = n;
+        } else {
+            amdoss_gpu_buffer_free(ib_bo);
+        }
+    }
+    free(tmp);
+}
+
 int amdoss_gpu_graph_end(amdoss_gpu *gpu, amdoss_gpu_graph *graph) {
     if (check_gpu(gpu) || !graph || graph->gpu != gpu) return -EINVAL;
     if (gpu->capturing_graph != graph) return -EINVAL;
@@ -2020,11 +2331,16 @@ int amdoss_gpu_graph_end(amdoss_gpu *gpu, amdoss_gpu_graph *graph) {
     if (graph->count == 0) {
         free(graph->ka_host);
         graph->ka_host = NULL;
+        free(graph->pm4_nodes);
+        graph->pm4_nodes = NULL;
         graph->finalized = 1;
         return 0;
     }
     uint64_t bo_size = graph->ka_used ? graph->ka_used : 4096u;
-    int r = gpu_buffer_alloc_mtype(gpu, bo_size, AMDOSS_GPU_HEAP_GTT, AMDGPU_VM_MTYPE_DEFAULT, &graph->ka_bo);
+    int r = gpu_buffer_alloc_mtype(gpu, bo_size, AMDOSS_GPU_HEAP_VRAM, AMDGPU_VM_MTYPE_DEFAULT, &graph->ka_bo);
+    if (r) {
+        r = gpu_buffer_alloc_mtype(gpu, bo_size, AMDOSS_GPU_HEAP_GTT, AMDGPU_VM_MTYPE_DEFAULT, &graph->ka_bo);
+    }
     if (r) return r;
     void *map = NULL;
     r = amdoss_gpu_buffer_map(graph->ka_bo, &map);
@@ -2033,7 +2349,11 @@ int amdoss_gpu_graph_end(amdoss_gpu *gpu, amdoss_gpu_graph *graph) {
         graph->ka_bo = NULL;
         return r;
     }
+    /* Relocate every captured dispatch's kernarg_address from a relative offset
+     * into this graph's private persistent graph->ka_bo (isolated from the
+     * per-GPU kernarg_ring) before compiling the PM4 IB. */
     memcpy(map, graph->ka_host, (size_t)graph->ka_used);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     uint64_t base_va = amdoss_gpu_buffer_address(graph->ka_bo);
     for (uint32_t i = 0; i < graph->count; ++i) {
         graph->items[i].dispatch.kernarg_address += base_va;
@@ -2041,6 +2361,9 @@ int amdoss_gpu_graph_end(amdoss_gpu *gpu, amdoss_gpu_graph *graph) {
     free(graph->ka_host);
     graph->ka_host = NULL;
     graph->ka_cap = 0;
+    gpu_graph_compile_pm4_ib(gpu, graph);
+    free(graph->pm4_nodes);
+    graph->pm4_nodes = NULL;
     graph->finalized = 1;
     return 0;
 }
@@ -2051,6 +2374,10 @@ int amdoss_gpu_graph_replay(amdoss_gpu *gpu, const amdoss_gpu_graph *graph) {
     amdoss_kfd_queue *kfd_q = NULL;
     int r = gpu_kfd_queue_get(gpu, &kfd_q);
     if (r) return r;
+    if (graph->ib_bo && graph->ib_dwords) {
+        return amdoss_kfd_submit_pm4_ib(kfd_q, amdoss_gpu_buffer_address(graph->ib_bo),
+                                        graph->ib_dwords);
+    }
     return amdoss_kfd_dispatch_batch(kfd_q, graph->items, graph->count);
 }
 
@@ -2063,8 +2390,10 @@ void amdoss_gpu_graph_destroy(amdoss_gpu_graph *graph) {
     if (graph->gpu && graph->gpu->capturing_graph == graph) {
         graph->gpu->capturing_graph = NULL;
     }
+    if (graph->ib_bo) amdoss_gpu_buffer_free(graph->ib_bo);
     if (graph->ka_bo) amdoss_gpu_buffer_free(graph->ka_bo);
     free(graph->ka_host);
+    free(graph->pm4_nodes);
     free(graph->items);
     free(graph);
 }

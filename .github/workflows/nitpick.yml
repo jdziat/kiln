@@ -43,9 +43,9 @@ jobs:
 
       - name: Review pull request
         # yamllint disable-line rule:line-length
-        uses: nitpick-oss/nitpick@2811ebd9373b13fb72ac1e130eb83ac93bce7322  # v3.16.0
+        uses: nitpick-oss/nitpick@f47313768be49791edcd2cc479fee79ddacaccf5  # v3.20.0
         with:
-          version: v3.16.0
+          version: v3.20.0
           analyzers: auto
           github-token: ${{ steps.app.outputs.token || github.token }}
           app-installation-id: ${{ steps.app.outputs.installation-id }}

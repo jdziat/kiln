@@ -1,15 +1,16 @@
 # Kernel Toolchain
 
-`amdoss` builds and loads both GFX11 GPU compute kernels and AIE2P NPU programs without `clang`, `ld.lld`, LLVM-AIE, MLIR-AIE, or any ROCm/XRT component.
+`amdoss` builds and loads GFX11 (RDNA3/3.5) GPU kernels, Instinct CDNA3 (`gfx942`) GPU kernels, and AIE2P NPU programs without `clang`, `ld.lld`, LLVM-AIE, MLIR-AIE, or any ROCm/XRT component.
 
-## 0. Cleanroom Kernel Compiler (`libamdoss_ir`, `amdoss-cc`)
+## 0. Built-in Kernel Compiler (`libamdoss_ir`, `amdoss-cc`)
 
-Built directly on top of `libamdoss_asm` and `libamdoss_npu`, `libamdoss_ir` (`include/amdoss/ir.h`) provides a pure-C11 typed-SSA kernel compiler with three layers:
+Built directly on top of `libamdoss_asm` and `libamdoss_npu`, `libamdoss_ir` (`include/amdoss/ir.h`) provides a pure-C11 typed-SSA kernel compiler with four layers:
 
 | Layer | Files | Responsibility |
 | --- | --- | --- |
 | Layer 1: SSA IR + GFX11 Backend | `src/ir.c`, `src/ir_opt.c`, `src/ir_gfx11.c`, `src/ir_gfx11_hazard.c` | Typed SSA IR (`u8`/`i8`/`u64`/`f32x4`/`u32x4`/`f32x8`/`f16x16`, `uniform`/`lane` scopes), constant folding/FMA fusion/CSE/DCE, structured EXEC-mask CF (`if/else`, `for`/`while`, `break`/`continue`), 1/2/4/8-reg tuple allocator, FIFO `vmcnt(N)` scoreboard, 64-bit VADDR, 128-bit `load4`/`store4`, `dot2`/`dot4`, 2D/3D-safe wave reductions, `v_wmma_f32_16x16x16_{f16,bf16}`, and self-checking static GFX11 hazard verifier |
-| Layer 2: `.amdoss.k` DSL + CLI + Python JIT | `src/ir_parse.c`, `tools/amdoss_cc.c`, `cmake/amdossKernel.cmake`, `python/amdoss/kernel.py` | Cleanroom kernel DSL (`unroll(N)`, `columns(N)`, `amdoss-cc`), `amdoss_compile_kernel()` CMake macro, and zero-dependency stdlib-`ast` `@amdoss.kernel` Python decorator (`shared()` LDS, closure constants, CO caching, async/graph replay) |
+| Layer 1b: CDNA3 (`gfx942`) Wave64 Backend | `src/ir_gfx9.c`, `src/ir_gfx9_hazard.c` | Wave64 structured 64-bit EXEC CF, unified ArchVGPR + AccVGPR allocators, packed-`v0` 2D/3D workitem IDs, 64-bit VADDR, 128-bit `load4`/`store4`, `v_dot4_i32_i8`/`v_dot2_f32_f16`, 6-stage `ds_bpermute_b32` wave64 reductions, CDNA3 Matrix Core `v_mfma_f32_16x16x16_{f16,bf16_1k}` with direct AccVGPR global stores, and static CDNA3 hazard checker (MFMA, DLOP `s_nop 2`, `VALUTransUseHazard` `s_nop 0`, `VALU→SGPR→MEM`, `vmcnt`/`lgkmcnt`) |
+| Layer 2: `.amdoss.k` DSL + CLI + Python JIT | `src/ir_parse.c`, `tools/amdoss_cc.c`, `cmake/amdossKernel.cmake`, `python/amdoss/kernel.py` | Cleanroom kernel DSL (`unroll(N)`, `columns(N)`, `amdoss-cc`), `amdoss_compile_kernel()` CMake macro (GFX11, GFX942, and AIE2P), and zero-dependency stdlib-`ast` `@amdoss.kernel` Python decorator (`shared()` LDS, closure constants, CO caching, async/graph replay) |
 | Layer 3: AIE2P NPU Backend | `src/ir_aie2p.c` | Auto-generates 1/2/4/8-column placed `aie.device(npu2_1col|npu2_2col|npu2_4col|npu2)` MLIR with sharded DMA BDs, software-pipelined unroll-by-2 VLIW `matvec_bf16` (11.5 cyc/col, `0` hazards on every column via `amdoss_aie2p_check()`), and multi-core PDI + `insts.bin` |
 
 ### Example `.amdoss.k` Kernels
@@ -47,8 +48,8 @@ kernel npu_mv_8c(global const bf16* x[64 : tile 64 : depth 1],
 
 | Component | Files | Responsibility |
 | --- | --- | --- |
-| Assembler | `include/amdoss/asm.h`, `src/asm.c` | Encode GFX11 instructions and resolve labels |
-| Code-object writer | `include/amdoss/codeobj.h`, `src/codeobj.c` | Wrap assembled code in a loadable AMDHSA ELF64 image |
+| Assembler | `include/amdoss/asm.h`, `src/asm.c`, `src/asm_gfx9.c` | Encode GFX11 & GFX942 (CDNA3) instructions and resolve labels |
+| Code-object writer | `include/amdoss/codeobj.h`, `src/codeobj.c` | Wrap assembled code in a loadable AMDHSA ELF64 image (GFX11 & CDNA3 AccVGPR descriptors) |
 | CLI | `tools/amdoss_as.c` (`amdoss-as`) | Assemble `.amdoss.s` source into a `.co` code object |
 
 `amdoss_gpu_code_object_load()` reads what the writer emits: 64-byte kernel descriptors in `.rodata`, `NAME` and `NAME.kd` symbols, and an `NT_AMDGPU_METADATA` MessagePack note.
@@ -86,13 +87,13 @@ A source file starts with `.target`, followed by one or more `.kernel` blocks (c
 
 | Directive | Meaning |
 | --- | --- |
-| `.target NAME` | ELF machine ID (`gfx1100`..`gfx1151`) |
+| `.target NAME` | ELF machine ID (`gfx1100`..`gfx1151`, `gfx908`, `gfx90a`, `gfx942`, `gfx950`) |
 | `.kernel NAME` ... `.end_kernel` | Kernel block (`NAME` must be a C identifier) |
 | `.workgroup_id x y z` | Workgroup-ID user SGPRs consumed by the kernel |
 | `.workitem_id_dims N` | Workitem-ID VGPR dimensions (`0..3`) |
-| `.wave32` / `.wave64` | Wavefront size (`wave32` is the default) |
+| `.wave32` / `.wave64` | Wavefront size (`wave32` default on GFX11, `wave64` default on GFX9) |
 | `.dispatch_ptr`, `.queue_ptr`, `.dispatch_id` | Extra user SGPR pairs |
-| `.vgprs N` / `.sgprs N` | Register counts (`vgprs` `1..256`; total SGPRs including user SGPRs) |
+| `.vgprs N` / `.accvgprs N` / `.sgprs N` | Register counts (`vgprs` `1..256`; CDNA3 `accvgprs` `0..256`; total SGPRs including user SGPRs) |
 | `.lds N` / `.scratch N` | Group (LDS, max 65,536 B) and private segment sizes in bytes |
 | `.kernarg_size N` | Kernarg segment size in bytes |
 | `.max_workgroup_size N` | `.max_flat_workgroup_size` metadata limit (max `1024`) |
