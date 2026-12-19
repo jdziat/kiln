@@ -151,9 +151,14 @@ static int optimize_kernel(amdoss_ir_kernel *k) {
     rewrite_operands(k, alias);
 
     /* Pass 2: Constant folding, algebraic identities, power-of-2 strength reduction, FMA fusion. */
+    uint32_t p2_block_start = 0u;
     for (uint32_t i = 0; i < n; ++i) {
         struct ir_inst *in = &k->insts[i];
         if (in->dead) continue;
+        if (is_cf_boundary(in->op)) {
+            p2_block_start = i + 1u;
+            continue;
+        }
         amdoss_ir_val id = i + 1u;
 
         if ((in->op == AMDOSS_IR_OP_ADD || in->op == AMDOSS_IR_OP_SUB ||
@@ -215,8 +220,8 @@ static int optimize_kernel(amdoss_ir_kernel *k) {
                      * if we mutate only when safe; keep shift via imm in codegen or reuse. */
                     if (k->insts[in->b - 1u].op == AMDOSS_IR_OP_CONST_U32 ||
                         k->insts[in->b - 1u].op == AMDOSS_IR_OP_CONST_I32) {
-                        /* Only fold if we can reuse an existing const or leave for GFX11 isel. */
-                        for (uint32_t j = 0; j < i; ++j) {
+                        /* Reuse a dominating constant from the same basic block only. */
+                        for (uint32_t j = p2_block_start; j < i; ++j) {
                             uint32_t cj = 0u;
                             if (!k->insts[j].dead && is_const_int(&k->insts[j], &cj) && cj == sh) {
                                 in->op = AMDOSS_IR_OP_SHL;
@@ -309,6 +314,10 @@ static int optimize_kernel(amdoss_ir_kernel *k) {
             struct ir_inst *in = &k->insts[i];
             if (in->dead) continue;
             if (has_side_effects(in->op)) continue;
+            if (in->op == AMDOSS_IR_OP_SLOT_ALLOC && in->imm_u32 < k->slot_count &&
+                slot_writes[in->imm_u32] > 0u) {
+                continue;
+            }
             if (use_count[i + 1] == 0u) {
                 in->dead = 1;
                 changed = 1;

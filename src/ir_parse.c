@@ -173,7 +173,14 @@ static void next_tok(struct parser *p) {
             p->tok.kind = TOK_FLOAT;
             p->tok.fval = strtof(buf, NULL);
         } else {
-            unsigned long v = strtoul(buf, NULL, is_hex ? 16 : 10);
+            errno = 0;
+            char *endp = NULL;
+            unsigned long v = strtoul(buf, &endp, is_hex ? 16 : 10);
+            if (errno == ERANGE || v > UINT32_MAX || (endp && *endp != '\0')) {
+                p_error(p, -ERANGE, "integer literal '%s' exceeds 32-bit range", buf);
+                p->tok.kind = TOK_EOF;
+                return;
+            }
             p->tok.uval = (uint32_t)v;
             p->tok.kind = (is_unsigned || is_hex) ? TOK_UINT : TOK_INT;
         }
@@ -480,7 +487,14 @@ static amdoss_ir_val parse_mul(struct parser *p) {
         } else if (op == TOK_SLASH && li->type == AMDOSS_IR_F32) {
             lhs = amdoss_ir_binary(p->cur_k, AMDOSS_IR_OP_DIV_F32, lhs, rhs);
         } else {
-            /* CTO Condition 3: integer '/' and '%' strictly limited to power-of-2 constants. */
+            /* Integer '/' and '%' strictly limited to unsigned u32 power-of-2 constants
+             * (signed i32 shift/mask disagrees with C truncation on negative dividends). */
+            if (li->type != AMDOSS_IR_U32) {
+                p_error(p, -EINVAL,
+                        "integer '%s' requires unsigned u32 operand (use explicit shifts for signed i32)",
+                        op == TOK_SLASH ? "/" : "%");
+                return 0u;
+            }
             if ((ri->op != AMDOSS_IR_OP_CONST_I32 && ri->op != AMDOSS_IR_OP_CONST_U32) ||
                 ri->imm_u32 == 0u || (ri->imm_u32 & (ri->imm_u32 - 1u)) != 0u) {
                 p_error(p, -EINVAL,
@@ -580,9 +594,21 @@ static amdoss_ir_val parse_logand(struct parser *p) {
         amdoss_ir_val zero = amdoss_ir_const_u32(p->cur_k, 0u);
         amdoss_ir_val one = amdoss_ir_const_u32(p->cur_k, 1u);
         amdoss_ir_val res_slot = amdoss_ir_slot_alloc(p->cur_k, AMDOSS_IR_U32, AMDOSS_IR_LANE, zero);
-        amdoss_ir_if_begin(p->cur_k, lhs);
+        if (amdoss_ir_if_begin(p->cur_k, lhs) != 0) {
+            p_error(p, -EINVAL, "'&&' left operand must be boolean");
+            return 0u;
+        }
         amdoss_ir_val rhs = parse_cmp(p);
+        if (p->err) {
+            amdoss_ir_if_end(p->cur_k);
+            return 0u;
+        }
         amdoss_ir_val r_u32 = amdoss_ir_ternary(p->cur_k, AMDOSS_IR_OP_SELECT, rhs, one, zero);
+        if (!r_u32) {
+            amdoss_ir_if_end(p->cur_k);
+            p_error(p, -EINVAL, "'&&' right operand must be boolean");
+            return 0u;
+        }
         amdoss_ir_slot_store(p->cur_k, res_slot, r_u32);
         amdoss_ir_if_end(p->cur_k);
         amdoss_ir_val loaded = amdoss_ir_slot_load(p->cur_k, res_slot);
@@ -599,10 +625,22 @@ static amdoss_ir_val parse_logor(struct parser *p) {
         amdoss_ir_val zero = amdoss_ir_const_u32(p->cur_k, 0u);
         amdoss_ir_val one = amdoss_ir_const_u32(p->cur_k, 1u);
         amdoss_ir_val res_slot = amdoss_ir_slot_alloc(p->cur_k, AMDOSS_IR_U32, AMDOSS_IR_LANE, one);
-        amdoss_ir_if_begin(p->cur_k, lhs);
+        if (amdoss_ir_if_begin(p->cur_k, lhs) != 0) {
+            p_error(p, -EINVAL, "'||' left operand must be boolean");
+            return 0u;
+        }
         amdoss_ir_if_else(p->cur_k);
         amdoss_ir_val rhs = parse_logand(p);
+        if (p->err) {
+            amdoss_ir_if_end(p->cur_k);
+            return 0u;
+        }
         amdoss_ir_val r_u32 = amdoss_ir_ternary(p->cur_k, AMDOSS_IR_OP_SELECT, rhs, one, zero);
+        if (!r_u32) {
+            amdoss_ir_if_end(p->cur_k);
+            p_error(p, -EINVAL, "'||' right operand must be boolean");
+            return 0u;
+        }
         amdoss_ir_slot_store(p->cur_k, res_slot, r_u32);
         amdoss_ir_if_end(p->cur_k);
         amdoss_ir_val loaded = amdoss_ir_slot_load(p->cur_k, res_slot);
@@ -721,6 +759,10 @@ static void parse_assign_or_call(struct parser *p, int consume_semi) {
         amdoss_ir_val rhs = parse_expr(p);
         if (consume_semi) expect(p, TOK_SEMI, "';'");
         if (p->err) return;
+        if (v->shared_id < 0 && v->type != AMDOSS_IR_PTR_GLOBAL) {
+            p_error(p, -EINVAL, "cannot index non-array '%s'", name);
+            return;
+        }
         if (aop != TOK_EQ) {
             amdoss_ir_val cur = (v->shared_id >= 0)
                                     ? amdoss_ir_load_shared(p->cur_k, v->shared_id, idx)
@@ -980,9 +1022,27 @@ static void parse_kernel(struct parser *p) {
     if (is_kw(p, "workgroup")) {
         next_tok(p);
         if (expect(p, TOK_LPAREN, "'('")) return;
+        if (p->tok.kind != TOK_INT && p->tok.kind != TOK_UINT) {
+            p_error(p, -EINVAL, "expected integer workgroup X dimension");
+            return;
+        }
         wg_x = p->tok.uval; next_tok(p);
-        if (p->tok.kind == TOK_COMMA) { next_tok(p); wg_y = p->tok.uval; next_tok(p); }
-        if (p->tok.kind == TOK_COMMA) { next_tok(p); wg_z = p->tok.uval; next_tok(p); }
+        if (p->tok.kind == TOK_COMMA) {
+            next_tok(p);
+            if (p->tok.kind != TOK_INT && p->tok.kind != TOK_UINT) {
+                p_error(p, -EINVAL, "expected integer workgroup Y dimension");
+                return;
+            }
+            wg_y = p->tok.uval; next_tok(p);
+        }
+        if (p->tok.kind == TOK_COMMA) {
+            next_tok(p);
+            if (p->tok.kind != TOK_INT && p->tok.kind != TOK_UINT) {
+                p_error(p, -EINVAL, "expected integer workgroup Z dimension");
+                return;
+            }
+            wg_z = p->tok.uval; next_tok(p);
+        }
         if (expect(p, TOK_RPAREN, "')'")) return;
     }
 

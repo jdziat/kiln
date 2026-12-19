@@ -170,7 +170,14 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
             continue;
         }
         if (strcmp(mnem, "s_waitcnt_vscnt") == 0) {
-            if (strstr(rest, ", 0")) vscnt_pending = 0;
+            const char *comma = strchr(rest, ',');
+            if (comma) {
+                const char *val = comma + 1;
+                while (*val && isspace((unsigned char)*val)) val++;
+                if (val[0] == '0' && (val[1] == '\0' || isspace((unsigned char)val[1]))) {
+                    vscnt_pending = 0;
+                }
+            }
             continue;
         }
         if (strcmp(mnem, "s_waitcnt_depctr") == 0) {
@@ -251,12 +258,13 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
         }
 
         /* Classify reads vs writes. */
+        int is_atomic = starts_with(mnem, "global_atomic_");
         int is_store = starts_with(mnem, "global_store_") ||
                        starts_with(mnem, "scratch_store_") ||
                        starts_with(mnem, "ds_store_");
         int is_global_load = starts_with(mnem, "global_load_") ||
                              starts_with(mnem, "scratch_load_") ||
-                             starts_with(mnem, "global_atomic_");
+                             is_atomic;
         int is_s_load = starts_with(mnem, "s_load_");
         int is_ds_load = starts_with(mnem, "ds_load_") ||
                          strcmp(mnem, "ds_bpermute_b32") == 0;
@@ -316,7 +324,8 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
         }
 
         /* Update pending write trackers. */
-        if (starts_with(mnem, "global_store_") || starts_with(mnem, "scratch_store_")) {
+        if (starts_with(mnem, "global_store_") || starts_with(mnem, "scratch_store_") ||
+            is_atomic) {
             vscnt_pending = 1;
         }
         if (!is_store && !starts_with(mnem, "s_cmp_") && nops > 0 && has_r[0]) {

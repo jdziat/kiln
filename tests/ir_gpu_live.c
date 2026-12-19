@@ -78,15 +78,15 @@ static int test_vadd(amdoss_gpu *gpu) {
         amdoss_gpu_buffer_alloc(gpu, (uint64_t)N * 4u, AMDOSS_GPU_HEAP_GTT, &b) ||
         amdoss_gpu_buffer_alloc(gpu, (uint64_t)(N + 1u) * 4u, AMDOSS_GPU_HEAP_VRAM, &c)) goto done;
 
-    amdoss_gpu_buffer_map(a, &map);
+    if (amdoss_gpu_buffer_map(a, &map)) goto done;
     for (uint32_t i = 0; i < N; ++i) ((float *)map)[i] = (float)(i % 97u) * 0.25f;
     amdoss_gpu_buffer_unmap(a);
 
-    amdoss_gpu_buffer_map(b, &map);
+    if (amdoss_gpu_buffer_map(b, &map)) goto done;
     for (uint32_t i = 0; i < N; ++i) ((float *)map)[i] = (float)((i * 7u) % 53u) * -0.5f;
     amdoss_gpu_buffer_unmap(b);
 
-    amdoss_gpu_buffer_map(c, &map);
+    if (amdoss_gpu_buffer_map(c, &map)) goto done;
     memset(map, 0xcd, (size_t)(N + 1u) * 4u);
     amdoss_gpu_buffer_unmap(c);
 
@@ -220,14 +220,22 @@ static int test_matvec_and_bench(amdoss_gpu *gpu, const char *handwritten_co_pat
                 ref_idx = amdoss_gpu_code_object_find_kernel(ref_obj, "matvec");
                 if (ref_idx >= 0) {
                     unsigned char rkarg[64];
-                    amdoss_gpu_kernel_pack_kernarg(ref_obj, ref_idx, vals, 5u, rkarg, sizeof(rkarg));
-                    struct amdoss_gpu_kernel rk = k;
-                    rk.kernel_index = ref_idx;
-                    rk.kernarg = rkarg;
-                    for (int it = 0; it < 20; ++it) amdoss_gpu_launch_kernel(gpu, ref_obj, &rk);
-                    double r0 = now_us();
-                    for (int it = 0; it < 200; ++it) amdoss_gpu_launch_kernel(gpu, ref_obj, &rk);
-                    ref_us = (now_us() - r0) / 200.0;
+                    if (amdoss_gpu_kernel_pack_kernarg(ref_obj, ref_idx, vals, 5u, rkarg, sizeof(rkarg)) == 0) {
+                        struct amdoss_gpu_kernel rk = k;
+                        rk.kernel_index = ref_idx;
+                        rk.kernarg = rkarg;
+                        int ref_ok = 1;
+                        for (int it = 0; it < 20 && ref_ok; ++it) {
+                            if (amdoss_gpu_launch_kernel(gpu, ref_obj, &rk) != 0) ref_ok = 0;
+                        }
+                        if (ref_ok) {
+                            double r0 = now_us();
+                            for (int it = 0; it < 200 && ref_ok; ++it) {
+                                if (amdoss_gpu_launch_kernel(gpu, ref_obj, &rk) != 0) ref_ok = 0;
+                            }
+                            if (ref_ok) ref_us = (now_us() - r0) / 200.0;
+                        }
+                    }
                 }
             }
             free(img);
@@ -287,6 +295,7 @@ static int test_rmsnorm(amdoss_gpu *gpu) {
 
     float *hx = malloc((size_t)ROWS * COLS * sizeof(float));
     float *hw = malloc((size_t)COLS * sizeof(float));
+    if (!hx || !hw) { free(hx); free(hw); goto done; }
     for (uint32_t i = 0; i < ROWS * COLS; ++i) hx[i] = ((float)((int)(i % 31u) - 15)) * 0.1f;
     for (uint32_t c = 0; c < COLS; ++c) hw[c] = 0.5f + (float)(c % 17u) * 0.05f;
 
@@ -352,6 +361,7 @@ static int test_softmax(amdoss_gpu *gpu) {
         "  if ((tid & 31u) == 0u) { scratch[tid >> 5u] = wmax; }\n"
         "  barrier();\n"
         "  lane f32 rmax = max(scratch[0u], scratch[1u]);\n"
+        "  barrier();\n"
         "  lane f32 lsum = 0.0f;\n"
         "  for (uniform u32 base = 0u; base < cols; base += 64u) {\n"
         "    lane f32 e = exp2((x[row * cols + base + tid] - rmax) * 1.44269504f);\n"
@@ -377,6 +387,7 @@ static int test_softmax(amdoss_gpu *gpu) {
         amdoss_gpu_buffer_alloc(gpu, (uint64_t)ROWS * COLS * 4u, AMDOSS_GPU_HEAP_VRAM, &y)) goto done;
 
     float *hx = malloc((size_t)ROWS * COLS * sizeof(float));
+    if (!hx) goto done;
     for (uint32_t i = 0; i < ROWS * COLS; ++i) hx[i] = ((float)((int)((i * 13u) % 41u) - 20)) * 0.2f;
     amdoss_gpu_buffer_map(x, &map); memcpy(map, hx, (size_t)ROWS * COLS * 4u); amdoss_gpu_buffer_unmap(x);
 
@@ -669,6 +680,7 @@ static int test_diff_rand(amdoss_gpu *gpu) {
     float *ha = malloc(N * sizeof(float));
     float *hb = malloc(N * sizeof(float));
     float *hc = malloc(N * sizeof(float));
+    if (!ha || !hb || !hc) goto free_host;
     uint32_t rng = 0x12345678u;
     for (uint32_t i = 0; i < N; ++i) {
         rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;

@@ -410,8 +410,22 @@ static int allocate_registers(struct gfx11_emit_ctx *c, struct amdoss_ir_diag *d
             continue;
         }
 
-        /* BOOL comparisons: uniform BOOL lives in SGPR (0 or 1); lane BOOL lives in SGPR (32-bit lane mask!). */
-        char bank = (in->type == AMDOSS_IR_BOOL || in->scope == AMDOSS_IR_UNIFORM) ? 's' : 'v';
+        /* BOOL lives in SGPR (0/1 uniform or 32-bit lane mask). Float ALU, 16-bit
+         * loads, LDS loads, atomics, and 8-wide WMMA fragments always live in VGPRs
+         * because GFX11 SALU has no fp32/bf16/f16/LDS/fragment instructions. */
+        int must_vgpr = (in->type == AMDOSS_IR_F32X8 || in->type == AMDOSS_IR_F16X16 ||
+                         in->op == AMDOSS_IR_OP_LOAD_SHARED ||
+                         in->op == AMDOSS_IR_OP_ATOMIC_ADD_U32 ||
+                         in->op == AMDOSS_IR_OP_DIV_F32 ||
+                         in->op == AMDOSS_IR_OP_FMA ||
+                         (in->op == AMDOSS_IR_OP_LOAD_GLOBAL && ir_type_bytes(in->type) != 4u) ||
+                         (ir_type_is_float(in->type) &&
+                          in->op != AMDOSS_IR_OP_PARAM &&
+                          in->op != AMDOSS_IR_OP_CONST_F32 &&
+                          in->op != AMDOSS_IR_OP_LOAD_GLOBAL));
+        char bank = (in->type == AMDOSS_IR_BOOL)
+                        ? 's'
+                        : ((!must_vgpr && in->scope == AMDOSS_IR_UNIFORM) ? 's' : 'v');
         uint8_t width = reg_width_for_type(in->type);
         uint8_t align = (bank == 's' && width == 2u) ? 2u : 1u;
 
@@ -510,7 +524,21 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
         switch (in->op) {
         case AMDOSS_IR_OP_NOP:
         case AMDOSS_IR_OP_PARAM:
+            break;
+
         case AMDOSS_IR_OP_BUILTIN:
+            if (in->imm_u32 >= AMDOSS_IR_BUILTIN_WORKGROUP_SIZE_X &&
+                in->imm_u32 <= AMDOSS_IR_BUILTIN_WORKGROUP_SIZE_Z) {
+                uint32_t wv = (in->imm_u32 == AMDOSS_IR_BUILTIN_WORKGROUP_SIZE_X) ? k->wg_x
+                              : (in->imm_u32 == AMDOSS_IR_BUILTIN_WORKGROUP_SIZE_Y ? k->wg_y : k->wg_z);
+                if (dst.bank == 's') {
+                    ir_sb_printf(sb, "  s_mov_b32 s%u, 0x%x\n", dst.reg, wv);
+                    clear_sgpr_dirty(c, dst.reg, 1);
+                } else {
+                    ir_sb_printf(sb, "  v_mov_b32_e32 v%u, 0x%x\n", dst.reg, wv);
+                    clear_vgpr_dirty(c, dst.reg, 1);
+                }
+            }
             break;
 
         case AMDOSS_IR_OP_CONST_I32:

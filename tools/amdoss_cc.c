@@ -60,7 +60,7 @@ static int write_all(const char *path, const void *data, size_t size) {
 static void usage(const char *argv0) {
     fprintf(stderr,
             "usage: %s [options] <input.k>\n"
-            "  --target <tgt>     Target: gfx1151 (default), gfx1100..gfx1103, or aie2p\n"
+            "  --target <tgt>     Target: gfx1151 (default), gfx1100..gfx1103, gfx1150, or aie2p\n"
             "  -o <file>          Output code object (.co) or text output for --emit-*\n"
             "  --pdi <file>       Output PDI file (for --target aie2p)\n"
             "  --insts <file>     Output insts.bin file (for --target aie2p)\n"
@@ -84,14 +84,16 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage(argv[0]);
             return 0;
-        } else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
-            target = argv[++i];
-        } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
-            out_path = argv[++i];
-        } else if (strcmp(argv[i], "--pdi") == 0 && i + 1 < argc) {
-            pdi_path = argv[++i];
-        } else if (strcmp(argv[i], "--insts") == 0 && i + 1 < argc) {
-            insts_path = argv[++i];
+        } else if (strcmp(argv[i], "--target") == 0 || strcmp(argv[i], "-o") == 0 ||
+                   strcmp(argv[i], "--pdi") == 0 || strcmp(argv[i], "--insts") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "amdoss-cc: option '%s' requires a value\n", argv[i]);
+                return 2;
+            }
+            if (strcmp(argv[i], "--target") == 0) target = argv[++i];
+            else if (strcmp(argv[i], "-o") == 0) out_path = argv[++i];
+            else if (strcmp(argv[i], "--pdi") == 0) pdi_path = argv[++i];
+            else insts_path = argv[++i];
         } else if (strcmp(argv[i], "--emit-ir") == 0) {
             emit_ir = 1;
         } else if (strcmp(argv[i], "--emit-asm") == 0) {
@@ -200,7 +202,11 @@ int main(int argc, char **argv) {
         }
         rc = write_all(out_path, asm_text, strlen(asm_text));
         amdoss_ir_free(asm_text);
-        return rc ? 1 : 0;
+        if (rc) {
+            fprintf(stderr, "amdoss-cc: write failed: %s\n", strerror(-rc));
+            return 1;
+        }
+        return 0;
     }
 
     unsigned char *co = NULL;

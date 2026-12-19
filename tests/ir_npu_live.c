@@ -48,7 +48,8 @@ static int run_npu_compiled(amdoss_npu *npu, const struct amdoss_ir_aie2p_output
 
     uint64_t addrs[4] = { 0, 0, 0, 0 };
     for (uint32_t i = 0; i < nbo; ++i) {
-        addrs[i] = (uint64_t)(uintptr_t)amdoss_npu_buffer_map(bos[i]);
+        uint64_t dev_addr = amdoss_npu_buffer_device_address(bos[i]);
+        addrs[i] = dev_addr ? dev_addr : (uint64_t)(uintptr_t)amdoss_npu_buffer_map(bos[i]);
     }
     if (amdoss_npu_transaction_resolve_ddr_patches(stream, &words, addrs, nbo, UINT64_C(0x80000000)))
         goto done;

@@ -402,12 +402,21 @@ static int emit_aie2p_matvec_bf16(const amdoss_ir_kernel *k,
         ir_diag_set(diag, mv->line, 0, "AIE2P matvec_bf16 requires bf16 pointer params");
         return -EINVAL;
     }
+    uint64_t expected_w_elems = (uint64_t)rows * (uint64_t)cols;
+    uint64_t expected_w_tile = 32ull * (uint64_t)cols;
     if (px->buf_elems != cols || px->tile_elems != cols ||
-        pw->buf_elems != rows * cols || pw->tile_elems != 32u * cols ||
+        (uint64_t)pw->buf_elems != expected_w_elems ||
+        (uint64_t)pw->tile_elems != expected_w_tile ||
         py->buf_elems != rows || py->tile_elems != 32u) {
         ir_diag_set(diag, mv->line, 0,
-                    "AIE2P matvec_bf16 shape mismatch: expect x[%u:%u], w[%u:%u], y[%u:%u]",
-                    cols, cols, rows * cols, 32u * cols, rows, 32u);
+                    "AIE2P matvec_bf16 shape mismatch: expect x[%u:%u], w[%llu:%llu], y[%u:%u]",
+                    cols, cols, (unsigned long long)expected_w_elems,
+                    (unsigned long long)expected_w_tile, rows, 32u);
+        return -EINVAL;
+    }
+    uint32_t x_depth = px->fifo_depth ? px->fifo_depth : 2u;
+    if (x_depth != 1u) {
+        ir_diag_set(diag, mv->line, 0, "AIE2P matvec_bf16 requires x FIFO depth 1 (got %u)", x_depth);
         return -EINVAL;
     }
     uint32_t w_depth = pw->fifo_depth ? pw->fifo_depth : 2u;
@@ -533,7 +542,7 @@ static void emit_load_imm_i32(struct aie2p_prog *prog, uint8_t reg, uint32_t uva
         if (sval < 0) prog_emit(prog, "mova r%u, #-0x%x", reg, (unsigned)(-sval));
         else prog_emit(prog, "mova r%u, #0x%x", reg, (unsigned)sval);
     } else {
-        prog_emit(prog, "movxm r%u, #0x%x", reg, uval & 0xfffffu);
+        prog_emit(prog, "movxm r%u, #0x%x", reg, uval);
     }
     prog_nops(prog, 2);
 }
@@ -622,13 +631,13 @@ static int emit_aie2p_scalar_i32(const amdoss_ir_kernel *k,
                                  struct amdoss_ir_diag *diag) {
     const struct aie2p_fifo_info *ins[AIE2P_MAX_IN_FIFOS] = { NULL, NULL };
     const struct aie2p_fifo_info *out = NULL;
-    uint32_t nin = 0u;
+    uint32_t nin = 0u, nout = 0u;
     for (uint32_t i = 0; i < fifo_count; ++i) {
         if (fifos[i].is_input) ins[nin++] = &fifos[i];
-        else out = &fifos[i];
+        else { out = &fifos[i]; nout++; }
     }
-    if (!out || nin == 0u || nin > 2u) {
-        ir_diag_set(diag, 0, 0, "AIE2P scalar kernel requires 1..2 inputs and 1 output");
+    if (!out || nin == 0u || nin > 2u || nout != 1u) {
+        ir_diag_set(diag, 0, 0, "AIE2P scalar kernel requires 1..2 inputs and exactly 1 output");
         return -EINVAL;
     }
     uint32_t depth = out->depth;
@@ -854,13 +863,13 @@ static int emit_aie2p_vec_bf16(const amdoss_ir_kernel *k,
                                struct amdoss_ir_diag *diag) {
     const struct aie2p_fifo_info *ins[AIE2P_MAX_IN_FIFOS] = { NULL, NULL };
     const struct aie2p_fifo_info *out = NULL;
-    uint32_t nin = 0u;
+    uint32_t nin = 0u, nout = 0u;
     for (uint32_t i = 0; i < fifo_count; ++i) {
         if (fifos[i].is_input) ins[nin++] = &fifos[i];
-        else out = &fifos[i];
+        else { out = &fifos[i]; nout++; }
     }
-    if (!out || nin == 0u || nin > 2u) {
-        ir_diag_set(diag, 0, 0, "AIE2P bf16 kernel requires 1..2 inputs and 1 output");
+    if (!out || nin == 0u || nin > 2u || nout != 1u) {
+        ir_diag_set(diag, 0, 0, "AIE2P bf16 kernel requires 1..2 inputs and exactly 1 output");
         return -EINVAL;
     }
     uint32_t depth = out->depth;

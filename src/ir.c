@@ -359,10 +359,11 @@ amdoss_ir_val amdoss_ir_const_f32(amdoss_ir_kernel *k, float v) {
 }
 
 amdoss_ir_val amdoss_ir_builtin(amdoss_ir_kernel *k, enum amdoss_ir_builtin b) {
-    /* CTO Condition 2: fold WORKGROUP_SIZE statically from compile-time workgroup(X,Y,Z). */
     if (b == AMDOSS_IR_BUILTIN_WORKGROUP_SIZE_X) return amdoss_ir_const_u32(k, k ? k->wg_x : 0u);
     if (b == AMDOSS_IR_BUILTIN_WORKGROUP_SIZE_Y) return amdoss_ir_const_u32(k, k ? k->wg_y : 0u);
     if (b == AMDOSS_IR_BUILTIN_WORKGROUP_SIZE_Z) return amdoss_ir_const_u32(k, k ? k->wg_z : 0u);
+    if (b == AMDOSS_IR_BUILTIN_LANE_ID_Y && k && k->wg_y <= 1u) return amdoss_ir_const_u32(k, 0u);
+    if (b == AMDOSS_IR_BUILTIN_LANE_ID_Z && k && k->wg_z <= 1u) return amdoss_ir_const_u32(k, 0u);
 
     struct ir_inst in;
     memset(&in, 0, sizeof(in));
@@ -482,7 +483,8 @@ int amdoss_ir_store_global(amdoss_ir_kernel *k, amdoss_ir_val ptr,
     const struct ir_inst *pi = ir_get(k, ptr);
     const struct ir_inst *ii = ir_get(k, elem_idx);
     const struct ir_inst *vi = ir_get(k, val);
-    if (!pi || !ii || !vi || pi->op != AMDOSS_IR_OP_PARAM) return -EINVAL;
+    if (!pi || !ii || !vi || pi->op != AMDOSS_IR_OP_PARAM || pi->type != AMDOSS_IR_PTR_GLOBAL ||
+        pi->imm_u32 >= k->param_count) return -EINVAL;
     struct ir_inst in;
     memset(&in, 0, sizeof(in));
     in.op = AMDOSS_IR_OP_STORE_GLOBAL;
@@ -525,7 +527,9 @@ int amdoss_ir_store_shared(amdoss_ir_kernel *k, int shared_id,
 
 amdoss_ir_val amdoss_ir_atomic_add_u32(amdoss_ir_kernel *k, amdoss_ir_val ptr,
                                        amdoss_ir_val elem_idx, amdoss_ir_val val) {
-    if (!ir_get(k, ptr) || !ir_get(k, elem_idx) || !ir_get(k, val)) return 0u;
+    const struct ir_inst *pi = ir_get(k, ptr);
+    if (!pi || pi->op != AMDOSS_IR_OP_PARAM || pi->type != AMDOSS_IR_PTR_GLOBAL ||
+        pi->imm_u32 >= k->param_count || !ir_get(k, elem_idx) || !ir_get(k, val)) return 0u;
     struct ir_inst in;
     memset(&in, 0, sizeof(in));
     in.op = AMDOSS_IR_OP_ATOMIC_ADD_U32;
@@ -564,7 +568,7 @@ amdoss_ir_val amdoss_ir_wave_reduce(amdoss_ir_kernel *k, enum amdoss_ir_op op,
                                     amdoss_ir_val val) {
     if (op != AMDOSS_IR_OP_WAVE_REDUCE_SUM && op != AMDOSS_IR_OP_WAVE_REDUCE_MAX) return 0u;
     const struct ir_inst *vi = ir_get(k, val);
-    if (!vi) return 0u;
+    if (!vi || vi->type != AMDOSS_IR_F32) return 0u;
     struct ir_inst in;
     memset(&in, 0, sizeof(in));
     in.op = op;
@@ -806,8 +810,9 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
         struct cf_frame stack[IR_MAX_CF_DEPTH];
         uint32_t sp = 0u;
         uint32_t div_depth = 0u;
-        uint32_t slot_div_depth[256];
-        memset(slot_div_depth, 0, sizeof(slot_div_depth));
+        uint32_t *slot_div_depth = calloc((size_t)k->slot_count + 1u, sizeof(*slot_div_depth));
+        if (!slot_div_depth) return -ENOMEM;
+        int verify_rc = 0;
 
         for (uint32_t i = 0; i < k->inst_count; ++i) {
             const struct ir_inst *in = &k->insts[i];
@@ -816,14 +821,16 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
             if (in->a >= id || in->b >= id || in->c >= id) {
                 ir_diag_set(diag, in->line, 0,
                             "kernel '%s': SSA operand out of order at %%%u", k->name, id);
-                return -EINVAL;
+                verify_rc = -EINVAL;
+                goto verify_done;
             }
             switch (in->op) {
             case AMDOSS_IR_OP_IF_BEGIN:
                 if (sp >= IR_MAX_CF_DEPTH) {
                     ir_diag_set(diag, in->line, 0, "control-flow nesting exceeds %d",
                                 IR_MAX_CF_DEPTH);
-                    return -EINVAL;
+                    verify_rc = -EINVAL;
+                    goto verify_done;
                 }
                 stack[sp].is_loop = 0;
                 stack[sp].has_else = 0;
@@ -834,14 +841,16 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
             case AMDOSS_IR_OP_IF_ELSE:
                 if (sp == 0u || stack[sp - 1u].is_loop || stack[sp - 1u].has_else) {
                     ir_diag_set(diag, in->line, 0, "mismatched else in '%s'", k->name);
-                    return -EINVAL;
+                    verify_rc = -EINVAL;
+                    goto verify_done;
                 }
                 stack[sp - 1u].has_else = 1;
                 break;
             case AMDOSS_IR_OP_IF_END:
                 if (sp == 0u || stack[sp - 1u].is_loop) {
                     ir_diag_set(diag, in->line, 0, "mismatched endif in '%s'", k->name);
-                    return -EINVAL;
+                    verify_rc = -EINVAL;
+                    goto verify_done;
                 }
                 if (stack[sp - 1u].divergent) div_depth--;
                 sp--;
@@ -850,7 +859,8 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
                 if (sp >= IR_MAX_CF_DEPTH) {
                     ir_diag_set(diag, in->line, 0, "control-flow nesting exceeds %d",
                                 IR_MAX_CF_DEPTH);
-                    return -EINVAL;
+                    verify_rc = -EINVAL;
+                    goto verify_done;
                 }
                 stack[sp].is_loop = 1;
                 stack[sp].has_else = 0;
@@ -864,7 +874,8 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
                 }
                 if (loop_idx < 0) {
                     ir_diag_set(diag, in->line, 0, "loop_cond outside loop in '%s'", k->name);
-                    return -EINVAL;
+                    verify_rc = -EINVAL;
+                    goto verify_done;
                 }
                 if (in->scope == AMDOSS_IR_LANE && !stack[loop_idx].divergent) {
                     stack[loop_idx].divergent = 1;
@@ -881,44 +892,48 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
                 }
                 if (!in_loop) {
                     ir_diag_set(diag, in->line, 0, "break/continue outside loop in '%s'", k->name);
-                    return -EINVAL;
+                    verify_rc = -EINVAL;
+                    goto verify_done;
                 }
                 break;
             }
             case AMDOSS_IR_OP_LOOP_END:
                 if (sp == 0u || !stack[sp - 1u].is_loop) {
                     ir_diag_set(diag, in->line, 0, "mismatched loop_end in '%s'", k->name);
-                    return -EINVAL;
+                    verify_rc = -EINVAL;
+                    goto verify_done;
                 }
                 if (stack[sp - 1u].divergent) div_depth--;
                 sp--;
                 break;
             case AMDOSS_IR_OP_BARRIER:
-                /* CTO Condition 1: statically forbid barrier inside divergent control flow. */
                 if (div_depth > 0u) {
                     ir_diag_set(diag, in->line, 0,
                                 "kernel '%s': barrier() is forbidden inside divergent control flow",
                                 k->name);
-                    return -EINVAL;
+                    verify_rc = -EINVAL;
+                    goto verify_done;
                 }
                 break;
             case AMDOSS_IR_OP_SLOT_ALLOC:
-                if (in->imm_u32 < 256u) slot_div_depth[in->imm_u32] = div_depth;
+                if (in->imm_u32 < k->slot_count) slot_div_depth[in->imm_u32] = div_depth;
                 break;
             case AMDOSS_IR_OP_SLOT_STORE: {
                 const struct ir_inst *sl = ir_get(k, in->a);
                 const struct ir_inst *vl = ir_get(k, in->b);
                 if (!sl || !vl || sl->op != AMDOSS_IR_OP_SLOT_ALLOC) {
                     ir_diag_set(diag, in->line, 0, "invalid slot_store in '%s'", k->name);
-                    return -EINVAL;
+                    verify_rc = -EINVAL;
+                    goto verify_done;
                 }
-                uint32_t sdd = (sl->imm_u32 < 256u) ? slot_div_depth[sl->imm_u32] : 0u;
+                uint32_t sdd = (sl->imm_u32 < k->slot_count) ? slot_div_depth[sl->imm_u32] : 0u;
                 if (sl->scope == AMDOSS_IR_UNIFORM &&
                     (vl->scope == AMDOSS_IR_LANE || div_depth > sdd)) {
                     ir_diag_set(diag, in->line, 0,
                                 "kernel '%s': cannot store lane/divergent value into uniform slot",
                                 k->name);
-                    return -EINVAL;
+                    verify_rc = -EINVAL;
+                    goto verify_done;
                 }
                 break;
             }
@@ -927,7 +942,8 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
                     ir_diag_set(diag, in->line, 0,
                                 "kernel '%s': wmma requires uniform wave32 execution (outside divergent CF)",
                                 k->name);
-                    return -EINVAL;
+                    verify_rc = -EINVAL;
+                    goto verify_done;
                 }
                 break;
             default:
@@ -936,8 +952,11 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
         }
         if (sp != 0u) {
             ir_diag_set(diag, 0, 0, "kernel '%s': unclosed control-flow block", k->name);
-            return -EINVAL;
+            verify_rc = -EINVAL;
         }
+verify_done:
+        free(slot_div_depth);
+        if (verify_rc) return verify_rc;
     }
     return 0;
 }

@@ -19,9 +19,9 @@ Build a cohesive, zero-dependency pure-C11 stack (~2–3 MB total) that owns the
 - **Footprint & CI hygiene:** Strict C11 (`-Wall -Wextra -Wpedantic -Werror`), zero external runtime dependencies, 100% pass across `gcc-release`, `clang-release`, `gcc-shared`, `gcc-asan-ubsan`, and `nitpick deep-review`.
 
 ## Active Tracks
-- **Layer 1: Cleanroom SSA IR + GFX11 Backend (`libamdoss_ir`)** — typed SSA IR, structured EXEC masking, SGPR/VGPR tuple allocator, dataflow `s_waitcnt`/hazard checker, direct `libamdoss_asm` codegen _(status: planned)_
-- **Layer 2: Kernel DSL (`amdoss-cc`) & Python `@amdoss.kernel`** — cleanroom textual `.amdoss.k` compiler CLI + zero-dependency Python stdlib-AST JIT frontend _(status: planned)_
-- **Layer 3: AIE2P NPU Backend (`libamdoss_ir` NPU target)** — bank-aware AIE2P codegen, VLIW slot bundler, itinerary hazard scheduler, and automatic ping-pong FIFO + PDI + `insts.bin` emission _(status: planned)_
+- **Layer 1: Cleanroom SSA IR + GFX11 Backend (`libamdoss_ir`)**: typed SSA IR, structured EXEC masking, SGPR/VGPR tuple allocator, dataflow `s_waitcnt`/hazard checker, and in-memory ELF64 assembly via `amdoss_co_assemble_source` _(status: implemented and validated on Strix Halo)_
+- **Layer 2: Kernel DSL (`amdoss-cc`) & Python `@amdoss.kernel`**: cleanroom textual `.amdoss.k` compiler CLI and zero-dependency Python stdlib-AST JIT frontend _(status: implemented and validated on Strix Halo)_
+- **Layer 3: AIE2P NPU Backend (`libamdoss_ir` NPU target)**: placed MLIR generation, VLIW slot bundler, zero-hazard AIE2P assembly verified via `amdoss_aie2p_check`, and in-memory PDI + `insts.bin` emission _(status: implemented and validated on Strix Halo)_
 
 ## Non-Goals
 - Full ISO C, C++, OpenCL, or HIP/CUDA source compatibility.

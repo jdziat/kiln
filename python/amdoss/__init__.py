@@ -282,6 +282,10 @@ class HeteroBuffer:
         self._array = (C.c_ubyte * self.size).from_address(host_ptr) if host_ptr else None
 
     @property
+    def handle(self) -> C.c_void_p:
+        return self._handle
+
+    @property
     def view(self) -> memoryview:
         if self._array is None:
             raise RuntimeError("buffer has no CPU host mapping")
@@ -378,27 +382,36 @@ class Hetero:
             keep_alive = []
             gpu_bufs = []
             arg_count = self._libs.gpu.amdoss_gpu_code_object_kernel_arg_count(co_handle, kidx)
+            if arg_count < 0:
+                raise AmdossError("amdoss_gpu_code_object_kernel_arg_count", arg_count)
             for i, a in enumerate(args):
                 if isinstance(a, HeteroBuffer):
-                    gbuf = self._libs.hetero.amdoss_hetero_buffer_gpu(a._handle)
+                    gbuf = self._libs.hetero.amdoss_hetero_buffer_gpu(a.handle)
                     arg_vals[i].buffer = gbuf
                     arg_vals[i].data = None
                     gpu_bufs.append(gbuf)
                 elif isinstance(a, (int, float)):
-                    arg_size = 4
-                    if i < arg_count:
-                        ainfo = _GpuKernelArg()
-                        if self._libs.gpu.amdoss_gpu_code_object_kernel_arg_info(
-                            co_handle, kidx, i, C.byref(ainfo)
-                        ) == 0 and ainfo.size in (4, 8):
-                            arg_size = int(ainfo.size)
+                    if i >= arg_count:
+                        raise TypeError(f"kernel '{kernel_name}' accepts {arg_count} args, got {len(args)}")
+                    ainfo = _GpuKernelArg()
+                    info_rc = self._libs.gpu.amdoss_gpu_code_object_kernel_arg_info(
+                        co_handle, kidx, i, C.byref(ainfo)
+                    )
+                    if info_rc != 0:
+                        raise AmdossError("amdoss_gpu_code_object_kernel_arg_info", info_rc)
+                    if ainfo.size not in (4, 8):
+                        raise TypeError(f"unsupported by-value argument size {ainfo.size} for arg {i}")
+                    arg_size = int(ainfo.size)
                     if isinstance(a, float):
                         fmt = "<d" if arg_size == 8 else "<f"
                     elif arg_size == 8:
                         fmt = "<q" if a < 0 else "<Q"
                     else:
                         fmt = "<i" if a < 0 else "<I"
-                    packed = struct.pack(fmt, a)
+                    try:
+                        packed = struct.pack(fmt, a)
+                    except struct.error as exc:
+                        raise ValueError(f"scalar arg {i} ({a}) out of {arg_size}-byte range") from exc
                     raw = C.create_string_buffer(packed, len(packed))
                     keep_alive.append(raw)
                     arg_vals[i].buffer = None
@@ -406,7 +419,7 @@ class Hetero:
                 else:
                     raise TypeError(f"unsupported GPU kernel argument {i}: {type(a).__name__}")
 
-            karg_buf = C.create_string_buffer(max(int(kinfo.kernarg_size), 1))
+            karg_buf = C.create_string_buffer(max(int(kinfo.kernarg_size), 8))
             rc = self._libs.gpu.amdoss_gpu_kernel_pack_kernarg(
                 co_handle, kidx, arg_vals, len(args), karg_buf, len(karg_buf)
             )
@@ -437,7 +450,7 @@ class Hetero:
         if rc != 0:
             raise AmdossError("amdoss_hetero_npu_program_load", rc)
         try:
-            arr = (C.c_void_p * len(buffers))(*[b._handle for b in buffers])
+            arr = (C.c_void_p * len(buffers))(*[b.handle for b in buffers])
             rc = self._libs.hetero.amdoss_hetero_npu_run(
                 self._handle, prog, arr, len(buffers), timeout_ms,
             )
@@ -474,5 +487,8 @@ from .kernel import (  # noqa: E402, F401
     f32x8,
     i32,
     kernel,
+    lane_id,
     u32,
+    workgroup_id,
+    workgroup_size,
 )

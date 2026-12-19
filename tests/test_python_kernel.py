@@ -4,14 +4,23 @@
 
 import os
 import pathlib
-import struct
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
 import amdoss  # noqa: E402
-from amdoss import ConstGlobal, Global, Lane, Uniform, f32, i32, u32  # noqa: E402
+from amdoss import (  # noqa: E402
+    ConstGlobal,
+    Global,
+    Lane,
+    Uniform,
+    f32,
+    i32,
+    lane_id,
+    u32,
+    workgroup_id,
+)
 
 
 def main() -> int:
@@ -52,7 +61,7 @@ def main() -> int:
     # Live hardware execution when GPU/NPU are available
     try:
         ctx = amdoss.Hetero(lib_dir=lib_dir)
-    except amdoss.AmdossError as exc:
+    except (amdoss.AmdossError, OSError) as exc:
         print(f"SKIP [py-live]: no accelerator ({exc})")
         return 0
 

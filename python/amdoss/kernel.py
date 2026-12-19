@@ -8,7 +8,20 @@ import ast
 import inspect
 import textwrap
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Tuple, Union
+
+
+class _Dim3Stub:
+    """Compile-time sentinel for GPU/NPU built-in coordinate triples (.x, .y, .z)."""
+
+    x: int = 0
+    y: int = 0
+    z: int = 0
+
+
+workgroup_id = _Dim3Stub()
+lane_id = _Dim3Stub()
+workgroup_size = _Dim3Stub()
 
 
 class _ScalarType:
@@ -120,8 +133,8 @@ def _resolve_ast_type(node: ast.AST, env: Dict[str, Any]) -> str:
 
 
 def _eval_annotation(node: ast.AST, env: Dict[str, Any]) -> Any:
-    code = compile(ast.Expression(node), "<amdoss.kernel>", "eval")
-    local_ns = {
+    """Safely evaluate kernel type annotations from AST without eval()."""
+    local_ns: Dict[str, Any] = {
         "Global": Global,
         "ConstGlobal": ConstGlobal,
         "Uniform": Uniform,
@@ -133,9 +146,28 @@ def _eval_annotation(node: ast.AST, env: Dict[str, Any]) -> Any:
         "f32": f32,
         "f32x8": f32x8,
         "f16x16": f16x16,
+        "int": int,
+        "float": float,
+        "bool": bool,
     }
     local_ns.update(env)
-    return eval(code, {"__builtins__": {}}, local_ns)
+
+    def _walk(n: ast.AST) -> Any:
+        if isinstance(n, ast.Constant):
+            return n.value
+        if isinstance(n, ast.Name):
+            if n.id in local_ns:
+                return local_ns[n.id]
+            raise NameError(f"unknown kernel annotation name: {n.id}")
+        if isinstance(n, ast.Attribute):
+            return getattr(_walk(n.value), n.attr)
+        if isinstance(n, ast.Tuple):
+            return tuple(_walk(e) for e in n.elts)
+        if isinstance(n, ast.Subscript):
+            return _walk(n.value)[_walk(n.slice)]
+        raise TypeError(f"unsupported kernel annotation expression: {ast.dump(n)}")
+
+    return _walk(node)
 
 
 class _AstToDsl:
@@ -151,6 +183,7 @@ class _AstToDsl:
         self.workgroup = workgroup
         self.env = env
         self.declared: set[str] = set()
+        self.var_types: Dict[str, str] = {}
         self.lines: list[str] = []
         self.indent = 1
 
@@ -175,6 +208,7 @@ class _AstToDsl:
                 )
             params_dsl.append(spec.to_dsl(arg.arg))
             self.declared.add(arg.arg)
+            self.var_types[arg.arg] = spec.elem_type
 
         wx, wy, wz = self.workgroup
         header = f"kernel {fn.name}({', '.join(params_dsl)}) workgroup({wx}, {wy}, {wz}) {{"
@@ -204,6 +238,7 @@ class _AstToDsl:
                 scope, ty = "lane", _resolve_type_obj(ann)
             init = f" = {self._expr(node.value)}" if node.value is not None else ""
             self.declared.add(name)
+            self.var_types[name] = ty
             self._emit(f"{scope} {ty} {name}{init};")
             return
 
@@ -221,6 +256,7 @@ class _AstToDsl:
                 if tgt.id not in self.declared:
                     self.declared.add(tgt.id)
                     ty = self._infer_type(node.value)
+                    self.var_types[tgt.id] = ty
                     self._emit(f"lane {ty} {tgt.id} = {rhs};")
                 else:
                     self._emit(f"{tgt.id} = {rhs};")
@@ -277,14 +313,20 @@ class _AstToDsl:
             elif len(rargs) == 2:
                 start_s, stop_s, step_s = self._expr(rargs[0]), self._expr(rargs[1]), "1u"
             elif len(rargs) == 3:
+                step_node = rargs[2]
+                if isinstance(step_node, ast.UnaryOp) and isinstance(step_node.op, ast.USub):
+                    raise ValueError("@amdoss.kernel range() does not support negative step")
+                if isinstance(step_node, ast.Constant) and isinstance(step_node.value, int) and step_node.value <= 0:
+                    raise ValueError("@amdoss.kernel range() step must be positive")
                 start_s, stop_s, step_s = (
                     self._expr(rargs[0]),
                     self._expr(rargs[1]),
-                    self._expr(rargs[2]),
+                    self._expr(step_node),
                 )
             else:
                 raise TypeError("range() expects 1..3 arguments")
             self.declared.add(var)
+            self.var_types[var] = "u32"
             self._emit(f"for ({scope} u32 {var} = {start_s}; {var} < {stop_s}; {var} += {step_s}) {{")
             self.indent += 1
             for s in node.body:
@@ -310,12 +352,21 @@ class _AstToDsl:
                 return "f32"
             if isinstance(node.value, bool):
                 return "bool"
-            return "u32"
+            return "i32"
+        if isinstance(node, ast.Name):
+            return self.var_types.get(node.id, "f32")
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            return self.var_types.get(node.value.id, "f32")
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, ast.Not):
+                return "bool"
+            return self._infer_type(node.operand)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id in _SCALAR_MAP:
                 return _SCALAR_MAP[node.func.id]
             if node.func.id in ("sqrt", "rsq", "exp2", "log2", "rcp", "fma",
-                                "wave_reduce_sum", "wave_reduce_max", "frag_extract"):
+                                "wave_reduce_sum", "wave_reduce_max", "frag_extract",
+                                "frag_extract_f32"):
                 return "f32"
             if node.func.id in ("frag_zero_f32x8", "wmma_f32_16x16x16"):
                 return "f32x8"
@@ -328,7 +379,10 @@ class _AstToDsl:
             lt = self._infer_type(node.left)
             if lt == "f32":
                 return "f32"
-            return self._infer_type(node.right)
+            rt = self._infer_type(node.right)
+            if rt == "f32":
+                return "f32"
+            return lt
         return "f32"
 
     def _expr(self, node: ast.AST) -> str:
