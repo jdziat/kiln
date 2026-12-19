@@ -37,6 +37,7 @@ struct amdoss_gpu {
     uint64_t vm_base;
     uint64_t vm_end;
     uint64_t vm_alignment;
+    uint64_t va_cursor;
     struct gpu_va_range *va_free;
     /* Persistent DRM CS resources (eliminates per-submit BO/ctx churn). */
     uint32_t cs_ctx_id;
@@ -448,27 +449,53 @@ int amdoss_gpu_max_ibs(amdoss_gpu *gpu, uint32_t *out) {
     return 0;
 }
 
-static int gpu_va_alloc(amdoss_gpu *gpu, uint64_t size, uint64_t *out_addr) {
-    uint64_t align = gpu->vm_alignment;
-    if (!align || (align & (align - 1))) return -ENOTSUP;
-    if (size > UINT64_MAX - align) return -EOVERFLOW;
-    uint64_t aligned = (size + align - 1) & ~(align - 1);
+static int gpu_va_alloc_from(amdoss_gpu *gpu, uint64_t aligned, uint64_t min_addr,
+                             uint64_t *out_addr) {
     struct gpu_va_range **link = &gpu->va_free;
     while (*link) {
         struct gpu_va_range *node = *link;
-        if (node->size >= aligned) {
-            *out_addr = node->base;
-            node->base += aligned;
-            node->size -= aligned;
-            if (node->size == 0) {
-                *link = node->next;
-                free(node);
+        uint64_t end = node->base + node->size;
+        uint64_t start = (min_addr > node->base) ? min_addr : node->base;
+        if (start < end && end - start >= aligned) {
+            *out_addr = start;
+            if (start == node->base) {
+                node->base += aligned;
+                node->size -= aligned;
+                if (node->size == 0) {
+                    *link = node->next;
+                    free(node);
+                }
+            } else if (start + aligned == end) {
+                node->size = start - node->base;
+            } else {
+                struct gpu_va_range *tail = calloc(1, sizeof(*tail));
+                if (!tail) return -ENOMEM;
+                tail->base = start + aligned;
+                tail->size = end - tail->base;
+                tail->next = node->next;
+                node->size = start - node->base;
+                node->next = tail;
             }
+            gpu->va_cursor = start + aligned;
             return 0;
         }
         link = &node->next;
     }
     return -ENOSPC;
+}
+
+static int gpu_va_alloc(amdoss_gpu *gpu, uint64_t size, uint64_t *out_addr) {
+    uint64_t align = gpu->vm_alignment;
+    if (!align || (align & (align - 1))) return -ENOTSUP;
+    if (size > UINT64_MAX - align) return -EOVERFLOW;
+    uint64_t aligned = (size + align - 1) & ~(align - 1);
+    /* Next-fit walks monotonically through the 48-bit GPU VA space before
+     * wrapping, preventing immediate VA reuse across consecutive JIT code
+     * object loads so SQC I-cache lines do not alias just-freed kernels. */
+    if (gpu->va_cursor && gpu_va_alloc_from(gpu, aligned, gpu->va_cursor, out_addr) == 0) {
+        return 0;
+    }
+    return gpu_va_alloc_from(gpu, aligned, 0, out_addr);
 }
 
 static void gpu_va_free(amdoss_gpu *gpu, uint64_t base, uint64_t size) {

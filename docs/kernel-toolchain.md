@@ -2,6 +2,47 @@
 
 `amdoss` builds and loads both GFX11 GPU compute kernels and AIE2P NPU programs without `clang`, `ld.lld`, LLVM-AIE, MLIR-AIE, or any ROCm/XRT component.
 
+## 0. Cleanroom Kernel Compiler (`libamdoss_ir`, `amdoss-cc`)
+
+Built directly on top of `libamdoss_asm` and `libamdoss_npu`, `libamdoss_ir` (`include/amdoss/ir.h`) provides a pure-C11 typed-SSA kernel compiler with three layers:
+
+| Layer | Files | Responsibility |
+| --- | --- | --- |
+| Layer 1: SSA IR + GFX11 Backend | `src/ir.c`, `src/ir_opt.c`, `src/ir_gfx11.c`, `src/ir_gfx11_hazard.c` | Typed SSA IR (`uniform`/`lane` scopes), constant folding/FMA fusion/CSE/DCE, structured EXEC-mask CF (`if/else`, `for`/`while`, `break`/`continue`), linear-scan register allocation (1/2/8-reg tuples), wave32 reductions & `v_wmma_f32_16x16x16_f16`, and self-checking static GFX11 hazard verifier |
+| Layer 2: `.amdoss.k` DSL + CLI + Python JIT | `src/ir_parse.c`, `tools/amdoss_cc.c`, `python/amdoss/kernel.py` | Cleanroom kernel DSL (`amdoss-cc`) and zero-dependency stdlib-`ast` `@amdoss.kernel` Python decorator |
+| Layer 3: AIE2P NPU Backend | `src/ir_aie2p.c` | Auto-generates placed `aie.device(npu2_1col)` MLIR, VLIW-bundled AIE2P core assembly (verified to `0` hazards via `amdoss_aie2p_check()`), and in-memory PDI + `insts.bin` for statically shaped scalar `i32`, 32-lane `bf16`, and `bf16` matvec kernels |
+
+### Example `.amdoss.k` Kernels
+
+```c
+// GFX11 GPU kernel: compiled in ~0.2 ms with 0 static hazards
+kernel matvec(global const f32* a, global const f32* x, global f32* y,
+              uniform u32 cols, uniform u32 rows) workgroup(64) {
+  lane u32 row = workgroup_id.x * 64u + lane_id.x;
+  if (row < rows) {
+    lane f32 acc = 0.0f;
+    lane u32 base = row * cols;
+    for (uniform u32 k = 0u; k < cols; k += 1u) {
+      acc += a[base + k] * x[k];
+    }
+    y[row] = acc;
+  }
+}
+
+// AIE2P NPU kernel: compiles directly to PDI + insts.bin in memory
+kernel npu_mv(global const bf16* x[64 : tile 64 : depth 1],
+              global const bf16* w[16384 : tile 2048 : depth 2],
+              global bf16* y[256 : tile 32 : depth 2]) {
+  npu_matvec_bf16(w, x, y, 256, 64);
+}
+```
+
+### Static Verification Guarantees
+
+- **Divergent synchronization safety:** `barrier()` and `wmma_f32_16x16x16()` inside divergent control flow are rejected statically during IR verification.
+- **GFX11 hazard self-check:** Every emitted GFX11 assembly module is verified by `amdoss_gfx11_check_hazards()` before assembly (`vmcnt`, `lgkmcnt`, `vscnt` before `s_barrier`, `depctr_va_sdst(0)`, WMMA register overlap, and `.vgprs`/`.sgprs` bounds).
+- **AIE2P resource & pipeline safety:** Enforces single-tile DMA limits (`<= 2` input and `<= 2` output FIFOs), `<= 63 KiB` tile RAM, 64-byte `bf16` tile alignment, verified register classes, and `0` pipeline hazards via `amdoss_aie2p_check()`.
+
 ## 1. GPU Toolchain (`libamdoss_asm`, `amdoss-as`)
 
 | Component | Files | Responsibility |

@@ -1,0 +1,227 @@
+/* SPDX-License-Identifier: MIT */
+/* amdoss-cc: cleanroom multi-target kernel compiler CLI (.amdoss.k -> GFX11 ELF64 or AIE2P PDI+insts). */
+#include "amdoss/ir.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int read_all(const char *path, char **out) {
+    FILE *f = (strcmp(path, "-") == 0) ? stdin : fopen(path, "rb");
+    if (!f) return -errno;
+    size_t cap = 4096u, len = 0u;
+    char *buf = malloc(cap);
+    if (!buf) {
+        if (f != stdin) fclose(f);
+        return -ENOMEM;
+    }
+    for (;;) {
+        if (len + 1024u >= cap) {
+            cap *= 2u;
+            char *nb = realloc(buf, cap);
+            if (!nb) {
+                free(buf);
+                if (f != stdin) fclose(f);
+                return -ENOMEM;
+            }
+            buf = nb;
+        }
+        size_t n = fread(buf + len, 1u, cap - len - 1u, f);
+        len += n;
+        if (n == 0u) break;
+    }
+    int ferr = ferror(f);
+    if (f != stdin) fclose(f);
+    if (ferr) {
+        free(buf);
+        return -EIO;
+    }
+    buf[len] = '\0';
+    *out = buf;
+    return 0;
+}
+
+static int write_all(const char *path, const void *data, size_t size) {
+    if (!path || strcmp(path, "-") == 0) {
+        return (fwrite(data, 1u, size, stdout) == size) ? 0 : -EIO;
+    }
+    FILE *f = fopen(path, "wb");
+    if (!f) return -errno;
+    int ok = (fwrite(data, 1u, size, f) == size);
+    if (fclose(f) != 0) ok = 0;
+    if (!ok) {
+        remove(path);
+        return -EIO;
+    }
+    return 0;
+}
+
+static void usage(const char *argv0) {
+    fprintf(stderr,
+            "usage: %s [options] <input.k>\n"
+            "  --target <tgt>     Target: gfx1151 (default), gfx1100..gfx1103, or aie2p\n"
+            "  -o <file>          Output code object (.co) or text output for --emit-*\n"
+            "  --pdi <file>       Output PDI file (for --target aie2p)\n"
+            "  --insts <file>     Output insts.bin file (for --target aie2p)\n"
+            "  --emit-ir          Emit SSA IR text\n"
+            "  --emit-asm         Emit target assembly text\n"
+            "  --emit-mlir        Emit generated placed MLIR (for --target aie2p)\n"
+            "  --no-opt           Disable SSA optimization passes\n"
+            "  -h, --help         Show this help\n",
+            argv0);
+}
+
+int main(int argc, char **argv) {
+    const char *target = "gfx1151";
+    const char *out_path = NULL;
+    const char *pdi_path = NULL;
+    const char *insts_path = NULL;
+    const char *in_path = NULL;
+    int emit_ir = 0, emit_asm = 0, emit_mlir = 0, no_opt = 0;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            usage(argv[0]);
+            return 0;
+        } else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
+            target = argv[++i];
+        } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+            out_path = argv[++i];
+        } else if (strcmp(argv[i], "--pdi") == 0 && i + 1 < argc) {
+            pdi_path = argv[++i];
+        } else if (strcmp(argv[i], "--insts") == 0 && i + 1 < argc) {
+            insts_path = argv[++i];
+        } else if (strcmp(argv[i], "--emit-ir") == 0) {
+            emit_ir = 1;
+        } else if (strcmp(argv[i], "--emit-asm") == 0) {
+            emit_asm = 1;
+        } else if (strcmp(argv[i], "--emit-mlir") == 0) {
+            emit_mlir = 1;
+        } else if (strcmp(argv[i], "--no-opt") == 0) {
+            no_opt = 1;
+        } else if (argv[i][0] == '-' && argv[i][1] != '\0') {
+            fprintf(stderr, "amdoss-cc: unknown option '%s'\n", argv[i]);
+            usage(argv[0]);
+            return 2;
+        } else if (!in_path) {
+            in_path = argv[i];
+        } else {
+            fprintf(stderr, "amdoss-cc: unexpected argument '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+
+    if (!in_path) {
+        usage(argv[0]);
+        return 2;
+    }
+
+    char *source = NULL;
+    int rc = read_all(in_path, &source);
+    if (rc) {
+        fprintf(stderr, "amdoss-cc: cannot read '%s': %s\n", in_path, strerror(-rc));
+        return 1;
+    }
+
+    struct amdoss_ir_diag diag;
+    memset(&diag, 0, sizeof(diag));
+    amdoss_ir_module *mod = NULL;
+    rc = amdoss_ir_parse_source(source, &mod, &diag);
+    free(source);
+    if (rc) {
+        fprintf(stderr, "%s:%u:%u: error: %s\n", in_path, diag.line, diag.col, diag.message);
+        return 1;
+    }
+
+    if (!no_opt) {
+        rc = amdoss_ir_optimize(mod);
+        if (rc) {
+            fprintf(stderr, "amdoss-cc: optimizer failed: %s\n", strerror(-rc));
+            amdoss_ir_module_destroy(mod);
+            return 1;
+        }
+    }
+
+    if (emit_ir) {
+        char *text = NULL;
+        rc = amdoss_ir_dump(mod, &text);
+        if (!rc) rc = write_all(out_path, text, strlen(text));
+        amdoss_ir_free(text);
+        amdoss_ir_module_destroy(mod);
+        return rc ? 1 : 0;
+    }
+
+    if (strcmp(target, "aie2p") == 0) {
+        struct amdoss_ir_aie2p_output aout;
+        rc = amdoss_ir_compile_aie2p(mod, &aout, &diag);
+        amdoss_ir_module_destroy(mod);
+        if (rc) {
+            fprintf(stderr, "%s:%u:%u: aie2p error: %s\n",
+                    in_path, diag.line, diag.col, diag.message);
+            return 1;
+        }
+        if (emit_mlir) {
+            rc = write_all(out_path, aout.placed_mlir, strlen(aout.placed_mlir));
+        } else if (emit_asm) {
+            rc = write_all(out_path, aout.core_asm, strlen(aout.core_asm));
+        } else {
+            if (!pdi_path && !insts_path) {
+                fprintf(stderr,
+                        "amdoss-cc: --target aie2p requires --pdi and/or --insts (or --emit-asm/--emit-mlir)\n");
+                amdoss_ir_aie2p_output_free(&aout);
+                return 2;
+            }
+            if (pdi_path) rc = write_all(pdi_path, aout.pdi, aout.pdi_size);
+            if (!rc && insts_path) rc = write_all(insts_path, aout.insts, aout.insts_size);
+        }
+        amdoss_ir_aie2p_output_free(&aout);
+        if (rc) {
+            fprintf(stderr, "amdoss-cc: write failed: %s\n", strerror(-rc));
+            return 1;
+        }
+        return 0;
+    }
+
+    if (emit_mlir) {
+        fprintf(stderr, "amdoss-cc: --emit-mlir is only valid with --target aie2p\n");
+        amdoss_ir_module_destroy(mod);
+        return 2;
+    }
+
+    if (emit_asm) {
+        char *asm_text = NULL;
+        rc = amdoss_ir_emit_gfx11_asm(mod, target, &asm_text, &diag);
+        amdoss_ir_module_destroy(mod);
+        if (rc) {
+            fprintf(stderr, "%s:%u:%u: gfx11 error: %s\n",
+                    in_path, diag.line, diag.col, diag.message);
+            return 1;
+        }
+        rc = write_all(out_path, asm_text, strlen(asm_text));
+        amdoss_ir_free(asm_text);
+        return rc ? 1 : 0;
+    }
+
+    unsigned char *co = NULL;
+    size_t co_sz = 0u;
+    rc = amdoss_ir_compile_gfx11(mod, target, &co, &co_sz, NULL, &diag);
+    amdoss_ir_module_destroy(mod);
+    if (rc) {
+        fprintf(stderr, "%s:%u:%u: gfx11 error: %s\n",
+                in_path, diag.line, diag.col, diag.message);
+        return 1;
+    }
+    if (!out_path) {
+        fprintf(stderr, "amdoss-cc: missing -o <output.co> (or use --emit-asm / --emit-ir)\n");
+        amdoss_ir_free(co);
+        return 2;
+    }
+    rc = write_all(out_path, co, co_sz);
+    amdoss_ir_free(co);
+    if (rc) {
+        fprintf(stderr, "amdoss-cc: cannot write '%s': %s\n", out_path, strerror(-rc));
+        return 1;
+    }
+    return 0;
+}

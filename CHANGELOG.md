@@ -5,10 +5,13 @@ All notable changes to `amdoss` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Cleanroom multi-target kernel compiler (`libamdoss_ir`, `amdoss-cc`, `@amdoss.kernel`):** Pure-C11 typed-SSA IR (`include/amdoss/ir.h`), SSA optimizer (`src/ir_opt.c`), GFX11 GPU backend + static GFX11 hazard checker (`src/ir_gfx11.c`, `src/ir_gfx11_hazard.c`), `.amdoss.k` DSL parser (`src/ir_parse.c`), `amdoss-cc` CLI (`tools/amdoss_cc.c`), zero-dependency Python `@amdoss.kernel` JIT + `Hetero.run_gpu()` (`python/amdoss/kernel.py`, `python/amdoss/__init__.py`), and AIE2P NPU backend (`src/ir_aie2p.c`) lowering statically shaped kernels to placed MLIR, VLIW-bundled hazard-free AIE2P assembly, and in-memory PDI + `insts.bin`. Validated live on Strix Halo GFX1151 GPU (`vadd`, `matvec` at `1.13x` of hand-written assembly, `rmsnorm`, `softmax`, `wmma_f32_16x16x16`, divergent CF + `break`/`continue`, `bf16` RNE, 2D workgroups, differential PRNG) and XDNA2 AIE2P NPU (`i32` `x*x+7`, 32-lane `bf16` `x*x+x`, `bf16` `256x64` matvec).
 - **AQL graph capture and replay (`amdoss_gpu_graph`):** Capture repeated GPU kernel sequences into a persistent kernarg buffer and replay via `amdoss_kfd_dispatch_batch()` with immediate first-packet doorbell kick and zero syscalls (`tests/gpu_graph.c`).
 - **Documentation site:** Added Astro + Starlight GitHub Pages site (`website/`), API/CLI/Python/benchmark/driver guides, and GitHub community templates.
 
 ### Fixed
+- **GPU JIT VA / SQC I-cache aliasing (`src/gpu.c`):** Switched `gpu_va_alloc` to a next-fit cursor so back-to-back JIT `amdoss_gpu_code_object_load`/`free` cycles never reuse a recently executed VA with stale GFX11 SQC instruction cache lines.
+- **Python ctypes `_CoDiag.text` ABI mismatch (`python/amdoss/__init__.py`):** Fixed `_CoDiag.text` from 128 bytes to 96 bytes matching `include/amdoss/codeobj.h`, exposed byte-oriented `HeteroBuffer.view` for `.cast(...)`, and replaced `libc.free()` with `amdoss_ir_free()`.
 - **ASan/LeakSanitizer skip paths:** Freed pre-allocated test buffers on early hardware-skip (`exit 77`) and file-read error paths across `tests/npu_{rmsnorm,softmax}.c` and `tests/gpu_{kernel,multi_kernel,matvec}.c`.
 
 ## [0.2.0] - 2026-12-16
