@@ -95,7 +95,7 @@ def main() -> int:
         ctx = amdoss.Hetero(lib_dir=lib_dir)
     except (amdoss.AmdossError, OSError) as exc:
         print(f"SKIP [py-live]: no accelerator ({exc})")
-        return 0
+        return 77
 
     dangling_graph = None
     with ctx:
@@ -127,7 +127,7 @@ def main() -> int:
                 # Test async launch + flush + wait.
                 for i in range(n):
                     vc[i] = 0.0
-                py_vadd.launch_async(ctx, a, b, c, n, grid=((n + 63) // 64, 1, 1), barrier=1)
+                py_vadd.launch_async(ctx, a, b, c, n, grid=((n + 63) // 64, 1, 1), with_barrier=True)
                 ctx.flush_gpu()
                 ctx.wait_gpu()
                 for i in range(n):
@@ -142,9 +142,8 @@ def main() -> int:
                 except ValueError:
                     pass
 
-                # Test graph capture + replay.
                 with ctx.capture_graph() as graph:
-                    py_vadd.launch_async(ctx, a, b, c, n, grid=((n + 63) // 64, 1, 1), barrier=1)
+                    py_vadd.launch_async(ctx, a, b, c, n, grid=((n + 63) // 64, 1, 1), with_barrier=True)
                 ctx.wait_gpu()
                 assert graph.count == 1
                 for i in range(n):
@@ -154,6 +153,7 @@ def main() -> int:
                 for i in range(n):
                     want = (va[i] + vb[i]) * GLOBAL_SCALE
                     assert vc[i] == want, f"GPU graph replay mismatch at {i}"
+                ctx.clear_code_object_cache()
                 dangling_graph = graph  # Verify Hetero.close() tears down tracked graphs safely.
             print(f"PASS [py-live] @amdoss.kernel GFX11 vadd + LDS/unroll + async + graph replay ({n} floats)")
 

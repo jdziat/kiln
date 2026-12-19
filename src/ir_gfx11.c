@@ -198,7 +198,11 @@ static void wait_val(struct gfx11_emit_ctx *c, amdoss_ir_val v, int for_mem_sadd
 }
 
 static void wait_vgpr_waw(struct gfx11_emit_ctx *c, uint16_t base, uint8_t width) {
-    if (vmcnt_find_newest_overlap(c, base, width) >= 0) {
+    int need_wait = (vmcnt_find_newest_overlap(c, base, width) >= 0);
+    for (uint8_t i = 0; !need_wait && i < width && (uint32_t)base + i < GFX11_MAX_VGPR; ++i) {
+        if (c->lgkm_v_dirty[base + i]) need_wait = 1;
+    }
+    if (need_wait) {
         wait_vgpr(c, base, width);
     }
 }
@@ -487,6 +491,10 @@ static int allocate_registers(struct gfx11_emit_ctx *c, struct amdoss_ir_diag *d
         int is_load64 = (in->op == AMDOSS_IR_OP_LOAD_GLOBAL && in->b &&
                          (k->insts[in->b - 1u].type == AMDOSS_IR_U64 ||
                           k->insts[in->b - 1u].type == AMDOSS_IR_I64));
+        int has_vgpr_src = (in->a && c->locs[in->a].bank == 'v') ||
+                           (in->b && c->locs[in->b].bank == 'v');
+        int cast_from_float = (in->op == AMDOSS_IR_OP_CAST && in->a &&
+                               ir_type_is_float(k->insts[in->a - 1u].type));
         int must_vgpr = (in->type == AMDOSS_IR_F32X4 || in->type == AMDOSS_IR_U32X4 ||
                          in->type == AMDOSS_IR_F32X8 || in->type == AMDOSS_IR_F16X16 ||
                          in->op == AMDOSS_IR_OP_LOAD_GLOBAL_V4 ||
@@ -504,7 +512,7 @@ static int allocate_registers(struct gfx11_emit_ctx *c, struct amdoss_ir_diag *d
                          in->op == AMDOSS_IR_OP_FRAG_SPLAT_BF16X16 ||
                          in->op == AMDOSS_IR_OP_FRAG_LOAD_SHARED_F16X16 ||
                          in->op == AMDOSS_IR_OP_WMMA_F32_16X16X16_BF16 ||
-                         is_load64 ||
+                         is_load64 || has_vgpr_src || cast_from_float ||
                          (in->op == AMDOSS_IR_OP_MUL &&
                           (in->type == AMDOSS_IR_U64 || in->type == AMDOSS_IR_I64)) ||
                          (in->op == AMDOSS_IR_OP_LOAD_GLOBAL && ir_type_bytes(in->type) != 4u) ||
@@ -580,7 +588,7 @@ static void emit_global_byte_offset(struct gfx11_emit_ctx *c, amdoss_ir_val idx_
 }
 
 /* Compute full 64-bit global byte address (base_ptr + u64(idx) * elem_bytes) into v[v_tmp0:v_tmp1].
- * Scales idx in 64 bits via v_lshlrev_b64 BEFORE adding base_ptr (CTO Condition 2). */
+ * Scales idx in 64 bits via v_lshlrev_b64 before adding base_ptr. */
 static void emit_global_addr64(struct gfx11_emit_ctx *c, struct reg_loc ploc,
                                amdoss_ir_val idx_val, uint32_t elem_bytes) {
     struct ir_strbuf *sb = c->sb;
@@ -834,10 +842,10 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                                      dst.reg, va, va);
                         ir_sb_printf(sb, "  v_and_b32_e32 v%u, 0xffff, v%u\n", dst.reg, dst.reg);
                     } else if (st == AMDOSS_IR_BF16 && in->type == AMDOSS_IR_F32) {
-                        /* CTO Condition 2: bitwise bf16 -> f32. */
+                        /* Bitwise bf16 to f32 expansion. */
                         ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 16, v%u\n", dst.reg, va);
                     } else if (st == AMDOSS_IR_F32 && in->type == AMDOSS_IR_BF16) {
-                        /* CTO Condition 2: bitwise f32 -> bf16 with RNE rounding. */
+                        /* Bitwise f32 to bf16 truncation with round-to-nearest-even. */
                         ir_sb_printf(sb, "  v_lshrrev_b32_e32 v%u, 16, v%u\n", c->v_tmp1, va);
                         ir_sb_printf(sb, "  v_and_b32_e32 v%u, 1, v%u\n", c->v_tmp1, c->v_tmp1);
                         ir_sb_printf(sb, "  v_add_nc_u32_e32 v%u, 0x7fff, v%u\n", c->v_tmp1, c->v_tmp1);
@@ -946,7 +954,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             wait_val(c, in->a, 0);
             wait_val(c, in->b, 0);
             if (in->type == AMDOSS_IR_U64 || in->type == AMDOSS_IR_I64) {
-                /* 64-bit integer arithmetic (CTO Condition 2). */
+                /* 64-bit integer arithmetic. */
                 struct reg_loc la = c->locs[in->a];
                 struct reg_loc lb = c->locs[in->b];
                 if (dst.bank == 's') {
@@ -1004,8 +1012,9 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                                          (unsigned)(va + 1u), (unsigned)(vb + 1u), c->s_tmp0);
                             c->valu_s_dirty[c->s_tmp0] = 1;
                         } else if (in->op == AMDOSS_IR_OP_MUL) {
-                            if (la.bank == 's' && lb.bank == 's') {
-                                /* dst cannot alias v_tmp0..v_tmp3 */
+                            if (va == c->v_tmp0 && vb == c->v_tmp2) {
+                                /* Both operands were staged into scratch v_tmp0:1 / v_tmp2:3,
+                                 * so neither aliases dst and va can be overwritten in place. */
                                 ir_sb_printf(sb, "  v_mul_lo_u32 v%u, v%u, v%u\n", dst.reg, va, vb);
                                 ir_sb_printf(sb, "  v_mul_hi_u32 v%u, v%u, v%u\n",
                                              (unsigned)(dst.reg + 1u), va, vb);
@@ -1489,7 +1498,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
 
         case AMDOSS_IR_OP_WAVE_REDUCE_SUM:
         case AMDOSS_IR_OP_WAVE_REDUCE_MAX: {
-            /* Safe under partial EXEC AND 2D/3D workgroups via v_mbcnt_lo_u32_b32. */
+            /* Safe under partial EXEC and 2D/3D workgroups via v_mbcnt_lo_u32_b32. */
             wait_val(c, in->a, 0);
             wait_vgpr_waw(c, dst.reg, 1);
             uint16_t va = ensure_vgpr(c, in->a, c->v_tmp2);

@@ -5,7 +5,7 @@
  *   1. Placed MLIR (aie.device(npu2_1col) + objectFIFOs + runtime_sequence)
  *   2. VLIW-bundled, hazard-free AIE2P core assembly (verified to 0 hazards
  *      via amdoss_aie2p_check())
- *   3. In-memory AIE2P ELF -> elfs/init/enable CDOs -> PDI + insts.bin
+ *   3. In-memory AIE2P ELF, elfs/init/enable CDOs, and PDI + insts.bin
  *
  * Pure ISO C11 with zero external runtime dependencies. */
 #include "ir_internal.h"
@@ -27,14 +27,7 @@ enum {
     AIE2P_MAX_SLOTS = 3
 };
 
-/* Verified AIE2P scalar scratch registers (CTO Condition 6: NEVER r8..r15!).
- * Reserved fixed roles:
- *   r0 = +1 (lock release delta)
- *   r1 = -1 (lock acquire delta)
- *   r2 = inner loop counter / bytes remaining
- *   r3 = 0x33c (bf16->fp32 mul/mac config) or scalar temp
- *   r4 = 0x3c  (fp32 vadd/vsub config) or outer pair counter
- * General scratch pool for expression lowering: r5, r6, r7, r16..r23. */
+/* Verified AIE2P scalar scratch registers (exclude r8..r15; reserved roles: r0..r4). */
 static const uint8_t AIE2P_SCALAR_SCRATCH[] = {
     5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23
 };
@@ -526,10 +519,10 @@ static int emit_aie2p_matvec_bf16(const amdoss_ir_kernel *k,
     char s0[128], s1[128], s2[128];
 
     prog_label(prog, "__start");
-    /* Round fp32 -> bf16 to nearest-even (crrnd = 12). */
+    /* Round fp32 to bf16 nearest-even (crrnd = 12). */
     prog_emit(prog, "mov crrnd, #0xc");
     prog_emit_bundle2(prog, "mova r0, #0x1", "mova r1, #-0x1");
-    /* r3 = 0x33c (bf16->fp32 vmul.f/vmac.f), r16 = 0x3c (fp32 vadd.f epilogue merge). */
+    /* r3 = 0x33c (bf16-to-fp32 vmul.f/vmac.f), r16 = 0x3c (fp32 vadd.f epilogue merge). */
     prog_emit_bundle2(prog, "mova r3, #0x33c", "mova r16, #0x3c");
     prog_nops(prog, 4);
 
@@ -573,8 +566,8 @@ static int emit_aie2p_matvec_bf16(const amdoss_ir_kernel *k,
     prog_emit_bundle2(prog, s0, s1);
     prog_nops(prog, 3);
 
-    /* CTO Condition 7: Software-pipelined unroll-by-2 VLIW with ping-pong regs
-     * (r5/x0/x2/dm0 even, r7/x1/x3/dm1 odd) -> 2 columns per 23 cycles (11.5 cyc/col). */
+    /* Software-pipelined unroll-by-2 VLIW with ping-pong regs
+     * (r5/x0/x2/dm0 even, r7/x1/x3/dm1 odd): 2 columns per 23 cycles (11.5 cyc/col). */
     prog_emit_bundle2(prog, "lda.s16 r5, [p1], #0x2", "vlda x0, [p2], #0x40");
     prog_emit_bundle2(prog, "lda.s16 r7, [p1], #0x2", "vlda x1, [p2], #0x40");
     prog_nops(prog, 6);
@@ -601,7 +594,7 @@ static int emit_aie2p_matvec_bf16(const amdoss_ir_kernel *k,
     prog_emit(prog, "vmac.f dm1, dm1, x1, x3, r3");
     prog_nops(prog, 4);
 
-    /* Epilogue: wait for dm1, merge dm0 + dm1 -> dm0, convert & store 32 bf16 outputs. */
+    /* Epilogue: wait for dm1, merge dm0 + dm1 into dm0, convert and store 32 bf16 outputs. */
     prog_nops(prog, 3);
     prog_emit(prog, "vadd.f dm0, dm0, dm1, r16");
     prog_nops(prog, 8);
@@ -1211,7 +1204,7 @@ int amdoss_ir_compile_aie2p(const amdoss_ir_module *mod,
     size_t insts_sz = 0u;
     char nbuf[256];
 
-    /* Step 1: Lower multi-column placed MLIR -> physical MLIR. */
+    /* Step 1: Lower multi-column placed MLIR into physical MLIR. */
     nbuf[0] = '\0';
     rc = amdoss_npu_irgen(placed_mlir, strlen(placed_mlir), &phys_mlir, &phys_mlir_sz,
                           nbuf, sizeof(nbuf));
@@ -1265,7 +1258,7 @@ int amdoss_ir_compile_aie2p(const amdoss_ir_module *mod,
             goto fail;
         }
 
-        /* Mandatory zero-hazard verification on EVERY column (CTO Conditions 6 & 7). */
+        /* Mandatory zero-hazard verification on every column. */
         struct amdoss_aie2p_hazard hz[4];
         size_t hz_count = 0u, hz_err_off = 0u;
         rc = amdoss_aie2p_check(code, code_sz, hz, 4u, &hz_count, &hz_err_off);
@@ -1332,7 +1325,7 @@ int amdoss_ir_compile_aie2p(const amdoss_ir_module *mod,
     rc = amdoss_npu_pdi_build(cdos, 3u, 0x14ca8093u, 1u, 0u, &pdi, &pdi_sz);
     if (rc) { ir_diag_set(diag, 0, 0, "amdoss_npu_pdi_build failed"); goto fail; }
 
-    /* Step 5: Lower runtime_sequence -> insts.bin. */
+    /* Step 5: Lower runtime_sequence into insts.bin. */
     nbuf[0] = '\0';
     rc = amdoss_npu_runtime(phys_mlir, phys_mlir_sz, &rt_mlir, &rt_mlir_sz, nbuf, sizeof(nbuf));
     if (rc) {

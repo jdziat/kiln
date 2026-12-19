@@ -6,7 +6,7 @@
 
 ### `amdoss-smi`
 
-Unified AMD GPU + XDNA NPU telemetry and live AIE column map — replaces both `rocm-smi` and `xrt-smi` with instant C startup and structured JSON output.
+Unified AMD GPU + XDNA NPU telemetry and live AIE column map, replacing both `rocm-smi` and `xrt-smi` with instant C startup and structured JSON output.
 
 ```sh
 amdoss-smi [--json] [--gpu NODE] [--npu NODE]

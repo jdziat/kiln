@@ -971,11 +971,21 @@ static int test_q8_dot4_and_bench(amdoss_gpu *gpu) {
     };
     if (!drc) drc = amdoss_gpu_launch_kernel(gpu, obj_dots, &dk);
     uint32_t gu = 0u; float gf16 = 0.0f, gbf16 = 0.0f; uint8_t gu8 = 0u; int8_t gi8 = 0;
-    if (!drc && amdoss_gpu_buffer_map(bou, &map) == 0) { gu = *(const uint32_t *)map; amdoss_gpu_buffer_unmap(bou); } else drc = -1;
-    if (!drc && amdoss_gpu_buffer_map(bof16, &map) == 0) { gf16 = *(const float *)map; amdoss_gpu_buffer_unmap(bof16); } else drc = -1;
-    if (!drc && amdoss_gpu_buffer_map(bobf16, &map) == 0) { gbf16 = *(const float *)map; amdoss_gpu_buffer_unmap(bobf16); } else drc = -1;
-    if (!drc && amdoss_gpu_buffer_map(bou8, &map) == 0) { gu8 = *(const uint8_t *)map; amdoss_gpu_buffer_unmap(bou8); } else drc = -1;
-    if (!drc && amdoss_gpu_buffer_map(boi8, &map) == 0) { gi8 = *(const int8_t *)map; amdoss_gpu_buffer_unmap(boi8); } else drc = -1;
+    if (!drc) {
+        if (amdoss_gpu_buffer_map(bou, &map) == 0) { gu = *(const uint32_t *)map; amdoss_gpu_buffer_unmap(bou); } else drc = -1;
+    }
+    if (!drc) {
+        if (amdoss_gpu_buffer_map(bof16, &map) == 0) { gf16 = *(const float *)map; amdoss_gpu_buffer_unmap(bof16); } else drc = -1;
+    }
+    if (!drc) {
+        if (amdoss_gpu_buffer_map(bobf16, &map) == 0) { gbf16 = *(const float *)map; amdoss_gpu_buffer_unmap(bobf16); } else drc = -1;
+    }
+    if (!drc) {
+        if (amdoss_gpu_buffer_map(bou8, &map) == 0) { gu8 = *(const uint8_t *)map; amdoss_gpu_buffer_unmap(bou8); } else drc = -1;
+    }
+    if (!drc) {
+        if (amdoss_gpu_buffer_map(boi8, &map) == 0) { gi8 = *(const int8_t *)map; amdoss_gpu_buffer_unmap(boi8); } else drc = -1;
+    }
     amdoss_gpu_code_object_free(obj_dots);
     amdoss_gpu_buffer_free(bpa); amdoss_gpu_buffer_free(bpb);
     amdoss_gpu_buffer_free(bou); amdoss_gpu_buffer_free(bof16);
@@ -1000,9 +1010,9 @@ done:
 }
 
 static int test_wmma_asymmetric_f16_bf16(amdoss_gpu *gpu) {
-    /* CTO Condition 3: Asymmetric non-constant 16x16x16 matmul (C = A * B^T) proving
-     * frag_load_f16x16 + frag_load_shared_f16x16 + frag_store_f32x8 + wmma_f16 & wmma_bf16
-     * match exact row/col layout (NOT transposed!). */
+    /* Asymmetric non-constant 16x16x16 matmul (C = A * B^T) proving
+     * frag_load_f16x16, frag_load_shared_f16x16, frag_store_f32x8, and wmma f16/bf16
+     * match exact row/col layout without transposition. */
     const char *src_f16 =
         "kernel wmma_mm_f16(global const f16* a, global const f16* bt, global f32* c) workgroup(32) {\n"
         "  shared f16 sa[256];\n"

@@ -459,7 +459,22 @@ class _AstToDsl:
                 return "bool"
             return "i32"
         if isinstance(node, ast.Name):
-            return self.var_types.get(node.id, "f32")
+            if node.id in self.var_types:
+                return self.var_types[node.id]
+            if (
+                node.id not in self.declared
+                and node.id not in _BUILTIN_SENTINELS
+                and node.id not in _SCALAR_MAP
+                and node.id in self.env
+            ):
+                val = self.env[node.id]
+                if isinstance(val, bool):
+                    return "bool"
+                if isinstance(val, int):
+                    return "i32"
+                if isinstance(val, float):
+                    return "f32"
+            return "f32"
         if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
             return self.var_types.get(node.value.id, "f32")
         if isinstance(node, ast.UnaryOp):
@@ -660,8 +675,11 @@ class CompiledKernel:
     ) -> None:
         if self.target == "aie2p":
             assert self.pdi is not None and self.insts is not None
-            cols = self.columns if columns is None else columns
-            hetero.run_npu(self.pdi, self.insts, list(args), columns=cols, timeout_ms=timeout_ms)
+            if columns is not None and columns != self.columns:
+                raise ValueError(
+                    f"kernel {self.name!r} was compiled for {self.columns} columns, got columns={columns}"
+                )
+            hetero.run_npu(self.pdi, self.insts, list(args), columns=self.columns, timeout_ms=timeout_ms)
         else:
             assert self.code_object is not None
             hetero.run_gpu(
@@ -677,7 +695,7 @@ class CompiledKernel:
         hetero: Any,
         *args: Any,
         grid: Tuple[int, int, int] = (1, 1, 1),
-        barrier: int = 1,
+        with_barrier: bool = True,
     ) -> None:
         if self.target == "aie2p":
             raise RuntimeError("launch_async() is only supported for GFX11 GPU kernels")
@@ -688,7 +706,7 @@ class CompiledKernel:
             list(args),
             grid=grid,
             workgroup=self.workgroup,
-            barrier=barrier,
+            with_barrier=with_barrier,
         )
 
 

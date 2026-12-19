@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* amdoss-cc: cleanroom multi-target kernel compiler CLI (.amdoss.k -> GFX11 ELF64 or AIE2P PDI+insts). */
+/* amdoss-cc: cleanroom multi-target kernel compiler CLI (.amdoss.k to GFX11 ELF64 or AIE2P PDI+insts). */
 #include "amdoss/ir.h"
 
 #include <errno.h>

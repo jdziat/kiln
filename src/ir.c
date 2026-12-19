@@ -810,6 +810,9 @@ amdoss_ir_val amdoss_ir_frag_load_shared_f16x16(amdoss_ir_kernel *k, int shared_
                                                 amdoss_ir_val base_elem_idx,
                                                 amdoss_ir_val stride_elems) {
     if (!k || shared_id < 0 || (uint32_t)shared_id >= k->shared_count) return 0u;
+    if (k->shared[shared_id].elem_type != AMDOSS_IR_F16 &&
+        k->shared[shared_id].elem_type != AMDOSS_IR_BF16)
+        return 0u;
     if (!ir_get(k, base_elem_idx) || !ir_get(k, stride_elems)) return 0u;
     struct ir_inst in;
     memset(&in, 0, sizeof(in));
@@ -1045,6 +1048,7 @@ struct cf_frame {
     int is_loop;
     int has_else;
     int divergent;
+    uint32_t wave_op_line;
 };
 
 int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
@@ -1087,6 +1091,7 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
                 stack[sp].is_loop = 0;
                 stack[sp].has_else = 0;
                 stack[sp].divergent = (in->scope == AMDOSS_IR_LANE);
+                stack[sp].wave_op_line = 0u;
                 if (stack[sp].divergent) div_depth++;
                 sp++;
                 break;
@@ -1117,6 +1122,7 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
                 stack[sp].is_loop = 1;
                 stack[sp].has_else = 0;
                 stack[sp].divergent = 0;
+                stack[sp].wave_op_line = 0u;
                 sp++;
                 break;
             case AMDOSS_IR_OP_LOOP_COND: {
@@ -1147,12 +1153,22 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
                     verify_rc = -EINVAL;
                     goto verify_done;
                 }
-                /* A break inside divergent control flow turns the enclosing uniform loop
-                 * divergent for the remainder of its body (blocking subsequent barriers/WMMA). */
-                if (in->op == AMDOSS_IR_OP_LOOP_BREAK && div_depth > 0u &&
-                    !stack[loop_idx].divergent) {
-                    stack[loop_idx].divergent = 1;
-                    div_depth++;
+                /* A divergent break or continue masks exec for exiting lanes, turning the
+                 * enclosing uniform loop divergent (and invalidating any earlier barrier or
+                 * wave-cooperative op in that loop on subsequent iterations for break). */
+                if ((in->op == AMDOSS_IR_OP_LOOP_BREAK ||
+                     in->op == AMDOSS_IR_OP_LOOP_CONTINUE) && div_depth > 0u) {
+                    if (in->op == AMDOSS_IR_OP_LOOP_BREAK && stack[loop_idx].wave_op_line) {
+                        ir_diag_set(diag, stack[loop_idx].wave_op_line, 0,
+                                    "kernel '%s': barrier/wmma/fragment op forbidden in loop with divergent break",
+                                    k->name);
+                        verify_rc = -EINVAL;
+                        goto verify_done;
+                    }
+                    if (!stack[loop_idx].divergent) {
+                        stack[loop_idx].divergent = 1;
+                        div_depth++;
+                    }
                 }
                 break;
             }
@@ -1172,6 +1188,10 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
                                 k->name);
                     verify_rc = -EINVAL;
                     goto verify_done;
+                }
+                for (uint32_t s = 0; s < sp; ++s) {
+                    if (stack[s].is_loop && !stack[s].wave_op_line)
+                        stack[s].wave_op_line = in->line ? in->line : 1u;
                 }
                 break;
             case AMDOSS_IR_OP_SLOT_ALLOC:
@@ -1208,11 +1228,43 @@ int amdoss_ir_verify(const amdoss_ir_module *mod, struct amdoss_ir_diag *diag) {
             }
             case AMDOSS_IR_OP_WMMA_F32_16X16X16:
             case AMDOSS_IR_OP_WMMA_F32_16X16X16_BF16:
+            case AMDOSS_IR_OP_FRAG_LOAD_F16X16:
+            case AMDOSS_IR_OP_FRAG_LOAD_SHARED_F16X16:
+            case AMDOSS_IR_OP_FRAG_STORE_F32X8:
                 if (div_depth > 0u) {
                     ir_diag_set(diag, in->line, 0,
-                                "kernel '%s': wmma requires uniform wave32 execution (outside divergent CF)",
+                                "kernel '%s': wmma/fragment op requires uniform wave32 execution (outside divergent CF)",
                                 k->name);
                     verify_rc = -EINVAL;
+                    goto verify_done;
+                }
+                for (uint32_t s = 0; s < sp; ++s) {
+                    if (stack[s].is_loop && !stack[s].wave_op_line)
+                        stack[s].wave_op_line = in->line ? in->line : 1u;
+                }
+                break;
+            case AMDOSS_IR_OP_CAST: {
+                const struct ir_inst *src = ir_get(k, in->a);
+                if (src && (((in->type == AMDOSS_IR_U64 || in->type == AMDOSS_IR_I64) &&
+                             ir_type_is_float(src->type)) ||
+                            ((src->type == AMDOSS_IR_U64 || src->type == AMDOSS_IR_I64) &&
+                             ir_type_is_float(in->type)))) {
+                    ir_diag_set(diag, in->line, 0,
+                                "kernel '%s': float and 64-bit integer casts are not supported",
+                                k->name);
+                    verify_rc = -ENOTSUP;
+                    goto verify_done;
+                }
+                break;
+            }
+            case AMDOSS_IR_OP_MIN:
+            case AMDOSS_IR_OP_MAX:
+            case AMDOSS_IR_OP_DIV_F32:
+                if (in->type == AMDOSS_IR_U64 || in->type == AMDOSS_IR_I64) {
+                    ir_diag_set(diag, in->line, 0,
+                                "kernel '%s': min/max/div are not supported for 64-bit integers",
+                                k->name);
+                    verify_rc = -ENOTSUP;
                     goto verify_done;
                 }
                 break;

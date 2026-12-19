@@ -372,6 +372,52 @@ int main(void) {
     amdoss_ir_free(uco);
     amdoss_ir_free(uasm);
 
+    /* Divergent continue before barrier, barrier before divergent break, and divergent frag_load
+     * must all be rejected by amdoss_ir_verify. */
+    const char *src_div_cont =
+        "kernel div_cont(global f32* a, uniform u32 n) workgroup(64) {\n"
+        "  for (uniform u32 i = 0u; i < n; i += 1u) {\n"
+        "    if (lane_id.x == i) { continue; }\n"
+        "    barrier();\n"
+        "  }\n"
+        "}\n";
+    CHECK(amdoss_ir_compile_source_gfx11(src_div_cont, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) != 0,
+          "divergent continue followed by barrier must be rejected");
+
+    const char *src_bar_before_brk =
+        "kernel bar_before_brk(global f32* a, uniform u32 n) workgroup(64) {\n"
+        "  for (uniform u32 i = 0u; i < n; i += 1u) {\n"
+        "    barrier();\n"
+        "    if (lane_id.x == i) { break; }\n"
+        "  }\n"
+        "}\n";
+    CHECK(amdoss_ir_compile_source_gfx11(src_bar_before_brk, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) != 0,
+          "barrier before divergent break in same loop must be rejected");
+
+    const char *src_div_frag =
+        "kernel div_frag(global const f16* a, global f32* c) workgroup(32) {\n"
+        "  if (lane_id.x < 16u) {\n"
+        "    lane f16x16 fa = frag_load_f16x16(a, 0u, 16u);\n"
+        "    lane f32x8 acc = frag_zero_f32x8();\n"
+        "    c[lane_id.x] = frag_extract(acc, 0) + f32(lane_id.x);\n"
+        "  }\n"
+        "}\n";
+    CHECK(amdoss_ir_compile_source_gfx11(src_div_frag, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) != 0,
+          "frag_load inside divergent if must be rejected");
+
+    /* 64-bit VGPR multiply with two uniform/staged operands and uniform CAST from VGPR source. */
+    const char *src_u64_mul_cast =
+        "kernel mul64_cast(global const u32* a, global u64* out, uniform u64 x, uniform u64 y,\n"
+        "                  uniform f32 fval) workgroup(64) {\n"
+        "  uniform u8 b = u8(fval);\n"
+        "  lane u64 p = x * y + u64(u32(b)) + u64(a[lane_id.x]);\n"
+        "  out[lane_id.x] = p;\n"
+        "}\n";
+    CHECK(amdoss_ir_compile_source_gfx11(src_u64_mul_cast, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
+          "u64 staged mul and float-to-u8 uniform cast must compile cleanly with 0 hazards");
+    amdoss_ir_free(uco);
+    amdoss_ir_free(uasm);
+
     printf("ir-compile: all offline GFX11 & AIE2P compiler checks passed\n");
     return 0;
 }

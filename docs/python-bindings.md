@@ -49,7 +49,7 @@ with amdoss.Hetero() as ctx:
     with ctx.alloc(1024 * 4) as a, ctx.alloc(1024 * 4) as b, ctx.alloc(1024 * 4) as c:
         # Capture launches into a replayable AQL graph (launches also execute during capture)
         with ctx.capture_graph() as graph:
-            vadd.launch_async(ctx, a, b, c, 1024, grid=(16, 1, 1), barrier=1)
+            vadd.launch_async(ctx, a, b, c, 1024, grid=(16, 1, 1), with_barrier=True)
         ctx.wait_gpu()  # Drain the capture pass before replaying
         graph.replay()
         ctx.wait_gpu()

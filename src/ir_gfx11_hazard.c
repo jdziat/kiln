@@ -85,7 +85,7 @@ struct vmcnt_entry {
 };
 
 static void vmcnt_fifo_trim(struct vmcnt_entry *q, size_t *qlen, unsigned keep) {
-    if (keep >= 63u) return;
+    if (keep >= 64u) return;
     if (*qlen > (size_t)keep) {
         size_t drop = *qlen - (size_t)keep;
         if (keep > 0u) {

@@ -585,7 +585,7 @@ class Hetero:
         args: Sequence[Union[HeteroBuffer, int, float]],
         grid: Tuple[int, int, int] = (1, 1, 1),
         workgroup: Tuple[int, int, int] = (64, 1, 1),
-        barrier: int = 1,
+        with_barrier: bool = True,
     ) -> None:
         """Enqueue an asynchronous GPU kernel onto the persistent KFD AQL queue.
 
@@ -598,7 +598,7 @@ class Hetero:
             gpu, code_object, kernel_name, args, grid, workgroup
         )
         rc = self._libs.gpu.amdoss_gpu_launch_kernel_async(
-            gpu, co_handle, C.byref(launch), int(barrier)
+            gpu, co_handle, C.byref(launch), int(bool(with_barrier))
         )
         if rc != 0:
             raise AmdossError("amdoss_gpu_launch_kernel_async", rc)
@@ -611,11 +611,20 @@ class Hetero:
             raise AmdossError("amdoss_gpu_flush", rc)
 
     def wait_gpu(self, timeout_ms: int = 10000) -> None:
-        """Wait for all previously enqueued async GPU kernels / graph replays to complete."""
+        """Wait for all enqueued async GPU kernels and graph replays to complete."""
         gpu = self.require_gpu()
         rc = self._libs.gpu.amdoss_gpu_wait_idle(gpu, int(timeout_ms))
         if rc != 0:
             raise AmdossError("amdoss_gpu_wait_idle", rc)
+
+    def clear_code_object_cache(self, timeout_ms: int = 10000) -> None:
+        """Drain queued GPU work and release all cached GPU code objects."""
+        if not self._co_cache:
+            return
+        self.wait_gpu(timeout_ms=timeout_ms)
+        for co_handle in self._co_cache.values():
+            self._libs.gpu.amdoss_gpu_code_object_free(co_handle)
+        self._co_cache.clear()
 
     def capture_graph(self) -> _GpuGraphCapture:
         """Return a context manager capturing run_gpu_async() launches into a replayable GpuGraph."""
@@ -642,10 +651,11 @@ class Hetero:
     def _close(self, ignore_errors: bool = False) -> None:
         if self._handle:
             # Drain GPU work before destroying tracked graphs, cached code objects, and hetero.
-            wait_rc = 0
             gpu = self._libs.hetero.amdoss_hetero_gpu(self._handle)
             if gpu:
                 wait_rc = self._libs.gpu.amdoss_gpu_wait_idle(gpu, 10000)
+                if wait_rc != 0 and not ignore_errors:
+                    raise AmdossError("amdoss_gpu_wait_idle", wait_rc)
             for graph in list(self._graphs):
                 graph.close()
             self._graphs.clear()
@@ -654,8 +664,6 @@ class Hetero:
             self._co_cache.clear()
             self._libs.hetero.amdoss_hetero_close(self._handle)
             self._handle = None
-            if wait_rc != 0 and not ignore_errors:
-                raise AmdossError("amdoss_gpu_wait_idle", wait_rc)
 
     def close(self) -> None:
         self._close(ignore_errors=False)
