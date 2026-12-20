@@ -55,6 +55,9 @@ struct amdoss_gpu {
     amdoss_kfd *kfd;
     amdoss_kfd_queue *kfd_queue;
     int kfd_unavailable;
+    /* Persistent GFX942 multi-XCC rendezvous + L1/L2/K$ barrier buffer (counter @ 0, code @ 256). */
+    amdoss_gpu_buffer *xcc_barrier_bo;
+    uint32_t xcc_barrier_xccs;
     /* Active AQL graph capture (if non-NULL, async KFD launches are recorded). */
     struct amdoss_gpu_graph *capturing_graph;
 };
@@ -126,13 +129,21 @@ struct amdoss_gpu_buffer { amdoss_gpu *gpu; uint32_t handle; uint64_t size; void
 #define GFX9_SH_COMPUTE_PGM_LO        0x20Cu
 #define GFX9_SH_COMPUTE_PGM_RSRC1     0x212u
 #define GFX9_SH_COMPUTE_RESOURCE_LIM  0x215u
-#define GFX9_SH_COMPUTE_PGM_RSRC3     0x228u
+#define GFX9_SH_COMPUTE_TG_CHUNK_SIZE 0x227u
+#define GFX9_SH_COMPUTE_PGM_RSRC3     0x22Du
+#define GFX11_SH_COMPUTE_PGM_RSRC3    0x228u
 #define GFX9_SH_COMPUTE_USER_DATA_0   0x240u
 #define GFX9_EVENT_CS_PARTIAL_FLUSH   (0x07u | (4u << 8))
+/* COMPUTE_DISPATCH_INITIATOR on GFX942 (gc_9_4_3_sh_mask.h):
+ * COMPUTE_SHADER_EN(0) | FORCE_START_AT_000(2) | SCALAR_L1_INV_VOL(10) |
+ * VECTOR_L1_INV_VOL(11). Invalidates per-CU L1/K$ on dispatch start so CUs
+ * never read stale lines written by a prior dispatch on another CU/XCC. */
+#define GFX942_DISPATCH_INITIATOR     0x00000C05u
 /* GFX942 (CDNA3) PACKET3_ACQUIRE_MEM (6 payload dwords, shader_type=0):
- * full L1/L2/NC/WC/MD/K$ writeback+invalidate across all XCCs. */
+ * TC_NC(3) | TC_WC(4) | TC_INV_METADATA(5) | TC_WB(18) | TCL1(22) | TC(23) |
+ * SH_KCACHE(27) | SH_ICACHE(29) from upstream amdgpu soc15d.h / gfx_v9_4_3.c. */
 #define GFX942_PM4_ACQUIRE_MEM_HDR    0xC0055800u
-#define GFX942_COHER_CNTL_FULL_SYNC   0x1FFC0000u
+#define GFX942_COHER_CNTL_FULL_SYNC   0x28C40038u
 /* GFX11 (RDNA3 / RDNA3.5) PACKET3_ACQUIRE_MEM (7 payload dwords, shader_type=0):
  * GCR_CNTL bits from upstream amdgpu nvd.h / gfx_v11_0.c. */
 #define GFX11_PM4_ACQUIRE_MEM_HDR     0xC0065800u
@@ -415,6 +426,7 @@ void amdoss_gpu_close(amdoss_gpu *gpu) {
     if (gpu->kfd_queue) amdoss_kfd_queue_destroy(gpu->kfd_queue);
     if (gpu->kfd) amdoss_kfd_close(gpu->kfd);
     if (gpu->kernarg_ring) { amdoss_gpu_buffer_free(gpu->kernarg_ring); gpu->kernarg_ring = NULL; }
+    if (gpu->xcc_barrier_bo) { amdoss_gpu_buffer_free(gpu->xcc_barrier_bo); gpu->xcc_barrier_bo = NULL; }
     if (gpu->ib_bo) { amdoss_gpu_buffer_free(gpu->ib_bo); gpu->ib_bo = NULL; }
     if (gpu->cs_ctx_id && gpu->fd >= 0) {
         union drm_amdgpu_ctx ctx_request;
@@ -2180,6 +2192,88 @@ int amdoss_gpu_graph_begin(amdoss_gpu *gpu, amdoss_gpu_graph **out) {
     return 0;
 }
 
+/* Lazily allocate a 4 KiB buffer holding the GFX942 cross-XCC rendezvous +
+ * L1/L2/K$ barrier counter (offset 0) and 15-instruction kernel (offset 256).
+ * Every XCC executes the PM4 IB independently, so CS_PARTIAL_FLUSH + ACQUIRE_MEM
+ * only synchronizes one XCC; dispatching 1 wave per XCC through this barrier
+ * flushes each XCC's L2, waits until all num_xcc XCCs arrive, then invalidates
+ * each XCC's L1/L2/K$ before letting any XCC launch the next kernel. */
+static int gpu_ensure_xcc_barrier_bo(amdoss_gpu *gpu, uint32_t num_xcc) {
+    if (gpu->xcc_barrier_bo && gpu->xcc_barrier_xccs == num_xcc) return 0;
+    if (num_xcc < 2u || num_xcc > 64u || (num_xcc & (num_xcc - 1u)) != 0u) return -ENOTSUP;
+    if (gpu->xcc_barrier_bo) {
+        amdoss_gpu_buffer_free(gpu->xcc_barrier_bo);
+        gpu->xcc_barrier_bo = NULL;
+    }
+    amdoss_gpu_buffer *bo = NULL;
+    int r = gpu_buffer_alloc_mtype(gpu, 4096u, AMDOSS_GPU_HEAP_VRAM, AMDGPU_VM_MTYPE_DEFAULT, &bo);
+    if (r) r = gpu_buffer_alloc_mtype(gpu, 4096u, AMDOSS_GPU_HEAP_GTT, AMDGPU_VM_MTYPE_DEFAULT, &bo);
+    if (r) return r;
+    void *map = NULL;
+    r = amdoss_gpu_buffer_map(bo, &map);
+    if (r) {
+        amdoss_gpu_buffer_free(bo);
+        return r;
+    }
+    memset(map, 0, 4096u);
+    const uint32_t code[] = {
+        0xE0A0C000u, 0x00000000u, /* buffer_wbl2 sc0 sc1 */
+        0xBF8C0F70u,              /* s_waitcnt vmcnt(0) */
+        0x7E000280u,              /* v_mov_b32_e32 v0, 0 */
+        0x7E020281u,              /* v_mov_b32_e32 v1, 1 */
+        0xDF098000u, 0x01000100u, /* global_atomic_add v1, v0, v1, s[0:1] sc0 sc1 */
+        0xBF8C0F70u,              /* s_waitcnt vmcnt(0) */
+        0xDE518000u, 0x02000000u, /* .Lspin: global_load_dword v2, v0, s[0:1] sc0 sc1 */
+        0xBF8C0F70u,              /* s_waitcnt vmcnt(0) */
+        0x2A040302u,              /* v_xor_b32_e32 v2, v2, v1 */
+        0x7D980480u | num_xcc,    /* v_cmp_gt_u32_e32 vcc, num_xcc, v2 */
+        0xBF87FFFAu,              /* s_cbranch_vccnz .Lspin */
+        0xE0A4C000u, 0x00000000u, /* buffer_inv sc0 sc1 */
+        0xC0800000u, 0x00000000u, /* s_dcache_inv */
+        0xBF8C0070u,              /* s_waitcnt vmcnt(0) lgkmcnt(0) */
+        0xBF810000u,              /* s_endpgm */
+    };
+    memcpy((unsigned char *)map + 256u, code, sizeof(code));
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    gpu->xcc_barrier_bo = bo;
+    gpu->xcc_barrier_xccs = num_xcc;
+    return 0;
+}
+
+static uint32_t emit_gfx942_xcc_barrier(uint32_t *tmp, uint32_t n,
+                                        uint64_t barrier_va, uint32_t num_xcc) {
+    uint64_t code_va = barrier_va + 256u;
+    tmp[n++] = PM4_TYPE3(PM4_EVENT_WRITE, 1);
+    tmp[n++] = GFX9_EVENT_CS_PARTIAL_FLUSH;
+    tmp[n++] = PM4_TYPE3(PM4_SET_SH_REG, 3);
+    tmp[n++] = GFX9_SH_COMPUTE_PGM_LO;
+    tmp[n++] = (uint32_t)(code_va >> 8);
+    tmp[n++] = (uint32_t)(code_va >> 40);
+    tmp[n++] = PM4_TYPE3(PM4_SET_SH_REG, 3);
+    tmp[n++] = GFX9_SH_COMPUTE_PGM_RSRC1;
+    tmp[n++] = 0u;
+    tmp[n++] = (2u << 1); /* user_sgpr = 2 (s[0:1] = barrier_va) */
+    tmp[n++] = PM4_TYPE3(PM4_SET_SH_REG, 2);
+    tmp[n++] = GFX9_SH_COMPUTE_PGM_RSRC3;
+    tmp[n++] = 0u;
+    tmp[n++] = PM4_TYPE3(PM4_SET_SH_REG, 3);
+    tmp[n++] = GFX9_SH_COMPUTE_USER_DATA_0;
+    tmp[n++] = (uint32_t)barrier_va;
+    tmp[n++] = (uint32_t)(barrier_va >> 32);
+    tmp[n++] = PM4_TYPE3(PM4_SET_SH_REG, 7);
+    tmp[n++] = GFX9_SH_COMPUTE_START_X;
+    tmp[n++] = 0u; tmp[n++] = 0u; tmp[n++] = 0u;
+    tmp[n++] = 1u; tmp[n++] = 1u; tmp[n++] = 1u;
+    tmp[n++] = PM4_TYPE3(PM4_DISPATCH_DIRECT, 4);
+    tmp[n++] = num_xcc;
+    tmp[n++] = 1u;
+    tmp[n++] = 1u;
+    tmp[n++] = 0x00000005u; /* COMPUTE_SHADER_EN | FORCE_START_AT_000 */
+    tmp[n++] = PM4_TYPE3(PM4_EVENT_WRITE, 1);
+    tmp[n++] = GFX9_EVENT_CS_PARTIAL_FLUSH;
+    return n;
+}
+
 /* Compile a captured GFX942 or GFX11 graph into a single state-deduplicated
  * PM4 indirect buffer so replay executes in ONE 64-byte AQL VENDOR_SPECIFIC
  * PM4_IB packet. Non-fatal: leaves graph->ib_bo == NULL on unsupported
@@ -2198,8 +2292,17 @@ static void gpu_graph_compile_pm4_ib(amdoss_gpu *gpu, amdoss_gpu_graph *graph) {
         if (!graph->pm4_nodes[i].pm4_ok) return;
     }
 
-    /* Upper bound: at most 44 dwords per dispatch + 32 prologue/epilogue dwords. */
-    uint64_t max_dw = (uint64_t)graph->count * 44u + 32u;
+    uint32_t num_xcc = (is_gfx942 && gpu->kfd) ? amdoss_kfd_num_xcc(gpu->kfd) : 1u;
+    if (num_xcc == 0u) num_xcc = 1u;
+    uint64_t xcc_barrier_va = 0;
+    if (is_gfx942 && num_xcc > 1u) {
+        if (gpu_ensure_xcc_barrier_bo(gpu, num_xcc) != 0) return;
+        xcc_barrier_va = amdoss_gpu_buffer_address(gpu->xcc_barrier_bo);
+    }
+
+    /* Upper bound: at most 76 dwords per dispatch (44 dispatch + 32 XCC barrier)
+     * plus 96 prologue/epilogue dwords. */
+    uint64_t max_dw = (uint64_t)graph->count * 80u + 96u;
     if (max_dw > 0xFFFFFu) return;
     uint32_t *tmp = malloc((size_t)max_dw * sizeof(uint32_t));
     if (!tmp) return;
@@ -2223,10 +2326,17 @@ static void gpu_graph_compile_pm4_ib(amdoss_gpu *gpu, amdoss_gpu_graph *graph) {
         tmp[n++] = 10u;
         tmp[n++] = GFX11_GCR_CNTL_FULL_SYNC;
     } else {
+        if (num_xcc > 1u) {
+            /* Guarantee 1-workgroup-per-XCC round-robin chunking so the
+             * (num_xcc, 1, 1) XCC barrier schedules exactly one wave per XCC. */
+            tmp[n++] = PM4_TYPE3(PM4_SET_SH_REG, 2);
+            tmp[n++] = GFX9_SH_COMPUTE_TG_CHUNK_SIZE;
+            tmp[n++] = 1u;
+        }
         tmp[n++] = GFX942_PM4_ACQUIRE_MEM_HDR;
         tmp[n++] = GFX942_COHER_CNTL_FULL_SYNC;
         tmp[n++] = 0xFFFFFFFFu;
-        tmp[n++] = 0x000000FFu;
+        tmp[n++] = 0x00FFFFFFu;
         tmp[n++] = 0u;
         tmp[n++] = 0u;
         tmp[n++] = 10u;
@@ -2238,29 +2348,34 @@ static void gpu_graph_compile_pm4_ib(amdoss_gpu *gpu, amdoss_gpu_graph *graph) {
         int barrier = graph->items[i].barrier;
 
         if (i > 0 && barrier != 0) {
-            tmp[n++] = PM4_TYPE3(PM4_EVENT_WRITE, 1);
-            tmp[n++] = GFX9_EVENT_CS_PARTIAL_FLUSH;
-            /* barrier == 1 or 2: cache invalidate (on GFX11, GL0/GL1 only so
-             * unified GL2 + MALL stay hot; on GFX942, full cross-XCC L1/L2);
-             * barrier == 3: shader-coherent kernels need CS_PARTIAL_FLUSH only. */
-            if (barrier == 1 || barrier == 2) {
-                if (is_gfx11) {
-                    tmp[n++] = GFX11_PM4_ACQUIRE_MEM_HDR;
-                    tmp[n++] = 0u;
-                    tmp[n++] = 0xFFFFFFFFu;
-                    tmp[n++] = 0x00FFFFFFu;
-                    tmp[n++] = 0u;
-                    tmp[n++] = 0u;
-                    tmp[n++] = 10u;
-                    tmp[n++] = GFX11_GCR_CNTL_L1_INV;
-                } else {
-                    tmp[n++] = GFX942_PM4_ACQUIRE_MEM_HDR;
-                    tmp[n++] = GFX942_COHER_CNTL_FULL_SYNC;
-                    tmp[n++] = 0xFFFFFFFFu;
-                    tmp[n++] = 0x000000FFu;
-                    tmp[n++] = 0u;
-                    tmp[n++] = 0u;
-                    tmp[n++] = 10u;
+            if (is_gfx942 && num_xcc > 1u) {
+                n = emit_gfx942_xcc_barrier(tmp, n, xcc_barrier_va, num_xcc);
+                have_state = 0;
+            } else {
+                tmp[n++] = PM4_TYPE3(PM4_EVENT_WRITE, 1);
+                tmp[n++] = GFX9_EVENT_CS_PARTIAL_FLUSH;
+                /* barrier == 1 or 2: cache invalidate (on GFX11, GL0/GL1 only so
+                 * unified GL2 + MALL stay hot; on single-XCC GFX942, full L1/L2);
+                 * barrier == 3: shader-coherent kernels need CS_PARTIAL_FLUSH only. */
+                if (barrier == 1 || barrier == 2) {
+                    if (is_gfx11) {
+                        tmp[n++] = GFX11_PM4_ACQUIRE_MEM_HDR;
+                        tmp[n++] = 0u;
+                        tmp[n++] = 0xFFFFFFFFu;
+                        tmp[n++] = 0x00FFFFFFu;
+                        tmp[n++] = 0u;
+                        tmp[n++] = 0u;
+                        tmp[n++] = 10u;
+                        tmp[n++] = GFX11_GCR_CNTL_L1_INV;
+                    } else {
+                        tmp[n++] = GFX942_PM4_ACQUIRE_MEM_HDR;
+                        tmp[n++] = GFX942_COHER_CNTL_FULL_SYNC;
+                        tmp[n++] = 0xFFFFFFFFu;
+                        tmp[n++] = 0x00FFFFFFu;
+                        tmp[n++] = 0u;
+                        tmp[n++] = 0u;
+                        tmp[n++] = 10u;
+                    }
                 }
             }
         }
@@ -2310,7 +2425,7 @@ static void gpu_graph_compile_pm4_ib(amdoss_gpu *gpu, amdoss_gpu_graph *graph) {
         }
         if (!have_state || nd->rsrc3 != last_r3) {
             tmp[n++] = PM4_TYPE3(PM4_SET_SH_REG, 2);
-            tmp[n++] = GFX9_SH_COMPUTE_PGM_RSRC3;
+            tmp[n++] = is_gfx11 ? GFX11_SH_COMPUTE_PGM_RSRC3 : GFX9_SH_COMPUTE_PGM_RSRC3;
             tmp[n++] = nd->rsrc3;
             last_r3 = nd->rsrc3;
         }
@@ -2327,7 +2442,7 @@ static void gpu_graph_compile_pm4_ib(amdoss_gpu *gpu, amdoss_gpu_graph *graph) {
             ? (GFX11_DISPATCH_COMPUTE_SHADER_EN | GFX11_DISPATCH_FORCE_START_AT_000 |
                GFX11_DISPATCH_ORDER_MODE |
                (nd->wavefront_size != 64u ? GFX11_DISPATCH_CS_W32_EN : 0u))
-            : 0x00000001u;
+            : GFX942_DISPATCH_INITIATOR;
         tmp[n++] = PM4_TYPE3(PM4_DISPATCH_DIRECT, 4);
         tmp[n++] = nd->grid_wg[0];
         tmp[n++] = nd->grid_wg[1];
@@ -2336,25 +2451,29 @@ static void gpu_graph_compile_pm4_ib(amdoss_gpu *gpu, amdoss_gpu_graph *graph) {
     }
 
     /* Final drain + cache writeback so host reads after wait_idle see all GPU stores. */
-    tmp[n++] = PM4_TYPE3(PM4_EVENT_WRITE, 1);
-    tmp[n++] = GFX9_EVENT_CS_PARTIAL_FLUSH;
-    if (is_gfx11) {
-        tmp[n++] = GFX11_PM4_ACQUIRE_MEM_HDR;
-        tmp[n++] = 0u;
-        tmp[n++] = 0xFFFFFFFFu;
-        tmp[n++] = 0x00FFFFFFu;
-        tmp[n++] = 0u;
-        tmp[n++] = 0u;
-        tmp[n++] = 10u;
-        tmp[n++] = GFX11_GCR_CNTL_FULL_SYNC;
+    if (is_gfx942 && num_xcc > 1u) {
+        n = emit_gfx942_xcc_barrier(tmp, n, xcc_barrier_va, num_xcc);
     } else {
-        tmp[n++] = GFX942_PM4_ACQUIRE_MEM_HDR;
-        tmp[n++] = GFX942_COHER_CNTL_FULL_SYNC;
-        tmp[n++] = 0xFFFFFFFFu;
-        tmp[n++] = 0x000000FFu;
-        tmp[n++] = 0u;
-        tmp[n++] = 0u;
-        tmp[n++] = 10u;
+        tmp[n++] = PM4_TYPE3(PM4_EVENT_WRITE, 1);
+        tmp[n++] = GFX9_EVENT_CS_PARTIAL_FLUSH;
+        if (is_gfx11) {
+            tmp[n++] = GFX11_PM4_ACQUIRE_MEM_HDR;
+            tmp[n++] = 0u;
+            tmp[n++] = 0xFFFFFFFFu;
+            tmp[n++] = 0x00FFFFFFu;
+            tmp[n++] = 0u;
+            tmp[n++] = 0u;
+            tmp[n++] = 10u;
+            tmp[n++] = GFX11_GCR_CNTL_FULL_SYNC;
+        } else {
+            tmp[n++] = GFX942_PM4_ACQUIRE_MEM_HDR;
+            tmp[n++] = GFX942_COHER_CNTL_FULL_SYNC;
+            tmp[n++] = 0xFFFFFFFFu;
+            tmp[n++] = 0x00FFFFFFu;
+            tmp[n++] = 0u;
+            tmp[n++] = 0u;
+            tmp[n++] = 10u;
+        }
     }
 
     if (n == 0 || n > 0xFFFFFu) {
