@@ -206,6 +206,33 @@ static int check_layout(void) {
     return 0;
 }
 
+static int check_gfx9_sgpr_granule(void) {
+    /* Verify GFX9 reserves 6 extra SGPRs (FLAT_SCRATCH + XNACK_MASK + VCC) matching clang -mcpu=gfx942:
+     *   .sgprs 26 -> (26+6+7)/8 - 1 = 3 (32 physical SGPRs)
+     *   .sgprs 27 -> (27+6+7)/8 - 1 = 4 (40 physical SGPRs)
+     *   .sgprs 30 -> (30+6+7)/8 - 1 = 4 (40 physical SGPRs)
+     *   .sgprs 102 -> (102+6+7)/8 - 1 = 13 (112 physical SGPRs) */
+    static const struct { unsigned sgprs; uint32_t want_blocks; } cases[] = {
+        { 26u, 3u }, { 27u, 4u }, { 30u, 4u }, { 96u, 12u }, { 102u, 13u },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char src[256];
+        snprintf(src, sizeof(src),
+                 ".target gfx942\n.kernel k\n  .vgprs 14\n  .sgprs %u\n  .wave64\n  s_endpgm\n.end_kernel\n",
+                 cases[i].sgprs);
+        unsigned char *img = NULL; size_t size = 0; struct amdoss_co_diag d = { 0 };
+        CHECK(amdoss_co_assemble_source(src, &img, &size, &d) == 0);
+        size_t kd_len = 0;
+        const unsigned char *kd = symbol_bytes(img, size, "k.kd", &kd_len);
+        CHECK(kd && kd_len >= 64);
+        uint32_t rsrc1 = rd32(kd + 48);
+        uint32_t blocks = (rsrc1 >> 6) & 0xFu;
+        CHECK(blocks == cases[i].want_blocks);
+        free(img);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) { fprintf(stderr, "usage: %s kernels-dir fixtures-dir\n", argv[0]); return 2; }
     static const char *const vadd[] = { "vadd", NULL }, *const pair[] = { "fill_a", "fill_b", NULL },
@@ -219,6 +246,7 @@ int main(int argc, char **argv) {
     failures += check_kernel_file(argv[1], argv[2], "scratch", scratch);
     failures += check_errors();
     failures += check_layout();
+    failures += check_gfx9_sgpr_granule();
     if (!failures) printf("PASS: in-repo toolchain reproduces clang's kernels and rejects bad source\n");
     return failures ? 1 : 0;
 }

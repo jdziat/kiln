@@ -158,11 +158,12 @@ static void put_descriptor(struct bytes *b, uint32_t mach, const struct amdoss_c
         uint32_t granule = wave64 ? 4 : 8;
         vgpr_blocks = (k->vgpr_count + granule - 1) / granule - 1;
     }
-    /* SGPRs are always allocated in blocks of 8. On GFX9, reserve 2 extra
-     * SGPR slots for VCC (matches llvm-mc -mcpu=gfx942); validate() caps
-     * sgpr_count at 102 so eff_sgprs <= 104 (sgpr_blocks <= 12). */
+    /* SGPRs are always allocated in blocks of 8. On GFX9 (CDNA), hardware
+     * reserves 6 extra SGPR slots for FLAT_SCRATCH (2) + XNACK_MASK (2) +
+     * VCC (2) at the top of the wave's SGPR file (matches clang -mcpu=gfx942);
+     * validate() caps sgpr_count at 102 so eff_sgprs <= 108 (sgpr_blocks <= 13). */
     uint32_t eff_sgprs = k->sgpr_count;
-    if (is_gfx9) eff_sgprs += 2u;
+    if (is_gfx9) eff_sgprs += 6u;
     uint32_t sgpr_blocks = eff_sgprs ? (eff_sgprs + 7u) / 8u - 1u : 0u;
     /* GFX942 default: FLOAT_DENORM=0xc0 (bits 19:12), DX10_CLAMP (21), IEEE_MODE (23) -> 0x00ac0000.
      * GFX11 default:  FLOAT_DENORM=0xc0, DX10_CLAMP, IEEE_MODE, WGP_MODE, MEM_ORDERED -> 0x60af0000. */

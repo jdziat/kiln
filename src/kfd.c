@@ -1320,15 +1320,16 @@ static int kfd_enqueue_dispatch(amdoss_kfd_queue *queue,
     acquire_scope = (barrier == 1 || barrier == 2) ? 1u : 0u;
   }
   /* Multi-XCC GPUs (e.g. CDNA3 gfx942 with 8 XCCs) have per-XCC L2 caches, so
-   * dependent cached dispatches (barrier == 1 or 2) also release L2 to AGENT
-   * scope; barrier == 3 opts out for shader-coherent (sc0/sc1) kernels. */
+   * every non-shader-coherent producer dispatch (including barrier == 0) must
+   * release its dirty L2 lines to AGENT scope for any future consumer on another
+   * XCC; barrier == 3 opts out for shader-coherent (sc0/sc1) kernels. */
   uint32_t release_scope;
   if (signal_va) {
     release_scope = 2u;
   } else if (scope_env >= 0) {
     release_scope = (scope_env >= 2) ? 1u : 0u;
   } else {
-    release_scope = (queue->kfd->num_xcc > 1u && (barrier == 1 || barrier == 2)) ? 1u : 0u;
+    release_scope = (queue->kfd->num_xcc > 1u && barrier != 3) ? 1u : 0u;
   }
   __atomic_store_n(&packet->header,
                    AQL_PACKET_HEADER(AQL_PACKET_TYPE_KERNEL_DISPATCH, hw_barrier,
@@ -1425,7 +1426,7 @@ int amdoss_kfd_dispatch_batch(amdoss_kfd_queue *queue,
     if (scope_env >= 0) {
       release_scope = (scope_env >= 2) ? 1u : 0u;
     } else {
-      release_scope = (queue->kfd->num_xcc > 1u && (barrier == 1 || barrier == 2)) ? 1u : 0u;
+      release_scope = (queue->kfd->num_xcc > 1u && barrier != 3) ? 1u : 0u;
     }
     __atomic_store_n(&packet->header,
                      AQL_PACKET_HEADER(AQL_PACKET_TYPE_KERNEL_DISPATCH, hw_barrier,
