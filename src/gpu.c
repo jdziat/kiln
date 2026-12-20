@@ -66,6 +66,7 @@ struct gpu_graph_pm4_node {
     uint32_t rsrc3;
     uint32_t grid_wg[3];
     uint32_t block[3];
+    uint32_t wavefront_size;
     uint32_t pm4_ok;
 };
 
@@ -132,6 +133,11 @@ struct amdoss_gpu_buffer { amdoss_gpu *gpu; uint32_t handle; uint64_t size; void
  * full L1/L2/NC/WC/MD/K$ writeback+invalidate across all XCCs. */
 #define GFX942_PM4_ACQUIRE_MEM_HDR    0xC0055800u
 #define GFX942_COHER_CNTL_FULL_SYNC   0x1FFC0000u
+/* GFX11 (RDNA3 / RDNA3.5) PACKET3_ACQUIRE_MEM (7 payload dwords, shader_type=0):
+ * GCR_CNTL bits from upstream amdgpu nvd.h / gfx_v11_0.c. */
+#define GFX11_PM4_ACQUIRE_MEM_HDR     0xC0065800u
+#define GFX11_GCR_CNTL_FULL_SYNC      0x0000C3B1u
+#define GFX11_GCR_CNTL_L1_INV         0x00000380u
 #define GFX11_COMPUTE_START_X 0x1ba4u
 #define GFX11_COMPUTE_PGM_LO 0x1bacu
 #define GFX11_COMPUTE_PGM_RSRC1 0x1bb2u
@@ -2044,6 +2050,7 @@ static int launch_kernel_kfd(amdoss_gpu *gpu, const amdoss_gpu_code_object *obje
                              kernel->grid_workgroups[2] },
                 .block = { kernel->workgroup_size[0], kernel->workgroup_size[1],
                            kernel->workgroup_size[2] },
+                .wavefront_size = k->wavefront_size,
                 .pm4_ok = (k->private_segment_size == 0u && simple_user_sgpr) ? 1u : 0u,
             };
             (void)gpu_graph_record(gpu->capturing_graph, &dispatch, &pm4, barrier,
@@ -2173,24 +2180,26 @@ int amdoss_gpu_graph_begin(amdoss_gpu *gpu, amdoss_gpu_graph **out) {
     return 0;
 }
 
-/* Compile a captured GFX942 graph into a single state-deduplicated PM4 indirect
- * buffer so replay executes in ONE 64-byte AQL VENDOR_SPECIFIC PM4_IB packet.
- * Non-fatal: leaves graph->ib_bo == NULL on unsupported hardware or OOM so
- * amdoss_gpu_graph_replay() transparently falls back to AQL batch replay. */
+/* Compile a captured GFX942 or GFX11 graph into a single state-deduplicated
+ * PM4 indirect buffer so replay executes in ONE 64-byte AQL VENDOR_SPECIFIC
+ * PM4_IB packet. Non-fatal: leaves graph->ib_bo == NULL on unsupported
+ * hardware or OOM so amdoss_gpu_graph_replay() falls back to AQL batches. */
 static void gpu_graph_compile_pm4_ib(amdoss_gpu *gpu, amdoss_gpu_graph *graph) {
     const char *disable = getenv("AMDOSS_GRAPH_NO_PM4_IB");
     if (disable && disable[0] == '1') return;
 
     struct drm_amdgpu_info_hw_ip comp_ip = {0};
     if (gpu_get_cached_ip(gpu, AMDGPU_HW_IP_COMPUTE, &comp_ip) != 0) return;
-    if (comp_ip.hw_ip_version_major != 9u || comp_ip.hw_ip_version_minor != 4u) return;
+    int is_gfx942 = (comp_ip.hw_ip_version_major == 9u && comp_ip.hw_ip_version_minor == 4u);
+    int is_gfx11  = (comp_ip.hw_ip_version_major == 11u);
+    if (!is_gfx942 && !is_gfx11) return;
 
     for (uint32_t i = 0; i < graph->count; ++i) {
         if (!graph->pm4_nodes[i].pm4_ok) return;
     }
 
-    /* Upper bound: at most 42 dwords per dispatch (full state + flush + acquire + dispatch). */
-    uint64_t max_dw = (uint64_t)graph->count * 42u + 16u;
+    /* Upper bound: at most 44 dwords per dispatch + 32 prologue/epilogue dwords. */
+    uint64_t max_dw = (uint64_t)graph->count * 44u + 32u;
     if (max_dw > 0xFFFFFu) return;
     uint32_t *tmp = malloc((size_t)max_dw * sizeof(uint32_t));
     if (!tmp) return;
@@ -2203,14 +2212,25 @@ static void gpu_graph_compile_pm4_ib(amdoss_gpu *gpu, amdoss_gpu_graph *graph) {
     int have_state = 0;
 
     /* Initial full cache invalidate before dispatch 0 so any CPU writes made
-     * between graph replays are visible across all XCCs. */
-    tmp[n++] = GFX942_PM4_ACQUIRE_MEM_HDR;
-    tmp[n++] = GFX942_COHER_CNTL_FULL_SYNC;
-    tmp[n++] = 0xFFFFFFFFu;
-    tmp[n++] = 0x000000FFu;
-    tmp[n++] = 0u;
-    tmp[n++] = 0u;
-    tmp[n++] = 10u;
+     * between graph replays are visible to all CUs/XCCs. */
+    if (is_gfx11) {
+        tmp[n++] = GFX11_PM4_ACQUIRE_MEM_HDR;
+        tmp[n++] = 0u;
+        tmp[n++] = 0xFFFFFFFFu;
+        tmp[n++] = 0x00FFFFFFu;
+        tmp[n++] = 0u;
+        tmp[n++] = 0u;
+        tmp[n++] = 10u;
+        tmp[n++] = GFX11_GCR_CNTL_FULL_SYNC;
+    } else {
+        tmp[n++] = GFX942_PM4_ACQUIRE_MEM_HDR;
+        tmp[n++] = GFX942_COHER_CNTL_FULL_SYNC;
+        tmp[n++] = 0xFFFFFFFFu;
+        tmp[n++] = 0x000000FFu;
+        tmp[n++] = 0u;
+        tmp[n++] = 0u;
+        tmp[n++] = 10u;
+    }
 
     for (uint32_t i = 0; i < graph->count; ++i) {
         const struct gpu_graph_pm4_node *nd = &graph->pm4_nodes[i];
@@ -2220,16 +2240,28 @@ static void gpu_graph_compile_pm4_ib(amdoss_gpu *gpu, amdoss_gpu_graph *graph) {
         if (i > 0 && barrier != 0) {
             tmp[n++] = PM4_TYPE3(PM4_EVENT_WRITE, 1);
             tmp[n++] = GFX9_EVENT_CS_PARTIAL_FLUSH;
-            /* barrier == 1 or 2: full L1/L2 writeback+invalidate across XCCs;
-             * barrier == 3: opt-in shader-coherent (sc0/sc1) kernels need CS_PARTIAL_FLUSH only. */
+            /* barrier == 1 or 2: cache invalidate (on GFX11, GL0/GL1 only so
+             * unified GL2 + MALL stay hot; on GFX942, full cross-XCC L1/L2);
+             * barrier == 3: shader-coherent kernels need CS_PARTIAL_FLUSH only. */
             if (barrier == 1 || barrier == 2) {
-                tmp[n++] = GFX942_PM4_ACQUIRE_MEM_HDR;
-                tmp[n++] = GFX942_COHER_CNTL_FULL_SYNC;
-                tmp[n++] = 0xFFFFFFFFu;
-                tmp[n++] = 0x000000FFu;
-                tmp[n++] = 0u;
-                tmp[n++] = 0u;
-                tmp[n++] = 10u;
+                if (is_gfx11) {
+                    tmp[n++] = GFX11_PM4_ACQUIRE_MEM_HDR;
+                    tmp[n++] = 0u;
+                    tmp[n++] = 0xFFFFFFFFu;
+                    tmp[n++] = 0x00FFFFFFu;
+                    tmp[n++] = 0u;
+                    tmp[n++] = 0u;
+                    tmp[n++] = 10u;
+                    tmp[n++] = GFX11_GCR_CNTL_L1_INV;
+                } else {
+                    tmp[n++] = GFX942_PM4_ACQUIRE_MEM_HDR;
+                    tmp[n++] = GFX942_COHER_CNTL_FULL_SYNC;
+                    tmp[n++] = 0xFFFFFFFFu;
+                    tmp[n++] = 0x000000FFu;
+                    tmp[n++] = 0u;
+                    tmp[n++] = 0u;
+                    tmp[n++] = 10u;
+                }
             }
         }
 
@@ -2261,9 +2293,20 @@ static void gpu_graph_compile_pm4_ib(amdoss_gpu *gpu, amdoss_gpu_graph *graph) {
             last_r2 = nd->rsrc2;
         }
         if (!have_state) {
-            tmp[n++] = PM4_TYPE3(PM4_SET_SH_REG, 2);
-            tmp[n++] = GFX9_SH_COMPUTE_RESOURCE_LIM;
-            tmp[n++] = 0u;
+            if (is_gfx11) {
+                tmp[n++] = PM4_TYPE3(PM4_SET_SH_REG, 7);
+                tmp[n++] = PM4_SH_REG(GFX11_COMPUTE_RESOURCE_LIMITS);
+                tmp[n++] = 0u;
+                tmp[n++] = UINT32_MAX;
+                tmp[n++] = UINT32_MAX;
+                tmp[n++] = 0u;
+                tmp[n++] = UINT32_MAX;
+                tmp[n++] = UINT32_MAX;
+            } else {
+                tmp[n++] = PM4_TYPE3(PM4_SET_SH_REG, 2);
+                tmp[n++] = GFX9_SH_COMPUTE_RESOURCE_LIM;
+                tmp[n++] = 0u;
+            }
         }
         if (!have_state || nd->rsrc3 != last_r3) {
             tmp[n++] = PM4_TYPE3(PM4_SET_SH_REG, 2);
@@ -2280,23 +2323,39 @@ static void gpu_graph_compile_pm4_ib(amdoss_gpu *gpu, amdoss_gpu_graph *graph) {
         }
         have_state = 1;
 
+        uint32_t initiator = is_gfx11
+            ? (GFX11_DISPATCH_COMPUTE_SHADER_EN | GFX11_DISPATCH_FORCE_START_AT_000 |
+               GFX11_DISPATCH_ORDER_MODE |
+               (nd->wavefront_size != 64u ? GFX11_DISPATCH_CS_W32_EN : 0u))
+            : 0x00000001u;
         tmp[n++] = PM4_TYPE3(PM4_DISPATCH_DIRECT, 4);
         tmp[n++] = nd->grid_wg[0];
         tmp[n++] = nd->grid_wg[1];
         tmp[n++] = nd->grid_wg[2];
-        tmp[n++] = 0x00000001u;
+        tmp[n++] = initiator;
     }
 
     /* Final drain + cache writeback so host reads after wait_idle see all GPU stores. */
     tmp[n++] = PM4_TYPE3(PM4_EVENT_WRITE, 1);
     tmp[n++] = GFX9_EVENT_CS_PARTIAL_FLUSH;
-    tmp[n++] = GFX942_PM4_ACQUIRE_MEM_HDR;
-    tmp[n++] = GFX942_COHER_CNTL_FULL_SYNC;
-    tmp[n++] = 0xFFFFFFFFu;
-    tmp[n++] = 0x000000FFu;
-    tmp[n++] = 0u;
-    tmp[n++] = 0u;
-    tmp[n++] = 10u;
+    if (is_gfx11) {
+        tmp[n++] = GFX11_PM4_ACQUIRE_MEM_HDR;
+        tmp[n++] = 0u;
+        tmp[n++] = 0xFFFFFFFFu;
+        tmp[n++] = 0x00FFFFFFu;
+        tmp[n++] = 0u;
+        tmp[n++] = 0u;
+        tmp[n++] = 10u;
+        tmp[n++] = GFX11_GCR_CNTL_FULL_SYNC;
+    } else {
+        tmp[n++] = GFX942_PM4_ACQUIRE_MEM_HDR;
+        tmp[n++] = GFX942_COHER_CNTL_FULL_SYNC;
+        tmp[n++] = 0xFFFFFFFFu;
+        tmp[n++] = 0x000000FFu;
+        tmp[n++] = 0u;
+        tmp[n++] = 0u;
+        tmp[n++] = 10u;
+    }
 
     if (n == 0 || n > 0xFFFFFu) {
         free(tmp);
