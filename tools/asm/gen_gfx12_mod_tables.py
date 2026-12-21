@@ -32,9 +32,9 @@ def with_first_source(text, wrap):
 
 
 def accepted(lines):
-    src = "".join("\t" + l + "\n" for l in lines)
+    src = "".join("\t" + ln + "\n" for ln in lines)
     p = subprocess.run([gfx12_mc.llvm_mc(), "-triple=amdgcn-amd-amdhsa", "-mcpu=" + gfx12_mc.MCPU,
-                        "-show-encoding"], input=src, capture_output=True, text=True)
+                        "-show-encoding"], input=src, capture_output=True, text=True, check=False)
     bad = {int(m.group(1)) for m in re.finditer(r"<stdin>:(\d+):\d+: (error|warning)", p.stderr)}
     return [i + 1 not in bad for i in range(len(lines))]
 

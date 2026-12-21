@@ -72,4 +72,6 @@ def enc_batch(lines):
         raise RuntimeError("llvm-mc encoded %d of %d accepted lines"
                            % (len(encs), len(lines) - len(bad)))
     accepted = [i for i in range(1, len(lines) + 1) if i not in bad]
+    # Intentionally exclude lines that trigger llvm-mc warnings (e.g. deprecated or
+    # operand-coerced aliases) so generated tables contain only clean canonical encodings.
     return {lines[i - 1]: _words(e) for i, e in zip(accepted, encs) if i not in warned}

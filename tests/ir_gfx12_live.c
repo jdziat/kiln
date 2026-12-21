@@ -372,13 +372,20 @@ static int test_graph_replay(kiln_gpu *gpu, const char *target) {
 int main(void) {
     kiln_gpu *gpu = NULL;
     int r = kiln_gpu_open(NULL, &gpu);
-    if (r) return 77;
+    if (r) {
+        if (r == -ENOENT || r == -EACCES || r == -ENODEV) {
+            printf("SKIP: no accessible AMD GPU (%d)\n", r);
+            return 77;
+        }
+        fprintf(stderr, "FAIL: kiln_gpu_open failed: %d\n", r);
+        return 1;
+    }
     struct kiln_gpu_ip_info ip = {0};
     if (kiln_gpu_ip_info(gpu, AMDGPU_HW_IP_COMPUTE, 0, &ip) != 0 || ip.major != 12u) {
         kiln_gpu_close(gpu);
         return 77;
     }
-    const char *target = (ip.minor == 0u) ? "gfx1201" : "gfx1201";
+    const char *target = "gfx1201";
     struct kiln_gpu_identity id = {0};
     (void)kiln_gpu_get_identity(gpu, &id);
     printf("Running live GFX12 (RDNA4) validation on PCI %04x:%04x (%u CUs, target=%s)...\n",

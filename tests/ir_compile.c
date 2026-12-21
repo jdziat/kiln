@@ -544,6 +544,10 @@ int main(void) {
               strstr(uasm, "th:TH_ATOMIC_RETURN") != NULL &&
               strstr(uasm, "v_wmma_f32_16x16x16_f16") != NULL,
               "GFX12 emitted assembly must use native RDNA4 instructions");
+        struct kiln_gfx11_hazard g12_haz[8];
+        size_t g12_hcnt = 99u;
+        CHECK(kiln_gfx11_check_hazards(uasm, g12_haz, 8u, &g12_hcnt) == 0 && g12_hcnt == 0u,
+              "GFX12 emitted assembly must pass static hazard checker with 0 hazards");
         kiln_ir_free(uco);
         kiln_ir_free(uasm);
     }

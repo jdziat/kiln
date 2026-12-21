@@ -38,16 +38,26 @@ def opcode(family, w):
 
 
 def family_of(w):
-    if w >> 23 == 0x17D: return "sop1"
-    if w >> 23 == 0x17E: return "sopc"
-    if w >> 23 == 0x17F: return "sopp"
-    if w >> 28 == 0xB: return "sopk"
-    if w >> 30 == 0x2: return "sop2"
-    if w >> 25 == 0x3F: return "vop1"
-    if w >> 25 == 0x3E: return "vopc"
-    if w >> 26 == 0x35: return "vop3"
-    if w >> 24 == 0xCC: return "vop3p"
-    if w >> 31 == 0: return "vop2"
+    if w >> 23 == 0x17D:
+        return "sop1"
+    if w >> 23 == 0x17E:
+        return "sopc"
+    if w >> 23 == 0x17F:
+        return "sopp"
+    if w >> 28 == 0xB:
+        return "sopk"
+    if w >> 30 == 0x2:
+        return "sop2"
+    if w >> 25 == 0x3F:
+        return "vop1"
+    if w >> 25 == 0x3E:
+        return "vopc"
+    if w >> 26 == 0x35:
+        return "vop3"
+    if w >> 24 == 0xCC:
+        return "vop3p"
+    if w >> 31 == 0:
+        return "vop2"
     return None
 
 
@@ -56,7 +66,7 @@ def disassemble_batch(blobs):
                   for ws in blobs)
     p = subprocess.run([gfx12_mc.llvm_mc(), "-triple=amdgcn-amd-amdhsa", "-mcpu=" + gfx12_mc.MCPU,
                         "--disassemble", "-show-encoding"],
-                       input=src, capture_output=True, text=True)
+                       input=src, capture_output=True, text=True, check=False)
     by_words = {}
     for line in p.stdout.splitlines():
         m = re.match(r"\s*(.*?)\s*;\s*encoding:\s*\[(.*)\]", line)

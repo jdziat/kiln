@@ -115,6 +115,26 @@ int main(void) {
         fprintf(stderr, "FAIL: s106 should be rejected on GFX12\n");
         return 1;
     }
+    if (kiln_asm_encode_isa(KILN_ISA_GFX12, "v_mov_b32_e32 v0, v3.h", tmpw) >= 0) {
+        fprintf(stderr, "FAIL: unsupported true16 half-register suffix should be rejected\n");
+        return 1;
+    }
+    if (kiln_asm_encode_isa(KILN_ISA_GFX12, "s_mov_b32 s0, 0x1FFFFFFFF", tmpw) >= 0) {
+        fprintf(stderr, "FAIL: >32-bit literal should be rejected\n");
+        return 1;
+    }
+    if (kiln_asm_encode_isa(KILN_ISA_GFX12, "v_lshlrev_b32_e64 v0, v1, v2 clamp", tmpw) >= 0) {
+        fprintf(stderr, "FAIL: illegal VOP3 clamp modifier should be rejected\n");
+        return 1;
+    }
+    if (kiln_asm_encode_isa(KILN_ISA_GFX12, "s_wait_loadcnt 100", tmpw) >= 0) {
+        fprintf(stderr, "FAIL: out-of-range s_wait_loadcnt should be rejected\n");
+        return 1;
+    }
+    if (kiln_asm_encode_isa(KILN_ISA_GFX12, "s_wait_kmcnt 32", tmpw) >= 0) {
+        fprintf(stderr, "FAIL: out-of-range s_wait_kmcnt should be rejected\n");
+        return 1;
+    }
 
     printf("PASS: %zu/%zu GFX1201 encodings match llvm-mc byte-for-byte + branch + codeobj OK\n",
            count, count);

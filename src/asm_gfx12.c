@@ -152,11 +152,8 @@ static int g12_parse_op(const char *tok, struct g12_op *o) {
     if (t[0] == 'v' && isdigit((unsigned char)t[1])) {
         char *end;
         unsigned long n = strtoul(t + 1, &end, 10);
-        if (*end == '.' && (end[1] == 'l' || end[1] == 'h') && !end[2]) {
-            /* True16 half-register syntax: vN.l / vN.h */
-            if (n > 255) return g12_range("VGPR index out of range");
-            o->kind = G12_VGPR; o->value = (uint32_t)n; o->count = 1; return 0;
-        }
+        if (*end == '.' && (end[1] == 'l' || end[1] == 'h') && !end[2])
+            return g12_rej("GFX12 true16 half-register suffixes (.l/.h) are not yet supported");
         if (!*end) {
             if (n > 255) return g12_range("VGPR index out of range");
             o->kind = G12_VGPR; o->value = (uint32_t)n; o->count = 1; return 0;
@@ -184,10 +181,20 @@ static int g12_parse_op(const char *tok, struct g12_op *o) {
         errno = 0;
         if (t[0] == '-') {
             long long sv = strtoll(t, &end, 0);
-            if (!errno && !*end) { o->kind = G12_LITERAL; o->value = (uint32_t)sv; return 0; }
+            if (!errno && !*end) {
+                if (sv < -0x80000000LL || sv > 0x7FFFFFFFLL)
+                    return g12_range("32-bit signed literal out of range");
+                o->kind = G12_LITERAL; o->value = (uint32_t)sv; return 0;
+            }
+            return g12_range("literal out of range");
         } else {
             unsigned long long uv = strtoull(t, &end, 0);
-            if (!errno && !*end) { o->kind = G12_LITERAL; o->value = (uint32_t)uv; return 0; }
+            if (!errno && !*end) {
+                if (uv > 0xFFFFFFFFULL)
+                    return g12_range("32-bit unsigned literal out of range");
+                o->kind = G12_LITERAL; o->value = (uint32_t)uv; return 0;
+            }
+            return g12_range("literal out of range");
         }
     }
     o->kind = G12_LABEL;
@@ -458,6 +465,13 @@ static int g12_enc_sopp(const char *m, const struct g12_op *o, int n, uint32_t w
         uint32_t imm = 0;
         int r = g12_imm16(&o[0], &imm);
         if (r) return r;
+        if (op == 0x40u || op == 0x41u || op == 0x42u || op == 0x43u || op == 0x46u) {
+            if (imm > 63u) return g12_range("GFX12 wait counter must be 0..63");
+        } else if (op == 0x47u) {
+            if (imm > 31u) return g12_range("s_wait_kmcnt counter must be 0..31");
+        } else if (op == 0x44u) {
+            if (imm > 7u) return g12_range("s_wait_expcnt counter must be 0..7");
+        }
         w[0] = g12_sopp(op, imm);
         return 1;
     }
@@ -880,6 +894,22 @@ static int g12_enc_vop3(const char *m, const struct g12_op *o, int n,
         if (o[first_src + i].abs) abs_bits |= 1u << i;
         if (o[first_src + i].neg) neg_bits |= 1u << i;
     }
+    for (int i = 0; i < first_src; ++i)
+        if (o[i].neg || o[i].abs) return g12_rej("a destination takes no source modifier");
+    if (md->op_sel_hi_set || md->neg_lo_set || md->neg_hi_set)
+        return g12_rej("op_sel_hi, neg_lo and neg_hi apply only to VOP3P");
+    {
+        int mod_known = 0;
+        uint32_t allowed = g12_table_op(gfx12_vop3_mod_defs,
+                                        sizeof(gfx12_vop3_mod_defs) / sizeof(*gfx12_vop3_mod_defs),
+                                        base, &mod_known);
+        if (!mod_known) allowed = 0;
+        if (md->clamp && !(allowed & G12_MOD_CLAMP)) return g12_rej("this GFX12 VOP3 instruction takes no clamp");
+        if (md->omod_set && !(allowed & G12_MOD_OMOD)) return g12_rej("this GFX12 VOP3 instruction takes no output modifier");
+        if (md->op_sel_set && !(allowed & G12_MOD_OPSEL)) return g12_rej("this GFX12 VOP3 instruction takes no op_sel");
+        if (neg_bits && !(allowed & G12_MOD_NEG)) return g12_rej("this GFX12 VOP3 instruction takes no negated source");
+        if (abs_bits && !(allowed & G12_MOD_ABS)) return g12_rej("this GFX12 VOP3 instruction takes no absolute-value source");
+    }
 
     /* GFX12 VOP3 prefix is 0x35 << 26 (0xD4000000), identical to GFX11. */
     uint32_t w0 = (0x35u << 26) | ((op & 0x3FFu) << 16) | (vdst & 0xFFu);
@@ -904,6 +934,7 @@ static int g12_enc_vop3p(const char *m, const struct g12_op *o, int n,
     uint32_t op = g12_table_op(gfx12_vop3p_defs, sizeof(gfx12_vop3p_defs) / sizeof(*gfx12_vop3p_defs), m, &found);
     if (!found) return 0;
     if (n < 3 || n > 4 || !g12_is_vgpr(&o[0])) return g12_rej("VOP3P needs vdst and 2..3 sources");
+    if (md->omod_set) return g12_rej("VOP3P takes no output modifier");
     uint32_t s[3] = { 0, 0, 0 };
     int has_lit = 0;
     uint32_t lit_val = 0;
