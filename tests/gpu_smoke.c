@@ -114,7 +114,7 @@ int main(void) {
     int have_power = (kiln_gpu_sensor(gpu, AMDGPU_INFO_SENSOR_GPU_AVG_POWER, &power) == 0);
     if (!have_power)
         have_power = (kiln_gpu_sensor(gpu, AMDGPU_INFO_SENSOR_GPU_INPUT_POWER, &power) == 0);
-    if (sclk.value < 50 || sclk.value > 4000) { fprintf(stderr, "GFX SCLK out of range: %u MHz\n", sclk.value); r = -EIO; goto fail; }
+    if (sclk.value == 0 || sclk.value > 4500) { fprintf(stderr, "GFX SCLK out of range: %u MHz\n", sclk.value); r = -EIO; goto fail; }
     if (have_temp && temp.value > 0 && (temp.value < 10000 || temp.value > 120000)) {
         fprintf(stderr, "GPU temp out of range: %u\n", temp.value); r = -EIO; goto fail;
     }

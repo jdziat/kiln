@@ -1003,11 +1003,13 @@ static int submit_ib(kiln_gpu *gpu, unsigned ip_type,
 
 static int sdma_version_supported(const struct drm_amdgpu_info_hw_ip *ip) {
     if (!(ip->available_rings & 1u)) return 0;
-    /* SDMA 4.x (CDNA/Instinct MI100/MI200/MI300/MI325X) and SDMA 6.0 (RDNA3/Strix Halo)
-     * share the identical 7-dword COPY_LINEAR (header, count-1, param=0, src_lo/hi, dst_lo/hi)
-     * and 5-dword CONST_FILL packet layouts (see Linux sdma_v4_4_2.c and sdma_v6_0.c). */
+    /* SDMA 4.x (CDNA/Instinct MI100/MI200/MI300/MI325X), SDMA 6.0 (RDNA3/Strix Halo),
+     * and SDMA 7.0 (RDNA4/GFX12) share the identical 7-dword COPY_LINEAR (header,
+     * count-1, param=0, src_lo/hi, dst_lo/hi) and 5-dword CONST_FILL packet layouts
+     * (see Linux sdma_v4_4_2.c, sdma_v6_0.c, and sdma_v7_0.c). */
     return ip->hw_ip_version_major == 4 ||
-           (ip->hw_ip_version_major == 6 && ip->hw_ip_version_minor == 0);
+           (ip->hw_ip_version_major == 6 && ip->hw_ip_version_minor == 0) ||
+           (ip->hw_ip_version_major == 7 && ip->hw_ip_version_minor == 0);
 }
 
 int kiln_gpu_sdma_copy(kiln_gpu *gpu, kiln_gpu_buffer *dst, uint64_t dst_offset,

@@ -44,6 +44,7 @@ struct gfx11_emit_ctx {
     struct ir_strbuf *sb;
     struct reg_loc *locs;
     uint32_t n;
+    int is_gfx12;
 
     /* Reserved registers */
     uint16_t s_wg_x, s_wg_y, s_wg_z;
@@ -72,10 +73,11 @@ struct gfx11_emit_ctx {
     int error;
 };
 
-static uint8_t reg_width_for_type(enum kiln_ir_type t) {
+static uint8_t reg_width_for_type(enum kiln_ir_type t, int is_gfx12) {
     if (t == KILN_IR_PTR_GLOBAL || t == KILN_IR_I64 || t == KILN_IR_U64) return 2u;
     if (t == KILN_IR_F32X4 || t == KILN_IR_U32X4) return 4u;
-    if (t == KILN_IR_F32X8 || t == KILN_IR_F16X16) return 8u;
+    if (t == KILN_IR_F16X16) return is_gfx12 ? 4u : 8u;
+    if (t == KILN_IR_F32X8) return 8u;
     return 1u;
 }
 
@@ -112,6 +114,19 @@ static void wait_vgpr(struct gfx11_emit_ctx *c, uint16_t base, uint8_t width) {
     for (uint8_t i = 0; i < width && (uint32_t)base + i < GFX11_MAX_VGPR; ++i) {
         if (c->lgkm_v_dirty[base + i]) need_lgkm = 1;
     }
+    if (c->is_gfx12) {
+        if (vm_idx >= 0) {
+            uint32_t wait_n = (c->vmcnt_q_len - 1u) - (uint32_t)vm_idx;
+            if (wait_n > 62u) wait_n = 62u;
+            ir_sb_printf(c->sb, "  s_wait_loadcnt %u\n", wait_n);
+            vmcnt_pop_to_keep(c, wait_n);
+        }
+        if (need_lgkm) {
+            ir_sb_append(c->sb, "  s_wait_dscnt 0\n");
+            memset(c->lgkm_v_dirty, 0, sizeof(c->lgkm_v_dirty));
+        }
+        return;
+    }
     if (vm_idx >= 0) {
         uint32_t wait_n = (c->vmcnt_q_len - 1u) - (uint32_t)vm_idx;
         if (wait_n > 62u) wait_n = 62u;
@@ -145,7 +160,7 @@ static void push_vmcnt(struct gfx11_emit_ctx *c, uint16_t lo, uint16_t hi) {
     uint8_t w = (uint8_t)(hi - lo + 1u);
     wait_vgpr_waw(c, lo, w);
     if (c->vmcnt_q_len >= 62u) {
-        ir_sb_append(c->sb, "  s_waitcnt vmcnt(31)\n");
+        ir_sb_append(c->sb, c->is_gfx12 ? "  s_wait_loadcnt 31\n" : "  s_waitcnt vmcnt(31)\n");
         vmcnt_pop_to_keep(c, 31u);
     }
     c->vmcnt_q[c->vmcnt_q_len].lo = lo;
@@ -163,37 +178,51 @@ static void wait_sgpr(struct gfx11_emit_ctx *c, uint16_t base, uint8_t width, in
         if (for_mem_saddr && c->valu_s_dirty[base + i]) need_dep = 1;
     }
     if (need_lgkm) {
-        ir_sb_append(c->sb, "  s_waitcnt lgkmcnt(0)\n");
-        memset(c->lgkm_v_dirty, 0, sizeof(c->lgkm_v_dirty));
-        memset(c->lgkm_s_dirty, 0, sizeof(c->lgkm_s_dirty));
+        if (c->is_gfx12) {
+            ir_sb_append(c->sb, "  s_wait_kmcnt 0\n");
+            memset(c->lgkm_s_dirty, 0, sizeof(c->lgkm_s_dirty));
+        } else {
+            ir_sb_append(c->sb, "  s_waitcnt lgkmcnt(0)\n");
+            memset(c->lgkm_v_dirty, 0, sizeof(c->lgkm_v_dirty));
+            memset(c->lgkm_s_dirty, 0, sizeof(c->lgkm_s_dirty));
+        }
     }
     if (need_dep) {
-        ir_sb_append(c->sb, "  s_waitcnt_depctr depctr_va_sdst(0)\n");
+        ir_sb_append(c->sb, c->is_gfx12 ? "  s_wait_alu depctr_va_sdst(0)\n"
+                                        : "  s_waitcnt_depctr depctr_va_sdst(0)\n");
         memset(c->valu_s_dirty, 0, sizeof(c->valu_s_dirty));
     }
 }
 
 static void flush_all_waits(struct gfx11_emit_ctx *c, int flush_vscnt) {
     int need_vm = (c->vmcnt_q_len > 0u);
-    int need_lgkm = 0;
+    int need_ds = 0, need_km = 0;
     for (int i = 0; i < GFX11_MAX_VGPR; ++i) {
-        if (c->lgkm_v_dirty[i]) need_lgkm = 1;
+        if (c->lgkm_v_dirty[i]) need_ds = 1;
     }
     for (int i = 0; i < GFX11_MAX_SGPR; ++i) {
-        if (c->lgkm_s_dirty[i]) need_lgkm = 1;
+        if (c->lgkm_s_dirty[i]) need_km = 1;
     }
-    if (need_vm && need_lgkm) {
-        ir_sb_append(c->sb, "  s_waitcnt vmcnt(0) lgkmcnt(0)\n");
-    } else if (need_vm) {
-        ir_sb_append(c->sb, "  s_waitcnt vmcnt(0)\n");
-    } else if (need_lgkm) {
-        ir_sb_append(c->sb, "  s_waitcnt lgkmcnt(0)\n");
+    if (c->is_gfx12) {
+        if (need_vm) ir_sb_append(c->sb, "  s_wait_loadcnt 0\n");
+        if (need_ds) ir_sb_append(c->sb, "  s_wait_dscnt 0\n");
+        if (need_km) ir_sb_append(c->sb, "  s_wait_kmcnt 0\n");
+    } else {
+        int need_lgkm = need_ds || need_km;
+        if (need_vm && need_lgkm) {
+            ir_sb_append(c->sb, "  s_waitcnt vmcnt(0) lgkmcnt(0)\n");
+        } else if (need_vm) {
+            ir_sb_append(c->sb, "  s_waitcnt vmcnt(0)\n");
+        } else if (need_lgkm) {
+            ir_sb_append(c->sb, "  s_waitcnt lgkmcnt(0)\n");
+        }
     }
     c->vmcnt_q_len = 0u;
     memset(c->lgkm_v_dirty, 0, sizeof(c->lgkm_v_dirty));
     memset(c->lgkm_s_dirty, 0, sizeof(c->lgkm_s_dirty));
     if (flush_vscnt && c->vscnt_dirty) {
-        ir_sb_append(c->sb, "  s_waitcnt_vscnt null, 0\n");
+        ir_sb_append(c->sb, c->is_gfx12 ? "  s_wait_storecnt 0\n"
+                                        : "  s_waitcnt_vscnt null, 0\n");
         c->vscnt_dirty = 0;
     }
 }
@@ -521,7 +550,7 @@ static int allocate_registers(struct gfx11_emit_ctx *c, struct kiln_ir_diag *dia
         char bank = (in->type == KILN_IR_BOOL)
                         ? 's'
                         : ((!must_vgpr && in->scope == KILN_IR_UNIFORM) ? 's' : 'v');
-        uint8_t width = reg_width_for_type(in->type);
+        uint8_t width = reg_width_for_type(in->type, c->is_gfx12);
         uint8_t align = (bank == 's' && width == 2u) ? 2u : 1u;
 
         uint16_t chosen = 0u;
@@ -626,6 +655,17 @@ static int is_idx64(const kiln_ir_kernel *k, kiln_ir_val v) {
 static void emit_kernel_body(struct gfx11_emit_ctx *c) {
     const kiln_ir_kernel *k = c->k;
     struct ir_strbuf *sb = c->sb;
+
+    /* On GFX12 (RDNA4), workgroup_id.x/y/z arrive in architected SGPRs
+     * ttmp9 (x) and ttmp7 (y in [15:0], z in [31:16]; full 32-bit y if !z). */
+    if (c->is_gfx12) {
+        if (c->use_wg_x) ir_sb_printf(sb, "  s_mov_b32 s%u, ttmp9\n", c->s_wg_x);
+        if (c->use_wg_y) {
+            if (c->use_wg_z) ir_sb_printf(sb, "  s_and_b32 s%u, ttmp7, 0xffff\n", c->s_wg_y);
+            else ir_sb_printf(sb, "  s_mov_b32 s%u, ttmp7\n", c->s_wg_y);
+        }
+        if (c->use_wg_z) ir_sb_printf(sb, "  s_lshr_b32 s%u, ttmp7, 16\n", c->s_wg_z);
+    }
 
     /* Prologue: load kernargs via SMEM. */
     for (uint32_t i = 0; i < k->param_count; ++i) {
@@ -1220,7 +1260,8 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                              cc, sfx, dst.reg, va, (unsigned)(va + 1u),
                              vb, (unsigned)(vb + 1u));
                 if (in->scope == KILN_IR_UNIFORM) {
-                    ir_sb_append(sb, "  s_waitcnt_depctr depctr_va_sdst(0)\n");
+                    ir_sb_append(sb, c->is_gfx12 ? "  s_wait_alu depctr_va_sdst(0)\n"
+                                                 : "  s_waitcnt_depctr depctr_va_sdst(0)\n");
                     memset(c->valu_s_dirty, 0, sizeof(c->valu_s_dirty));
                     ir_sb_printf(sb, "  s_cmp_lg_u32 s%u, 0\n", dst.reg);
                     ir_sb_printf(sb, "  s_cselect_b32 s%u, 1, 0\n", dst.reg);
@@ -1489,14 +1530,16 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                 emit_global_addr64(c, ploc, in->b, 4u);
                 uint16_t vv = ensure_vgpr(c, in->c, c->v_tmp2);
                 push_vmcnt(c, dst.reg, dst.reg);
-                ir_sb_printf(sb, "  global_atomic_add_u32 v%u, v[%u:%u], v%u, off glc\n",
-                             dst.reg, c->v_tmp0, c->v_tmp1, vv);
+                ir_sb_printf(sb, "  global_atomic_add_u32 v%u, v[%u:%u], v%u, off %s\n",
+                             dst.reg, c->v_tmp0, c->v_tmp1, vv,
+                             c->is_gfx12 ? "th:TH_ATOMIC_RETURN" : "glc");
             } else {
                 emit_global_byte_offset(c, in->b, 4u, c->v_tmp0);
                 uint16_t vv = ensure_vgpr(c, in->c, c->v_tmp1);
                 push_vmcnt(c, dst.reg, dst.reg);
-                ir_sb_printf(sb, "  global_atomic_add_u32 v%u, v%u, v%u, s[%u:%u] glc\n",
-                             dst.reg, c->v_tmp0, vv, ploc.reg, (unsigned)(ploc.reg + 1u));
+                ir_sb_printf(sb, "  global_atomic_add_u32 v%u, v%u, v%u, s[%u:%u] %s\n",
+                             dst.reg, c->v_tmp0, vv, ploc.reg, (unsigned)(ploc.reg + 1u),
+                             c->is_gfx12 ? "th:TH_ATOMIC_RETURN" : "glc");
             }
             c->vscnt_dirty = 1;
             break;
@@ -1504,8 +1547,14 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
 
         case KILN_IR_OP_BARRIER:
             flush_all_waits(c, 1);
-            ir_sb_append(sb, "  s_waitcnt lgkmcnt(0)\n");
-            ir_sb_append(sb, "  s_barrier\n");
+            if (c->is_gfx12) {
+                ir_sb_append(sb, "  s_wait_dscnt 0\n");
+                ir_sb_append(sb, "  s_barrier_signal -1\n");
+                ir_sb_append(sb, "  s_barrier_wait -1\n");
+            } else {
+                ir_sb_append(sb, "  s_waitcnt lgkmcnt(0)\n");
+                ir_sb_append(sb, "  s_barrier\n");
+            }
             break;
 
         case KILN_IR_OP_WAVE_SHUFFLE: {
@@ -1542,7 +1591,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                 ir_sb_printf(sb, "  v_xor_b32_e32 v%u, %u, v%u\n", c->v_tmp1, steps[st], c->v_tmp3);
                 ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 2, v%u\n", c->v_tmp1, c->v_tmp1);
                 ir_sb_printf(sb, "  ds_bpermute_b32 v%u, v%u, v%u\n", c->v_tmp2, c->v_tmp1, c->v_tmp0);
-                ir_sb_append(sb, "  s_waitcnt lgkmcnt(0)\n");
+                ir_sb_append(sb, c->is_gfx12 ? "  s_wait_dscnt 0\n" : "  s_waitcnt lgkmcnt(0)\n");
                 ir_sb_printf(sb, "  %s v%u, v%u, v%u\n", rop, c->v_tmp0, c->v_tmp0, c->v_tmp2);
             }
             ir_sb_printf(sb, "  s_mov_b32 exec_lo, s%u\n", c->s_tmp0);
@@ -1588,22 +1637,24 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
 
         case KILN_IR_OP_FRAG_SPLAT_F16X16: {
+            uint8_t fw = c->is_gfx12 ? 4u : 8u;
             wait_val(c, in->a, 0);
-            wait_vgpr_waw(c, dst.reg, 8);
+            wait_vgpr_waw(c, dst.reg, fw);
             uint16_t va = ensure_vgpr(c, in->a, c->v_tmp0);
             ir_sb_printf(sb, "  v_cvt_pk_rtz_f16_f32_e32 v%u, v%u, v%u\n",
                          c->v_tmp1, va, va);
-            for (uint8_t r = 0; r < 8u; ++r) {
+            for (uint8_t r = 0; r < fw; ++r) {
                 ir_sb_printf(sb, "  v_mov_b32_e32 v%u, v%u\n", (unsigned)(dst.reg + r), c->v_tmp1);
             }
-            clear_vgpr_dirty(c, dst.reg, 8);
+            clear_vgpr_dirty(c, dst.reg, fw);
             break;
         }
 
         case KILN_IR_OP_FRAG_SPLAT_BF16X16: {
-            /* CTO Condition 3: pack two RNE bf16 halves into each dword (bf | (bf << 16)). */
+            /* Pack two RNE bf16 halves into each dword (bf | (bf << 16)). */
+            uint8_t fw = c->is_gfx12 ? 4u : 8u;
             wait_val(c, in->a, 0);
-            wait_vgpr_waw(c, dst.reg, 8);
+            wait_vgpr_waw(c, dst.reg, fw);
             uint16_t va = ensure_vgpr(c, in->a, c->v_tmp0);
             ir_sb_printf(sb, "  v_lshrrev_b32_e32 v%u, 16, v%u\n", c->v_tmp1, va);
             ir_sb_printf(sb, "  v_and_b32_e32 v%u, 1, v%u\n", c->v_tmp1, c->v_tmp1);
@@ -1612,16 +1663,16 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             ir_sb_printf(sb, "  v_and_b32_e32 v%u, 0xffff0000, v%u\n", c->v_tmp2, c->v_tmp1);
             ir_sb_printf(sb, "  v_lshrrev_b32_e32 v%u, 16, v%u\n", c->v_tmp1, c->v_tmp1);
             ir_sb_printf(sb, "  v_or_b32_e32 v%u, v%u, v%u\n", c->v_tmp1, c->v_tmp1, c->v_tmp2);
-            for (uint8_t r = 0; r < 8u; ++r) {
+            for (uint8_t r = 0; r < fw; ++r) {
                 ir_sb_printf(sb, "  v_mov_b32_e32 v%u, v%u\n", (unsigned)(dst.reg + r), c->v_tmp1);
             }
-            clear_vgpr_dirty(c, dst.reg, 8);
+            clear_vgpr_dirty(c, dst.reg, fw);
             break;
         }
 
         case KILN_IR_OP_FRAG_LOAD_F16X16: {
-            /* Load 16 contiguous f16/bf16 elements (32 bytes = 2x global_load_b128) per lane
-             * starting at base_elem_idx + (wave_lane & 15) * stride_elems. */
+            /* GFX11: 16 f16/bf16 elems (2x global_load_b128) at base + (lane & 15) * stride.
+             * GFX12:  8 f16/bf16 elems (1x global_load_b128) at base + (lane & 15) * stride + (lane >> 4) * 8. */
             wait_val(c, in->a, 1);
             wait_val(c, in->b, 0);
             wait_val(c, in->c, 0);
@@ -1629,31 +1680,48 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             uint16_t vbase = ensure_vgpr(c, in->b, c->v_tmp0);
             uint16_t vstride = ensure_vgpr(c, in->c, c->v_tmp1);
             ir_sb_printf(sb, "  v_mbcnt_lo_u32_b32 v%u, -1, 0\n", c->v_tmp2);
+            if (c->is_gfx12) {
+                ir_sb_printf(sb, "  v_lshrrev_b32_e32 v%u, 4, v%u\n", c->v_tmp3, c->v_tmp2);
+                ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 3, v%u\n", c->v_tmp3, c->v_tmp3);
+            }
             ir_sb_printf(sb, "  v_and_b32_e32 v%u, 15, v%u\n", c->v_tmp2, c->v_tmp2);
             ir_sb_printf(sb, "  v_mul_lo_u32 v%u, v%u, v%u\n", c->v_tmp2, c->v_tmp2, vstride);
+            if (c->is_gfx12) {
+                ir_sb_printf(sb, "  v_add_nc_u32_e32 v%u, v%u, v%u\n", c->v_tmp2, c->v_tmp2, c->v_tmp3);
+            }
             ir_sb_printf(sb, "  v_add_nc_u32_e32 v%u, v%u, v%u\n", c->v_tmp0, vbase, c->v_tmp2);
             ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 1, v%u\n", c->v_tmp0, c->v_tmp0);
             push_vmcnt(c, dst.reg, (uint16_t)(dst.reg + 3u));
             ir_sb_printf(sb, "  global_load_b128 v[%u:%u], v%u, s[%u:%u]\n",
                          dst.reg, (unsigned)(dst.reg + 3u), c->v_tmp0,
                          ploc.reg, (unsigned)(ploc.reg + 1u));
-            push_vmcnt(c, (uint16_t)(dst.reg + 4u), (uint16_t)(dst.reg + 7u));
-            ir_sb_printf(sb, "  global_load_b128 v[%u:%u], v%u, s[%u:%u] offset:16\n",
-                         (unsigned)(dst.reg + 4u), (unsigned)(dst.reg + 7u), c->v_tmp0,
-                         ploc.reg, (unsigned)(ploc.reg + 1u));
+            if (!c->is_gfx12) {
+                push_vmcnt(c, (uint16_t)(dst.reg + 4u), (uint16_t)(dst.reg + 7u));
+                ir_sb_printf(sb, "  global_load_b128 v[%u:%u], v%u, s[%u:%u] offset:16\n",
+                             (unsigned)(dst.reg + 4u), (unsigned)(dst.reg + 7u), c->v_tmp0,
+                             ploc.reg, (unsigned)(ploc.reg + 1u));
+            }
             break;
         }
 
         case KILN_IR_OP_FRAG_LOAD_SHARED_F16X16: {
             const struct ir_shared *sh = &k->shared[in->imm_u32];
+            uint8_t fw = c->is_gfx12 ? 4u : 8u;
             wait_val(c, in->a, 0);
             wait_val(c, in->b, 0);
-            wait_vgpr_waw(c, dst.reg, 8);
+            wait_vgpr_waw(c, dst.reg, fw);
             uint16_t vbase = ensure_vgpr(c, in->a, c->v_tmp0);
             uint16_t vstride = ensure_vgpr(c, in->b, c->v_tmp1);
             ir_sb_printf(sb, "  v_mbcnt_lo_u32_b32 v%u, -1, 0\n", c->v_tmp2);
+            if (c->is_gfx12) {
+                ir_sb_printf(sb, "  v_lshrrev_b32_e32 v%u, 4, v%u\n", c->v_tmp3, c->v_tmp2);
+                ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 3, v%u\n", c->v_tmp3, c->v_tmp3);
+            }
             ir_sb_printf(sb, "  v_and_b32_e32 v%u, 15, v%u\n", c->v_tmp2, c->v_tmp2);
             ir_sb_printf(sb, "  v_mul_lo_u32 v%u, v%u, v%u\n", c->v_tmp2, c->v_tmp2, vstride);
+            if (c->is_gfx12) {
+                ir_sb_printf(sb, "  v_add_nc_u32_e32 v%u, v%u, v%u\n", c->v_tmp2, c->v_tmp2, c->v_tmp3);
+            }
             ir_sb_printf(sb, "  v_add_nc_u32_e32 v%u, v%u, v%u\n", c->v_tmp0, vbase, c->v_tmp2);
             ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 1, v%u\n", c->v_tmp0, c->v_tmp0);
             if (sh->byte_offset) {
@@ -1662,15 +1730,19 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             }
             ir_sb_printf(sb, "  ds_load_b128 v[%u:%u], v%u\n",
                          dst.reg, (unsigned)(dst.reg + 3u), c->v_tmp0);
-            ir_sb_printf(sb, "  ds_load_b128 v[%u:%u], v%u offset:16\n",
-                         (unsigned)(dst.reg + 4u), (unsigned)(dst.reg + 7u), c->v_tmp0);
-            for (uint8_t r = 0; r < 8u; ++r) c->lgkm_v_dirty[dst.reg + r] = 1;
+            if (!c->is_gfx12) {
+                ir_sb_printf(sb, "  ds_load_b128 v[%u:%u], v%u offset:16\n",
+                             (unsigned)(dst.reg + 4u), (unsigned)(dst.reg + 7u), c->v_tmp0);
+            }
+            for (uint8_t r = 0; r < fw; ++r) c->lgkm_v_dirty[dst.reg + r] = 1;
             break;
         }
 
         case KILN_IR_OP_FRAG_STORE_F32X8: {
             /* GFX11 wave32 WMMA C/D layout:
-             *   col = wave_lane & 15, row(r) = 2 * r + (wave_lane >> 4), r in 0..7. */
+             *   col = wave_lane & 15, row(r) = 2 * r + (wave_lane >> 4), r in 0..7.
+             * GFX12 wave32 WMMA C/D layout:
+             *   col = wave_lane & 15, row(r) = 8 * (wave_lane >> 4) + r, r in 0..7. */
             wait_val(c, in->a, 1);
             wait_val(c, in->b, 0);
             wait_val(c, in->c, 0);
@@ -1681,12 +1753,16 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             uint16_t vstride = ensure_vgpr(c, in->c, c->v_tmp1);
             ir_sb_printf(sb, "  v_mbcnt_lo_u32_b32 v%u, -1, 0\n", c->v_tmp2);
             ir_sb_printf(sb, "  v_lshrrev_b32_e32 v%u, 4, v%u\n", c->v_tmp3, c->v_tmp2);
+            if (c->is_gfx12) {
+                ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 3, v%u\n", c->v_tmp3, c->v_tmp3);
+            }
             ir_sb_printf(sb, "  v_and_b32_e32 v%u, 15, v%u\n", c->v_tmp2, c->v_tmp2);
             ir_sb_printf(sb, "  v_mul_lo_u32 v%u, v%u, v%u\n", c->v_tmp3, c->v_tmp3, vstride);
             ir_sb_printf(sb, "  v_add_nc_u32_e32 v%u, v%u, v%u\n", c->v_tmp2, c->v_tmp2, c->v_tmp3);
             ir_sb_printf(sb, "  v_add_nc_u32_e32 v%u, v%u, v%u\n", c->v_tmp0, vbase, c->v_tmp2);
             ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 2, v%u\n", c->v_tmp0, c->v_tmp0);
-            ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 3, v%u\n", c->v_tmp1, vstride);
+            ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, %u, v%u\n",
+                         c->v_tmp1, c->is_gfx12 ? 2u : 3u, vstride);
             for (uint8_t r = 0; r < 8u; ++r) {
                 ir_sb_printf(sb, "  global_store_b32 v%u, v%u, s[%u:%u]\n",
                              c->v_tmp0, (unsigned)(floc.reg + r),
@@ -1712,6 +1788,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
 
         case KILN_IR_OP_WMMA_F32_16X16X16:
         case KILN_IR_OP_WMMA_F32_16X16X16_BF16: {
+            uint8_t ab_last = c->is_gfx12 ? 3u : 7u;
             wait_val(c, in->a, 0);
             wait_val(c, in->b, 0);
             wait_val(c, in->c, 0);
@@ -1724,8 +1801,8 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                                  : "v_wmma_f32_16x16x16_f16";
             ir_sb_printf(sb, "  %s v[%u:%u], v[%u:%u], v[%u:%u], v[%u:%u]\n", mn,
                          dst.reg, (unsigned)(dst.reg + 7u),
-                         la.reg, (unsigned)(la.reg + 7u),
-                         lb.reg, (unsigned)(lb.reg + 7u),
+                         la.reg, (unsigned)(la.reg + ab_last),
+                         lb.reg, (unsigned)(lb.reg + ab_last),
                          lc.reg, (unsigned)(lc.reg + 7u));
             clear_vgpr_dirty(c, dst.reg, 8);
             break;
@@ -1989,10 +2066,11 @@ int kiln_ir_emit_gfx11_asm(const kiln_ir_module *mod, const char *target,
     int rc = kiln_ir_verify(mod, diag);
     if (rc) return rc;
 
+    int is_gfx12 = (strncmp(target, "gfx12", 5) == 0);
     struct ir_strbuf full;
     ir_sb_init(&full);
-    ir_sb_printf(&full, "; Generated by libkiln_ir (cleanroom GFX11 backend)\n.target %s\n\n",
-                 target);
+    ir_sb_printf(&full, "; Generated by libkiln_ir (cleanroom %s backend)\n.target %s\n\n",
+                 is_gfx12 ? "GFX12" : "GFX11", target);
 
     for (uint32_t ki = 0; ki < mod->kernel_count; ++ki) {
         const kiln_ir_kernel *k = mod->kernels[ki];
@@ -2004,6 +2082,7 @@ int kiln_ir_emit_gfx11_asm(const kiln_ir_module *mod, const char *target,
         ctx.k = k;
         ctx.sb = &body;
         ctx.n = k->inst_count;
+        ctx.is_gfx12 = is_gfx12;
         ctx.locs = calloc((size_t)k->inst_count + 1u, sizeof(*ctx.locs));
         if (!ctx.locs) {
             ir_sb_free(&body);

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Zero-dependency Python @kiln.kernel JIT decorator lowering Python AST
-directly into libkiln_ir cleanroom .kiln.k kernels for GFX11 GPU & AIE2P NPU."""
+directly into libkiln_ir cleanroom .kiln.k kernels for GFX9/GFX11/GFX12 GPU & AIE2P NPU."""
 
 from __future__ import annotations
 
