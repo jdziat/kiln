@@ -1421,6 +1421,8 @@ static const char *canonical_mnemonic(const char *m) {
 
 extern int kiln_asm_encode_gfx9(const char *text, uint32_t words[3]);
 extern const char *kiln_asm_gfx9_last_error(void);
+extern int kiln_asm_encode_gfx12(const char *text, uint32_t words[3]);
+extern const char *kiln_asm_gfx12_last_error(void);
 
 static _Thread_local enum kiln_isa g_last_isa = KILN_ISA_GFX11;
 
@@ -1428,6 +1430,10 @@ const char *kiln_asm_last_error(void) {
     if (g_last_isa == KILN_ISA_GFX942) {
         const char *e = kiln_asm_gfx9_last_error();
         return e ? e : "invalid GFX942 instruction";
+    }
+    if (g_last_isa == KILN_ISA_GFX12) {
+        const char *e = kiln_asm_gfx12_last_error();
+        return e ? e : "invalid GFX12 instruction";
     }
     return last_reason ? last_reason : "invalid instruction";
 }
@@ -1535,6 +1541,8 @@ int kiln_asm_encode_isa(enum kiln_isa isa, const char *text, uint32_t words[3]) 
     g_last_isa = isa;
     if (isa == KILN_ISA_GFX942)
         return kiln_asm_encode_gfx9(text, words);
+    if (isa == KILN_ISA_GFX12)
+        return kiln_asm_encode_gfx12(text, words);
     return kiln_asm_encode(text, words);
 }
 

@@ -16,7 +16,8 @@ extern "C" {
 /* Target ISA for the cleanroom AMDGCN assembler. */
 enum kiln_isa {
     KILN_ISA_GFX11 = 0,   /* RDNA3 / RDNA3.5 (gfx1100..gfx1153) */
-    KILN_ISA_GFX942 = 1   /* CDNA3 (MI300X / MI325X gfx942, and CDNA2/3 GFX9) */
+    KILN_ISA_GFX942 = 1,  /* CDNA3 (MI300X / MI325X gfx942, and CDNA2/3 GFX9) */
+    KILN_ISA_GFX12 = 2    /* RDNA4 (RX 9070 / AI PRO R9700, gfx1200/gfx1201) */
 };
 
 /* Encode one instruction into up to three 32-bit words (GFX11 default).

@@ -30,10 +30,15 @@ static const struct { const char *name; uint32_t mach; } targets[] = {
     { "gfx908",  0x30 }, { "gfx90a",  0x3f }, { "gfx942",  0x4c }, { "gfx950",  0x4f },
     { "gfx1100", 0x41 }, { "gfx1101", 0x46 }, { "gfx1102", 0x47 },
     { "gfx1103", 0x44 }, { "gfx1150", 0x43 }, { "gfx1151", 0x4a },
+    { "gfx1200", 0x48 }, { "gfx1201", 0x4e },
 };
 
 static int mach_is_gfx9(uint32_t mach) {
     return mach == 0x30u || mach == 0x3fu || mach == 0x4cu || mach == 0x4fu;
+}
+
+static int mach_is_gfx12(uint32_t mach) {
+    return mach == 0x48u || mach == 0x4eu;
 }
 
 static int mach_has_unified_vgprs(uint32_t mach) {
@@ -139,6 +144,7 @@ static uint32_t user_sgpr_count(uint32_t flags) {
 static void put_descriptor(struct bytes *b, uint32_t mach, const struct kiln_co_kernel *k,
                            int64_t entry_delta) {
     int is_gfx9 = mach_is_gfx9(mach);
+    int is_gfx12 = mach_is_gfx12(mach);
     int wave64 = is_gfx9 || ((k->flags & KILN_CO_WAVE64) != 0);
     uint32_t rsrc3 = 0;
     uint32_t vgpr_blocks = 0;
@@ -161,14 +167,17 @@ static void put_descriptor(struct bytes *b, uint32_t mach, const struct kiln_co_
     /* SGPRs are always allocated in blocks of 8. On GFX9 (CDNA), hardware
      * reserves 6 extra SGPR slots for FLAT_SCRATCH (2) + XNACK_MASK (2) +
      * VCC (2) at the top of the wave's SGPR file (matches clang -mcpu=gfx942);
-     * validate() caps sgpr_count at 102 so eff_sgprs <= 108 (sgpr_blocks <= 13). */
+     * validate() caps sgpr_count at 102 so eff_sgprs <= 108 (sgpr_blocks <= 13).
+     * On GFX12 (RDNA4), SGPR allocation is fixed in hardware and rsrc1[9:6]
+     * must be 0 (matches llvm-mc -mcpu=gfx1200/gfx1201). */
     uint32_t eff_sgprs = k->sgpr_count;
     if (is_gfx9) eff_sgprs += 6u;
-    uint32_t sgpr_blocks = eff_sgprs ? (eff_sgprs + 7u) / 8u - 1u : 0u;
+    uint32_t sgpr_blocks = is_gfx12 ? 0u : (eff_sgprs ? (eff_sgprs + 7u) / 8u - 1u : 0u);
     /* GFX942 default: FLOAT_DENORM=0xc0 (bits 19:12), DX10_CLAMP (21), IEEE_MODE (23) -> 0x00ac0000.
-     * GFX11 default:  FLOAT_DENORM=0xc0, DX10_CLAMP, IEEE_MODE, WGP_MODE, MEM_ORDERED -> 0x60af0000. */
-    uint32_t rsrc1_base = is_gfx9 ? 0x00ac0000u : 0x60af0000u;
-    uint32_t rsrc1 = rsrc1_base | (vgpr_blocks & 0x3Fu) | ((sgpr_blocks & 0xFu) << 6);
+     * GFX11 default:  FLOAT_DENORM=0xc0, DX10_CLAMP, IEEE_MODE, WGP_MODE, MEM_ORDERED -> 0x60af0000.
+     * GFX12 default:  FLOAT_DENORM=0xc0, MEM_ORDERED (29), FWD_PROGRESS (30), WGP_MODE (31) -> 0xe00c0000. */
+    uint32_t rsrc1_base = is_gfx12 ? 0xe00c0000u : is_gfx9 ? 0x00ac0000u : 0x60af0000u;
+    uint32_t rsrc1 = rsrc1_base | (vgpr_blocks & (is_gfx12 ? 0xFFu : 0x3Fu)) | ((sgpr_blocks & 0xFu) << 6);
     uint32_t rsrc2 = (user_sgpr_count(k->flags) << 1) | (k->private_segment_size ? 1u : 0u);
     if (k->flags & KILN_CO_WORKGROUP_ID_X) rsrc2 |= 1u << 7;
     if (k->flags & KILN_CO_WORKGROUP_ID_Y) rsrc2 |= 1u << 8;
@@ -359,7 +368,9 @@ int kiln_co_build(uint32_t mach, const struct kiln_co_kernel *kernels, uint32_t 
     uint64_t *code_len = calloc(count, sizeof(*code_len));
     if (!code_off || !code_len) { r = -ENOMEM; goto done; }
 
-    enum kiln_isa isa = mach_is_gfx9(mach) ? KILN_ISA_GFX942 : KILN_ISA_GFX11;
+    enum kiln_isa isa = mach_is_gfx9(mach) ? KILN_ISA_GFX942
+                      : mach_is_gfx12(mach) ? KILN_ISA_GFX12
+                      : KILN_ISA_GFX11;
     uint32_t pad_word = mach_is_gfx9(mach) ? S_NOP_0 : S_CODE_END;
 
     /* Assemble each kernel into .text at a 256-byte boundary, followed by
