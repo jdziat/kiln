@@ -458,7 +458,7 @@ int amdoss_coll_ipc_make_id(uint8_t out_id[AMDOSS_COLL_IPC_ID_BYTES]) {
     return 0;
 }
 
-static unsigned char *ipc_fallback_slot(amdoss_coll_ipc *ipc, uint32_t r) {
+static void *ipc_fallback_slot(amdoss_coll_ipc *ipc, uint32_t r) {
     return (unsigned char *)ipc->shm + COLL_IPC_SHM_HEADER_BYTES +
            (uint64_t)r * ipc->fallback_chunk_bytes;
 }
@@ -648,10 +648,8 @@ int amdoss_coll_ipc_init(amdoss_gpu *gpu, uint32_t world_size, uint32_t rank,
 
         if (rc == 0) {
             char shm_name[64];
-            static const char hex[] = "0123456789abcdef";
             snprintf(shm_name, sizeof(shm_name), "/amci_%02x%02x%02x%02x%02x%02x%02x%02x",
                      id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]);
-            (void)hex;
             shm_fd = shm_open(shm_name, O_CREAT | O_EXCL | O_RDWR, 0600);
             if (shm_fd >= 0) {
                 (void)shm_unlink(shm_name);
@@ -951,7 +949,7 @@ int amdoss_coll_ipc_allreduce_f32(amdoss_coll_ipc *ipc,
         memcpy(ipc_fallback_slot(ipc, ipc->rank), buf + off, (size_t)(n * sizeof(float)));
         int r = amdoss_coll_ipc_barrier(ipc, timeout_ms);
         if (r != 0) return r;
-        const float *slots[AMDOSS_COLL_MAX_RANKS];
+        const float *slots[AMDOSS_COLL_MAX_RANKS] = {0};
         for (uint32_t k = 0; k < ipc->world_size; ++k)
             slots[k] = (const float *)ipc_fallback_slot(ipc, k);
         for (uint64_t i = 0; i < n; ++i) {
@@ -1010,7 +1008,7 @@ int amdoss_coll_ipc_allreduce_bf16(amdoss_coll_ipc *ipc,
         memcpy(ipc_fallback_slot(ipc, ipc->rank), buf + off, (size_t)(n * sizeof(uint16_t)));
         int r = amdoss_coll_ipc_barrier(ipc, timeout_ms);
         if (r != 0) return r;
-        const uint16_t *slots[AMDOSS_COLL_MAX_RANKS];
+        const uint16_t *slots[AMDOSS_COLL_MAX_RANKS] = {0};
         for (uint32_t k = 0; k < ipc->world_size; ++k)
             slots[k] = (const uint16_t *)ipc_fallback_slot(ipc, k);
         for (uint64_t i = 0; i < n; ++i) {
@@ -1075,7 +1073,7 @@ int amdoss_coll_ipc_reduce_scatter_f32(amdoss_coll_ipc *ipc,
             uint64_t lo = (my_lo > off) ? my_lo : off;
             uint64_t hi = (my_hi < off + n) ? my_hi : (off + n);
             if (lo < hi) {
-                uint64_t src_vas[AMDOSS_COLL_MAX_RANKS];
+                uint64_t src_vas[AMDOSS_COLL_MAX_RANKS] = {0};
                 uint64_t rel_boff = (lo - off) * sizeof(float);
                 for (uint32_t k = 0; k < ipc->world_size; ++k)
                     src_vas[k] = ipc->peer_vas[k] + rel_boff;
@@ -1108,7 +1106,7 @@ int amdoss_coll_ipc_reduce_scatter_f32(amdoss_coll_ipc *ipc,
         uint64_t lo = (my_lo > off) ? my_lo : off;
         uint64_t hi = (my_hi < off + n) ? my_hi : (off + n);
         if (lo < hi) {
-            const float *slots[AMDOSS_COLL_MAX_RANKS];
+            const float *slots[AMDOSS_COLL_MAX_RANKS] = {0};
             for (uint32_t k = 0; k < ipc->world_size; ++k)
                 slots[k] = (const float *)ipc_fallback_slot(ipc, k) + (lo - off);
             for (uint64_t i = 0; i < hi - lo; ++i) {
@@ -1240,6 +1238,7 @@ int amdoss_coll_ipc_alltoall_v(amdoss_coll_ipc *ipc,
     if (!ipc || !send_bytes || !recv_bytes) return -EINVAL;
     uint32_t W = ipc->world_size;
     uint32_t me = ipc->rank;
+    if (W == 0u || W > AMDOSS_COLL_MAX_RANKS || me >= W) return -EINVAL;
     if (send_bytes[me] != recv_bytes[me]) return -EINVAL;
 
     uint64_t so[AMDOSS_COLL_MAX_RANKS + 1u];
@@ -1247,9 +1246,13 @@ int amdoss_coll_ipc_alltoall_v(amdoss_coll_ipc *ipc,
     so[0] = 0ULL;
     ro[0] = 0ULL;
     for (uint32_t k = 0; k < W; ++k) {
+        if (send_bytes[k] > UINT64_MAX - so[k]) return -EINVAL;
+        if (recv_bytes[k] > UINT64_MAX - ro[k]) return -EINVAL;
         so[k + 1u] = so[k] + send_bytes[k];
         ro[k + 1u] = ro[k] + recv_bytes[k];
     }
+    if (send_va != 0ULL && so[W] > UINT64_MAX - send_va) return -EINVAL;
+    if (recv_va != 0ULL && ro[W] > UINT64_MAX - recv_va) return -EINVAL;
 
     if (W == 1u) {
         if (send_bytes[0] == 0ULL) return 0;

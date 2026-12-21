@@ -171,6 +171,7 @@ add_executable(amdoss-coll-ipc-test tests/coll_ipc.c)
 target_link_libraries(amdoss-coll-ipc-test PRIVATE amdoss_coll amdoss_kfd m)
 target_compile_options(amdoss-coll-ipc-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME coll-ipc COMMAND amdoss-coll-ipc-test)
+set_tests_properties(coll-ipc PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(amdoss-ops-train-e2e-test tests/ops_train_e2e.c)
 target_link_libraries(amdoss-ops-train-e2e-test PRIVATE amdoss_ops amdoss_coll amdoss_kfd m)

@@ -12,6 +12,7 @@
 
 #include <errno.h>
 #include <math.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,19 +68,19 @@ static void run_rank(uint32_t world, uint32_t rank,
     /* 1. AllReduce F32 SUM & MEAN across multiple chunks (40000 floats > 64 KiB). */
     const uint64_t N = 40000ULL;
     amdoss_gpu_buffer *gbuf = NULL;
+    void *raw_buf = NULL;
     float *fbuf = NULL;
     uint64_t fva = 0;
     if (gpu) {
         CHECK(amdoss_gpu_buffer_alloc(gpu, N * sizeof(float), AMDOSS_GPU_HEAP_VRAM, &gbuf) == 0 ||
               amdoss_gpu_buffer_alloc(gpu, N * sizeof(float), AMDOSS_GPU_HEAP_GTT, &gbuf) == 0);
-        void *mp = NULL;
-        CHECK(amdoss_gpu_buffer_map(gbuf, &mp) == 0);
-        fbuf = (float *)mp;
+        CHECK(amdoss_gpu_buffer_map(gbuf, &raw_buf) == 0);
         fva = amdoss_gpu_buffer_address(gbuf);
     } else {
-        fbuf = (float *)calloc(N, sizeof(float));
-        CHECK(fbuf != NULL);
+        raw_buf = calloc(N, sizeof(float));
+        CHECK(raw_buf != NULL);
     }
+    fbuf = (float *)raw_buf;
 
     for (uint64_t i = 0; i < N; ++i) fbuf[i] = (float)(rank + 1u) * 0.5f + (float)(i % 17u);
     CHECK(amdoss_coll_ipc_allreduce_f32(ipc, fva, fbuf, N, AMDOSS_COLL_SUM, 10000u) == 0);
@@ -94,7 +95,7 @@ static void run_rank(uint32_t world, uint32_t rank,
     for (uint64_t i = 0; i < N; ++i) CHECK(fabsf(fbuf[i] - (float)world) < 1e-5f);
 
     /* 2. AllReduce BF16 MEAN. */
-    uint16_t *bf = (uint16_t *)fbuf;
+    uint16_t *bf = (uint16_t *)raw_buf;
     const uint64_t NB = 20000ULL;
     for (uint64_t i = 0; i < NB; ++i) bf[i] = f32_to_bf16((float)(rank + 1u));
     CHECK(amdoss_coll_ipc_allreduce_bf16(ipc, fva, bf, NB, AMDOSS_COLL_MEAN, 10000u) == 0);
@@ -112,19 +113,19 @@ static void run_rank(uint32_t world, uint32_t rank,
     uint64_t my_rs = rs_bounds[rank + 1u] - rs_bounds[rank];
 
     amdoss_gpu_buffer *gout = NULL;
+    void *raw_out = NULL;
     float *obuf = NULL;
     uint64_t ova = 0;
     if (gpu) {
         CHECK(amdoss_gpu_buffer_alloc(gpu, (rs_total + 64u) * sizeof(float), AMDOSS_GPU_HEAP_VRAM, &gout) == 0 ||
               amdoss_gpu_buffer_alloc(gpu, (rs_total + 64u) * sizeof(float), AMDOSS_GPU_HEAP_GTT, &gout) == 0);
-        void *mp = NULL;
-        CHECK(amdoss_gpu_buffer_map(gout, &mp) == 0);
-        obuf = (float *)mp;
+        CHECK(amdoss_gpu_buffer_map(gout, &raw_out) == 0);
         ova = amdoss_gpu_buffer_address(gout);
     } else {
-        obuf = (float *)calloc(rs_total + 64u, sizeof(float));
-        CHECK(obuf != NULL);
+        raw_out = calloc(rs_total + 64u, sizeof(float));
+        CHECK(raw_out != NULL);
     }
+    obuf = (float *)raw_out;
     for (uint64_t i = 0; i < rs_total; ++i) fbuf[i] = (float)(rank + 1u) + (float)(i % 11u);
     CHECK(amdoss_coll_ipc_reduce_scatter_f32(ipc, fva, fbuf, ova, obuf, rs_total,
                                              rs_bounds, AMDOSS_COLL_SUM, 10000u) == 0);
@@ -142,7 +143,7 @@ static void run_rank(uint32_t world, uint32_t rank,
         ag_bounds[r + 1u] = ag_bounds[r] + len;
     }
     uint64_t ag_total = ag_bounds[world];
-    unsigned char *agb = (unsigned char *)fbuf;
+    unsigned char *agb = (unsigned char *)raw_buf;
     memset(agb, 0, (size_t)ag_total);
     for (uint64_t i = ag_bounds[rank]; i < ag_bounds[rank + 1u]; ++i) {
         agb[i] = (unsigned char)((rank * 37u + i) & 0xffu);
@@ -169,8 +170,8 @@ static void run_rank(uint32_t world, uint32_t rank,
     uint64_t sb[AMDOSS_COLL_MAX_RANKS] = {0};
     uint64_t rb[AMDOSS_COLL_MAX_RANKS] = {0};
     uint64_t so = 0, ro = 0;
-    unsigned char *sb_p = (unsigned char *)fbuf;
-    unsigned char *rb_p = (unsigned char *)obuf;
+    unsigned char *sb_p = (unsigned char *)raw_buf;
+    unsigned char *rb_p = (unsigned char *)raw_out;
     for (uint32_t d = 0; d < world; ++d) {
         sb[d] = ((rank + d) % 3u == 0u) ? 0ULL : (uint64_t)(500u + rank * 71u + d * 113u);
         for (uint64_t i = 0; i < sb[d]; ++i) {
@@ -196,8 +197,8 @@ static void run_rank(uint32_t world, uint32_t rank,
         amdoss_gpu_buffer_free(gout);
         amdoss_gpu_buffer_free(gbuf);
     } else {
-        free(obuf);
-        free(fbuf);
+        free(raw_out);
+        free(raw_buf);
     }
     amdoss_coll_ipc_destroy(ipc);
     if (gpu) amdoss_gpu_close(gpu);
@@ -210,7 +211,14 @@ static int run_world_test(uint32_t world, char (*gpu_paths)[64], uint32_t n_gpus
     pid_t pids[AMDOSS_COLL_MAX_RANKS];
     for (uint32_t r = 0; r < world; ++r) {
         pid_t pid = fork();
-        if (pid < 0) return 1;
+        if (pid < 0) {
+            for (uint32_t k = 0; k < r; ++k) kill(pids[k], SIGTERM);
+            for (uint32_t k = 0; k < r; ++k) {
+                int st = 0;
+                (void)waitpid(pids[k], &st, 0);
+            }
+            return 1;
+        }
         if (pid == 0) {
             const char *path = (gpu_paths && r < n_gpus) ? gpu_paths[r] : NULL;
             run_rank(world, r, id, path);
@@ -244,6 +252,8 @@ int main(void) {
         if (w > 2u && run_world_test(w, paths, ngpus) != 0) return 1;
     } else {
         printf("Fewer than 2 AMD GPUs locally (%u) — CPU/SHM IPC tests passed.\n", ngpus);
+        printf("SKIP: coll-ipc\n");
+        return 77;
     }
     printf("PASS: coll-ipc\n");
     return 0;
