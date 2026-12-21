@@ -558,7 +558,11 @@ int kiln_kfd_open(const char *node, int drm_fd, kiln_kfd **out) {
   struct kfd_ioctl_acquire_vm_args acquire = {
       .drm_fd = (uint32_t)drm_fd, .gpu_id = kfd->gpu_id};
   rc = call_ioctl(kfd->fd, AMDKFD_IOC_ACQUIRE_VM, &acquire);
-  if (rc == 0 || rc == -EBUSY) {
+  /* Only accept -EBUSY when kiln itself already bound this (gpu_id, drm_fd).
+   * If another runtime (e.g. libhsa-runtime64/ROCm) owns /dev/kfd on a
+   * different drm_fd, attaching a queue to that foreign VM would fault on
+   * buffers mapped in our drm_fd. */
+  if (rc == 0 || (rc == -EBUSY && idx < g_kfd_acquired_vm_count)) {
     if (idx == g_kfd_acquired_vm_count) {
       if (reuse < g_kfd_acquired_vm_count) {
         idx = reuse;
