@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 
 class KilnError(OSError):
-    """Raised when an kiln C API call returns a negative errno."""
+    """Raised when a kiln C API call returns a negative errno."""
 
     def __init__(self, op: str, rc: int) -> None:
         err = -rc if rc < 0 else rc
