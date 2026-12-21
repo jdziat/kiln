@@ -2,7 +2,10 @@
 
 All notable changes to `kiln` are documented in this file.
 
-## [Unreleased]
+## [1.0.0] - 2026-12-21
+
+### Changed
+- **Breaking — Project renamed from `amdoss` to `kiln`:** Renamed all public C headers (`include/kiln/`), symbols (`kiln_*`, `KILN_*`), shared/static libraries (`libkiln_*`, CMake package `kiln::*`, `kiln.pc`), CLIs (`kiln-cc`, `kiln-as`, `kiln-smi`, `kiln-bench`, `kiln-aie2p-*`, `kiln-npu-*`), Python package (`kiln`), kernel driver (`driver/kiln_gpu`), DSL extensions (`.kiln.k`, `.kiln.s`), and documentation to `kiln`.
 
 ### Added
 - **Cross-Process XGMI P2P Collectives (`libkiln_coll`, `src/coll_ipc.c`, `src/kfd.c`, `tests/coll_ipc.c`):** Added KFD dma-buf export/import (`kiln_kfd_buffer_export_dmabuf`, `kiln_kfd_buffer_import_dmabuf`) and multi-process XGMI P2P collectives (`kiln_coll_ipc_*`: `AllReduce` F32/BF16, `ReduceScatter`, `Reduce`, `AllGather`, `Broadcast`, `AllToAll-v`, barrier/abort) with automatic shared-memory fallback on non-XGMI hosts. Verified live on 2× MI325X (**`95.64 GB/s`** 64 MiB `AllGather`, **`82.48 GB/s`** 16 MiB `ReduceScatter`, **`47.00 GB/s`** 64 MiB `AllReduce`, **`42.45 GB/s`** 64 MiB `Broadcast`).
