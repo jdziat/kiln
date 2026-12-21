@@ -149,8 +149,8 @@ struct kiln_kfd_dispatch {
 
 /* Synchronous AQL dispatch: writes the packet, rings the doorbell, and waits
  * for the packet's completion signal to reach zero. Returns -ETIMEDOUT if the
- * signal does not fire within 10 seconds; the queue is then unusable (later
- * dispatches return -EIO) and must be destroyed. */
+ * signal does not fire within kiln_kfd_default_timeout_ms(); the queue is then
+ * unusable (later dispatches return -EIO) and must be destroyed. */
 int kiln_kfd_dispatch(kiln_kfd_queue *queue, const struct kiln_kfd_dispatch *d);
 
 /* Asynchronous AQL dispatch with zero syscalls on the hot path: writes the
@@ -190,6 +190,11 @@ int kiln_kfd_submit_pm4_ib(kiln_kfd_queue *queue,
 /* Submit an AQL barrier-and packet with an internal completion signal and wait
  * until all previously enqueued packets on this AQL queue have retired. */
 int kiln_kfd_queue_wait_idle(kiln_kfd_queue *queue, uint32_t timeout_ms);
+
+/* Default timeout in milliseconds for internal KFD waits (ring-wrap/queue-full
+ * drains and synchronous dispatch). Defaults to 120000 ms (120 s) and can be
+ * overridden via KILN_WAIT_TIMEOUT_MS (valid range: 1000..3600000). */
+uint32_t kiln_kfd_default_timeout_ms(void);
 
 #ifdef __cplusplus
 }

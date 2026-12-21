@@ -1964,7 +1964,7 @@ static int gpu_kernarg_alloc(kiln_gpu *gpu, const void *src, uint64_t size,
     if (gpu->kernarg_offset + slot_size > KILN_GPU_KERNARG_RING_SIZE) {
         /* Drain any in-flight async kernels before wrapping the ring. */
         if (gpu->kfd_queue) {
-            int wrc = kiln_kfd_queue_wait_idle(gpu->kfd_queue, 10000u);
+            int wrc = kiln_kfd_queue_wait_idle(gpu->kfd_queue, kiln_kfd_default_timeout_ms());
             if (wrc) return wrc;
         }
         gpu->kernarg_offset = 0;
@@ -2108,7 +2108,7 @@ static int launch_kernel_impl(kiln_gpu *gpu, const kiln_gpu_code_object *object,
         r = launch_kernel_kfd(gpu, object, kernel, k, kernarg_address, kernarg_size, async, barrier);
         if (r != -EBUSY) return r;
         /* Queue full on async: drain and retry once. */
-        r = kiln_kfd_queue_wait_idle(kfd_q, 10000u);
+        r = kiln_kfd_queue_wait_idle(kfd_q, kiln_kfd_default_timeout_ms());
         if (r) return r;
         return launch_kernel_kfd(gpu, object, kernel, k, kernarg_address, kernarg_size, async, barrier);
     }
