@@ -630,14 +630,22 @@ int amdoss_coll_ipc_init(amdoss_gpu *gpu, uint32_t world_size, uint32_t rank,
             size_t nfds = 0;
             rc = ipc_recv_fds(cfd, &hm, sizeof(hm), rfds, 2u, &nfds, deadline);
             if (rc != 0 || hm.rank == 0u || hm.rank >= world_size || peer_socks[hm.rank] >= 0) {
-                if (nfds > 0 && rfds[0] >= 0) close(rfds[0]);
+                for (size_t i = 0; i < nfds; ++i) {
+                    if (rfds[i] >= 0) close(rfds[i]);
+                }
                 close(cfd);
                 if (rc == 0) rc = -EINVAL;
                 break;
             }
             peer_socks[hm.rank] = cfd;
-            if (hm.has_dmabuf && nfds > 0) peer_dmabuf_fds[hm.rank] = rfds[0];
-            else if (nfds > 0 && rfds[0] >= 0) close(rfds[0]);
+            size_t close_from = 0u;
+            if (hm.has_dmabuf && nfds > 0u) {
+                peer_dmabuf_fds[hm.rank] = rfds[0];
+                close_from = 1u;
+            }
+            for (size_t i = close_from; i < nfds; ++i) {
+                if (rfds[i] >= 0) close(rfds[i]);
+            }
             if (hm.staging_bytes < staging_bytes && hm.staging_bytes >= 4096ULL) {
                 staging_bytes = hm.staging_bytes;
                 c->staging_bytes = staging_bytes;
@@ -865,30 +873,41 @@ static int ipc_launch_reduce_n(amdoss_coll_ipc *c, int is_bf16,
 static int ipc_gpu_copy_bytes_async(amdoss_coll_ipc *c, uint64_t src_va,
                                     uint64_t dst_va, uint64_t bytes) {
     if (bytes == 0ULL) return 0;
-    if (c->use_gpu_reduce) {
-        if ((bytes & 3ULL) == 0ULL && (src_va & 3ULL) == 0ULL && (dst_va & 3ULL) == 0ULL) {
-            return ipc_launch_reduce_n(c, 0, &src_va, 1u, dst_va, (uint32_t)(bytes >> 2), 1.0f);
+    const uint64_t max_chunk = 1ULL << 30;
+    while (bytes > 0ULL) {
+        uint64_t step = bytes < max_chunk ? bytes : max_chunk;
+        int rc;
+        if (c->use_gpu_reduce) {
+            if ((step & 3ULL) == 0ULL && (src_va & 3ULL) == 0ULL && (dst_va & 3ULL) == 0ULL) {
+                rc = ipc_launch_reduce_n(c, 0, &src_va, 1u, dst_va, (uint32_t)(step >> 2), 1.0f);
+            } else {
+                struct coll_ipc_copy_u8_ka ka;
+                memset(&ka, 0, sizeof(ka));
+                ka.src_va = src_va;
+                ka.dst_va = dst_va;
+                ka.bytes = (uint32_t)step;
+                uint32_t wg = ((uint32_t)step + 255u) / 256u;
+                struct amdoss_gpu_kernel k = {
+                    .kernel_index = 0,
+                    .workgroup_size = { 256u, 1u, 1u },
+                    .grid_workgroups = { wg, 1u, 1u },
+                    .kernarg = &ka,
+                    .buffers = NULL,
+                    .buffer_count = 0,
+                };
+                rc = amdoss_gpu_launch_kernel_async(c->gpu, c->co_copy_u8, &k, 1);
+            }
+        } else if (c->sdma_q && (step & 3ULL) == 0ULL && (src_va & 3ULL) == 0ULL && (dst_va & 3ULL) == 0ULL) {
+            rc = amdoss_kfd_sdma_copy_async(c->sdma_q, src_va, dst_va, (uint32_t)step);
+        } else {
+            return -ENOTSUP;
         }
-        struct coll_ipc_copy_u8_ka ka;
-        memset(&ka, 0, sizeof(ka));
-        ka.src_va = src_va;
-        ka.dst_va = dst_va;
-        ka.bytes = (uint32_t)bytes;
-        uint32_t wg = ((uint32_t)bytes + 255u) / 256u;
-        struct amdoss_gpu_kernel k = {
-            .kernel_index = 0,
-            .workgroup_size = { 256u, 1u, 1u },
-            .grid_workgroups = { wg, 1u, 1u },
-            .kernarg = &ka,
-            .buffers = NULL,
-            .buffer_count = 0,
-        };
-        return amdoss_gpu_launch_kernel_async(c->gpu, c->co_copy_u8, &k, 1);
+        if (rc != 0) return rc;
+        src_va += step;
+        dst_va += step;
+        bytes -= step;
     }
-    if (c->sdma_q && (bytes & 3ULL) == 0ULL && (src_va & 3ULL) == 0ULL && (dst_va & 3ULL) == 0ULL) {
-        return amdoss_kfd_sdma_copy_async(c->sdma_q, src_va, dst_va, (uint32_t)bytes);
-    }
-    return -ENOTSUP;
+    return 0;
 }
 
 static int ipc_gpu_sync(amdoss_coll_ipc *c, uint32_t timeout_ms) {
