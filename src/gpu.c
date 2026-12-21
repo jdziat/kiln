@@ -2276,7 +2276,7 @@ static uint32_t emit_gfx942_xcc_barrier(uint32_t *tmp, uint32_t n,
     return n;
 }
 
-/* Compile a captured GFX942 or GFX11 graph into a single state-deduplicated
+/* Compile a captured GFX942, GFX11, or GFX12 graph into a single state-deduplicated
  * PM4 indirect buffer so replay executes in ONE 64-byte AQL VENDOR_SPECIFIC
  * PM4_IB packet. Non-fatal: leaves graph->ib_bo == NULL on unsupported
  * hardware or OOM so kiln_gpu_graph_replay() falls back to AQL batches. */
@@ -2287,7 +2287,7 @@ static void gpu_graph_compile_pm4_ib(kiln_gpu *gpu, kiln_gpu_graph *graph) {
     struct drm_amdgpu_info_hw_ip comp_ip = {0};
     if (gpu_get_cached_ip(gpu, AMDGPU_HW_IP_COMPUTE, &comp_ip) != 0) return;
     int is_gfx942 = (comp_ip.hw_ip_version_major == 9u && comp_ip.hw_ip_version_minor == 4u);
-    int is_gfx11  = (comp_ip.hw_ip_version_major == 11u);
+    int is_gfx11  = (comp_ip.hw_ip_version_major == 11u || comp_ip.hw_ip_version_major == 12u);
     if (!is_gfx942 && !is_gfx11) return;
 
     for (uint32_t i = 0; i < graph->count; ++i) {
