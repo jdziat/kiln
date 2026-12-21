@@ -2,8 +2,8 @@
 /* libamdoss_ops: Cleanroom C11 frontier training, QAT, and RLVR primitives
  * for AMD Instinct CDNA3 (gfx942).
  *
- * Designed as the underlying kernel framework for Salamander / ggml-amdoss
- * and Zephra / ZAYA / Qwen / DS training pipelines:
+ * Designed as a cleanroom kernel framework for LLM pre-training, QAT, and RLVR
+ * pipelines (including llama.cpp / ggml backends and standalone C/C++ trainers):
  *   - Dense BF16, Dense FP8, and 2:4 Sparse FP8 (v_smfmac) GEMM
  *   - Zero-CPU-sync GPU Token-to-Expert Planner + Grouped MoE GEMM + Fused LoRA
  *   - Cut-Cross-Entropy (CCE) + Top-K JSD / Self-KL + Rho-1 Selective Backprop
@@ -73,7 +73,7 @@ enum amdoss_ops_epilogue {
     AMDOSS_EPILOGUE_RELU2 = 3    /* bias (if non-NULL) + max(x,0)^2 */
 };
 
-/* ---- Bit-Exact Salamander Optimizer Math (matches ggml-opt-step.h) ----- */
+/* ---- Bit-Exact Stochastic-Rounding & Quantized Optimizer Math ---------- */
 
 #define AMDOSS_OPT_NS_A            3.4445f
 #define AMDOSS_OPT_NS_B           (-4.7750f)
@@ -298,7 +298,7 @@ int amdoss_ops_gemm_sparse_fp8(amdoss_ops_ctx *ctx,
                                enum amdoss_ops_epilogue epilogue);
 
 /* Zero-CPU-sync GPU Token-to-Expert Planner for MoE (eliminates host syncs
- * from torch.nonzero / argsort in LoRAZayaExperts & Salamander EP).
+ * from torch.nonzero / argsort in grouped MoE and Expert-Parallel loops).
  * Inputs:
  *   topk_ids     : [T * top_k] uint32 expert indices in [0, num_experts)
  *   topk_weights : [T * top_k] float32 routing weights (optional, may be NULL)
@@ -401,7 +401,7 @@ int amdoss_ops_grouped_moe_bwd(amdoss_ops_ctx *ctx,
 /* ---- 2. Cut-Cross-Entropy (CCE) + Top-K JSD/Self-KL + Rho-1 ------------ */
 
 /* Tiled Cut-Cross-Entropy Fwd + Bwd (zero [T, V] logits HBM materialization!).
- * Handles huge vocabularies (e.g. V = 262,272 Gemma/ZAYA) with O(T) scratch.
+ * Handles huge vocabularies (e.g. V = 262,272 large vocabularies) with O(T) scratch.
  * Supports:
  *   - Exact online log-sum-exp CE loss per token (out_loss[T] F32)
  *   - Optional Rho-1 selective token gradient mask (token_weights[T] F32:

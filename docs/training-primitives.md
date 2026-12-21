@@ -2,8 +2,8 @@
 
 `amdoss` ships two pure ISO C11 primitive libraries with zero ROCm, HIP, or LLVM runtime dependencies targeting AMD Instinct CDNA3 (`gfx942`) and multi-GPU XGMI systems:
 
-- **`libamdoss_coll` (`amdoss::coll`, [include/amdoss/coll.h](../include/amdoss/coll.h)):** Direct GPU-to-GPU XGMI P2P collectives over peer-mapped HBM staging buffers, full-duplex asynchronous KFD `SDMA_XGMI` queues (`amdoss_kfd_sdma_copy_async` / `amdoss_kfd_sdma_wait_idle`), and deterministic rank-order CDNA3 reduction kernels.
-- **`libamdoss_ops` (`amdoss::ops`, [include/amdoss/ops.h](../include/amdoss/ops.h)):** 67 cleanroom CDNA3 (`gfx942`) kernels covering dense/2:4-sparse FP8/BF16 GEMM (BF16 & F32 outputs, `NT`/`NN`/`TN` MFMA), zero-CPU-sync MoE + fused LoRA Fwd+Bwd, Cut-Cross-Entropy + Top-K distillation + Rho-1 selective backprop, FlashAttention Fwd+Bwd, Embedding/Norm/RoPE/SwiGLU/ReLU²/Transpose/GradClip autograd primitives, bit-exact Salamander `GGML_OP_OPT_STEP_EX` optimizers (including FP32-MFMA Polar Express Muon/Dion3), QuEST/GSQ QAT, and in-VRAM RLVR rollout kernels.
+- **`libamdoss_coll` (`amdoss::coll`, [include/amdoss/coll.h](../include/amdoss/coll.h)):** Direct GPU-to-GPU XGMI P2P collectives over peer-mapped HBM staging buffers (both single-process `amdoss_coll_group` and cross-process KFD dma-buf IPC `amdoss_coll_ipc`), full-duplex asynchronous KFD `SDMA_XGMI` queues (`amdoss_kfd_sdma_copy_async` / `amdoss_kfd_sdma_wait_idle`), and deterministic rank-order CDNA3 reduction kernels.
+- **`libamdoss_ops` (`amdoss::ops`, [include/amdoss/ops.h](../include/amdoss/ops.h)):** 67 cleanroom CDNA3 (`gfx942`) kernels covering dense/2:4-sparse FP8/BF16 GEMM (BF16 & F32 outputs, `NT`/`NN`/`TN` MFMA), zero-CPU-sync MoE + fused LoRA Fwd+Bwd, Cut-Cross-Entropy + Top-K distillation + Rho-1 selective backprop, FlashAttention Fwd+Bwd, Embedding/Norm/RoPE/SwiGLU/ReLU²/Transpose/GradClip autograd primitives, bit-exact stochastic-rounding and quantized optimizers (including FP32-MFMA Polar Express Muon/Dion3), QuEST/GSQ QAT, and in-VRAM RLVR rollout kernels.
 
 Every `libamdoss_ops` operation submits through `amdoss_gpu_launch_kernel_async()`, so complete training steps and autoregressive rollout loops capture transparently into single-packet `amdoss_gpu_graph` (`PM4_IB`) replays.
 
@@ -44,6 +44,7 @@ Replaces host-bounced TCP/IPC collectives for multi-GPU Data Parallel (DP), ZeRO
 | `amdoss_coll_reduce_scatter_f32` | Deterministic rank-order shard reduction for ZeRO-2/3 | Sharded P2P reduction with zero extra copies |
 | `amdoss_coll_allgather` | Parameter / activation gathering for ZeRO-3 & TP | Full-duplex parallel `amdoss_kfd_sdma_copy_async()` |
 | `amdoss_coll_ep_alltoall_v` | Variable-length token dispatch & combine for MoE EP | Full-duplex XGMI SDMA with zero host-RAM bounce |
+| `amdoss_coll_ipc_*` | Cross-process multi-GPU `AllReduce`, `ReduceScatter`, `AllGather`, `Broadcast`, `AllToAll-v` | KFD dma-buf export/import over Unix sockets (`SCM_RIGHTS`) with SHM fallback |
 
 ## 3. `libamdoss_ops` — Training, QAT & RLVR Primitives
 
@@ -67,8 +68,8 @@ Replaces host-bounced TCP/IPC collectives for multi-GPU Data Parallel (DP), ZeRO
 - **`amdoss_ops_mod_compact` / `scatter_add`:** Mixture-of-Depths token compaction and router-weighted residual scatter-add.
 - **Autograd & Tensor Glue:** `amdoss_ops_embedding_fwd` / `bwd` (deterministic scatter-add), `amdoss_ops_add` (residual / grad accumulation), `amdoss_ops_cast` (`F32` ↔ `BF16` RNE), `amdoss_ops_grad_norm_sq` & `amdoss_ops_scale` (GPU L2 gradient clipping), and `amdoss_ops_transpose_bshd` (`[B, S, H, D]` ↔ `[B, H, S, D]`).
 
-### Module 4: Bit-Exact Salamander Optimizers (`amdoss_ops_opt_step_ex`)
-Exports inline CPU reference helpers matching `salamander/ggml/src/ggml-opt-step.h` bit-for-bit (`SplitMix64` stateless RNG, `BF16+SR`, 8-bit sqrt-companded SR, NF4, 4-bit ZIP-SR, Polar Express 5-step + asymptotic coefficients, Cautious Weight Decay) and executes them natively on CDNA3:
+### Module 4: Quantized & Polar Express Optimizers (`amdoss_ops_opt_step_ex`)
+Exports inline CPU reference helpers (`SplitMix64` stateless RNG, `BF16+SR`, 8-bit sqrt-companded SR, NF4, 4-bit ZIP-SR, Polar Express 5-step + asymptotic coefficients, Cautious Weight Decay) and executes them bit-identically on CDNA3:
 
 - `AMDOSS_OPT_ADAMW` (FP32 / BF16+SR, Cautious, CWD)
 - `AMDOSS_OPT_ADAMW8BIT` (8-bit blockwise sqrt-companded SR)
@@ -85,16 +86,16 @@ All elementwise kernels accept `elem_offset`, `seed`, `salt`, and `step` so ZeRO
 - **`amdoss_ops_cispo_kl_loss`:** Tiled vocabulary Fused CISPO / DAPO / GRPO policy-gradient + Schulman K3-KL objective with **zero `[G*T, V]` HBM logits materialization**, writing `d_hidden` directly.
 - **`amdoss_ops_decode_q4_gemv`**, **`amdoss_ops_decode_ffn_q4_swiglu`**, **`amdoss_ops_decode_gqa_flash`:** `PM4_IB`-capturable Q4 decode and cooperative Split-K GQA FlashDecoding primitives for fast on-policy rollouts.
 
-## 4. Mapping to Salamander & Zephra
+## 4. Mapping to Training & Post-Training Pipelines
 
-| Downstream Pipeline Component | `amdoss` Primitive |
+| Training Pipeline Component | `amdoss` Primitive |
 | --- | --- |
-| `salamander` DP / ZeRO-1..3 / EP all-to-all | `amdoss_coll_allreduce_{f32,bf16,f32_p2p}`, `reduce_scatter_f32`, `allgather`, `ep_alltoall_v` |
-| `salamander` `GGML_OP_OPT_STEP_EX` | `amdoss_ops_opt_step_ex` (`ADAMW`, `8BIT`, `4BIT`, `LION*`, `MEQMUON`, `NORMUON`, `DION3`) |
-| `zephra` `ZAYA1.5` / `LoRAZayaExperts` | `amdoss_ops_moe_plan` + `amdoss_ops_grouped_moe_gemm` (zero CPU sync) |
-| `zephra` `262k` vocab + Top-K `self_kl` / JSD | `amdoss_ops_cut_cross_entropy_fb` + `amdoss_ops_rho1_mask` |
-| `zephra` YaRN / packed docs / MoD | `amdoss_ops_flash_attn_{fwd,bwd}` + `amdoss_ops_mod_{compact,scatter_add}` |
-| `salamander` / `zephra` 1.58-bit & INT4 QAT | `amdoss_ops_hadamard_fht` + `amdoss_ops_quest_gsq_{fwd,bwd}` |
-| `salamander` / `zephra` RLVR (CISPO/DAPO/GRPO) | `amdoss_ops_repack_bf16_to_q4` + `decode_*` (`PM4_IB`) + `amdoss_ops_cispo_kl_loss` |
+| Multi-GPU DP / ZeRO-1..3 / EP collectives | `amdoss_coll_allreduce_{f32,bf16,f32_p2p}`, `reduce_scatter_f32`, `allgather`, `ep_alltoall_v`, `amdoss_coll_ipc_*` |
+| Quantized / orthogonalized optimizers | `amdoss_ops_opt_step_ex` (`ADAMW`, `8BIT`, `4BIT`, `LION*`, `MEQMUON`, `NORMUON`, `DION3`) |
+| Grouped MoE + fused LoRA adapters | `amdoss_ops_moe_plan` + `amdoss_ops_grouped_moe_gemm` / `bwd` (zero CPU sync) |
+| Large vocab (`262k+`) CE + Top-K KL / JSD | `amdoss_ops_cut_cross_entropy_fb` + `amdoss_ops_rho1_mask` |
+| Sliding-window / packed docs / MoD | `amdoss_ops_flash_attn_{fwd,bwd}` + `amdoss_ops_mod_{compact,scatter_add}` |
+| 1.58-bit & INT4 QAT | `amdoss_ops_hadamard_fht` + `amdoss_ops_quest_gsq_{fwd,bwd}` |
+| On-policy RLVR (CISPO/DAPO/GRPO) | `amdoss_ops_repack_bf16_to_q4` + `decode_*` (`PM4_IB`) + `amdoss_ops_cispo_kl_loss` |
 
 See [Benchmarks](benchmarks.md#3-frontier-training-qat--rlvr-primitives-libamdoss_coll--libamdoss_ops) for measured 2× MI325X performance numbers.

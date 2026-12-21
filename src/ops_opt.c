@@ -398,7 +398,7 @@ static void emit_nf4_encode(struct ops_sb *s, int v_x, int v_inv_absmax, int v_c
         "  s_lshl_b32 s40, s%d, 2\n  v_mov_b32_e32 v%d, s40\n"
         "  ds_read_b32 v%d, v%d\n  s_waitcnt lgkmcnt(0)\n"
         "  v_sub_f32_e32 v%d, v%d, v%d\n  v_and_b32_e32 v%d, 0x7fffffff, v%d\n"
-        "  v_cmp_le_f32_e32 vcc, v%d, v%d\n" /* diff <= best -> pick upper on tie matching ggml-opt-step.h */
+        "  v_cmp_le_f32_e32 vcc, v%d, v%d\n" /* diff <= best -> pick upper on tie matching CPU reference */
         "  v_cndmask_b32_e32 v%d, v%d, v%d, vcc\n"
         "  v_mov_b32_e32 v%d, s%d\n"
         "  v_cndmask_b32_e32 v%d, v%d, v%d, vcc\n"

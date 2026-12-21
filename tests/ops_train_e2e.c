@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* End-to-end 2x MI325X (CDNA3) fast training, QAT, and RLVR validation test.
  *
- * Exercises the full Zephra / Salamander / amdoss Option C stack purely in
+ * Exercises the full CDNA3 multi-GPU training, QAT, and RLVR stack purely in
  * ISO C11 (zero ROCm/HIP/LLVM/PyTorch) on live CDNA3 silicon:
  *   Phase 1: 2x GPU Data-Parallel Transformer-MoE+LoRA pre-training (40 steps)
  *     - GPU Embedding -> RMSNorm -> QKV BF16 GEMM -> RoPE -> GQA FlashAttention
@@ -11,7 +11,7 @@
  *       Cut-Cross-Entropy (zero [T, V] HBM logits)
  *     - Full GPU backward pass + L2 gradient clipping
  *     - Direct 2x MI325X XGMI P2P gradient AllReduce (libamdoss_coll)
- *     - Bit-exact Salamander hybrid optimizer (Dion3 Polar Express on Attn,
+ *     - Bit-exact hybrid optimizer (Dion3 Polar Express on Attn,
  *       4-bit ZIP-SR AdamW on MoE+LoRA, 8-bit AdamW on Emb/LM-Head, AdamW on Norms)
  *     - 2:4 Sparse FP8 SMFMAC inference verification on trained weights
  *   Phase 2: QuEST FHT + INT4 / GSQ SmoothSign QAT continuation (10 steps)
@@ -652,7 +652,7 @@ static int backward_backbone(struct rank_state *rs, int qat_mode) {
     return 0;
 }
 
-/* Clip global L2 grad norm on rank, AllReduce across ranks, and step Salamander hybrid optimizers. */
+/* Clip global L2 grad norm on rank, AllReduce across ranks, and step hybrid optimizers. */
 static int sync_and_step(struct rank_state *ranks, uint32_t world, amdoss_coll_group *coll,
                          uint32_t step, float lr, int update_lm_head) {
     /* 1. Direct XGMI P2P AllReduce (MEAN) on every trainable gradient */
@@ -691,7 +691,7 @@ static int sync_and_step(struct rank_state *ranks, uint32_t world, amdoss_coll_g
             }
         }
 
-        /* 3. Hybrid Salamander optimizer step (identical seed/salt/step => bit-exact BF16+SR!) */
+        /* 3. Hybrid optimizer step (identical seed/salt/step => bit-exact BF16+SR!) */
         for (int i = 0; i < ACTIVE_PARAMS; ++i) {
             if (!update_lm_head && i == P_LM_HEAD) continue;
             struct train_param *tp = &ranks[r].p[i];

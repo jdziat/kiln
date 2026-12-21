@@ -12,7 +12,7 @@ Documentation: <https://jdziat.github.io/amd-gpu-npu-oss/>
 
 `amdoss` replaces gigabytes of fragmented, distro-locked vendor software (**ROCm/ROCr + XRT + MLIR-AIE + `rocm-smi` + `xrt-smi`**) with a single cohesive C11 stack (~2 MB built) that talks directly to Linux AMDGPU DRM, KFD AQL/SDMA user queues, and AMDXDNA accelerator UAPIs — with **zero LLVM, ROCm, XRT, or MLIR-AIE runtime dependencies**.
 
-> **Scope note:** Live hardware validation has focused on **AMD Ryzen AI Max+ 395 (Strix Halo: `gfx1151` + XDNA2 AIE2P)** on Linux 6.17 and 7.0. `amdoss` includes both low-level GFX11/AIE2P assemblers (`amdoss-as`, `amdoss-aie2p-as`) and a cleanroom typed-SSA kernel compiler (`libamdoss_ir`, `amdoss-cc`, and Python `@amdoss.kernel`) for compute kernels — it is not a general-purpose C/C++/HIP compiler. The `llama.cpp` `AMDOSS0` benchmark below comes from an external integration consuming `libamdoss_gpu` and `libamdoss_asm`.
+> **Scope note:** Live hardware validation covers **AMD Ryzen AI Max+ 395 (Strix Halo: `gfx1151` + XDNA2 AIE2P)** on Linux 6.17 and 7.0 and **2× AMD Instinct MI325X (CDNA3 `gfx942` + XGMI)** with zero ROCm/HIP/RCCL dependencies. `amdoss` includes low-level GFX11, CDNA3 (`gfx942`), and AIE2P assemblers (`amdoss-as`, `amdoss-aie2p-as`), a cleanroom typed-SSA kernel compiler (`libamdoss_ir`, `amdoss-cc`, and Python `@amdoss.kernel`), and CDNA3 XGMI collective + training primitive libraries (`libamdoss_coll`, `libamdoss_ops`) — it is not a general-purpose C/C++/HIP compiler. The `llama.cpp` `AMDOSS0` benchmark below comes from an external integration consuming `libamdoss_gpu` and `libamdoss_asm`.
 
 ## Why `amdoss` vs. AMD's Official Stack?
 
@@ -20,8 +20,9 @@ Documentation: <https://jdziat.github.io/amd-gpu-npu-oss/>
 | --- | --- | --- |
 | **Install footprint** | ~10–15 GB across separate ROCm, XRT, and MLIR-AIE stacks | **~2 MB** pure C11 libraries + 13 standalone CLIs |
 | **GPU + NPU integration** | Separate runtimes, separate buffers, host-staged copies | **Unified `amdoss_hetero` API**: zero-copy DMA-BUF shared memory + concurrent async GPU & NPU execution |
-| **Kernel compilation** | Heavy `clang`/`ld.lld`/LLVM-AIE/MLIR-AIE pipelines (~0.5–2 s) | **Cleanroom `libamdoss_ir` / `amdoss-cc` / `@amdoss.kernel`** (<0.5 ms GFX11 ELF64, ~0.2 ms matvec, in-memory AIE2P PDI+`insts.bin`) + GFX11 & AIE2P assemblers (**42.55 µs** raw asm build) |
-| **GPU dispatch & replay** | HIP/ROCr runtime layers (~5–20 µs) | **2.15 µs/kernel** chained async AQL (465k dispatches/s), **4.51 µs** sync AQL, **`amdoss_gpu_graph`** zero-copy replay |
+| **Kernel compilation** | Heavy `clang`/`ld.lld`/LLVM-AIE/MLIR-AIE pipelines (~0.5–2 s) | **Cleanroom `libamdoss_ir` / `amdoss-cc` / `@amdoss.kernel`** (<0.5 ms GFX11/CDNA3 ELF64, in-memory AIE2P PDI+`insts.bin`) + GFX11, GFX942 & AIE2P assemblers (**42.55 µs** raw asm build) |
+| **GPU dispatch & replay** | HIP/ROCr runtime layers (~5–20 µs) | **2.15 µs/kernel** chained async AQL (465k dispatches/s), **`amdoss_gpu_graph`** single-packet `PM4_IB` replay (**0.19 µs/kernel** serialized on MI325X) |
+| **Multi-GPU collectives** | RCCL + ROCm stack | **Direct XGMI P2P (`libamdoss_coll`)**: single-process & cross-process KFD dma-buf `AllReduce` (**47.7 GB/s**), `AllGather` (**95.6 GB/s**), `ReduceScatter` (**82.5 GB/s**), `EP AllToAll-v` (**36.4 GB/s**) |
 | **Distro / kernel portability** | Tightly coupled to specific Ubuntu LTS + ROCm kernel versions | Standard Linux UAPI (`amdgpu`, `/dev/kfd`, `amdxdna`); works on Linux 6.x & 7.x across distros and containers |
 | **Telemetry CLI** | Separate `rocm-smi` (Python) + `xrt-smi` (root required for telemetry) | Single instant-startup **`amdoss-smi`** (`--json` + live AIE column map) |
 | **AIE2 NPU driver (`driver/amdxdna`)** | Ignores `user_start_col` on AIE2; telemetry locked behind `CAP_SYS_ADMIN` | Honors `user_start_col` placement hints on AIE2 + configurable unprivileged telemetry (`allow_unpriv_telemetry=1`) |
@@ -48,7 +49,16 @@ Measured on **AMD Ryzen AI Max+ 395** (Radeon 8060S `1002:1586`, 40 CUs @ 2900 M
 | --- | ---: | ---: | ---: |
 | **Qwen3.5-35B-A3B `Q8_0`** | 34.36 GiB | **1,210.7 t/s** | **48.5 t/s** (`50.5 t/s`) |
 
-See [Benchmarks](docs/benchmarks.md) for methodology, baselines, and Strix Halo unified-memory findings.
+### 2× AMD Instinct MI325X (`gfx942` CDNA3 + XGMI, Zero ROCm/RCCL)
+
+| Benchmark | Measured Result | Notes |
+| --- | --- | --- |
+| `PM4_IB` graph replay (`barrier=3` / `barrier=1`) | **0.191 µs** / **0.653 µs** per kernel | Single-packet AQL `PM4_IB` (8.06× / 2.36× vs `hipGraphLaunch`) |
+| Dense FP8 / 2:4 Sparse FP8 GEMM (`v_mfma` / `v_smfmac`) | **1,116.7 TF/s** / **1,251.2 eff TF/s** | `4096³` fused Bias+SiLU (`libamdoss_ops`, up to **1,648.8 eff TF/s** on `8192³`) |
+| Cross-process XGMI IPC `AllGather` / `ReduceScatter` | **95.64 GB/s** (64 MiB) / **82.48 GB/s** (16 MiB) | KFD dma-buf IPC (`libamdoss_coll`), zero RCCL |
+| XGMI P2P `AllReduce` (single-process / cross-process) | **47.69 GB/s** / **47.00 GB/s** (64 MiB) | ~97% of link, bit-identical deterministic rank order |
+
+See [Benchmarks](docs/benchmarks.md) for full Strix Halo and MI325X methodology, baselines, and training primitives.
 
 ## Quick Start
 
@@ -95,7 +105,8 @@ amdoss_gpu_wait_idle(amdoss_hetero_gpu(ctx), 10000);
 | [Getting Started](docs/getting-started.md) | Prerequisites, CMake presets, building, testing, and CMake/`pkg-config` integration |
 | [Architecture Overview](docs/architecture.md) | Layered libraries, zero-syscall AQL & graph replay fast paths, and unified memory model |
 | [Runtime & Graph API](docs/runtime-api.md) | C11 API guide for `libamdoss_gpu`, `amdoss_gpu_graph`, `libamdoss_kfd`, `libamdoss_npu`, and `libamdoss_hetero` |
-| [Kernel Toolchain](docs/kernel-toolchain.md) | Cleanroom multi-target compiler (`libamdoss_ir`, `amdoss-cc`), GFX11 assembler (`amdoss-as`), and AIE2P NPU pipeline |
+| [CDNA3 Training & Collectives](docs/training-primitives.md) | Direct XGMI P2P & cross-process IPC collectives (`libamdoss_coll`) and 67 CDNA3 training/QAT/RLVR primitives (`libamdoss_ops`) |
+| [Kernel Toolchain](docs/kernel-toolchain.md) | Cleanroom multi-target compiler (`libamdoss_ir`, `amdoss-cc`), GFX11/GFX942 assemblers (`amdoss-as`), and AIE2P NPU pipeline |
 | [CLI Reference](docs/cli-reference.md) | All 13 standalone CLIs (`amdoss-cc`, `amdoss-smi`, `amdoss-bench`, `amdoss-as`, and NPU toolchain) |
 | [Python Bindings](docs/python-bindings.md) | Zero-dependency `ctypes` bindings, `@amdoss.kernel` JIT decorator, and unified GPU+NPU buffers |
 | [Benchmarks](docs/benchmarks.md) | Strix Halo microbenchmarks and end-to-end LLM inference numbers |

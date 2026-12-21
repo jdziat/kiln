@@ -65,7 +65,7 @@ enum amdoss_ops_kid {
     OPS_KID_ELEM_SCALE,
     OPS_KID_TRANSPOSE_BSHD,
 
-    /* Module 4: Bit-Exact Salamander Optimizers + Polar Express (src/ops_opt.c) */
+    /* Module 4: Quantized & Polar Express Optimizers (src/ops_opt.c) */
     OPS_KID_OPT_ADAMW,
     OPS_KID_OPT_ADAMW8BIT,
     OPS_KID_OPT_ADAMW4BIT,
