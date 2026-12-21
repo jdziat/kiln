@@ -116,6 +116,95 @@ int amdoss_coll_ep_alltoall_v(amdoss_coll_group *group,
                               const uint64_t *recv_counts_bytes,
                               const uint64_t *recv_displs_bytes);
 
+/* ---- Cross-process (one rank per process or thread) XGMI P2P IPC -------- */
+
+#define AMDOSS_COLL_IPC_ID_BYTES 32u
+
+typedef struct amdoss_coll_ipc amdoss_coll_ipc;
+
+struct amdoss_coll_ipc_info {
+    uint32_t world_size;
+    uint32_t rank;
+    uint32_t use_p2p;            /* 1 if peer HBM buffers are imported over KFD DMABUF */
+    uint32_t use_gpu_reduce;     /* 1 if CDNA3 peer-load GPU reduction kernels are active */
+    uint32_t using_xgmi_queues;  /* 1 if KFD_IOC_QUEUE_TYPE_SDMA_XGMI is active */
+    uint64_t staging_bytes;      /* per-rank staging capacity in bytes */
+};
+
+/* Generate a 32-byte unique session ID (rank 0 calls and broadcasts to peers). */
+int amdoss_coll_ipc_make_id(uint8_t out_id[AMDOSS_COLL_IPC_ID_BYTES]);
+
+/* Join a single-node multi-process/multi-thread collective group.
+ * gpu may be NULL for CPU/shared-memory-only testing. Exchanges KFD VRAM
+ * dma-buf handles and a lock-free shared-memory barrier over an abstract
+ * AF_UNIX socket derived from id, then peer-maps all ranks' staging buffers
+ * over XGMI (falling back cleanly to shared-memory staging when P2P is
+ * unavailable). */
+int amdoss_coll_ipc_init(amdoss_gpu *gpu, uint32_t world_size, uint32_t rank,
+                         const uint8_t id[AMDOSS_COLL_IPC_ID_BYTES],
+                         uint64_t staging_bytes, uint32_t timeout_ms,
+                         amdoss_coll_ipc **out);
+int amdoss_coll_ipc_info(const amdoss_coll_ipc *ipc,
+                         struct amdoss_coll_ipc_info *out);
+/* Thread-safe abort: marks the shared group aborted so any rank blocked in a
+ * barrier or collective returns -ECANCELED immediately. */
+void amdoss_coll_ipc_abort(amdoss_coll_ipc *ipc);
+void amdoss_coll_ipc_destroy(amdoss_coll_ipc *ipc);
+
+int amdoss_coll_ipc_barrier(amdoss_coll_ipc *ipc, uint32_t timeout_ms);
+
+/* Cross-process deterministic rank-order collectives. Each call accepts both
+ * gpu_va (for direct XGMI GPU execution when use_p2p != 0) and host_ptr (for
+ * CPU/shared-memory fallback when use_p2p == 0). */
+int amdoss_coll_ipc_allreduce_f32(amdoss_coll_ipc *ipc,
+                                  uint64_t gpu_va, void *host_ptr,
+                                  uint64_t count, enum amdoss_coll_op op,
+                                  uint32_t timeout_ms);
+
+int amdoss_coll_ipc_allreduce_bf16(amdoss_coll_ipc *ipc,
+                                   uint64_t gpu_va, void *host_ptr,
+                                   uint64_t count, enum amdoss_coll_op op,
+                                   uint32_t timeout_ms);
+
+/* bounds has world_size + 1 monotonic element offsets with bounds[0] == 0 and
+ * bounds[world_size] == total_count. Supports equal, uneven, and empty slices. */
+int amdoss_coll_ipc_reduce_scatter_f32(amdoss_coll_ipc *ipc,
+                                       uint64_t in_va, const void *in_host,
+                                       uint64_t out_va, void *out_host,
+                                       uint64_t total_count,
+                                       const uint64_t *bounds,
+                                       enum amdoss_coll_op op,
+                                       uint32_t timeout_ms);
+
+int amdoss_coll_ipc_reduce_f32(amdoss_coll_ipc *ipc,
+                               uint64_t in_va, const void *in_host,
+                               uint64_t out_va, void *out_host,
+                               uint64_t count, uint32_t root,
+                               enum amdoss_coll_op op, uint32_t timeout_ms);
+
+/* byte_bounds has world_size + 1 byte offsets with byte_bounds[0] == 0 and
+ * byte_bounds[world_size] == total_bytes. Supports arbitrary byte lengths. */
+int amdoss_coll_ipc_allgather(amdoss_coll_ipc *ipc,
+                              uint64_t buf_va, void *buf_host,
+                              uint64_t total_bytes,
+                              const uint64_t *byte_bounds,
+                              uint32_t timeout_ms);
+
+int amdoss_coll_ipc_broadcast(amdoss_coll_ipc *ipc,
+                              uint64_t buf_va, void *buf_host,
+                              uint64_t bytes, uint32_t root,
+                              uint32_t timeout_ms);
+
+/* Variable-length all-to-all for Expert Parallelism: send_bytes[dst] and
+ * recv_bytes[src] are world_size-element arrays; payloads are densely packed
+ * by destination (send) and by source (recv). */
+int amdoss_coll_ipc_alltoall_v(amdoss_coll_ipc *ipc,
+                               uint64_t send_va, const void *send_host,
+                               const uint64_t *send_bytes,
+                               uint64_t recv_va, void *recv_host,
+                               const uint64_t *recv_bytes,
+                               uint32_t timeout_ms);
+
 #ifdef __cplusplus
 }
 #endif

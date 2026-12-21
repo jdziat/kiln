@@ -215,16 +215,22 @@ static int verify_one_kernel(const char *src, uint32_t *hazards_out) {
     return r;
 }
 
+int amdoss_coll_ipc_verify_kernels_internal(uint32_t *out_count, uint32_t *out_hazards);
+
 int amdoss_coll_verify_kernels(uint32_t *out_kernel_count, uint32_t *out_hazard_count) {
     uint32_t hz = 0;
-    if (out_kernel_count) *out_kernel_count = 3u;
+    uint32_t ipc_k = 0, ipc_hz = 0;
     int r0 = verify_one_kernel(k_coll_reduce_f32_src, &hz);
     int r1 = verify_one_kernel(k_coll_reduce_f32_vec4_src, &hz);
     int r2 = verify_one_kernel(k_coll_reduce_bf16_src, &hz);
+    int r3 = amdoss_coll_ipc_verify_kernels_internal(&ipc_k, &ipc_hz);
+    hz += ipc_hz;
+    if (out_kernel_count) *out_kernel_count = 3u + ipc_k;
     if (out_hazard_count) *out_hazard_count = hz;
     if (r0 != 0) return r0;
     if (r1 != 0) return r1;
     if (r2 != 0) return r2;
+    if (r3 != 0) return r3;
     return hz == 0 ? 0 : -EINVAL;
 }
 

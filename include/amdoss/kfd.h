@@ -77,6 +77,13 @@ int amdoss_kfd_buffer_alloc_vram(amdoss_kfd *kfd, uint64_t size, amdoss_kfd_buff
 /* Map a KFD buffer allocated on one GPU into a peer GPU's page tables for
  * direct XGMI / PCIe peer-to-peer access at the same GPU virtual address. */
 int amdoss_kfd_buffer_map_peer(amdoss_kfd_buffer *buffer, amdoss_kfd *peer);
+/* Export a KFD buffer as a dma-buf file descriptor for cross-process XGMI/P2P
+ * sharing (e.g. via SCM_RIGHTS). Caller owns *out_fd and must close it. */
+int amdoss_kfd_buffer_export_dmabuf(amdoss_kfd_buffer *buffer, int *out_fd);
+/* Import a dma-buf file descriptor into kfd's GPUVM and map it onto kfd's GPU
+ * for direct cross-process XGMI/P2P access. Caller retains ownership of fd. */
+int amdoss_kfd_buffer_import_dmabuf(amdoss_kfd *kfd, int dmabuf_fd,
+                                    amdoss_kfd_buffer **out);
 void *amdoss_kfd_buffer_map(amdoss_kfd_buffer *buffer);
 uint64_t amdoss_kfd_buffer_address(const amdoss_kfd_buffer *buffer);
 uint64_t amdoss_kfd_buffer_size(const amdoss_kfd_buffer *buffer);
