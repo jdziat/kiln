@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "amdoss/npu_pdi.h"
+#include "kiln/npu_pdi.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,7 +27,7 @@ static void header(struct words *b, uint32_t op, uint32_t n) {
     b->v[b->n++]=op | ((n<255?n:255)<<16);
     if (n>=255) b->v[b->n++]=n;
 }
-static int append_cdo(struct words *b, const struct amdoss_npu_cdo *c, int verbatim) {
+static int append_cdo(struct words *b, const struct kiln_npu_cdo *c, int verbatim) {
     const unsigned char *p=c->data;
     if (!p || c->size<20 || c->size%4) return -EINVAL;
     uint32_t sum=0;
@@ -90,11 +90,11 @@ static void checksum(uint32_t *p, size_t n) {
     for (size_t i=0;i+1<n;++i) s+=p[i];
     if (n) p[n-1]=~s;
 }
-int amdoss_npu_pdi_build(const struct amdoss_npu_cdo *cdos, size_t count,
+int kiln_npu_pdi_build(const struct kiln_npu_cdo *cdos, size_t count,
                         uint32_t id, uint32_t ext, uint32_t flags, void **out, size_t *out_size) {
     if (out) *out=NULL;
     if (out_size) *out_size=0;
-    if (!out || !out_size || !cdos || !count || (flags & ~AMDOSS_NPU_PDI_VERBATIM)) return -EINVAL;
+    if (!out || !out_size || !cdos || !count || (flags & ~KILN_NPU_PDI_VERBATIM)) return -EINVAL;
     struct words b={0};
     int rc=0;
     for (size_t i=0;i<count;++i) {
@@ -143,8 +143,8 @@ static int cdo_header_ok(const unsigned char *p, size_t size) {
            get32(p + 8) == 0x200 && get32(p + 12) == (size - 20) / 4 && checksummed(p, 5);
 }
 
-int amdoss_npu_cdo_decode(const void *data, size_t size, size_t start,
-                          struct amdoss_npu_cdo_op *op) {
+int kiln_npu_cdo_decode(const void *data, size_t size, size_t start,
+                          struct kiln_npu_cdo_op *op) {
     const unsigned char *p = data;
     if (!p || !op || !cdo_header_ok(p, size)) return -EINVAL;
     if (start < 20) start = 20;
@@ -166,11 +166,11 @@ int amdoss_npu_cdo_decode(const void *data, size_t size, size_t start,
     return 0;
 }
 
-/* Layout written by amdoss_npu_pdi_build: identification words, the image
+/* Layout written by kiln_npu_pdi_build: identification words, the image
  * header table at 0x10 (32 words), the image header at 0x90 (16 words), the
  * partition header at 0xd0 (32 words), and the partition's CDO at 0x150. */
-int amdoss_npu_pdi_decode(const void *data, size_t size,
-                          struct amdoss_npu_pdi_partition *out) {
+int kiln_npu_pdi_decode(const void *data, size_t size,
+                          struct kiln_npu_pdi_partition *out) {
     const unsigned char *p = data;
     if (!p || !out || size < 0x150 + 20 || size % 4 || get32(p) != 0xdd) return -EINVAL;
     if (!checksummed(p + 0x10, 32) || !checksummed(p + 0x90, 16) || !checksummed(p + 0xd0, 32))
@@ -296,7 +296,7 @@ static int load_segment(struct words *b, unsigned column, unsigned row,
     return 0;
 }
 
-static int load_elf(struct words *b, const struct amdoss_aie2p_elf *e) {
+static int load_elf(struct words *b, const struct kiln_aie2p_elf *e) {
     const unsigned char *p = e->data;
     if (!p || e->size < 52 || memcmp(p, "\177ELF\1\1", 6) || get16(p + 18) != EM_AIE ||
         e->row < AIE2P_FIRST_CORE_ROW || e->row >= AIE2P_ROWS || e->column >= AIE2P_COLUMNS) return -EINVAL;
@@ -318,7 +318,7 @@ static int load_elf(struct words *b, const struct amdoss_aie2p_elf *e) {
     return rc;
 }
 
-int amdoss_aie2p_elfs_cdo(const struct amdoss_aie2p_elf *elfs, size_t count, void **out, size_t *out_size) {
+int kiln_aie2p_elfs_cdo(const struct kiln_aie2p_elf *elfs, size_t count, void **out, size_t *out_size) {
     if (out) *out = NULL;
     if (out_size) *out_size = 0;
     if (!out || !out_size || (!elfs && count)) return -EINVAL;

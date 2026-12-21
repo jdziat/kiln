@@ -1,5 +1,5 @@
 ---
-# nitpick review configuration for amdoss.
+# nitpick review configuration for kiln.
 
 models:
   default:
@@ -45,7 +45,7 @@ review:
   related_context_callers: true
   ignore:
     # Vendored Linux kernel UAPI headers and upstream driver reference sources.
-    - "include/amdoss/uapi/**"
+    - "include/kiln/uapi/**"
     - "driver/vendor/**"
     # Generated MLIR/ELF/CDO/PDI test fixtures.
     - "tests/fixtures/**"
@@ -70,7 +70,7 @@ instructions:
   - path: "python/**/*.py"
     prompt: >-
       Check ctypes argtypes/restype signatures against the C ABI in
-      include/amdoss/, buffer lifetime/ownership across FFI calls, and proper
+      include/kiln/, buffer lifetime/ownership across FFI calls, and proper
       negative errno propagation.
 
   - path: "tests/**/*.c"

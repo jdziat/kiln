@@ -10,7 +10,7 @@
  *       + LoRA -> Top-K Weighted Combine -> Residual -> Final RMSNorm -> Tiled
  *       Cut-Cross-Entropy (zero [T, V] HBM logits)
  *     - Full GPU backward pass + L2 gradient clipping
- *     - Direct 2x MI325X XGMI P2P gradient AllReduce (libamdoss_coll)
+ *     - Direct 2x MI325X XGMI P2P gradient AllReduce (libkiln_coll)
  *     - Bit-exact hybrid optimizer (Dion3 Polar Express on Attn,
  *       4-bit ZIP-SR AdamW on MoE+LoRA, 8-bit AdamW on Emb/LM-Head, AdamW on Norms)
  *     - 2:4 Sparse FP8 SMFMAC inference verification on trained weights
@@ -20,10 +20,10 @@
  *
  * Exits 77 (CTest SKIP) on non-CDNA3 hosts. */
 #define _POSIX_C_SOURCE 200809L
-#include <amdoss/coll.h>
-#include <amdoss/gpu.h>
-#include <amdoss/kfd.h>
-#include <amdoss/ops.h>
+#include <kiln/coll.h>
+#include <kiln/gpu.h>
+#include <kiln/kfd.h>
+#include <kiln/ops.h>
 
 #include <errno.h>
 #include <math.h>
@@ -63,40 +63,40 @@ static double now_ms(void) {
 }
 
 static float prng_f32(uint64_t *st) {
-    uint64_t x = amdoss_opt_sr_mix64((*st)++);
+    uint64_t x = kiln_opt_sr_mix64((*st)++);
     return ((float)(x >> 40) * (1.0f / 16777216.0f)) * 2.0f - 1.0f;
 }
 
-static int upload_buf(amdoss_gpu_buffer *b, const void *src, size_t n) {
+static int upload_buf(kiln_gpu_buffer *b, const void *src, size_t n) {
     void *p = NULL;
-    int r = amdoss_gpu_buffer_map(b, &p);
+    int r = kiln_gpu_buffer_map(b, &p);
     if (r != 0) return r;
     memcpy(p, src, n);
-    amdoss_gpu_buffer_unmap(b);
+    kiln_gpu_buffer_unmap(b);
     return 0;
 }
 
-static int download_buf(amdoss_gpu_buffer *b, void *dst, size_t n) {
+static int download_buf(kiln_gpu_buffer *b, void *dst, size_t n) {
     void *p = NULL;
-    int r = amdoss_gpu_buffer_map(b, &p);
+    int r = kiln_gpu_buffer_map(b, &p);
     if (r != 0) return r;
     memcpy(dst, p, n);
-    amdoss_gpu_buffer_unmap(b);
+    kiln_gpu_buffer_unmap(b);
     return 0;
 }
 
-static int zero_buf(amdoss_gpu_buffer *b, size_t n) {
+static int zero_buf(kiln_gpu_buffer *b, size_t n) {
     void *p = NULL;
-    int r = amdoss_gpu_buffer_map(b, &p);
+    int r = kiln_gpu_buffer_map(b, &p);
     if (r != 0) return r;
     memset(p, 0, n);
-    amdoss_gpu_buffer_unmap(b);
+    kiln_gpu_buffer_unmap(b);
     return 0;
 }
 
-static int alloc_vram(amdoss_gpu *g, size_t bytes, amdoss_gpu_buffer **out) {
+static int alloc_vram(kiln_gpu *g, size_t bytes, kiln_gpu_buffer **out) {
     if (bytes < 64u) bytes = 64u;
-    int r = amdoss_gpu_buffer_alloc(g, (uint64_t)bytes, AMDOSS_GPU_HEAP_VRAM, out);
+    int r = kiln_gpu_buffer_alloc(g, (uint64_t)bytes, KILN_GPU_HEAP_VRAM, out);
     if (r != 0) return r;
     return zero_buf(*out, bytes);
 }
@@ -113,12 +113,12 @@ struct train_param {
     enum param_kind kind;
     uint32_t slices, rows, cols;
     uint64_t numel;
-    amdoss_gpu_buffer *w;      /* BF16 (or F32 for PK_ADAMW_F32) */
-    amdoss_gpu_buffer *g;      /* F32 gradient */
-    amdoss_gpu_buffer *m;      /* state_m */
-    amdoss_gpu_buffer *v;      /* state_v */
-    amdoss_gpu_buffer *ms;     /* block scales m */
-    amdoss_gpu_buffer *vs;     /* block scales v */
+    kiln_gpu_buffer *w;      /* BF16 (or F32 for PK_ADAMW_F32) */
+    kiln_gpu_buffer *g;      /* F32 gradient */
+    kiln_gpu_buffer *m;      /* state_m */
+    kiln_gpu_buffer *v;      /* state_v */
+    kiln_gpu_buffer *ms;     /* block scales m */
+    kiln_gpu_buffer *vs;     /* block scales v */
 };
 
 #define NUM_PARAMS 19
@@ -134,44 +134,44 @@ enum {
 #define ACTIVE_PARAMS 18
 
 struct rank_state {
-    amdoss_gpu *gpu;
-    amdoss_ops_ctx *ops;
+    kiln_gpu *gpu;
+    kiln_ops_ctx *ops;
     struct train_param p[ACTIVE_PARAMS];
-    amdoss_gpu_buffer *dion_scratch;
-    amdoss_gpu_buffer *norm_partials;
+    kiln_gpu_buffer *dion_scratch;
+    kiln_gpu_buffer *norm_partials;
 
     /* Batch inputs */
-    amdoss_gpu_buffer *tok_ids, *targets, *doc_ids, *cos_sin;
-    amdoss_gpu_buffer *topk_ids, *topk_w;
-    amdoss_gpu_buffer *moe_cnt, *moe_off, *moe_stok, *moe_sslot, *moe_sw;
+    kiln_gpu_buffer *tok_ids, *targets, *doc_ids, *cos_sin;
+    kiln_gpu_buffer *topk_ids, *topk_w;
+    kiln_gpu_buffer *moe_cnt, *moe_off, *moe_stok, *moe_sslot, *moe_sw;
 
     /* Activations */
-    amdoss_gpu_buffer *x0, *xn1, *rstd1;
-    amdoss_gpu_buffer *q_bshd, *k_bshd, *v_bshd;
-    amdoss_gpu_buffer *q_ro, *k_ro;
-    amdoss_gpu_buffer *q_bhsd, *k_bhsd, *v_bhsd;
-    amdoss_gpu_buffer *att_bhsd, *att_lse, *att_bshd;
-    amdoss_gpu_buffer *o_out, *x1;
-    amdoss_gpu_buffer *xn2, *rstd2;
-    amdoss_gpu_buffer *moe_g, *moe_u, *moe_act, *moe_d, *moe_comb, *x2;
-    amdoss_gpu_buffer *xn_out, *rstd_out;
-    amdoss_gpu_buffer *loss_buf, *lse_buf;
+    kiln_gpu_buffer *x0, *xn1, *rstd1;
+    kiln_gpu_buffer *q_bshd, *k_bshd, *v_bshd;
+    kiln_gpu_buffer *q_ro, *k_ro;
+    kiln_gpu_buffer *q_bhsd, *k_bhsd, *v_bhsd;
+    kiln_gpu_buffer *att_bhsd, *att_lse, *att_bshd;
+    kiln_gpu_buffer *o_out, *x1;
+    kiln_gpu_buffer *xn2, *rstd2;
+    kiln_gpu_buffer *moe_g, *moe_u, *moe_act, *moe_d, *moe_comb, *x2;
+    kiln_gpu_buffer *xn_out, *rstd_out;
+    kiln_gpu_buffer *loss_buf, *lse_buf;
 
     /* QAT scratch */
-    amdoss_gpu_buffer *wo_fht, *wo_q, *wo_alpha, *dwo_tmp;
+    kiln_gpu_buffer *wo_fht, *wo_q, *wo_alpha, *dwo_tmp;
 
     /* Backward activations (F32 + BF16 cast scratch) */
-    amdoss_gpu_buffer *dx_f32, *dx_bf16, *d1_f32, *d2_f32;
-    amdoss_gpu_buffer *dmoe_comb, *dmoe_d, *dmoe_act, *dmoe_act_bf16;
-    amdoss_gpu_buffer *dmoe_g, *dmoe_u, *dmoe_x1, *dmoe_x2;
-    amdoss_gpu_buffer *do_f32, *do_bf16;
-    amdoss_gpu_buffer *datt_bhsd, *dq_bhsd, *dk_bhsd, *dv_bhsd;
-    amdoss_gpu_buffer *dq_ro, *dk_ro, *dq_bf16, *dk_bf16, *dv_bf16;
-    amdoss_gpu_buffer *dq_bshd, *dk_bshd, *dv_bshd;
-    amdoss_gpu_buffer *dxn1_f32, *dxn1_tmp;
+    kiln_gpu_buffer *dx_f32, *dx_bf16, *d1_f32, *d2_f32;
+    kiln_gpu_buffer *dmoe_comb, *dmoe_d, *dmoe_act, *dmoe_act_bf16;
+    kiln_gpu_buffer *dmoe_g, *dmoe_u, *dmoe_x1, *dmoe_x2;
+    kiln_gpu_buffer *do_f32, *do_bf16;
+    kiln_gpu_buffer *datt_bhsd, *dq_bhsd, *dk_bhsd, *dv_bhsd;
+    kiln_gpu_buffer *dq_ro, *dk_ro, *dq_bf16, *dk_bf16, *dv_bf16;
+    kiln_gpu_buffer *dq_bshd, *dk_bshd, *dv_bshd;
+    kiln_gpu_buffer *dxn1_f32, *dxn1_tmp;
 };
 
-static int init_param(amdoss_gpu *g, struct train_param *tp, const char *name,
+static int init_param(kiln_gpu *g, struct train_param *tp, const char *name,
                       enum param_kind kind, uint32_t slices, uint32_t rows, uint32_t cols,
                       float init_scale, int is_ones, uint64_t *rng) {
     memset(tp, 0, sizeof(*tp));
@@ -200,7 +200,7 @@ static int init_param(amdoss_gpu *g, struct train_param *tp, const char *name,
         if (!h) return -ENOMEM;
         for (uint64_t i = 0; i < tp->numel; ++i) {
             float v = is_ones ? 1.0f : (prng_f32(rng) * init_scale);
-            h[i] = amdoss_opt_f32_to_bf16_rn(v);
+            h[i] = kiln_opt_f32_to_bf16_rn(v);
         }
         int r = upload_buf(tp->w, h, w_bytes);
         free(h);
@@ -228,18 +228,18 @@ static int init_param(amdoss_gpu *g, struct train_param *tp, const char *name,
 }
 
 static void free_param(struct train_param *tp) {
-    if (tp->w) amdoss_gpu_buffer_free(tp->w);
-    if (tp->g) amdoss_gpu_buffer_free(tp->g);
-    if (tp->m) amdoss_gpu_buffer_free(tp->m);
-    if (tp->v) amdoss_gpu_buffer_free(tp->v);
-    if (tp->ms) amdoss_gpu_buffer_free(tp->ms);
-    if (tp->vs) amdoss_gpu_buffer_free(tp->vs);
+    if (tp->w) kiln_gpu_buffer_free(tp->w);
+    if (tp->g) kiln_gpu_buffer_free(tp->g);
+    if (tp->m) kiln_gpu_buffer_free(tp->m);
+    if (tp->v) kiln_gpu_buffer_free(tp->v);
+    if (tp->ms) kiln_gpu_buffer_free(tp->ms);
+    if (tp->vs) kiln_gpu_buffer_free(tp->vs);
 }
 
-static int init_rank(struct rank_state *rs, amdoss_gpu *gpu, uint64_t seed) {
+static int init_rank(struct rank_state *rs, kiln_gpu *gpu, uint64_t seed) {
     memset(rs, 0, sizeof(*rs));
     rs->gpu = gpu;
-    CHECK(amdoss_ops_create(gpu, &rs->ops));
+    CHECK(kiln_ops_create(gpu, &rs->ops));
 
     uint64_t rng = seed;
     float s_emb = 0.08f, s_lin = 0.08f, s_lora = 0.04f;
@@ -365,7 +365,7 @@ static int init_rank(struct rank_state *rs, amdoss_gpu *gpu, uint64_t seed) {
 
 static void free_rank(struct rank_state *rs) {
     for (int i = 0; i < ACTIVE_PARAMS; ++i) free_param(&rs->p[i]);
-    amdoss_gpu_buffer *all[] = {
+    kiln_gpu_buffer *all[] = {
         rs->dion_scratch, rs->norm_partials,
         rs->tok_ids, rs->targets, rs->doc_ids, rs->cos_sin,
         rs->topk_ids, rs->topk_w, rs->moe_cnt, rs->moe_off, rs->moe_stok, rs->moe_sslot, rs->moe_sw,
@@ -383,8 +383,8 @@ static void free_rank(struct rank_state *rs) {
         rs->dq_bshd, rs->dk_bshd, rs->dv_bshd, rs->dxn1_f32, rs->dxn1_tmp
     };
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); ++i)
-        if (all[i]) amdoss_gpu_buffer_free(all[i]);
-    if (rs->ops) amdoss_ops_destroy(rs->ops);
+        if (all[i]) kiln_gpu_buffer_free(all[i]);
+    if (rs->ops) kiln_ops_destroy(rs->ops);
 }
 
 /* Upload rank-specific learnable structured sequence batch + MoE router assignments. */
@@ -418,70 +418,70 @@ static int prepare_batch(struct rank_state *rs, uint32_t rank, uint32_t step) {
 /* Forward through Transformer-MoE+LoRA up to xn_out (before loss head).
  * qat_mode: 0 = standard BF16, 1 = QuEST FHT + INT4, 2 = GSQ SmoothSign. */
 static int forward_backbone(struct rank_state *rs, int qat_mode) {
-    amdoss_ops_ctx *ops = rs->ops;
-    CHECK(amdoss_ops_embedding_fwd(ops, rs->tok_ids, rs->p[P_EMB].w, rs->x0,
-                                   SEQ_LEN, VOCAB, DIM, AMDOSS_DTYPE_BF16));
-    CHECK(amdoss_ops_rmsnorm_fwd(ops, rs->x0, rs->p[P_N_ATTN].w, rs->xn1, rs->rstd1,
-                                 SEQ_LEN, DIM, 1e-5f, AMDOSS_DTYPE_BF16));
+    kiln_ops_ctx *ops = rs->ops;
+    CHECK(kiln_ops_embedding_fwd(ops, rs->tok_ids, rs->p[P_EMB].w, rs->x0,
+                                   SEQ_LEN, VOCAB, DIM, KILN_DTYPE_BF16));
+    CHECK(kiln_ops_rmsnorm_fwd(ops, rs->x0, rs->p[P_N_ATTN].w, rs->xn1, rs->rstd1,
+                                 SEQ_LEN, DIM, 1e-5f, KILN_DTYPE_BF16));
 
     /* Q, K, V projections */
-    struct amdoss_ops_gemm_desc gd;
+    struct kiln_ops_gemm_desc gd;
     memset(&gd, 0, sizeof(gd));
     gd.a = rs->xn1; gd.b = rs->p[P_WQ].w; gd.c = rs->q_bshd;
     gd.m = SEQ_LEN; gd.n = DIM; gd.k = DIM; gd.trans_b = 1; gd.alpha = 1.0f;
-    gd.out_dtype = AMDOSS_DTYPE_BF16;
-    CHECK(amdoss_ops_gemm_bf16(ops, &gd));
+    gd.out_dtype = KILN_DTYPE_BF16;
+    CHECK(kiln_ops_gemm_bf16(ops, &gd));
 
     gd.b = rs->p[P_WK].w; gd.c = rs->k_bshd; gd.n = KV_DIM;
-    CHECK(amdoss_ops_gemm_bf16(ops, &gd));
+    CHECK(kiln_ops_gemm_bf16(ops, &gd));
     gd.b = rs->p[P_WV].w; gd.c = rs->v_bshd; gd.n = KV_DIM;
-    CHECK(amdoss_ops_gemm_bf16(ops, &gd));
+    CHECK(kiln_ops_gemm_bf16(ops, &gd));
 
     /* RoPE + Transpose to [B, H, S, D] */
-    CHECK(amdoss_ops_rope_fwd(ops, rs->q_bshd, rs->cos_sin, NULL, rs->q_ro,
-                              SEQ_LEN, HEADS_Q, HEAD_D, AMDOSS_DTYPE_BF16));
-    CHECK(amdoss_ops_rope_fwd(ops, rs->k_bshd, rs->cos_sin, NULL, rs->k_ro,
-                              SEQ_LEN, HEADS_K, HEAD_D, AMDOSS_DTYPE_BF16));
-    CHECK(amdoss_ops_transpose_bshd(ops, rs->q_ro, rs->q_bhsd, 1, SEQ_LEN, HEADS_Q, HEAD_D, 1, AMDOSS_DTYPE_BF16));
-    CHECK(amdoss_ops_transpose_bshd(ops, rs->k_ro, rs->k_bhsd, 1, SEQ_LEN, HEADS_K, HEAD_D, 1, AMDOSS_DTYPE_BF16));
-    CHECK(amdoss_ops_transpose_bshd(ops, rs->v_bshd, rs->v_bhsd, 1, SEQ_LEN, HEADS_K, HEAD_D, 1, AMDOSS_DTYPE_BF16));
+    CHECK(kiln_ops_rope_fwd(ops, rs->q_bshd, rs->cos_sin, NULL, rs->q_ro,
+                              SEQ_LEN, HEADS_Q, HEAD_D, KILN_DTYPE_BF16));
+    CHECK(kiln_ops_rope_fwd(ops, rs->k_bshd, rs->cos_sin, NULL, rs->k_ro,
+                              SEQ_LEN, HEADS_K, HEAD_D, KILN_DTYPE_BF16));
+    CHECK(kiln_ops_transpose_bshd(ops, rs->q_ro, rs->q_bhsd, 1, SEQ_LEN, HEADS_Q, HEAD_D, 1, KILN_DTYPE_BF16));
+    CHECK(kiln_ops_transpose_bshd(ops, rs->k_ro, rs->k_bhsd, 1, SEQ_LEN, HEADS_K, HEAD_D, 1, KILN_DTYPE_BF16));
+    CHECK(kiln_ops_transpose_bshd(ops, rs->v_bshd, rs->v_bhsd, 1, SEQ_LEN, HEADS_K, HEAD_D, 1, KILN_DTYPE_BF16));
 
     /* FlashAttention Fwd: GQA 4:2, causal, sliding window=16, packed doc-ID mask */
-    struct amdoss_ops_flash_attn_desc fa;
+    struct kiln_ops_flash_attn_desc fa;
     memset(&fa, 0, sizeof(fa));
     fa.q = rs->q_bhsd; fa.k = rs->k_bhsd; fa.v = rs->v_bhsd; fa.doc_ids = rs->doc_ids;
     fa.o = rs->att_bhsd; fa.lse = rs->att_lse;
     fa.batch = 1; fa.heads_q = HEADS_Q; fa.heads_kv = HEADS_K;
     fa.seq_len = SEQ_LEN; fa.head_dim = HEAD_D; fa.window_size = 16; fa.causal = 1;
-    fa.dtype = AMDOSS_DTYPE_BF16;
-    CHECK(amdoss_ops_flash_attn_fwd(ops, &fa));
+    fa.dtype = KILN_DTYPE_BF16;
+    CHECK(kiln_ops_flash_attn_fwd(ops, &fa));
 
-    CHECK(amdoss_ops_transpose_bshd(ops, rs->att_bhsd, rs->att_bshd, 1, SEQ_LEN, HEADS_Q, HEAD_D, 0, AMDOSS_DTYPE_BF16));
+    CHECK(kiln_ops_transpose_bshd(ops, rs->att_bhsd, rs->att_bshd, 1, SEQ_LEN, HEADS_Q, HEAD_D, 0, KILN_DTYPE_BF16));
 
     /* O-proj (optional QuEST FHT + INT4 / GSQ SmoothSign QAT!) */
-    const amdoss_gpu_buffer *wo_use = rs->p[P_WO].w;
+    const kiln_gpu_buffer *wo_use = rs->p[P_WO].w;
     if (qat_mode > 0) {
-        CHECK(amdoss_ops_hadamard_fht(ops, rs->p[P_WO].w, rs->wo_fht, DIM, DIM, 64, AMDOSS_DTYPE_BF16));
-        enum amdoss_qat_mode qm = (qat_mode == 1) ? AMDOSS_QAT_QUEST_INT4 : AMDOSS_QAT_GSQ_SMOOTHSIGN;
-        CHECK(amdoss_ops_quest_gsq_fwd(ops, rs->wo_fht, rs->wo_q, rs->wo_alpha,
-                                       DIM, DIM, qm, 1.0f, 0.5f, AMDOSS_DTYPE_BF16));
-        CHECK(amdoss_ops_hadamard_fht(ops, rs->wo_q, rs->wo_q, DIM, DIM, 64, AMDOSS_DTYPE_BF16));
+        CHECK(kiln_ops_hadamard_fht(ops, rs->p[P_WO].w, rs->wo_fht, DIM, DIM, 64, KILN_DTYPE_BF16));
+        enum kiln_qat_mode qm = (qat_mode == 1) ? KILN_QAT_QUEST_INT4 : KILN_QAT_GSQ_SMOOTHSIGN;
+        CHECK(kiln_ops_quest_gsq_fwd(ops, rs->wo_fht, rs->wo_q, rs->wo_alpha,
+                                       DIM, DIM, qm, 1.0f, 0.5f, KILN_DTYPE_BF16));
+        CHECK(kiln_ops_hadamard_fht(ops, rs->wo_q, rs->wo_q, DIM, DIM, 64, KILN_DTYPE_BF16));
         wo_use = rs->wo_q;
     }
     gd.a = rs->att_bshd; gd.b = wo_use; gd.c = rs->o_out;
     gd.m = SEQ_LEN; gd.n = DIM; gd.k = DIM; gd.trans_a = 0; gd.trans_b = 1;
-    CHECK(amdoss_ops_gemm_bf16(ops, &gd));
+    CHECK(kiln_ops_gemm_bf16(ops, &gd));
 
     /* Residual 1 + Pre-FFN RMSNorm */
-    CHECK(amdoss_ops_add(ops, rs->x0, rs->o_out, rs->x1, SEQ_LEN * DIM, 1.0f, 1.0f, AMDOSS_DTYPE_BF16));
-    CHECK(amdoss_ops_rmsnorm_fwd(ops, rs->x1, rs->p[P_N_FFN].w, rs->xn2, rs->rstd2,
-                                 SEQ_LEN, DIM, 1e-5f, AMDOSS_DTYPE_BF16));
+    CHECK(kiln_ops_add(ops, rs->x0, rs->o_out, rs->x1, SEQ_LEN * DIM, 1.0f, 1.0f, KILN_DTYPE_BF16));
+    CHECK(kiln_ops_rmsnorm_fwd(ops, rs->x1, rs->p[P_N_FFN].w, rs->xn2, rs->rstd2,
+                                 SEQ_LEN, DIM, 1e-5f, KILN_DTYPE_BF16));
 
     /* Zero-CPU-sync GPU MoE Plan + Grouped MoE + Fused LoRA FFN */
-    CHECK(amdoss_ops_moe_plan(ops, rs->topk_ids, rs->topk_w, rs->moe_cnt, rs->moe_off,
+    CHECK(kiln_ops_moe_plan(ops, rs->topk_ids, rs->topk_w, rs->moe_cnt, rs->moe_off,
                               rs->moe_stok, rs->moe_sslot, rs->moe_sw, SEQ_LEN, MOE_K, MOE_E));
 
-    struct amdoss_ops_moe_gemm_desc mg;
+    struct kiln_ops_moe_gemm_desc mg;
     memset(&mg, 0, sizeof(mg));
     mg.x = rs->xn2; mg.w = rs->p[P_MOE_WG].w;
     mg.lora_a = rs->p[P_LORA_GA].w; mg.lora_b = rs->p[P_LORA_GB].w;
@@ -489,49 +489,49 @@ static int forward_backbone(struct rank_state *rs, int qat_mode) {
     mg.y = rs->moe_g;
     mg.num_tokens = SEQ_LEN; mg.total_slots = SLOTS; mg.num_experts = MOE_E;
     mg.n = MOE_FFN; mg.k = DIM; mg.lora_rank = LORA_R; mg.lora_scale = 0.25f;
-    mg.x_dtype = AMDOSS_DTYPE_BF16; mg.y_dtype = AMDOSS_DTYPE_BF16;
-    CHECK(amdoss_ops_grouped_moe_gemm(ops, &mg));
+    mg.x_dtype = KILN_DTYPE_BF16; mg.y_dtype = KILN_DTYPE_BF16;
+    CHECK(kiln_ops_grouped_moe_gemm(ops, &mg));
 
     mg.w = rs->p[P_MOE_WU].w; mg.lora_a = rs->p[P_LORA_UA].w; mg.lora_b = rs->p[P_LORA_UB].w;
     mg.y = rs->moe_u;
-    CHECK(amdoss_ops_grouped_moe_gemm(ops, &mg));
+    CHECK(kiln_ops_grouped_moe_gemm(ops, &mg));
 
-    CHECK(amdoss_ops_swiglu_fwd(ops, rs->moe_g, rs->moe_u, rs->moe_act,
-                                SLOTS * MOE_FFN, AMDOSS_DTYPE_BF16));
+    CHECK(kiln_ops_swiglu_fwd(ops, rs->moe_g, rs->moe_u, rs->moe_act,
+                                SLOTS * MOE_FFN, KILN_DTYPE_BF16));
 
     /* Down projection operates directly on slot-indexed moe_act (NULL sorted_tokens = identity!) */
     mg.x = rs->moe_act; mg.w = rs->p[P_MOE_WD].w;
     mg.lora_a = rs->p[P_LORA_DA].w; mg.lora_b = rs->p[P_LORA_DB].w;
     mg.sorted_tokens = NULL; mg.y = rs->moe_d;
     mg.num_tokens = SLOTS; mg.n = DIM; mg.k = MOE_FFN;
-    CHECK(amdoss_ops_grouped_moe_gemm(ops, &mg));
+    CHECK(kiln_ops_grouped_moe_gemm(ops, &mg));
 
-    CHECK(amdoss_ops_moe_combine_fwd(ops, rs->moe_d, rs->moe_stok, rs->moe_sw,
-                                     rs->moe_comb, SEQ_LEN, SLOTS, DIM, AMDOSS_DTYPE_BF16));
+    CHECK(kiln_ops_moe_combine_fwd(ops, rs->moe_d, rs->moe_stok, rs->moe_sw,
+                                     rs->moe_comb, SEQ_LEN, SLOTS, DIM, KILN_DTYPE_BF16));
 
     /* Residual 2 + Final RMSNorm */
-    CHECK(amdoss_ops_add(ops, rs->x1, rs->moe_comb, rs->x2, SEQ_LEN * DIM, 1.0f, 1.0f, AMDOSS_DTYPE_BF16));
-    CHECK(amdoss_ops_rmsnorm_fwd(ops, rs->x2, rs->p[P_N_OUT].w, rs->xn_out, rs->rstd_out,
-                                 SEQ_LEN, DIM, 1e-5f, AMDOSS_DTYPE_BF16));
+    CHECK(kiln_ops_add(ops, rs->x1, rs->moe_comb, rs->x2, SEQ_LEN * DIM, 1.0f, 1.0f, KILN_DTYPE_BF16));
+    CHECK(kiln_ops_rmsnorm_fwd(ops, rs->x2, rs->p[P_N_OUT].w, rs->xn_out, rs->rstd_out,
+                                 SEQ_LEN, DIM, 1e-5f, KILN_DTYPE_BF16));
     return 0;
 }
 
 /* Full GPU backward pass starting from rs->dx_f32 = dL/d(xn_out) (F32). */
 static int backward_backbone(struct rank_state *rs, int qat_mode) {
-    amdoss_ops_ctx *ops = rs->ops;
+    kiln_ops_ctx *ops = rs->ops;
 
     /* Final RMSNorm Bwd: dx_f32 (d_xn_out) -> d2_f32 (d_x2), p[P_N_OUT].g */
-    CHECK(amdoss_ops_cast(ops, rs->dx_f32, AMDOSS_DTYPE_F32, rs->dx_bf16, AMDOSS_DTYPE_BF16, SEQ_LEN * DIM));
-    CHECK(amdoss_ops_rmsnorm_bwd(ops, rs->dx_bf16, rs->x2, rs->p[P_N_OUT].w, rs->rstd_out,
-                                 rs->dx_bf16, rs->p[P_N_OUT].g, NULL, SEQ_LEN, DIM, AMDOSS_DTYPE_BF16));
-    CHECK(amdoss_ops_cast(ops, rs->dx_bf16, AMDOSS_DTYPE_BF16, rs->d2_f32, AMDOSS_DTYPE_F32, SEQ_LEN * DIM));
+    CHECK(kiln_ops_cast(ops, rs->dx_f32, KILN_DTYPE_F32, rs->dx_bf16, KILN_DTYPE_BF16, SEQ_LEN * DIM));
+    CHECK(kiln_ops_rmsnorm_bwd(ops, rs->dx_bf16, rs->x2, rs->p[P_N_OUT].w, rs->rstd_out,
+                                 rs->dx_bf16, rs->p[P_N_OUT].g, NULL, SEQ_LEN, DIM, KILN_DTYPE_BF16));
+    CHECK(kiln_ops_cast(ops, rs->dx_bf16, KILN_DTYPE_BF16, rs->d2_f32, KILN_DTYPE_F32, SEQ_LEN * DIM));
 
     /* MoE Combine Bwd -> dmoe_d (F32) */
-    CHECK(amdoss_ops_moe_combine_bwd(ops, rs->d2_f32, rs->moe_stok, rs->moe_sw,
-                                     rs->dmoe_d, SEQ_LEN, SLOTS, DIM, AMDOSS_DTYPE_F32));
+    CHECK(kiln_ops_moe_combine_bwd(ops, rs->d2_f32, rs->moe_stok, rs->moe_sw,
+                                     rs->dmoe_d, SEQ_LEN, SLOTS, DIM, KILN_DTYPE_F32));
 
     /* MoE Down + LoRA Bwd -> dmoe_act (F32), dW_down, dLoRA_DA, dLoRA_DB */
-    struct amdoss_ops_moe_bwd_desc mb;
+    struct kiln_ops_moe_bwd_desc mb;
     memset(&mb, 0, sizeof(mb));
     mb.x = rs->moe_act; mb.w = rs->p[P_MOE_WD].w;
     mb.lora_a = rs->p[P_LORA_DA].w; mb.lora_b = rs->p[P_LORA_DB].w;
@@ -540,13 +540,13 @@ static int backward_backbone(struct rank_state *rs, int qat_mode) {
     mb.d_lora_a = rs->p[P_LORA_DA].g; mb.d_lora_b = rs->p[P_LORA_DB].g;
     mb.num_tokens = SLOTS; mb.total_slots = SLOTS; mb.num_experts = MOE_E;
     mb.n = DIM; mb.k = MOE_FFN; mb.lora_rank = LORA_R; mb.lora_scale = 0.25f;
-    mb.x_dtype = AMDOSS_DTYPE_BF16; mb.dy_dtype = AMDOSS_DTYPE_F32; mb.zero_grads = 1;
-    CHECK(amdoss_ops_grouped_moe_bwd(ops, &mb));
+    mb.x_dtype = KILN_DTYPE_BF16; mb.dy_dtype = KILN_DTYPE_F32; mb.zero_grads = 1;
+    CHECK(kiln_ops_grouped_moe_bwd(ops, &mb));
 
     /* SwiGLU Bwd */
-    CHECK(amdoss_ops_cast(ops, rs->dmoe_act, AMDOSS_DTYPE_F32, rs->dmoe_act_bf16, AMDOSS_DTYPE_BF16, SLOTS * MOE_FFN));
-    CHECK(amdoss_ops_swiglu_bwd(ops, rs->dmoe_act_bf16, rs->moe_g, rs->moe_u,
-                                rs->dmoe_g, rs->dmoe_u, SLOTS * MOE_FFN, AMDOSS_DTYPE_BF16));
+    CHECK(kiln_ops_cast(ops, rs->dmoe_act, KILN_DTYPE_F32, rs->dmoe_act_bf16, KILN_DTYPE_BF16, SLOTS * MOE_FFN));
+    CHECK(kiln_ops_swiglu_bwd(ops, rs->dmoe_act_bf16, rs->moe_g, rs->moe_u,
+                                rs->dmoe_g, rs->dmoe_u, SLOTS * MOE_FFN, KILN_DTYPE_BF16));
 
     /* MoE Gate & Up + LoRA Bwd -> dmoe_x1 + dmoe_x2 */
     mb.x = rs->xn2; mb.w = rs->p[P_MOE_WG].w;
@@ -555,112 +555,112 @@ static int backward_backbone(struct rank_state *rs, int qat_mode) {
     mb.d_x = rs->dmoe_x1; mb.d_w = rs->p[P_MOE_WG].g;
     mb.d_lora_a = rs->p[P_LORA_GA].g; mb.d_lora_b = rs->p[P_LORA_GB].g;
     mb.num_tokens = SEQ_LEN; mb.n = MOE_FFN; mb.k = DIM;
-    mb.dy_dtype = AMDOSS_DTYPE_BF16; mb.zero_grads = 1;
-    CHECK(amdoss_ops_grouped_moe_bwd(ops, &mb));
+    mb.dy_dtype = KILN_DTYPE_BF16; mb.zero_grads = 1;
+    CHECK(kiln_ops_grouped_moe_bwd(ops, &mb));
 
     mb.w = rs->p[P_MOE_WU].w;
     mb.lora_a = rs->p[P_LORA_UA].w; mb.lora_b = rs->p[P_LORA_UB].w;
     mb.d_y = rs->dmoe_u; mb.d_x = rs->dmoe_x2; mb.d_w = rs->p[P_MOE_WU].g;
     mb.d_lora_a = rs->p[P_LORA_UA].g; mb.d_lora_b = rs->p[P_LORA_UB].g;
-    CHECK(amdoss_ops_grouped_moe_bwd(ops, &mb));
+    CHECK(kiln_ops_grouped_moe_bwd(ops, &mb));
 
-    CHECK(amdoss_ops_add(ops, rs->dmoe_x1, rs->dmoe_x2, rs->dmoe_x1, SEQ_LEN * DIM, 1.0f, 1.0f, AMDOSS_DTYPE_F32));
+    CHECK(kiln_ops_add(ops, rs->dmoe_x1, rs->dmoe_x2, rs->dmoe_x1, SEQ_LEN * DIM, 1.0f, 1.0f, KILN_DTYPE_F32));
 
     /* Pre-FFN RMSNorm Bwd + Residual 2 add -> d1_f32 (d_x1) */
-    CHECK(amdoss_ops_cast(ops, rs->dmoe_x1, AMDOSS_DTYPE_F32, rs->dx_bf16, AMDOSS_DTYPE_BF16, SEQ_LEN * DIM));
-    CHECK(amdoss_ops_rmsnorm_bwd(ops, rs->dx_bf16, rs->x1, rs->p[P_N_FFN].w, rs->rstd2,
-                                 rs->dx_bf16, rs->p[P_N_FFN].g, NULL, SEQ_LEN, DIM, AMDOSS_DTYPE_BF16));
-    CHECK(amdoss_ops_cast(ops, rs->dx_bf16, AMDOSS_DTYPE_BF16, rs->d1_f32, AMDOSS_DTYPE_F32, SEQ_LEN * DIM));
-    CHECK(amdoss_ops_add(ops, rs->d1_f32, rs->d2_f32, rs->d1_f32, SEQ_LEN * DIM, 1.0f, 1.0f, AMDOSS_DTYPE_F32));
+    CHECK(kiln_ops_cast(ops, rs->dmoe_x1, KILN_DTYPE_F32, rs->dx_bf16, KILN_DTYPE_BF16, SEQ_LEN * DIM));
+    CHECK(kiln_ops_rmsnorm_bwd(ops, rs->dx_bf16, rs->x1, rs->p[P_N_FFN].w, rs->rstd2,
+                                 rs->dx_bf16, rs->p[P_N_FFN].g, NULL, SEQ_LEN, DIM, KILN_DTYPE_BF16));
+    CHECK(kiln_ops_cast(ops, rs->dx_bf16, KILN_DTYPE_BF16, rs->d1_f32, KILN_DTYPE_F32, SEQ_LEN * DIM));
+    CHECK(kiln_ops_add(ops, rs->d1_f32, rs->d2_f32, rs->d1_f32, SEQ_LEN * DIM, 1.0f, 1.0f, KILN_DTYPE_F32));
 
     /* O-proj Bwd (dAtt = d1 @ Wo, dWo = d1^T @ att_bshd) + optional QAT STE! */
-    CHECK(amdoss_ops_cast(ops, rs->d1_f32, AMDOSS_DTYPE_F32, rs->do_bf16, AMDOSS_DTYPE_BF16, SEQ_LEN * DIM));
-    struct amdoss_ops_gemm_desc gd;
+    CHECK(kiln_ops_cast(ops, rs->d1_f32, KILN_DTYPE_F32, rs->do_bf16, KILN_DTYPE_BF16, SEQ_LEN * DIM));
+    struct kiln_ops_gemm_desc gd;
     memset(&gd, 0, sizeof(gd));
     gd.a = rs->do_bf16; gd.b = (qat_mode > 0) ? rs->wo_q : rs->p[P_WO].w; gd.c = rs->do_f32;
     gd.m = SEQ_LEN; gd.n = DIM; gd.k = DIM; gd.trans_a = 0; gd.trans_b = 0; gd.alpha = 1.0f;
-    gd.out_dtype = AMDOSS_DTYPE_F32;
-    CHECK(amdoss_ops_gemm_bf16(ops, &gd));
+    gd.out_dtype = KILN_DTYPE_F32;
+    CHECK(kiln_ops_gemm_bf16(ops, &gd));
 
     gd.a = rs->do_bf16; gd.b = rs->att_bshd; gd.c = (qat_mode > 0) ? rs->dwo_tmp : rs->p[P_WO].g;
-    gd.m = DIM; gd.n = DIM; gd.k = SEQ_LEN; gd.trans_a = 1; gd.trans_b = 0; gd.out_dtype = AMDOSS_DTYPE_F32;
-    CHECK(amdoss_ops_gemm_bf16(ops, &gd));
+    gd.m = DIM; gd.n = DIM; gd.k = SEQ_LEN; gd.trans_a = 1; gd.trans_b = 0; gd.out_dtype = KILN_DTYPE_F32;
+    CHECK(kiln_ops_gemm_bf16(ops, &gd));
     if (qat_mode > 0) {
-        enum amdoss_qat_mode qm = (qat_mode == 1) ? AMDOSS_QAT_QUEST_INT4 : AMDOSS_QAT_GSQ_SMOOTHSIGN;
-        CHECK(amdoss_ops_hadamard_fht(ops, rs->dwo_tmp, rs->dwo_tmp, DIM, DIM, 64, AMDOSS_DTYPE_F32));
-        CHECK(amdoss_ops_cast(ops, rs->wo_fht, AMDOSS_DTYPE_BF16, rs->p[P_WO].g, AMDOSS_DTYPE_F32, DIM * DIM));
-        CHECK(amdoss_ops_quest_gsq_bwd(ops, rs->dwo_tmp, rs->p[P_WO].g, rs->wo_alpha,
-                                       rs->p[P_WO].g, DIM, DIM, qm, 1.5f, 0.5f, AMDOSS_DTYPE_F32));
-        CHECK(amdoss_ops_hadamard_fht(ops, rs->p[P_WO].g, rs->p[P_WO].g, DIM, DIM, 64, AMDOSS_DTYPE_F32));
+        enum kiln_qat_mode qm = (qat_mode == 1) ? KILN_QAT_QUEST_INT4 : KILN_QAT_GSQ_SMOOTHSIGN;
+        CHECK(kiln_ops_hadamard_fht(ops, rs->dwo_tmp, rs->dwo_tmp, DIM, DIM, 64, KILN_DTYPE_F32));
+        CHECK(kiln_ops_cast(ops, rs->wo_fht, KILN_DTYPE_BF16, rs->p[P_WO].g, KILN_DTYPE_F32, DIM * DIM));
+        CHECK(kiln_ops_quest_gsq_bwd(ops, rs->dwo_tmp, rs->p[P_WO].g, rs->wo_alpha,
+                                       rs->p[P_WO].g, DIM, DIM, qm, 1.5f, 0.5f, KILN_DTYPE_F32));
+        CHECK(kiln_ops_hadamard_fht(ops, rs->p[P_WO].g, rs->p[P_WO].g, DIM, DIM, 64, KILN_DTYPE_F32));
     }
 
     /* FlashAttention Bwd */
-    CHECK(amdoss_ops_cast(ops, rs->do_f32, AMDOSS_DTYPE_F32, rs->do_bf16, AMDOSS_DTYPE_BF16, SEQ_LEN * DIM));
-    CHECK(amdoss_ops_transpose_bshd(ops, rs->do_bf16, rs->datt_bhsd, 1, SEQ_LEN, HEADS_Q, HEAD_D, 1, AMDOSS_DTYPE_BF16));
-    struct amdoss_ops_flash_attn_desc fa;
+    CHECK(kiln_ops_cast(ops, rs->do_f32, KILN_DTYPE_F32, rs->do_bf16, KILN_DTYPE_BF16, SEQ_LEN * DIM));
+    CHECK(kiln_ops_transpose_bshd(ops, rs->do_bf16, rs->datt_bhsd, 1, SEQ_LEN, HEADS_Q, HEAD_D, 1, KILN_DTYPE_BF16));
+    struct kiln_ops_flash_attn_desc fa;
     memset(&fa, 0, sizeof(fa));
     fa.q = rs->q_bhsd; fa.k = rs->k_bhsd; fa.v = rs->v_bhsd; fa.doc_ids = rs->doc_ids;
     fa.o = rs->att_bhsd; fa.lse = rs->att_lse; fa.d_o = rs->datt_bhsd;
     fa.d_q = rs->dq_bhsd; fa.d_k = rs->dk_bhsd; fa.d_v = rs->dv_bhsd;
     fa.batch = 1; fa.heads_q = HEADS_Q; fa.heads_kv = HEADS_K;
     fa.seq_len = SEQ_LEN; fa.head_dim = HEAD_D; fa.window_size = 16; fa.causal = 1;
-    fa.dtype = AMDOSS_DTYPE_BF16;
-    CHECK(amdoss_ops_flash_attn_bwd(ops, &fa));
+    fa.dtype = KILN_DTYPE_BF16;
+    CHECK(kiln_ops_flash_attn_bwd(ops, &fa));
 
     /* Transpose back + RoPE Bwd */
-    CHECK(amdoss_ops_transpose_bshd(ops, rs->dq_bhsd, rs->dq_bshd, 1, SEQ_LEN, HEADS_Q, HEAD_D, 0, AMDOSS_DTYPE_F32));
-    CHECK(amdoss_ops_transpose_bshd(ops, rs->dk_bhsd, rs->dk_bshd, 1, SEQ_LEN, HEADS_K, HEAD_D, 0, AMDOSS_DTYPE_F32));
-    CHECK(amdoss_ops_transpose_bshd(ops, rs->dv_bhsd, rs->dv_bshd, 1, SEQ_LEN, HEADS_K, HEAD_D, 0, AMDOSS_DTYPE_F32));
+    CHECK(kiln_ops_transpose_bshd(ops, rs->dq_bhsd, rs->dq_bshd, 1, SEQ_LEN, HEADS_Q, HEAD_D, 0, KILN_DTYPE_F32));
+    CHECK(kiln_ops_transpose_bshd(ops, rs->dk_bhsd, rs->dk_bshd, 1, SEQ_LEN, HEADS_K, HEAD_D, 0, KILN_DTYPE_F32));
+    CHECK(kiln_ops_transpose_bshd(ops, rs->dv_bhsd, rs->dv_bshd, 1, SEQ_LEN, HEADS_K, HEAD_D, 0, KILN_DTYPE_F32));
 
-    CHECK(amdoss_ops_cast(ops, rs->dq_bshd, AMDOSS_DTYPE_F32, rs->dq_ro, AMDOSS_DTYPE_BF16, SEQ_LEN * DIM));
-    CHECK(amdoss_ops_cast(ops, rs->dk_bshd, AMDOSS_DTYPE_F32, rs->dk_ro, AMDOSS_DTYPE_BF16, SEQ_LEN * KV_DIM));
-    CHECK(amdoss_ops_cast(ops, rs->dv_bshd, AMDOSS_DTYPE_F32, rs->dv_bf16, AMDOSS_DTYPE_BF16, SEQ_LEN * KV_DIM));
+    CHECK(kiln_ops_cast(ops, rs->dq_bshd, KILN_DTYPE_F32, rs->dq_ro, KILN_DTYPE_BF16, SEQ_LEN * DIM));
+    CHECK(kiln_ops_cast(ops, rs->dk_bshd, KILN_DTYPE_F32, rs->dk_ro, KILN_DTYPE_BF16, SEQ_LEN * KV_DIM));
+    CHECK(kiln_ops_cast(ops, rs->dv_bshd, KILN_DTYPE_F32, rs->dv_bf16, KILN_DTYPE_BF16, SEQ_LEN * KV_DIM));
 
-    CHECK(amdoss_ops_rope_bwd(ops, rs->dq_ro, rs->cos_sin, NULL, rs->dq_bf16,
-                              SEQ_LEN, HEADS_Q, HEAD_D, AMDOSS_DTYPE_BF16));
-    CHECK(amdoss_ops_rope_bwd(ops, rs->dk_ro, rs->cos_sin, NULL, rs->dk_bf16,
-                              SEQ_LEN, HEADS_K, HEAD_D, AMDOSS_DTYPE_BF16));
+    CHECK(kiln_ops_rope_bwd(ops, rs->dq_ro, rs->cos_sin, NULL, rs->dq_bf16,
+                              SEQ_LEN, HEADS_Q, HEAD_D, KILN_DTYPE_BF16));
+    CHECK(kiln_ops_rope_bwd(ops, rs->dk_ro, rs->cos_sin, NULL, rs->dk_bf16,
+                              SEQ_LEN, HEADS_K, HEAD_D, KILN_DTYPE_BF16));
 
     /* Q, K, V Bwd: dW and d_xn1 */
     gd.a = rs->dq_bf16; gd.b = rs->xn1; gd.c = rs->p[P_WQ].g;
-    gd.m = DIM; gd.n = DIM; gd.k = SEQ_LEN; gd.trans_a = 1; gd.trans_b = 0; gd.out_dtype = AMDOSS_DTYPE_F32;
-    CHECK(amdoss_ops_gemm_bf16(ops, &gd));
+    gd.m = DIM; gd.n = DIM; gd.k = SEQ_LEN; gd.trans_a = 1; gd.trans_b = 0; gd.out_dtype = KILN_DTYPE_F32;
+    CHECK(kiln_ops_gemm_bf16(ops, &gd));
     gd.a = rs->dk_bf16; gd.c = rs->p[P_WK].g; gd.m = KV_DIM;
-    CHECK(amdoss_ops_gemm_bf16(ops, &gd));
+    CHECK(kiln_ops_gemm_bf16(ops, &gd));
     gd.a = rs->dv_bf16; gd.c = rs->p[P_WV].g; gd.m = KV_DIM;
-    CHECK(amdoss_ops_gemm_bf16(ops, &gd));
+    CHECK(kiln_ops_gemm_bf16(ops, &gd));
 
     gd.a = rs->dq_bf16; gd.b = rs->p[P_WQ].w; gd.c = rs->dxn1_f32;
-    gd.m = SEQ_LEN; gd.n = DIM; gd.k = DIM; gd.trans_a = 0; gd.trans_b = 0; gd.out_dtype = AMDOSS_DTYPE_F32;
-    CHECK(amdoss_ops_gemm_bf16(ops, &gd));
+    gd.m = SEQ_LEN; gd.n = DIM; gd.k = DIM; gd.trans_a = 0; gd.trans_b = 0; gd.out_dtype = KILN_DTYPE_F32;
+    CHECK(kiln_ops_gemm_bf16(ops, &gd));
     gd.a = rs->dk_bf16; gd.b = rs->p[P_WK].w; gd.c = rs->dxn1_tmp; gd.k = KV_DIM;
-    CHECK(amdoss_ops_gemm_bf16(ops, &gd));
-    CHECK(amdoss_ops_add(ops, rs->dxn1_f32, rs->dxn1_tmp, rs->dxn1_f32, SEQ_LEN * DIM, 1.0f, 1.0f, AMDOSS_DTYPE_F32));
+    CHECK(kiln_ops_gemm_bf16(ops, &gd));
+    CHECK(kiln_ops_add(ops, rs->dxn1_f32, rs->dxn1_tmp, rs->dxn1_f32, SEQ_LEN * DIM, 1.0f, 1.0f, KILN_DTYPE_F32));
     gd.a = rs->dv_bf16; gd.b = rs->p[P_WV].w; gd.c = rs->dxn1_tmp; gd.k = KV_DIM;
-    CHECK(amdoss_ops_gemm_bf16(ops, &gd));
-    CHECK(amdoss_ops_add(ops, rs->dxn1_f32, rs->dxn1_tmp, rs->dxn1_f32, SEQ_LEN * DIM, 1.0f, 1.0f, AMDOSS_DTYPE_F32));
+    CHECK(kiln_ops_gemm_bf16(ops, &gd));
+    CHECK(kiln_ops_add(ops, rs->dxn1_f32, rs->dxn1_tmp, rs->dxn1_f32, SEQ_LEN * DIM, 1.0f, 1.0f, KILN_DTYPE_F32));
 
     /* Pre-Attn RMSNorm Bwd + Residual 1 add + Embedding Bwd */
-    CHECK(amdoss_ops_cast(ops, rs->dxn1_f32, AMDOSS_DTYPE_F32, rs->dx_bf16, AMDOSS_DTYPE_BF16, SEQ_LEN * DIM));
-    CHECK(amdoss_ops_rmsnorm_bwd(ops, rs->dx_bf16, rs->x0, rs->p[P_N_ATTN].w, rs->rstd1,
-                                 rs->dx_bf16, rs->p[P_N_ATTN].g, NULL, SEQ_LEN, DIM, AMDOSS_DTYPE_BF16));
-    CHECK(amdoss_ops_cast(ops, rs->dx_bf16, AMDOSS_DTYPE_BF16, rs->dx_f32, AMDOSS_DTYPE_F32, SEQ_LEN * DIM));
-    CHECK(amdoss_ops_add(ops, rs->dx_f32, rs->d1_f32, rs->dx_f32, SEQ_LEN * DIM, 1.0f, 1.0f, AMDOSS_DTYPE_F32));
+    CHECK(kiln_ops_cast(ops, rs->dxn1_f32, KILN_DTYPE_F32, rs->dx_bf16, KILN_DTYPE_BF16, SEQ_LEN * DIM));
+    CHECK(kiln_ops_rmsnorm_bwd(ops, rs->dx_bf16, rs->x0, rs->p[P_N_ATTN].w, rs->rstd1,
+                                 rs->dx_bf16, rs->p[P_N_ATTN].g, NULL, SEQ_LEN, DIM, KILN_DTYPE_BF16));
+    CHECK(kiln_ops_cast(ops, rs->dx_bf16, KILN_DTYPE_BF16, rs->dx_f32, KILN_DTYPE_F32, SEQ_LEN * DIM));
+    CHECK(kiln_ops_add(ops, rs->dx_f32, rs->d1_f32, rs->dx_f32, SEQ_LEN * DIM, 1.0f, 1.0f, KILN_DTYPE_F32));
 
-    CHECK(amdoss_ops_embedding_bwd(ops, rs->tok_ids, rs->dx_f32, rs->p[P_EMB].g,
-                                   SEQ_LEN, VOCAB, DIM, AMDOSS_DTYPE_F32, 1));
+    CHECK(kiln_ops_embedding_bwd(ops, rs->tok_ids, rs->dx_f32, rs->p[P_EMB].g,
+                                   SEQ_LEN, VOCAB, DIM, KILN_DTYPE_F32, 1));
     return 0;
 }
 
 /* Clip global L2 grad norm on rank, AllReduce across ranks, and step hybrid optimizers. */
-static int sync_and_step(struct rank_state *ranks, uint32_t world, amdoss_coll_group *coll,
+static int sync_and_step(struct rank_state *ranks, uint32_t world, kiln_coll_group *coll,
                          uint32_t step, float lr, int update_lm_head) {
     /* 1. Direct XGMI P2P AllReduce (MEAN) on every trainable gradient */
     if (coll && world > 1u) {
         for (int i = 0; i < ACTIVE_PARAMS; ++i) {
             if (!update_lm_head && i == P_LM_HEAD) continue;
-            amdoss_gpu_buffer *gbufs[2] = {ranks[0].p[i].g, ranks[1].p[i].g};
-            CHECK(amdoss_coll_allreduce_f32(coll, gbufs, ranks[0].p[i].numel, AMDOSS_COLL_MEAN));
+            kiln_gpu_buffer *gbufs[2] = {ranks[0].p[i].g, ranks[1].p[i].g};
+            CHECK(kiln_coll_allreduce_f32(coll, gbufs, ranks[0].p[i].numel, KILN_COLL_MEAN));
         }
     }
 
@@ -670,9 +670,9 @@ static int sync_and_step(struct rank_state *ranks, uint32_t world, amdoss_coll_g
         for (int i = 0; i < ACTIVE_PARAMS; ++i) {
             if (!update_lm_head && i == P_LM_HEAD) continue;
             uint32_t np = 0;
-            CHECK(amdoss_ops_grad_norm_sq(ranks[r].ops, ranks[r].p[i].g, ranks[r].p[i].numel,
-                                          AMDOSS_DTYPE_F32, ranks[r].norm_partials, 1024u, &np));
-            CHECK(amdoss_ops_sync(ranks[r].ops, 5000));
+            CHECK(kiln_ops_grad_norm_sq(ranks[r].ops, ranks[r].p[i].g, ranks[r].p[i].numel,
+                                          KILN_DTYPE_F32, ranks[r].norm_partials, 1024u, &np));
+            CHECK(kiln_ops_sync(ranks[r].ops, 5000));
             float part[1024];
             CHECK(download_buf(ranks[r].norm_partials, part, np * 4u));
             for (uint32_t k = 0; k < np; ++k) sq_sum += (double)part[k];
@@ -686,8 +686,8 @@ static int sync_and_step(struct rank_state *ranks, uint32_t world, amdoss_coll_g
             float sc = 1.0f / (gnorm + 1e-6f);
             for (int i = 0; i < ACTIVE_PARAMS; ++i) {
                 if (!update_lm_head && i == P_LM_HEAD) continue;
-                CHECK(amdoss_ops_scale(ranks[r].ops, ranks[r].p[i].g, ranks[r].p[i].numel,
-                                       sc, AMDOSS_DTYPE_F32));
+                CHECK(kiln_ops_scale(ranks[r].ops, ranks[r].p[i].g, ranks[r].p[i].numel,
+                                       sc, KILN_DTYPE_F32));
             }
         }
 
@@ -695,7 +695,7 @@ static int sync_and_step(struct rank_state *ranks, uint32_t world, amdoss_coll_g
         for (int i = 0; i < ACTIVE_PARAMS; ++i) {
             if (!update_lm_head && i == P_LM_HEAD) continue;
             struct train_param *tp = &ranks[r].p[i];
-            struct amdoss_ops_opt_desc od;
+            struct kiln_ops_opt_desc od;
             memset(&od, 0, sizeof(od));
             od.param = tp->w;
             od.grad = tp->g;
@@ -705,40 +705,40 @@ static int sync_and_step(struct rank_state *ranks, uint32_t world, amdoss_coll_g
             od.state_vs = tp->vs;
             od.numel = tp->numel;
             od.block_size = 256u;
-            od.grad_dtype = AMDOSS_DTYPE_F32;
+            od.grad_dtype = KILN_DTYPE_F32;
             od.step = step;
             od.seed = 2026u;
-            od.salt = amdoss_opt_name_salt(tp->name);
+            od.salt = kiln_opt_name_salt(tp->name);
             od.cwd = 1;
             od.eps = 1e-8f;
             od.weight_decay = 0.01f;
 
             if (tp->kind == PK_DION3) {
-                od.rule = AMDOSS_OPT_DION3;
-                od.param_dtype = AMDOSS_DTYPE_BF16;
-                od.round_mode = AMDOSS_OPT_ROUND_STOCHASTIC;
+                od.rule = KILN_OPT_DION3;
+                od.param_dtype = KILN_DTYPE_BF16;
+                od.round_mode = KILN_OPT_ROUND_STOCHASTIC;
                 od.scratch = ranks[r].dion_scratch;
                 od.mat_slices = tp->slices; od.mat_rows = tp->rows; od.mat_cols = tp->cols;
                 od.lr = lr * 0.5f; od.beta1 = 0.90f; od.rho = 0.2f; od.polar_express = 1;
             } else if (tp->kind == PK_ADAMW4) {
-                od.rule = AMDOSS_OPT_ADAMW4BIT;
-                od.param_dtype = AMDOSS_DTYPE_BF16;
-                od.round_mode = AMDOSS_OPT_ROUND_STOCHASTIC;
+                od.rule = KILN_OPT_ADAMW4BIT;
+                od.param_dtype = KILN_DTYPE_BF16;
+                od.round_mode = KILN_OPT_ROUND_STOCHASTIC;
                 od.lr = lr; od.beta1 = 0.9f; od.beta2 = 0.99f;
             } else if (tp->kind == PK_ADAMW8) {
-                od.rule = AMDOSS_OPT_ADAMW8BIT;
-                od.param_dtype = AMDOSS_DTYPE_BF16;
-                od.round_mode = AMDOSS_OPT_ROUND_STOCHASTIC;
+                od.rule = KILN_OPT_ADAMW8BIT;
+                od.param_dtype = KILN_DTYPE_BF16;
+                od.round_mode = KILN_OPT_ROUND_STOCHASTIC;
                 od.lr = lr * 1.5f; od.beta1 = 0.9f; od.beta2 = 0.99f;
             } else {
-                od.rule = AMDOSS_OPT_ADAMW;
-                od.param_dtype = AMDOSS_DTYPE_F32;
-                od.round_mode = AMDOSS_OPT_ROUND_NEAREST;
+                od.rule = KILN_OPT_ADAMW;
+                od.param_dtype = KILN_DTYPE_F32;
+                od.round_mode = KILN_OPT_ROUND_NEAREST;
                 od.lr = lr; od.beta1 = 0.9f; od.beta2 = 0.99f;
             }
-            CHECK(amdoss_ops_opt_step_ex(ranks[r].ops, &od));
+            CHECK(kiln_ops_opt_step_ex(ranks[r].ops, &od));
         }
-        CHECK(amdoss_ops_sync(ranks[r].ops, 5000));
+        CHECK(kiln_ops_sync(ranks[r].ops, 5000));
     }
     return 0;
 }
@@ -766,25 +766,25 @@ static int verify_bit_identical(struct rank_state *ranks, uint32_t world, const 
 int main(void) {
     char paths[8][64];
     uint32_t ngpus = 0;
-    if (amdoss_gpu_enumerate(paths, 8, &ngpus) != 0 || ngpus == 0) {
+    if (kiln_gpu_enumerate(paths, 8, &ngpus) != 0 || ngpus == 0) {
         printf("SKIP: no AMD GPU detected\n");
         return 77;
     }
 
-    amdoss_gpu *gpus[2] = {NULL, NULL};
+    kiln_gpu *gpus[2] = {NULL, NULL};
     uint32_t world = 0;
     for (uint32_t i = 0; i < ngpus && world < 2u; ++i) {
-        amdoss_gpu *g = NULL;
-        if (amdoss_gpu_open(paths[i], &g) != 0) continue;
-        amdoss_kfd *kfd = NULL;
-        if (amdoss_kfd_open(NULL, amdoss_gpu_fd(g), &kfd) != 0) {
-            amdoss_gpu_close(g);
+        kiln_gpu *g = NULL;
+        if (kiln_gpu_open(paths[i], &g) != 0) continue;
+        kiln_kfd *kfd = NULL;
+        if (kiln_kfd_open(NULL, kiln_gpu_fd(g), &kfd) != 0) {
+            kiln_gpu_close(g);
             continue;
         }
-        uint32_t gfx = amdoss_kfd_gfx_version(kfd);
-        amdoss_kfd_close(kfd);
+        uint32_t gfx = kiln_kfd_gfx_version(kfd);
+        kiln_kfd_close(kfd);
         if (gfx != 90402u) {
-            amdoss_gpu_close(g);
+            kiln_gpu_close(g);
             continue;
         }
         gpus[world++] = g;
@@ -794,11 +794,11 @@ int main(void) {
         return 77;
     }
 
-    amdoss_coll_group *coll = NULL;
+    kiln_coll_group *coll = NULL;
     if (world > 1u) {
-        CHECK(amdoss_coll_group_create(gpus, world, 16u * 1024u * 1024u, &coll));
-        struct amdoss_coll_info ci;
-        amdoss_coll_group_info(coll, &ci);
+        CHECK(kiln_coll_group_create(gpus, world, 16u * 1024u * 1024u, &coll));
+        struct kiln_coll_info ci;
+        kiln_coll_group_info(coll, &ci);
         printf("E2E_TRAIN: world=%u xgmi_mesh=%u min_bw=%uMB/s xgmi_q=%u gpu_red=%u\n",
                ci.world_size, ci.xgmi_full_mesh, ci.min_link_bw_mb_s,
                ci.using_xgmi_queues, ci.using_gpu_reduce);
@@ -819,7 +819,7 @@ int main(void) {
             CHECK(prepare_batch(&ranks[r], r, step));
             CHECK(forward_backbone(&ranks[r], 0));
 
-            struct amdoss_ops_cce_desc cce;
+            struct kiln_ops_cce_desc cce;
             memset(&cce, 0, sizeof(cce));
             cce.hidden = ranks[r].xn_out;
             cce.lm_head = ranks[r].p[P_LM_HEAD].w;
@@ -830,10 +830,10 @@ int main(void) {
             cce.d_lm_head = ranks[r].p[P_LM_HEAD].g;
             cce.num_tokens = SEQ_LEN; cce.hidden_dim = DIM; cce.vocab_size = VOCAB;
             cce.inv_scale = 1.0f / (float)(SEQ_LEN - 2u);
-            cce.dtype = AMDOSS_DTYPE_BF16; cce.zero_d_lm_head = 1;
-            CHECK(amdoss_ops_cut_cross_entropy_fb(ranks[r].ops, &cce));
+            cce.dtype = KILN_DTYPE_BF16; cce.zero_d_lm_head = 1;
+            CHECK(kiln_ops_cut_cross_entropy_fb(ranks[r].ops, &cce));
             CHECK(backward_backbone(&ranks[r], 0));
-            CHECK(amdoss_ops_sync(ranks[r].ops, 5000));
+            CHECK(kiln_ops_sync(ranks[r].ops, 5000));
 
             float hloss[SEQ_LEN];
             CHECK(download_buf(ranks[r].loss_buf, hloss, sizeof(hloss)));
@@ -872,17 +872,17 @@ int main(void) {
 
     /* Validate 2:4 Sparse FP8 pruning + SMFMAC projection on trained W_q weights */
     {
-        amdoss_gpu_buffer *a_fp8 = NULL, *b_sp = NULL, *b_meta = NULL, *c_sp = NULL;
+        kiln_gpu_buffer *a_fp8 = NULL, *b_sp = NULL, *b_meta = NULL, *c_sp = NULL;
         CHECK(alloc_vram(gpus[0], SEQ_LEN * DIM, &a_fp8));
         CHECK(alloc_vram(gpus[0], DIM * (DIM / 2u), &b_sp));
         CHECK(alloc_vram(gpus[0], DIM * (DIM / 8u), &b_meta));
         CHECK(alloc_vram(gpus[0], SEQ_LEN * DIM * 4u, &c_sp));
-        CHECK(amdoss_ops_repack_bf16_to_fp8(ranks[0].ops, ranks[0].xn1, a_fp8, SEQ_LEN * DIM, 1.0f));
-        CHECK(amdoss_ops_prune_2to4_fp8(ranks[0].ops, ranks[0].p[P_WQ].w, AMDOSS_DTYPE_BF16,
+        CHECK(kiln_ops_repack_bf16_to_fp8(ranks[0].ops, ranks[0].xn1, a_fp8, SEQ_LEN * DIM, 1.0f));
+        CHECK(kiln_ops_prune_2to4_fp8(ranks[0].ops, ranks[0].p[P_WQ].w, KILN_DTYPE_BF16,
                                         b_sp, b_meta, DIM, DIM, 1.0f));
-        CHECK(amdoss_ops_gemm_sparse_fp8(ranks[0].ops, a_fp8, b_sp, b_meta, c_sp, NULL,
-                                         SEQ_LEN, DIM, DIM, 1.0f, AMDOSS_DTYPE_F32, AMDOSS_EPILOGUE_NONE));
-        CHECK(amdoss_ops_sync(ranks[0].ops, 5000));
+        CHECK(kiln_ops_gemm_sparse_fp8(ranks[0].ops, a_fp8, b_sp, b_meta, c_sp, NULL,
+                                         SEQ_LEN, DIM, DIM, 1.0f, KILN_DTYPE_F32, KILN_EPILOGUE_NONE));
+        CHECK(kiln_ops_sync(ranks[0].ops, 5000));
         float hc[SEQ_LEN * DIM];
         CHECK(download_buf(c_sp, hc, sizeof(hc)));
         for (size_t i = 0; i < SEQ_LEN * DIM; ++i) {
@@ -891,8 +891,8 @@ int main(void) {
                 return 1;
             }
         }
-        amdoss_gpu_buffer_free(a_fp8); amdoss_gpu_buffer_free(b_sp);
-        amdoss_gpu_buffer_free(b_meta); amdoss_gpu_buffer_free(c_sp);
+        kiln_gpu_buffer_free(a_fp8); kiln_gpu_buffer_free(b_sp);
+        kiln_gpu_buffer_free(b_meta); kiln_gpu_buffer_free(c_sp);
         printf("SPARSE_FP8 PASS: trained W_q pruned 2:4 + SMFMAC verified finite\n");
     }
 
@@ -905,7 +905,7 @@ int main(void) {
         for (uint32_t r = 0; r < world; ++r) {
             CHECK(prepare_batch(&ranks[r], r, s));
             CHECK(forward_backbone(&ranks[r], qm));
-            struct amdoss_ops_cce_desc cce;
+            struct kiln_ops_cce_desc cce;
             memset(&cce, 0, sizeof(cce));
             cce.hidden = ranks[r].xn_out; cce.lm_head = ranks[r].p[P_LM_HEAD].w;
             cce.targets = ranks[r].targets; cce.out_loss = ranks[r].loss_buf;
@@ -913,10 +913,10 @@ int main(void) {
             cce.d_lm_head = ranks[r].p[P_LM_HEAD].g;
             cce.num_tokens = SEQ_LEN; cce.hidden_dim = DIM; cce.vocab_size = VOCAB;
             cce.inv_scale = 1.0f / (float)(SEQ_LEN - 2u);
-            cce.dtype = AMDOSS_DTYPE_BF16; cce.zero_d_lm_head = 1;
-            CHECK(amdoss_ops_cut_cross_entropy_fb(ranks[r].ops, &cce));
+            cce.dtype = KILN_DTYPE_BF16; cce.zero_d_lm_head = 1;
+            CHECK(kiln_ops_cut_cross_entropy_fb(ranks[r].ops, &cce));
             CHECK(backward_backbone(&ranks[r], qm));
-            CHECK(amdoss_ops_sync(ranks[r].ops, 5000));
+            CHECK(kiln_ops_sync(ranks[r].ops, 5000));
             float hloss[SEQ_LEN];
             CHECK(download_buf(ranks[r].loss_buf, hloss, sizeof(hloss)));
             float rsum = 0.0f; int cnt = 0;
@@ -940,8 +940,8 @@ int main(void) {
     /* ---- Phase 3: In-VRAM Q4 Repack + PM4_IB Rollout Decode + 8 CISPO/K3-KL RLVR Steps ---- */
     {
         /* 3a. Zero-copy in-VRAM BF16 -> Q4 weight repack + PM4_IB captured decode rollout */
-        amdoss_gpu_buffer *wq_q4 = NULL, *wq_sc = NULL, *dec_x = NULL, *dec_y = NULL;
-        amdoss_gpu_buffer *kv_k = NULL, *kv_v = NULL, *po = NULL, *plse = NULL, *ao = NULL;
+        kiln_gpu_buffer *wq_q4 = NULL, *wq_sc = NULL, *dec_x = NULL, *dec_y = NULL;
+        kiln_gpu_buffer *kv_k = NULL, *kv_v = NULL, *po = NULL, *plse = NULL, *ao = NULL;
         CHECK(alloc_vram(gpus[0], DIM * (DIM / 2u), &wq_q4));
         CHECK(alloc_vram(gpus[0], DIM * (DIM / 32u) * 4u, &wq_sc));
         CHECK(alloc_vram(gpus[0], DIM * 4u, &dec_x));
@@ -952,28 +952,28 @@ int main(void) {
         CHECK(alloc_vram(gpus[0], HEADS_Q * 4u * 4u, &plse));
         CHECK(alloc_vram(gpus[0], HEADS_Q * HEAD_D * 4u, &ao));
 
-        CHECK(amdoss_ops_repack_bf16_to_q4(ranks[0].ops, ranks[0].p[P_WQ].w, wq_q4, wq_sc, DIM, DIM));
-        CHECK(amdoss_ops_sync(ranks[0].ops, 5000));
+        CHECK(kiln_ops_repack_bf16_to_q4(ranks[0].ops, ranks[0].p[P_WQ].w, wq_q4, wq_sc, DIM, DIM));
+        CHECK(kiln_ops_sync(ranks[0].ops, 5000));
 
-        amdoss_gpu_graph *g_roll = NULL;
-        CHECK(amdoss_gpu_graph_begin(gpus[0], &g_roll));
-        CHECK(amdoss_ops_decode_q4_gemv(ranks[0].ops, dec_x, wq_q4, wq_sc, dec_y, DIM, DIM, 0));
-        CHECK(amdoss_ops_decode_gqa_flash(ranks[0].ops, dec_y, kv_k, kv_v, po, plse, ao,
+        kiln_gpu_graph *g_roll = NULL;
+        CHECK(kiln_gpu_graph_begin(gpus[0], &g_roll));
+        CHECK(kiln_ops_decode_q4_gemv(ranks[0].ops, dec_x, wq_q4, wq_sc, dec_y, DIM, DIM, 0));
+        CHECK(kiln_ops_decode_gqa_flash(ranks[0].ops, dec_y, kv_k, kv_v, po, plse, ao,
                                           HEADS_Q, HEADS_K, SEQ_LEN, HEAD_D, 4u));
-        CHECK(amdoss_gpu_graph_end(gpus[0], g_roll));
+        CHECK(kiln_gpu_graph_end(gpus[0], g_roll));
         for (int i = 0; i < 4; ++i) {
-            CHECK(amdoss_gpu_graph_replay(gpus[0], g_roll));
-            CHECK(amdoss_gpu_wait_idle(gpus[0], 5000));
+            CHECK(kiln_gpu_graph_replay(gpus[0], g_roll));
+            CHECK(kiln_gpu_wait_idle(gpus[0], 5000));
         }
-        amdoss_gpu_graph_destroy(g_roll);
-        amdoss_gpu_buffer_free(wq_q4); amdoss_gpu_buffer_free(wq_sc);
-        amdoss_gpu_buffer_free(dec_x); amdoss_gpu_buffer_free(dec_y);
-        amdoss_gpu_buffer_free(kv_k); amdoss_gpu_buffer_free(kv_v);
-        amdoss_gpu_buffer_free(po); amdoss_gpu_buffer_free(plse); amdoss_gpu_buffer_free(ao);
+        kiln_gpu_graph_destroy(g_roll);
+        kiln_gpu_buffer_free(wq_q4); kiln_gpu_buffer_free(wq_sc);
+        kiln_gpu_buffer_free(dec_x); kiln_gpu_buffer_free(dec_y);
+        kiln_gpu_buffer_free(kv_k); kiln_gpu_buffer_free(kv_v);
+        kiln_gpu_buffer_free(po); kiln_gpu_buffer_free(plse); kiln_gpu_buffer_free(ao);
 
         /* 3b. 8 On-Policy CISPO + Schulman K3-KL RLVR Policy-Gradient Steps */
-        amdoss_gpu_buffer *old_lp[2] = {NULL, NULL}, *ref_lp[2] = {NULL, NULL};
-        amdoss_gpu_buffer *adv[2] = {NULL, NULL}, *cur_lp[2] = {NULL, NULL};
+        kiln_gpu_buffer *old_lp[2] = {NULL, NULL}, *ref_lp[2] = {NULL, NULL};
+        kiln_gpu_buffer *adv[2] = {NULL, NULL}, *cur_lp[2] = {NULL, NULL};
         float h_adv[SEQ_LEN];
         for (uint32_t t = 0; t < SEQ_LEN; ++t) h_adv[t] = 1.0f; /* positively rewarded completions */
         for (uint32_t r = 0; r < world; ++r) {
@@ -986,7 +986,7 @@ int main(void) {
             /* Snapshot reference + old rollout log-probs before RLVR updates */
             CHECK(prepare_batch(&ranks[r], r, 100u));
             CHECK(forward_backbone(&ranks[r], 0));
-            struct amdoss_ops_cispo_desc cd;
+            struct kiln_ops_cispo_desc cd;
             memset(&cd, 0, sizeof(cd));
             cd.hidden = ranks[r].xn_out; cd.lm_head = ranks[r].p[P_LM_HEAD].w;
             cd.targets = ranks[r].targets; cd.old_logp = old_lp[r]; cd.ref_logp = ref_lp[r];
@@ -994,9 +994,9 @@ int main(void) {
             cd.out_loss = ranks[r].loss_buf; cd.out_lse = ranks[r].lse_buf;
             cd.num_tokens = SEQ_LEN; cd.hidden_dim = DIM; cd.vocab_size = VOCAB;
             cd.eps_low = 0.2f; cd.eps_high = 0.28f; cd.kl_beta = 0.04f;
-            cd.inv_scale = 1.0f / (float)(SEQ_LEN - 2u); cd.dtype = AMDOSS_DTYPE_BF16;
-            CHECK(amdoss_ops_cispo_kl_loss(ranks[r].ops, &cd));
-            CHECK(amdoss_ops_sync(ranks[r].ops, 5000));
+            cd.inv_scale = 1.0f / (float)(SEQ_LEN - 2u); cd.dtype = KILN_DTYPE_BF16;
+            CHECK(kiln_ops_cispo_kl_loss(ranks[r].ops, &cd));
+            CHECK(kiln_ops_sync(ranks[r].ops, 5000));
             float lp0[SEQ_LEN];
             CHECK(download_buf(cur_lp[r], lp0, sizeof(lp0)));
             CHECK(upload_buf(old_lp[r], lp0, sizeof(lp0)));
@@ -1010,7 +1010,7 @@ int main(void) {
             for (uint32_t r = 0; r < world; ++r) {
                 CHECK(prepare_batch(&ranks[r], r, 100u));
                 CHECK(forward_backbone(&ranks[r], 0));
-                struct amdoss_ops_cispo_desc cd;
+                struct kiln_ops_cispo_desc cd;
                 memset(&cd, 0, sizeof(cd));
                 cd.hidden = ranks[r].xn_out; cd.lm_head = ranks[r].p[P_LM_HEAD].w;
                 cd.targets = ranks[r].targets; cd.old_logp = old_lp[r]; cd.ref_logp = ref_lp[r];
@@ -1019,10 +1019,10 @@ int main(void) {
                 cd.d_hidden = ranks[r].dx_f32;
                 cd.num_tokens = SEQ_LEN; cd.hidden_dim = DIM; cd.vocab_size = VOCAB;
                 cd.eps_low = 0.2f; cd.eps_high = 0.28f; cd.kl_beta = 0.04f;
-                cd.inv_scale = 1.0f / (float)(SEQ_LEN - 2u); cd.dtype = AMDOSS_DTYPE_BF16;
-                CHECK(amdoss_ops_cispo_kl_loss(ranks[r].ops, &cd));
+                cd.inv_scale = 1.0f / (float)(SEQ_LEN - 2u); cd.dtype = KILN_DTYPE_BF16;
+                CHECK(kiln_ops_cispo_kl_loss(ranks[r].ops, &cd));
                 CHECK(backward_backbone(&ranks[r], 0));
-                CHECK(amdoss_ops_sync(ranks[r].ops, 5000));
+                CHECK(kiln_ops_sync(ranks[r].ops, 5000));
 
                 float hlp[SEQ_LEN];
                 CHECK(download_buf(cur_lp[r], hlp, sizeof(hlp)));
@@ -1041,8 +1041,8 @@ int main(void) {
             CHECK(sync_and_step(ranks, world, coll, global_step, 0.015f, 0));
         }
         for (uint32_t r = 0; r < world; ++r) {
-            amdoss_gpu_buffer_free(old_lp[r]); amdoss_gpu_buffer_free(ref_lp[r]);
-            amdoss_gpu_buffer_free(adv[r]); amdoss_gpu_buffer_free(cur_lp[r]);
+            kiln_gpu_buffer_free(old_lp[r]); kiln_gpu_buffer_free(ref_lp[r]);
+            kiln_gpu_buffer_free(adv[r]); kiln_gpu_buffer_free(cur_lp[r]);
         }
         CHECK(verify_bit_identical(ranks, world, "Phase3-RLVR"));
         printf("PHASE3 RLVR PASS: in-VRAM Q4 repack + PM4_IB decode + CISPO/K3-KL mean_logp %.4f -> %.4f\n",
@@ -1055,8 +1055,8 @@ int main(void) {
     }
 
     for (uint32_t r = 0; r < world; ++r) free_rank(&ranks[r]);
-    if (coll) amdoss_coll_group_destroy(coll);
-    for (uint32_t r = 0; r < world; ++r) amdoss_gpu_close(gpus[r]);
+    if (coll) kiln_coll_group_destroy(coll);
+    for (uint32_t r = 0; r < world; ++r) kiln_gpu_close(gpus[r]);
     printf("PASS: End-to-End 2x MI325X Training + QAT + RLVR Validation Succeeded!\n");
     return 0;
 }

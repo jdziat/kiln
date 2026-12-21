@@ -1,5 +1,5 @@
-# Run amdoss-aie2p-objdump the way a user would: disassemble a raw program
-# image and a vendor ELF, reassemble each listing with amdoss-aie2p-as, and
+# Run kiln-aie2p-objdump the way a user would: disassemble a raw program
+# image and a vendor ELF, reassemble each listing with kiln-aie2p-as, and
 # check the bytes and the error handling agree.
 
 file(MAKE_DIRECTORY ${OUT})
@@ -7,12 +7,12 @@ file(MAKE_DIRECTORY ${OUT})
 execute_process(COMMAND ${OBJDUMP} --raw ${RAW}
                 OUTPUT_FILE ${OUT}/raw.s RESULT_VARIABLE rc)
 if(NOT rc EQUAL 0)
-  message(FATAL_ERROR "amdoss-aie2p-objdump --raw failed: ${rc}")
+  message(FATAL_ERROR "kiln-aie2p-objdump --raw failed: ${rc}")
 endif()
 execute_process(COMMAND ${OBJDUMP} ${ELF}
                 OUTPUT_FILE ${OUT}/elf.s RESULT_VARIABLE rc)
 if(NOT rc EQUAL 0)
-  message(FATAL_ERROR "amdoss-aie2p-objdump on an ELF failed: ${rc}")
+  message(FATAL_ERROR "kiln-aie2p-objdump on an ELF failed: ${rc}")
 endif()
 
 # The golden listing's instruction text matches llvm-objdump --triple=aie2p

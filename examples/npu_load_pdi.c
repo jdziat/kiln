@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "amdoss/npu.h"
+#include "kiln/npu.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,30 +21,30 @@ int main(int argc, char **argv)
     fclose(file);
     return 1;
   }
-  amdoss_npu *npu = NULL;
-  amdoss_npu_buffer *pdi = NULL;
+  kiln_npu *npu = NULL;
+  kiln_npu_buffer *pdi = NULL;
   uint32_t context = 0;
-  int rc = amdoss_npu_open(&npu, NULL);
+  int rc = kiln_npu_open(&npu, NULL);
   if (rc) goto done;
-  rc = amdoss_npu_buffer_create(npu, (size_t)size, AMDOSS_NPU_BUFFER_DEVICE, &pdi);
+  rc = kiln_npu_buffer_create(npu, (size_t)size, KILN_NPU_BUFFER_DEVICE, &pdi);
   if (rc) goto done;
-  if (fread(amdoss_npu_buffer_map(pdi), 1, (size_t)size, file) != (size_t)size) {
+  if (fread(kiln_npu_buffer_map(pdi), 1, (size_t)size, file) != (size_t)size) {
     rc = -EIO;
     goto done;
   }
-  rc = amdoss_npu_context_create(npu, 1, 0, &context);
+  rc = kiln_npu_context_create(npu, 1, 0, &context);
   if (rc) goto done;
-  struct amdoss_npu_cu cu = {.pdi = pdi, .function = 0};
-  rc = amdoss_npu_context_configure(npu, context, &cu, 1);
+  struct kiln_npu_cu cu = {.pdi = pdi, .function = 0};
+  rc = kiln_npu_context_configure(npu, context, &cu, 1);
   if (!rc) printf("Configured one CU from %ld-byte PDI\n", size);
 done:
   fclose(file);
   if (context) {
-    int destroy_rc = amdoss_npu_context_destroy(npu, context);
+    int destroy_rc = kiln_npu_context_destroy(npu, context);
     if (!rc) rc = destroy_rc;
   }
   /* close also releases BOs, preserving their lifetime through teardown */
-  amdoss_npu_close(npu);
+  kiln_npu_close(npu);
   if (rc) fprintf(stderr, "PDI load: %s (%d)\n", strerror(-rc), rc);
   return rc ? 1 : 0;
 }

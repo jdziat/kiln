@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Run the exact MLIR-AIE npu2_1col 16 MiB passthrough fixture.
 
-Requires a shared amdoss_npu library and externally compiled artifacts. Hashes
+Requires a shared kiln_npu library and externally compiled artifacts. Hashes
 restrict this example to the inspected PDI and instruction layout; this is
 not a general transaction loader.
 """
@@ -36,7 +36,7 @@ def main():
     ptr, u32, u64, size = C.c_void_p, C.c_uint32, C.c_uint64, C.c_size_t
 
     def bind(name, types, result=C.c_int):
-        fn = getattr(lib, "amdoss_npu_" + name)
+        fn = getattr(lib, "kiln_npu_" + name)
         fn.argtypes, fn.restype = types, result
         return fn
 

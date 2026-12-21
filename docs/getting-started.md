@@ -1,6 +1,6 @@
 # Getting Started
 
-Build `amdoss`, verify your AMD GPU and XDNA NPU with `amdoss-smi`, and run the offline or live-hardware test suite in under two minutes — with zero ROCm, XRT, LLVM, or MLIR-AIE installation required.
+Build `kiln`, verify your AMD GPU and XDNA NPU with `kiln-smi`, and run the offline or live-hardware test suite in under two minutes — with zero ROCm, XRT, LLVM, or MLIR-AIE installation required.
 
 ## Prerequisites
 
@@ -25,20 +25,20 @@ sudo usermod -aG render,video "$USER"
 
 ## Build from Source
 
-`amdoss` ships four CMake presets in [CMakePresets.json](../CMakePresets.json):
+`kiln` ships four CMake presets in [CMakePresets.json](../CMakePresets.json):
 
 | Preset | Build directory | Output | Intended use |
 | --- | --- | --- | --- |
-| `release` | `build/` | Static libraries (`libamdoss_*.a`) + 12 CLIs | Default optimized build and CTest suite |
-| `shared` | `build-shared/` | Shared libraries (`libamdoss_*.so`) + 12 CLIs | Python `ctypes` bindings and dynamic linking |
+| `release` | `build/` | Static libraries (`libkiln_*.a`) + 12 CLIs | Default optimized build and CTest suite |
+| `shared` | `build-shared/` | Shared libraries (`libkiln_*.so`) + 12 CLIs | Python `ctypes` bindings and dynamic linking |
 | `debug` | `build-debug/` | Unoptimized build with full debug symbols | GDB/LLDB debugging |
 | `asan` | `build-asan/` | AddressSanitizer + UndefinedBehaviorSanitizer | Memory safety and UB verification |
 
 Configure, compile, and run the test suite:
 
 ```sh
-git clone https://github.com/jdziat/amd-gpu-npu-oss.git
-cd amd-gpu-npu-oss
+git clone https://github.com/jdziat/kiln.git
+cd kiln
 
 cmake --preset release
 cmake --build --preset release -j$(nproc)
@@ -51,17 +51,17 @@ Tests that require a live AMD GPU or XDNA NPU return CTest's skip code (`77`) wh
 
 ## Verify Your Hardware
 
-Run `amdoss-smi` to inspect GPU identity, compute/SDMA IP versions, KFD GFX target, VRAM/GTT totals, live sensors, and XDNA NPU AIE array status in one command:
+Run `kiln-smi` to inspect GPU identity, compute/SDMA IP versions, KFD GFX target, VRAM/GTT totals, live sensors, and XDNA NPU AIE array status in one command:
 
 ```sh
-./build/amdoss-smi
-./build/amdoss-smi --json
+./build/kiln-smi
+./build/kiln-smi --json
 ```
 
 Run the reproducible microbenchmark suite (GFX11 assembly, KFD AQL sync and chained async dispatch, DRM PM4 CS, SDMA 6.0 copy, and NPU DMA/bf16 GEMM):
 
 ```sh
-./build/amdoss-bench --iters 1000 --fixtures build/fixtures
+./build/kiln-bench --iters 1000 --fixtures build/fixtures
 ```
 
 ## Install and Consume from CMake or `pkg-config`
@@ -76,22 +76,22 @@ cmake --install build-shared --prefix /usr/local
 
 ### CMake (`find_package`)
 
-`find_package(amdoss REQUIRED)` exports the namespaced targets `amdoss::gpu`, `amdoss::kfd`, `amdoss::npu`, `amdoss::hetero`, and `amdoss::asm`, along with the `amdoss_add_gpu_kernel()` and `amdoss_add_npu_kernel()` CMake helpers:
+`find_package(kiln REQUIRED)` exports the namespaced targets `kiln::gpu`, `kiln::kfd`, `kiln::npu`, `kiln::hetero`, and `kiln::asm`, along with the `kiln_add_gpu_kernel()` and `kiln_add_npu_kernel()` CMake helpers:
 
 ```cmake
 cmake_minimum_required(VERSION 3.21)
-project(my_amdoss_app C)
+project(my_kiln_app C)
 
-find_package(amdoss REQUIRED)
+find_package(kiln REQUIRED)
 
 add_executable(my_app main.c)
-target_link_libraries(my_app PRIVATE amdoss::hetero amdoss::asm)
+target_link_libraries(my_app PRIVATE kiln::hetero kiln::asm)
 ```
 
-For in-tree embedding (such as the `AMDOSS0` backend in `llama.cpp`), you can also consume the repository directly via `add_subdirectory()` without a prior install step.
+For in-tree embedding (such as the `KILN0` backend in `llama.cpp`), you can also consume the repository directly via `add_subdirectory()` without a prior install step.
 
 ### `pkg-config`
 
 ```sh
-cc -std=c11 app.c $(pkg-config --cflags --libs amdoss) -o app
+cc -std=c11 app.c $(pkg-config --cflags --libs kiln) -o app
 ```

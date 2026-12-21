@@ -1,6 +1,0 @@
-@PACKAGE_INIT@
-
-include("${CMAKE_CURRENT_LIST_DIR}/amdossTargets.cmake")
-# amdoss_add_gpu_kernel() and amdoss_add_npu_kernel(), driving the exported
-# amdoss::amdoss-as, amdoss::amdoss-aie2p-as and amdoss::amdoss-npu-* tools.
-include("${CMAKE_CURRENT_LIST_DIR}/amdossKernel.cmake")

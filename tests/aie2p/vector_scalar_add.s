@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 // AIE2P core program for MLIR-AIE vector_scalar_add (tile 0,2), written as
-// assembly so amdoss can rebuild the kernel without LLVM-AIE.
+// assembly so kiln can rebuild the kernel without LLVM-AIE.
 // LLVM-AIE left this program's call return addresses unaligned (0x14 and
 // 0x4f0), so keep its exact bytes instead of padding them to 16.
 .return_align 0

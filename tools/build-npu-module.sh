@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# build-npu-module.sh - build the renamed NPU module (amdoss) out-of-tree
+# build-npu-module.sh - build the renamed NPU module (kiln) out-of-tree
 # against the running kernel's headers.
 #
 # The module source lives at driver/amdxdna (our buildable, renamed copy of
@@ -10,7 +10,7 @@
 #   -I$(src)/../../include/uapi   and   -I$(src)/../../include
 # the build has to happen in a tree whose driver/amdxdna sits beside an
 # include/ directory. We create exactly that as a disposable tree under
-# .build/amdoss-module, populated with links so no source is ever retyped.
+# .build/kiln-module, populated with links so no source is ever retyped.
 #
 # Nothing is written under /lib/modules and no external module framework is
 # used: the only make invocation is against the headers of the running kernel.
@@ -35,15 +35,15 @@ MODULE_INCLUDE="${REPO_ROOT}/driver/include"
 VENDOR_CONFIGURE="${REPO_ROOT}/driver/vendor/configure_kernel.sh"
 
 BUILD_ROOT="${REPO_ROOT}/.build"
-BUILD_TREE="${BUILD_ROOT}/amdoss-module"
+BUILD_TREE="${BUILD_ROOT}/kiln-module"
 BUILD_MODDIR="${BUILD_TREE}/driver/amdxdna"
 BUILD_INCLUDE="${BUILD_TREE}/include"
 KO_OUT_DIR="${REPO_ROOT}/build"
-KO_OUT="${KO_OUT_DIR}/amdoss.ko"
+KO_OUT="${KO_OUT_DIR}/kiln.ko"
 
 # Version string handed to the source on the command line; it never edits a
 # source file to set the module version.
-MODULE_VER="amdoss-0.1"
+MODULE_VER="kiln-0.1"
 
 # ---- Clean mode --------------------------------------------------------
 
@@ -115,7 +115,7 @@ make -C "${KERNEL_BUILD}" M="${BUILD_MODDIR}" \
 # ---- 4. Collect the built .ko and report it ---------------------------
 
 BUILT_KO=""
-for cand in "${BUILD_MODDIR}/amdoss.ko" "${BUILD_MODDIR}"/*.ko; do
+for cand in "${BUILD_MODDIR}/kiln.ko" "${BUILD_MODDIR}"/*.ko; do
 	if [ -f "${cand}" ]; then
 		BUILT_KO="${cand}"
 		break
@@ -130,7 +130,7 @@ mkdir -p "${KO_OUT_DIR}"
 cp -f "${BUILT_KO}" "${KO_OUT}"
 # Also keep a copy inside the disposable build tree.
 mkdir -p "${BUILD_TREE}/build"
-cp -f "${BUILT_KO}" "${BUILD_TREE}/build/amdoss.ko"
+cp -f "${BUILT_KO}" "${BUILD_TREE}/build/kiln.ko"
 
 echo ">>> built module: ${BUILT_KO}"
 echo ">>> installed to: ${KO_OUT}"

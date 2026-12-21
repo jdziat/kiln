@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* libamdoss_ops Module 4: Bit-exact GGML_OP_OPT_STEP_EX optimizers
+/* libkiln_ops Module 4: Bit-exact GGML_OP_OPT_STEP_EX optimizers
  * (SplitMix64 BF16+SR, AdamW, 8-bit AdamW, 4-bit ZIP-SR AdamW, 8/4-bit Lion,
  * Cautious, CWD, and Polar Express Gram Newton-Schulz MeqMuon / NorMuon / Dion3). */
 #ifndef _POSIX_C_SOURCE
@@ -20,11 +20,11 @@ static uint64_t opt_stream_key(uint32_t seed, uint32_t salt, uint32_t step, uint
     uint64_t k = ((uint64_t)seed << 32 | (uint64_t)salt) ^
                  ((uint64_t)step * 0x9E3779B97F4A7C15ULL +
                   (uint64_t)stream * 0xD1B54A32D192ED03ULL);
-    return amdoss_opt_sr_mix64(k);
+    return kiln_opt_sr_mix64(k);
 }
 
 /* Helper: emit bit-exact F32 -> BF16 conversion (either RN or SplitMix64 SR
- * depending on (s_flags & 4), matching amdoss_opt_f32_to_bf16_sr() bit-for-bit!).
+ * depending on (s_flags & 4), matching kiln_opt_f32_to_bf16_sr() bit-for-bit!).
  * v_val = f32 input (overwritten with u16 BF16 in low 16 bits).
  * v_rnd = 32-bit random word from ops_emit_splitmix64_u32.
  * v_t0, v_t1, v_t2 = scratch VGPRs. */
@@ -66,7 +66,7 @@ static void emit_f32_to_bf16_opt(struct ops_sb *s, int v_val, int v_rnd, int s_f
         v_val, v_t0, lbl);
 }
 
-/* Helper: emit decoupled WD + update matching amdoss_opt_apply_update() (with CWD!).
+/* Helper: emit decoupled WD + update matching kiln_opt_apply_update() (with CWD!).
  * v_w = weight (updated in place), v_upd = update direction (before lr),
  * v_delta = lr * v_upd, s_lr, s_wd, s_flags (bit 16 = CWD). Scratch: v_t0, v_t1. */
 static void emit_apply_update_cwd(struct ops_sb *s, int v_w, int v_upd, int v_delta,
@@ -1070,7 +1070,7 @@ static const char k_dion3_norm_src[] =
 
 /* ---- Module Lookup & Public Entry Point -------------------------------- */
 
-const char *ops_opt_kernel_src(enum amdoss_ops_kid kid, char **owned_out) {
+const char *ops_opt_kernel_src(enum kiln_ops_kid kid, char **owned_out) {
     *owned_out = NULL;
     switch (kid) {
     case OPS_KID_OPT_ADAMW:        *owned_out = gen_opt_adamw(); return *owned_out;
@@ -1087,7 +1087,7 @@ const char *ops_opt_kernel_src(enum amdoss_ops_kid kid, char **owned_out) {
     }
 }
 
-static int launch_mat_gemm_f32(amdoss_ops_ctx *ctx, const struct ka_mat_gemm_f32 *kg) {
+static int launch_mat_gemm_f32(kiln_ops_ctx *ctx, const struct ka_mat_gemm_f32 *kg) {
     if ((kg->m % 64u == 0) && (kg->n % 64u == 0) && (kg->k % 16u == 0)) {
         return ops_launch(ctx, OPS_KID_OPT_MAT_GEMM_F32_MFMA, 256u, 1u, 1u,
                           kg->n / 64u, kg->m / 64u, kg->slices, kg, 1);
@@ -1096,7 +1096,7 @@ static int launch_mat_gemm_f32(amdoss_ops_ctx *ctx, const struct ka_mat_gemm_f32
                       (kg->n + 15u) / 16u, (kg->m + 15u) / 16u, kg->slices, kg, 1);
 }
 
-static int run_matrix_opt(amdoss_ops_ctx *ctx, const struct amdoss_ops_opt_desc *d) {
+static int run_matrix_opt(kiln_ops_ctx *ctx, const struct kiln_ops_opt_desc *d) {
     if (!d->state_m || !d->scratch || !d->mat_rows || !d->mat_cols) return -EINVAL;
     uint32_t L = d->mat_slices ? d->mat_slices : 1u;
     uint32_t R = d->mat_rows, C = d->mat_cols;
@@ -1108,9 +1108,9 @@ static int run_matrix_opt(amdoss_ops_ctx *ctx, const struct amdoss_ops_opt_desc 
     uint64_t x_bytes = d->numel * sizeof(float);
     uint64_t g_bytes = (uint64_t)L * (uint64_t)thin * (uint64_t)thin * sizeof(float);
     uint64_t need_scratch = x_bytes * 2u + g_bytes * 3u;
-    if (amdoss_gpu_buffer_size(d->scratch) < need_scratch) return -ENOSPC;
+    if (kiln_gpu_buffer_size(d->scratch) < need_scratch) return -ENOSPC;
 
-    uint64_t base = amdoss_gpu_buffer_address(d->scratch);
+    uint64_t base = kiln_gpu_buffer_address(d->scratch);
     uint64_t va_x0 = base;
     uint64_t va_x1 = va_x0 + x_bytes;
     uint64_t va_a  = va_x1 + x_bytes;
@@ -1119,25 +1119,25 @@ static int run_matrix_opt(amdoss_ops_ctx *ctx, const struct amdoss_ops_opt_desc 
 
     /* 1. Momentum update + Frobenius normalization -> va_x0 */
     struct ka_muon_mom km = {
-        .grad_va = amdoss_gpu_buffer_address(d->grad),
-        .mom_va = amdoss_gpu_buffer_address(d->state_m),
+        .grad_va = kiln_gpu_buffer_address(d->grad),
+        .mom_va = kiln_gpu_buffer_address(d->state_m),
         .x_va = va_x0,
         .slices = L, .slice_elems = (uint32_t)slice_elems,
-        .flags = (d->grad_dtype == AMDOSS_DTYPE_BF16 ? 1u : 0u) |
-                 (d->rule == AMDOSS_OPT_NORMUON ? 2u : 0u),
+        .flags = (d->grad_dtype == KILN_DTYPE_BF16 ? 1u : 0u) |
+                 (d->rule == KILN_OPT_NORMUON ? 2u : 0u),
         .beta1 = d->beta1,
     };
     int r = ops_launch(ctx, OPS_KID_OPT_MUON_MOM, 64u, 1u, 1u, L, 1u, 1u, &km, 1);
     if (r != 0) return r;
 
     /* 2. Polar Express / quintic Gram Newton-Schulz iterations (5 for Muon, 7 for Dion3!) */
-    int n_steps = (d->rule == AMDOSS_OPT_DION3) ? AMDOSS_OPT_DION3_GRAM_STEPS : AMDOSS_OPT_NS_STEPS;
-    int use_pe = d->polar_express || (d->rule == AMDOSS_OPT_DION3);
+    int n_steps = (d->rule == KILN_OPT_DION3) ? KILN_OPT_DION3_GRAM_STEPS : KILN_OPT_NS_STEPS;
+    int use_pe = d->polar_express || (d->rule == KILN_OPT_DION3);
     uint64_t cur_x = va_x0, nxt_x = va_x1;
 
     for (int st = 0; st < n_steps; ++st) {
-        float ca = AMDOSS_OPT_NS_A, cb = AMDOSS_OPT_NS_B, cc = AMDOSS_OPT_NS_C;
-        if (use_pe) amdoss_opt_polar_express_coeffs(st, &ca, &cb, &cc);
+        float ca = KILN_OPT_NS_A, cb = KILN_OPT_NS_B, cc = KILN_OPT_NS_C;
+        if (use_pe) kiln_opt_polar_express_coeffs(st, &ca, &cb, &cc);
 
         /* A = X @ X^T (if R <= C) or X^T @ X (if R > C) */
         struct ka_mat_gemm_f32 kg1 = {
@@ -1179,9 +1179,9 @@ static int run_matrix_opt(amdoss_ops_ctx *ctx, const struct amdoss_ops_opt_desc 
     }
 
     /* 3. For Dion3, apply error-feedback residual update on state_m */
-    if (d->rule == AMDOSS_OPT_DION3) {
+    if (d->rule == KILN_OPT_DION3) {
         struct ka_dion3_norm kd = {
-            .mom_va = amdoss_gpu_buffer_address(d->state_m),
+            .mom_va = kiln_gpu_buffer_address(d->state_m),
             .lowrank_va = cur_x,
             .numel = (uint32_t)d->numel,
             .feedback_scale = 1.0f - d->beta1,
@@ -1195,13 +1195,13 @@ static int run_matrix_opt(amdoss_ops_ctx *ctx, const struct amdoss_ops_opt_desc 
     float rho = (d->rho == 0.0f) ? 0.2f : d->rho;
     float aspect = sqrtf((float)(R > C ? R : C) / (float)(R < C ? R : C));
     struct ka_muon_apply ka = {
-        .param_va = amdoss_gpu_buffer_address(d->param),
+        .param_va = kiln_gpu_buffer_address(d->param),
         .upd_va = cur_x,
         .elem_offset = d->elem_offset,
         .key0 = opt_stream_key(d->seed, d->salt, d->step, 0u),
         .numel = (uint32_t)d->numel,
-        .flags = (d->param_dtype == AMDOSS_DTYPE_BF16 ? 1u : 0u) |
-                 (d->round_mode == AMDOSS_OPT_ROUND_STOCHASTIC ? 4u : 0u) |
+        .flags = (d->param_dtype == KILN_DTYPE_BF16 ? 1u : 0u) |
+                 (d->round_mode == KILN_OPT_ROUND_STOCHASTIC ? 4u : 0u) |
                  (d->cwd ? 0x10000u : 0u),
         .lr = d->lr, .wd = d->weight_decay, .scale = rho * aspect, .pad = 0,
     };
@@ -1209,20 +1209,20 @@ static int run_matrix_opt(amdoss_ops_ctx *ctx, const struct amdoss_ops_opt_desc 
                       ((uint32_t)d->numel + 63u) / 64u, 1u, 1u, &ka, 1);
 }
 
-int amdoss_ops_opt_step_ex(amdoss_ops_ctx *ctx, const struct amdoss_ops_opt_desc *d) {
+int kiln_ops_opt_step_ex(kiln_ops_ctx *ctx, const struct kiln_ops_opt_desc *d) {
     if (!ctx || !d || !d->param || !d->grad || !d->numel || d->numel > (UINT32_MAX / 4u))
         return -EINVAL;
-    if (d->param_dtype != AMDOSS_DTYPE_F32 && d->param_dtype != AMDOSS_DTYPE_BF16)
+    if (d->param_dtype != KILN_DTYPE_F32 && d->param_dtype != KILN_DTYPE_BF16)
         return -EINVAL;
-    if (d->grad_dtype != AMDOSS_DTYPE_F32 && d->grad_dtype != AMDOSS_DTYPE_BF16)
+    if (d->grad_dtype != KILN_DTYPE_F32 && d->grad_dtype != KILN_DTYPE_BF16)
         return -EINVAL;
-    uint64_t p_bytes = d->numel * (d->param_dtype == AMDOSS_DTYPE_BF16 ? 2u : 4u);
-    uint64_t g_bytes = d->numel * (d->grad_dtype == AMDOSS_DTYPE_BF16 ? 2u : 4u);
-    if (amdoss_gpu_buffer_size(d->param) < p_bytes || amdoss_gpu_buffer_size(d->grad) < g_bytes)
+    uint64_t p_bytes = d->numel * (d->param_dtype == KILN_DTYPE_BF16 ? 2u : 4u);
+    uint64_t g_bytes = d->numel * (d->grad_dtype == KILN_DTYPE_BF16 ? 2u : 4u);
+    if (kiln_gpu_buffer_size(d->param) < p_bytes || kiln_gpu_buffer_size(d->grad) < g_bytes)
         return -ENOSPC;
 
-    if (d->rule == AMDOSS_OPT_MEQMUON || d->rule == AMDOSS_OPT_NORMUON ||
-        d->rule == AMDOSS_OPT_DION3) {
+    if (d->rule == KILN_OPT_MEQMUON || d->rule == KILN_OPT_NORMUON ||
+        d->rule == KILN_OPT_DION3) {
         return run_matrix_opt(ctx, d);
     }
 
@@ -1238,23 +1238,23 @@ int amdoss_ops_opt_step_ex(amdoss_ops_ctx *ctx, const struct amdoss_ops_opt_desc
 
     struct ka_opt_elem ka;
     memset(&ka, 0, sizeof(ka));
-    ka.param_va = amdoss_gpu_buffer_address(d->param);
-    ka.grad_va = amdoss_gpu_buffer_address(d->grad);
-    ka.m_va = d->state_m ? amdoss_gpu_buffer_address(d->state_m) : 0ULL;
-    ka.v_va = d->state_v ? amdoss_gpu_buffer_address(d->state_v) : 0ULL;
-    ka.ms_va = d->state_ms ? amdoss_gpu_buffer_address(d->state_ms) : 0ULL;
-    ka.vs_va = d->state_vs ? amdoss_gpu_buffer_address(d->state_vs) : 0ULL;
+    ka.param_va = kiln_gpu_buffer_address(d->param);
+    ka.grad_va = kiln_gpu_buffer_address(d->grad);
+    ka.m_va = d->state_m ? kiln_gpu_buffer_address(d->state_m) : 0ULL;
+    ka.v_va = d->state_v ? kiln_gpu_buffer_address(d->state_v) : 0ULL;
+    ka.ms_va = d->state_ms ? kiln_gpu_buffer_address(d->state_ms) : 0ULL;
+    ka.vs_va = d->state_vs ? kiln_gpu_buffer_address(d->state_vs) : 0ULL;
     ka.elem_offset = d->elem_offset;
     ka.key0 = opt_stream_key(d->seed, d->salt, step, 0u);
     ka.key1 = opt_stream_key(d->seed, d->salt, step, 1u);
     ka.key2 = opt_stream_key(d->seed, d->salt, step, 2u);
     ka.numel = (uint32_t)d->numel;
-    ka.flags = (d->param_dtype == AMDOSS_DTYPE_BF16 ? 1u : 0u) |
-               (d->grad_dtype == AMDOSS_DTYPE_BF16 ? 2u : 0u) |
-               (d->round_mode == AMDOSS_OPT_ROUND_STOCHASTIC ? 4u : 0u) |
+    ka.flags = (d->param_dtype == KILN_DTYPE_BF16 ? 1u : 0u) |
+               (d->grad_dtype == KILN_DTYPE_BF16 ? 2u : 0u) |
+               (d->round_mode == KILN_OPT_ROUND_STOCHASTIC ? 4u : 0u) |
                (d->cautious ? 0x100u : 0u) |
                (d->cwd ? 0x10000u : 0u) |
-               (d->rule == AMDOSS_OPT_LION4BIT ? 0x1000000u : 0u);
+               (d->rule == KILN_OPT_LION4BIT ? 0x1000000u : 0u);
     ka.lr = d->lr;
     ka.beta1 = d->beta1;
     ka.beta2 = d->beta2;
@@ -1265,37 +1265,37 @@ int amdoss_ops_opt_step_ex(amdoss_ops_ctx *ctx, const struct amdoss_ops_opt_desc
     ka.inv_sqrt_bc2 = sqrtf(b2h);
 
     switch (d->rule) {
-    case AMDOSS_OPT_ADAMW:
+    case KILN_OPT_ADAMW:
         if (!d->state_m || !d->state_v) return -EINVAL;
-        if (amdoss_gpu_buffer_size(d->state_m) < d->numel * sizeof(float) ||
-            amdoss_gpu_buffer_size(d->state_v) < d->numel * sizeof(float))
+        if (kiln_gpu_buffer_size(d->state_m) < d->numel * sizeof(float) ||
+            kiln_gpu_buffer_size(d->state_v) < d->numel * sizeof(float))
             return -ENOSPC;
         return ops_launch(ctx, OPS_KID_OPT_ADAMW, 64u, 1u, 1u,
                           ((uint32_t)d->numel + 63u) / 64u, 1u, 1u, &ka, 1);
-    case AMDOSS_OPT_ADAMW8BIT:
+    case KILN_OPT_ADAMW8BIT:
         if (!d->state_m || !d->state_v || !d->state_ms || !d->state_vs) return -EINVAL;
-        if (amdoss_gpu_buffer_size(d->state_m) < d->numel ||
-            amdoss_gpu_buffer_size(d->state_v) < d->numel ||
-            amdoss_gpu_buffer_size(d->state_ms) < scale_bytes ||
-            amdoss_gpu_buffer_size(d->state_vs) < scale_bytes)
+        if (kiln_gpu_buffer_size(d->state_m) < d->numel ||
+            kiln_gpu_buffer_size(d->state_v) < d->numel ||
+            kiln_gpu_buffer_size(d->state_ms) < scale_bytes ||
+            kiln_gpu_buffer_size(d->state_vs) < scale_bytes)
             return -ENOSPC;
         return ops_launch(ctx, OPS_KID_OPT_ADAMW8BIT, 64u, 1u, 1u,
                           ((uint32_t)d->numel + 255u) / 256u, 1u, 1u, &ka, 1);
-    case AMDOSS_OPT_ADAMW4BIT:
+    case KILN_OPT_ADAMW4BIT:
         if (!d->state_m || !d->state_v || !d->state_ms || !d->state_vs) return -EINVAL;
-        if (amdoss_gpu_buffer_size(d->state_m) < q4_bytes ||
-            amdoss_gpu_buffer_size(d->state_v) < q4_bytes ||
-            amdoss_gpu_buffer_size(d->state_ms) < scale_bytes ||
-            amdoss_gpu_buffer_size(d->state_vs) < scale_bytes)
+        if (kiln_gpu_buffer_size(d->state_m) < q4_bytes ||
+            kiln_gpu_buffer_size(d->state_v) < q4_bytes ||
+            kiln_gpu_buffer_size(d->state_ms) < scale_bytes ||
+            kiln_gpu_buffer_size(d->state_vs) < scale_bytes)
             return -ENOSPC;
         return ops_launch(ctx, OPS_KID_OPT_ADAMW4BIT, 64u, 1u, 1u,
                           ((uint32_t)d->numel + 255u) / 256u, 1u, 1u, &ka, 1);
-    case AMDOSS_OPT_LION8BIT:
-    case AMDOSS_OPT_LION4BIT:
+    case KILN_OPT_LION8BIT:
+    case KILN_OPT_LION4BIT:
         if (!d->state_m || !d->state_ms) return -EINVAL;
-        if (amdoss_gpu_buffer_size(d->state_m) <
-                (d->rule == AMDOSS_OPT_LION4BIT ? q4_bytes : d->numel) ||
-            amdoss_gpu_buffer_size(d->state_ms) < scale_bytes)
+        if (kiln_gpu_buffer_size(d->state_m) <
+                (d->rule == KILN_OPT_LION4BIT ? q4_bytes : d->numel) ||
+            kiln_gpu_buffer_size(d->state_ms) < scale_bytes)
             return -ENOSPC;
         return ops_launch(ctx, OPS_KID_OPT_LION_Q, 64u, 1u, 1u,
                           ((uint32_t)d->numel + 255u) / 256u, 1u, 1u, &ka, 1);

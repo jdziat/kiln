@@ -13,7 +13,7 @@ import sys
 
 import gfx11_mc
 
-ASM_DIR = sys.argv[1] if len(sys.argv) > 1 else "/tmp/amdoss-kernel-asm"
+ASM_DIR = sys.argv[1] if len(sys.argv) > 1 else "/tmp/kiln-kernel-asm"
 
 INSTR = re.compile(r"^[sv]_|^global_|^scratch_|^ds_|^flat_|^buffer_")
 

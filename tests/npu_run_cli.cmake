@@ -1,4 +1,4 @@
-# Run the generated passthrough image through amdoss-npu-run. The input starts
+# Run the generated passthrough image through kiln-npu-run. The input starts
 # with the PDI bytes and is padded with 0x5a; the output starts as 0xcd. The
 # output copy begins with the PDI, so the comparison uses expect_prefix= (an
 # exact-length expect= would be the wrong check for a prefix of a 16 MiB buffer).
@@ -18,7 +18,7 @@ if(rc EQUAL 1 AND err MATCHES "open NPU: (No such file|Permission denied|No such
   return()
 endif()
 if(NOT rc EQUAL 0 OR NOT out MATCHES "PASS: ran")
-  message(FATAL_ERROR "amdoss-npu-run failed (${rc}):\n${out}\n${err}")
+  message(FATAL_ERROR "kiln-npu-run failed (${rc}):\n${out}\n${err}")
 endif()
 file(READ "${output}" tail OFFSET 16777200 HEX)
 if(NOT tail STREQUAL "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")

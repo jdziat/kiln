@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "amdoss/npu_runtime.h"
+#include "kiln/npu_runtime.h"
 #include <ctype.h>
 #include <errno.h>
 #include <stdint.h>
@@ -473,7 +473,7 @@ static int dma_wait(struct runtime *r) {
 }
 
 /* Copy a fully lowered aiex.npu.{write32,maskwrite32,address_patch} op after
- * checking its attributes; amdoss_npu_insts encodes it. address_patch arg_idx
+ * checking its attributes; kiln_npu_insts encodes it. address_patch arg_idx
  * is a raw host patch slot, which need not be a sequence argument. */
 static int passthrough(struct runtime *r) {
     struct parser *p = &r->p;
@@ -738,7 +738,7 @@ static int action(struct runtime *r) {
     return 0;
 }
 
-int amdoss_npu_runtime(const char *text, size_t size, char **out, size_t *out_size,
+int kiln_npu_runtime(const char *text, size_t size, char **out, size_t *out_size,
                        char *diagnostic, size_t diagnostic_size) {
     if (out) *out = NULL;
     if (out_size) *out_size = 0;

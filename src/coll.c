@@ -1,14 +1,14 @@
 /* SPDX-License-Identifier: MIT */
-/* libamdoss_coll: Direct GPU-to-GPU XGMI P2P collective primitives. */
+/* libkiln_coll: Direct GPU-to-GPU XGMI P2P collective primitives. */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
-#include <amdoss/coll.h>
+#include <kiln/coll.h>
 
-#include <amdoss/asm.h>
-#include <amdoss/codeobj.h>
-#include <amdoss/ir.h>
-#include <amdoss/uapi/kfd_ioctl.h>
+#include <kiln/asm.h>
+#include <kiln/codeobj.h>
+#include <kiln/ir.h>
+#include <kiln/uapi/kfd_ioctl.h>
 
 #include <errno.h>
 #include <math.h>
@@ -17,8 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define AMDOSS_COLL_DEFAULT_STAGING (16ULL << 20) /* 16 MiB per rank */
-#define AMDOSS_COLL_TIMEOUT_MS      10000u
+#define KILN_COLL_DEFAULT_STAGING (16ULL << 20) /* 16 MiB per rank */
+#define KILN_COLL_TIMEOUT_MS      10000u
 
 /* Kernarg layout for coll_reduce_f32 and coll_reduce_bf16 (96 bytes):
  *   offset  0..63 : uint64_t src_vas[8]
@@ -29,7 +29,7 @@
  *   offset 84..95 : reserved
  */
 struct coll_reduce_ka {
-    uint64_t src_vas[AMDOSS_COLL_MAX_RANKS];
+    uint64_t src_vas[KILN_COLL_MAX_RANKS];
     uint64_t dst_va;
     uint32_t count;
     uint32_t world_size;
@@ -174,15 +174,15 @@ static const char k_coll_reduce_bf16_src[] =
     "  s_endpgm\n"
     ".end_kernel\n";
 
-struct amdoss_coll_group {
+struct kiln_coll_group {
     uint32_t world_size;
-    amdoss_gpu *gpus[AMDOSS_COLL_MAX_RANKS];
-    amdoss_kfd *kfds[AMDOSS_COLL_MAX_RANKS];
-    amdoss_kfd_queue *sdma_q[AMDOSS_COLL_MAX_RANKS];
-    amdoss_kfd_buffer *staging[AMDOSS_COLL_MAX_RANKS];
-    amdoss_gpu_code_object *co_f32[AMDOSS_COLL_MAX_RANKS];
-    amdoss_gpu_code_object *co_f32_vec4[AMDOSS_COLL_MAX_RANKS];
-    amdoss_gpu_code_object *co_bf16[AMDOSS_COLL_MAX_RANKS];
+    kiln_gpu *gpus[KILN_COLL_MAX_RANKS];
+    kiln_kfd *kfds[KILN_COLL_MAX_RANKS];
+    kiln_kfd_queue *sdma_q[KILN_COLL_MAX_RANKS];
+    kiln_kfd_buffer *staging[KILN_COLL_MAX_RANKS];
+    kiln_gpu_code_object *co_f32[KILN_COLL_MAX_RANKS];
+    kiln_gpu_code_object *co_f32_vec4[KILN_COLL_MAX_RANKS];
+    kiln_gpu_code_object *co_bf16[KILN_COLL_MAX_RANKS];
     uint64_t staging_bytes;
     uint64_t hive_id;
     uint32_t min_link_bw_mb_s;
@@ -192,38 +192,38 @@ struct amdoss_coll_group {
     int using_gpu_reduce;
 };
 
-struct amdoss_coll_buffer {
-    amdoss_coll_group *group;
+struct kiln_coll_buffer {
+    kiln_coll_group *group;
     uint32_t owner_rank;
-    amdoss_kfd_buffer *bo;
+    kiln_kfd_buffer *bo;
 };
 
 static int verify_one_kernel(const char *src, uint32_t *hazards_out) {
-    struct amdoss_gfx9_hazard hz[16];
+    struct kiln_gfx9_hazard hz[16];
     size_t nhz = 0;
-    int hr = amdoss_gfx9_check_hazards(src, hz, 16, &nhz);
+    int hr = kiln_gfx9_check_hazards(src, hz, 16, &nhz);
     if (hr != 0) return hr;
     if (hazards_out) *hazards_out += (uint32_t)nhz;
     if (nhz > 0) return -EINVAL;
 
     unsigned char *img = NULL;
     size_t img_sz = 0;
-    struct amdoss_co_diag diag;
+    struct kiln_co_diag diag;
     memset(&diag, 0, sizeof(diag));
-    int r = amdoss_co_assemble_source(src, &img, &img_sz, &diag);
+    int r = kiln_co_assemble_source(src, &img, &img_sz, &diag);
     free(img);
     return r;
 }
 
-int amdoss_coll_ipc_verify_kernels_internal(uint32_t *out_count, uint32_t *out_hazards);
+int kiln_coll_ipc_verify_kernels_internal(uint32_t *out_count, uint32_t *out_hazards);
 
-int amdoss_coll_verify_kernels(uint32_t *out_kernel_count, uint32_t *out_hazard_count) {
+int kiln_coll_verify_kernels(uint32_t *out_kernel_count, uint32_t *out_hazard_count) {
     uint32_t hz = 0;
     uint32_t ipc_k = 0, ipc_hz = 0;
     int r0 = verify_one_kernel(k_coll_reduce_f32_src, &hz);
     int r1 = verify_one_kernel(k_coll_reduce_f32_vec4_src, &hz);
     int r2 = verify_one_kernel(k_coll_reduce_bf16_src, &hz);
-    int r3 = amdoss_coll_ipc_verify_kernels_internal(&ipc_k, &ipc_hz);
+    int r3 = kiln_coll_ipc_verify_kernels_internal(&ipc_k, &ipc_hz);
     hz += ipc_hz;
     if (out_kernel_count) *out_kernel_count = 3u + ipc_k;
     if (out_hazard_count) *out_hazard_count = hz;
@@ -234,55 +234,55 @@ int amdoss_coll_verify_kernels(uint32_t *out_kernel_count, uint32_t *out_hazard_
     return hz == 0 ? 0 : -EINVAL;
 }
 
-static int compile_and_load(amdoss_gpu *gpu, const char *src,
-                            amdoss_gpu_code_object **out_co) {
+static int compile_and_load(kiln_gpu *gpu, const char *src,
+                            kiln_gpu_code_object **out_co) {
     unsigned char *img = NULL;
     size_t img_sz = 0;
-    struct amdoss_co_diag diag;
+    struct kiln_co_diag diag;
     memset(&diag, 0, sizeof(diag));
-    int r = amdoss_co_assemble_source(src, &img, &img_sz, &diag);
+    int r = kiln_co_assemble_source(src, &img, &img_sz, &diag);
     if (r != 0) return r;
-    r = amdoss_gpu_code_object_load(gpu, img, (uint64_t)img_sz, out_co);
+    r = kiln_gpu_code_object_load(gpu, img, (uint64_t)img_sz, out_co);
     free(img);
     return r;
 }
 
-int amdoss_coll_group_create(amdoss_gpu *const *gpus, uint32_t world_size,
-                             uint64_t staging_bytes, amdoss_coll_group **out) {
-    if (!gpus || !out || world_size == 0 || world_size > AMDOSS_COLL_MAX_RANKS)
+int kiln_coll_group_create(kiln_gpu *const *gpus, uint32_t world_size,
+                             uint64_t staging_bytes, kiln_coll_group **out) {
+    if (!gpus || !out || world_size == 0 || world_size > KILN_COLL_MAX_RANKS)
         return -EINVAL;
     *out = NULL;
     for (uint32_t i = 0; i < world_size; ++i) {
         if (!gpus[i]) return -EINVAL;
     }
 
-    if (staging_bytes == 0) staging_bytes = AMDOSS_COLL_DEFAULT_STAGING;
+    if (staging_bytes == 0) staging_bytes = KILN_COLL_DEFAULT_STAGING;
     staging_bytes = (staging_bytes + 4095ULL) & ~4095ULL;
     if (staging_bytes > (256ULL << 20)) staging_bytes = 256ULL << 20;
 
-    amdoss_coll_group *g = calloc(1, sizeof(*g));
+    kiln_coll_group *g = calloc(1, sizeof(*g));
     if (!g) return -ENOMEM;
     g->world_size = world_size;
     g->staging_bytes = staging_bytes;
 
     for (uint32_t i = 0; i < world_size; ++i) {
         g->gpus[i] = gpus[i];
-        int r = amdoss_kfd_open(NULL, amdoss_gpu_fd(gpus[i]), &g->kfds[i]);
+        int r = kiln_kfd_open(NULL, kiln_gpu_fd(gpus[i]), &g->kfds[i]);
         if (r != 0) {
-            amdoss_coll_group_destroy(g);
+            kiln_coll_group_destroy(g);
             return r;
         }
     }
 
     /* Check XGMI topology across all distinct rank pairs. */
-    g->hive_id = amdoss_kfd_hive_id(g->kfds[0]);
+    g->hive_id = kiln_kfd_hive_id(g->kfds[0]);
     g->xgmi_full_mesh = (world_size > 1) ? 1 : 0;
     g->min_link_bw_mb_s = 0;
     for (uint32_t i = 0; i < world_size; ++i) {
         for (uint32_t j = 0; j < world_size; ++j) {
             if (i == j) continue;
             uint32_t bw = 0;
-            int has = amdoss_kfd_has_xgmi_peer(g->kfds[i], g->kfds[j], &bw);
+            int has = kiln_kfd_has_xgmi_peer(g->kfds[i], g->kfds[j], &bw);
             if (has <= 0) {
                 g->xgmi_full_mesh = 0;
             } else if (bw > 0 && (g->min_link_bw_mb_s == 0 || bw < g->min_link_bw_mb_s)) {
@@ -294,12 +294,12 @@ int amdoss_coll_group_create(amdoss_gpu *const *gpus, uint32_t world_size,
     /* Allocate per-rank HBM staging buffers and peer-map across all ranks. */
     int all_vram = 1;
     for (uint32_t i = 0; i < world_size; ++i) {
-        int r = amdoss_kfd_buffer_alloc_vram(g->kfds[i], staging_bytes, &g->staging[i]);
+        int r = kiln_kfd_buffer_alloc_vram(g->kfds[i], staging_bytes, &g->staging[i]);
         if (r != 0) {
             all_vram = 0;
-            r = amdoss_kfd_buffer_alloc(g->kfds[i], staging_bytes, &g->staging[i]);
+            r = kiln_kfd_buffer_alloc(g->kfds[i], staging_bytes, &g->staging[i]);
             if (r != 0) {
-                amdoss_coll_group_destroy(g);
+                kiln_coll_group_destroy(g);
                 return r;
             }
         }
@@ -310,7 +310,7 @@ int amdoss_coll_group_create(amdoss_gpu *const *gpus, uint32_t world_size,
         for (uint32_t i = 0; i < world_size && g->p2p_mapped; ++i) {
             for (uint32_t j = 0; j < world_size; ++j) {
                 if (i == j) continue;
-                if (amdoss_kfd_buffer_map_peer(g->staging[i], g->kfds[j]) != 0) {
+                if (kiln_kfd_buffer_map_peer(g->staging[i], g->kfds[j]) != 0) {
                     g->p2p_mapped = 0;
                     break;
                 }
@@ -321,14 +321,14 @@ int amdoss_coll_group_create(amdoss_gpu *const *gpus, uint32_t world_size,
     /* Create SDMA_XGMI (preferred) or SDMA queue per rank. */
     g->using_xgmi_queues = 1;
     for (uint32_t i = 0; i < world_size; ++i) {
-        int r = amdoss_kfd_queue_create_type(g->kfds[i], KFD_IOC_QUEUE_TYPE_SDMA_XGMI,
+        int r = kiln_kfd_queue_create_type(g->kfds[i], KFD_IOC_QUEUE_TYPE_SDMA_XGMI,
                                              1024u, &g->sdma_q[i]);
         if (r != 0) {
             g->using_xgmi_queues = 0;
-            r = amdoss_kfd_queue_create_type(g->kfds[i], KFD_IOC_QUEUE_TYPE_SDMA,
+            r = kiln_kfd_queue_create_type(g->kfds[i], KFD_IOC_QUEUE_TYPE_SDMA,
                                              1024u, &g->sdma_q[i]);
             if (r != 0) {
-                amdoss_coll_group_destroy(g);
+                kiln_coll_group_destroy(g);
                 return r;
             }
         }
@@ -337,7 +337,7 @@ int amdoss_coll_group_create(amdoss_gpu *const *gpus, uint32_t world_size,
     /* Load CDNA3 (gfx942) peer-load reduction kernels when all GPUs are gfx942. */
     int all_gfx942 = 1;
     for (uint32_t i = 0; i < world_size; ++i) {
-        if (amdoss_kfd_gfx_version(g->kfds[i]) != 90402u) {
+        if (kiln_kfd_gfx_version(g->kfds[i]) != 90402u) {
             all_gfx942 = 0;
             break;
         }
@@ -358,20 +358,20 @@ int amdoss_coll_group_create(amdoss_gpu *const *gpus, uint32_t world_size,
     return 0;
 }
 
-void amdoss_coll_group_destroy(amdoss_coll_group *g) {
+void kiln_coll_group_destroy(kiln_coll_group *g) {
     if (!g) return;
     for (uint32_t i = 0; i < g->world_size; ++i) {
-        if (g->co_f32[i]) amdoss_gpu_code_object_free(g->co_f32[i]);
-        if (g->co_f32_vec4[i]) amdoss_gpu_code_object_free(g->co_f32_vec4[i]);
-        if (g->co_bf16[i]) amdoss_gpu_code_object_free(g->co_bf16[i]);
-        if (g->sdma_q[i]) amdoss_kfd_queue_destroy(g->sdma_q[i]);
-        if (g->staging[i]) amdoss_kfd_buffer_free(g->staging[i]);
-        if (g->kfds[i]) amdoss_kfd_close(g->kfds[i]);
+        if (g->co_f32[i]) kiln_gpu_code_object_free(g->co_f32[i]);
+        if (g->co_f32_vec4[i]) kiln_gpu_code_object_free(g->co_f32_vec4[i]);
+        if (g->co_bf16[i]) kiln_gpu_code_object_free(g->co_bf16[i]);
+        if (g->sdma_q[i]) kiln_kfd_queue_destroy(g->sdma_q[i]);
+        if (g->staging[i]) kiln_kfd_buffer_free(g->staging[i]);
+        if (g->kfds[i]) kiln_kfd_close(g->kfds[i]);
     }
     free(g);
 }
 
-int amdoss_coll_group_info(const amdoss_coll_group *g, struct amdoss_coll_info *out) {
+int kiln_coll_group_info(const kiln_coll_group *g, struct kiln_coll_info *out) {
     if (!g || !out) return -EINVAL;
     memset(out, 0, sizeof(*out));
     out->world_size = g->world_size;
@@ -384,23 +384,23 @@ int amdoss_coll_group_info(const amdoss_coll_group *g, struct amdoss_coll_info *
     return 0;
 }
 
-int amdoss_coll_buffer_alloc(amdoss_coll_group *g, uint32_t rank,
-                             uint64_t bytes, amdoss_coll_buffer **out) {
+int kiln_coll_buffer_alloc(kiln_coll_group *g, uint32_t rank,
+                             uint64_t bytes, kiln_coll_buffer **out) {
     if (!g || !out || rank >= g->world_size || bytes == 0) return -EINVAL;
     *out = NULL;
-    amdoss_coll_buffer *b = calloc(1, sizeof(*b));
+    kiln_coll_buffer *b = calloc(1, sizeof(*b));
     if (!b) return -ENOMEM;
-    int r = amdoss_kfd_buffer_alloc_vram(g->kfds[rank], bytes, &b->bo);
-    if (r != 0) r = amdoss_kfd_buffer_alloc(g->kfds[rank], bytes, &b->bo);
+    int r = kiln_kfd_buffer_alloc_vram(g->kfds[rank], bytes, &b->bo);
+    if (r != 0) r = kiln_kfd_buffer_alloc(g->kfds[rank], bytes, &b->bo);
     if (r != 0) {
         free(b);
         return r;
     }
     for (uint32_t peer = 0; peer < g->world_size; ++peer) {
         if (peer == rank) continue;
-        r = amdoss_kfd_buffer_map_peer(b->bo, g->kfds[peer]);
+        r = kiln_kfd_buffer_map_peer(b->bo, g->kfds[peer]);
         if (r != 0) {
-            amdoss_kfd_buffer_free(b->bo);
+            kiln_kfd_buffer_free(b->bo);
             free(b);
             return r;
         }
@@ -411,35 +411,35 @@ int amdoss_coll_buffer_alloc(amdoss_coll_group *g, uint32_t rank,
     return 0;
 }
 
-void amdoss_coll_buffer_free(amdoss_coll_buffer *b) {
+void kiln_coll_buffer_free(kiln_coll_buffer *b) {
     if (!b) return;
-    if (b->bo) amdoss_kfd_buffer_free(b->bo);
+    if (b->bo) kiln_kfd_buffer_free(b->bo);
     free(b);
 }
 
-uint64_t amdoss_coll_buffer_address(const amdoss_coll_buffer *b) {
-    return (b && b->bo) ? amdoss_kfd_buffer_address(b->bo) : 0ULL;
+uint64_t kiln_coll_buffer_address(const kiln_coll_buffer *b) {
+    return (b && b->bo) ? kiln_kfd_buffer_address(b->bo) : 0ULL;
 }
 
-void *amdoss_coll_buffer_map(amdoss_coll_buffer *b) {
-    return (b && b->bo) ? amdoss_kfd_buffer_map(b->bo) : NULL;
+void *kiln_coll_buffer_map(kiln_coll_buffer *b) {
+    return (b && b->bo) ? kiln_kfd_buffer_map(b->bo) : NULL;
 }
 
-uint64_t amdoss_coll_buffer_size(const amdoss_coll_buffer *b) {
-    return (b && b->bo) ? amdoss_kfd_buffer_size(b->bo) : 0ULL;
+uint64_t kiln_coll_buffer_size(const kiln_coll_buffer *b) {
+    return (b && b->bo) ? kiln_kfd_buffer_size(b->bo) : 0ULL;
 }
 
-static int wait_all_sdma(amdoss_coll_group *g) {
+static int wait_all_sdma(kiln_coll_group *g) {
     for (uint32_t i = 0; i < g->world_size; ++i) {
-        int r = amdoss_kfd_sdma_wait_idle(g->sdma_q[i], AMDOSS_COLL_TIMEOUT_MS);
+        int r = kiln_kfd_sdma_wait_idle(g->sdma_q[i], KILN_COLL_TIMEOUT_MS);
         if (r != 0) return r;
     }
     return 0;
 }
 
-static int wait_all_gpu(amdoss_coll_group *g) {
+static int wait_all_gpu(kiln_coll_group *g) {
     for (uint32_t i = 0; i < g->world_size; ++i) {
-        int r = amdoss_gpu_wait_idle(g->gpus[i], AMDOSS_COLL_TIMEOUT_MS);
+        int r = kiln_gpu_wait_idle(g->gpus[i], KILN_COLL_TIMEOUT_MS);
         if (r != 0) return r;
     }
     return 0;
@@ -459,7 +459,7 @@ static float bf16_to_f32_local(uint16_t h) {
     return c.f;
 }
 
-static int launch_gpu_reduce_n(amdoss_coll_group *g, uint32_t rank, int is_bf16,
+static int launch_gpu_reduce_n(kiln_coll_group *g, uint32_t rank, int is_bf16,
                                const uint64_t *src_vas, uint32_t src_count,
                                uint64_t dst_va, uint32_t count, float scale) {
     struct coll_reduce_ka ka;
@@ -478,7 +478,7 @@ static int launch_gpu_reduce_n(amdoss_coll_group *g, uint32_t rank, int is_bf16,
     uint32_t items = use_vec4 ? (count >> 2) : count;
     ka.count = items;
     uint32_t wg = (items + 255u) / 256u;
-    struct amdoss_gpu_kernel k = {
+    struct kiln_gpu_kernel k = {
         .kernel_index = 0,
         .workgroup_size = { 256u, 1u, 1u },
         .grid_workgroups = { wg, 1u, 1u },
@@ -486,43 +486,43 @@ static int launch_gpu_reduce_n(amdoss_coll_group *g, uint32_t rank, int is_bf16,
         .buffers = NULL,
         .buffer_count = 0,
     };
-    amdoss_gpu_code_object *co = is_bf16 ? g->co_bf16[rank]
+    kiln_gpu_code_object *co = is_bf16 ? g->co_bf16[rank]
                                          : (use_vec4 ? g->co_f32_vec4[rank] : g->co_f32[rank]);
-    return amdoss_gpu_launch_kernel_async(g->gpus[rank], co, &k, 1);
+    return kiln_gpu_launch_kernel_async(g->gpus[rank], co, &k, 1);
 }
 
-static int launch_gpu_reduce(amdoss_coll_group *g, uint32_t rank, int is_bf16,
+static int launch_gpu_reduce(kiln_coll_group *g, uint32_t rank, int is_bf16,
                              const uint64_t *src_vas, uint64_t dst_va,
                              uint32_t count, float scale) {
     return launch_gpu_reduce_n(g, rank, is_bf16, src_vas, g->world_size, dst_va, count, scale);
 }
 
-static int launch_gpu_copy_dwords(amdoss_coll_group *g, uint32_t rank,
+static int launch_gpu_copy_dwords(kiln_coll_group *g, uint32_t rank,
                                   uint64_t src_va, uint64_t dst_va, uint32_t dwords) {
     return launch_gpu_reduce_n(g, rank, 0, &src_va, 1u, dst_va, dwords, 1.0f);
 }
 
-int amdoss_coll_allreduce_f32(amdoss_coll_group *g,
-                              amdoss_gpu_buffer *const *bufs,
+int kiln_coll_allreduce_f32(kiln_coll_group *g,
+                              kiln_gpu_buffer *const *bufs,
                               uint64_t count,
-                              enum amdoss_coll_op op) {
+                              enum kiln_coll_op op) {
     if (!g || !bufs) return -EINVAL;
     if (count == 0 || g->world_size == 1) return 0;
     if (count > UINT64_MAX / sizeof(float)) return -EOVERFLOW;
     uint64_t total_bytes = count * sizeof(float);
     for (uint32_t i = 0; i < g->world_size; ++i) {
-        if (!bufs[i] || amdoss_gpu_buffer_size(bufs[i]) < total_bytes) return -EINVAL;
+        if (!bufs[i] || kiln_gpu_buffer_size(bufs[i]) < total_bytes) return -EINVAL;
     }
-    float scale = (op == AMDOSS_COLL_MEAN) ? (1.0f / (float)g->world_size) : 1.0f;
+    float scale = (op == KILN_COLL_MEAN) ? (1.0f / (float)g->world_size) : 1.0f;
 
     if (g->using_gpu_reduce && g->p2p_mapped) {
         int r = wait_all_gpu(g);
         if (r != 0) return r;
 
         uint64_t chunk_elems = g->staging_bytes / sizeof(float);
-        uint64_t src_vas[AMDOSS_COLL_MAX_RANKS] = {0};
+        uint64_t src_vas[KILN_COLL_MAX_RANKS] = {0};
         for (uint32_t i = 0; i < g->world_size; ++i)
-            src_vas[i] = amdoss_kfd_buffer_address(g->staging[i]);
+            src_vas[i] = kiln_kfd_buffer_address(g->staging[i]);
 
         for (uint64_t off = 0; off < count; off += chunk_elems) {
             uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
@@ -531,12 +531,12 @@ int amdoss_coll_allreduce_f32(amdoss_coll_group *g,
             /* Phase A: 5 TB/s local HBM3E -> peer-mapped staging copy on all GPUs. */
             for (uint32_t i = 0; i < g->world_size; ++i) {
                 r = launch_gpu_copy_dwords(g, i,
-                                           amdoss_gpu_buffer_address(bufs[i]) + boff,
+                                           kiln_gpu_buffer_address(bufs[i]) + boff,
                                            src_vas[i], (uint32_t)n);
                 if (r != 0) return r;
             }
             for (uint32_t i = 0; i < g->world_size; ++i) {
-                r = amdoss_gpu_flush(g->gpus[i]);
+                r = kiln_gpu_flush(g->gpus[i]);
                 if (r != 0) return r;
             }
             r = wait_all_gpu(g);
@@ -545,12 +545,12 @@ int amdoss_coll_allreduce_f32(amdoss_coll_group *g,
             /* Phase B: parallel CDNA3 deterministic XGMI peer-load reduction. */
             for (uint32_t i = 0; i < g->world_size; ++i) {
                 r = launch_gpu_reduce(g, i, 0, src_vas,
-                                      amdoss_gpu_buffer_address(bufs[i]) + boff,
+                                      kiln_gpu_buffer_address(bufs[i]) + boff,
                                       (uint32_t)n, scale);
                 if (r != 0) return r;
             }
             for (uint32_t i = 0; i < g->world_size; ++i) {
-                r = amdoss_gpu_flush(g->gpus[i]);
+                r = kiln_gpu_flush(g->gpus[i]);
                 if (r != 0) return r;
             }
             r = wait_all_gpu(g);
@@ -560,10 +560,10 @@ int amdoss_coll_allreduce_f32(amdoss_coll_group *g,
     }
 
     /* Host-staged fallback for non-XGMI / non-gfx942 GPUs. */
-    float *ptrs[AMDOSS_COLL_MAX_RANKS];
+    float *ptrs[KILN_COLL_MAX_RANKS];
     for (uint32_t i = 0; i < g->world_size; ++i) {
         void *p = NULL;
-        int r = amdoss_gpu_buffer_map(bufs[i], &p);
+        int r = kiln_gpu_buffer_map(bufs[i], &p);
         if (r != 0) return r;
         ptrs[i] = (float *)p;
     }
@@ -576,10 +576,10 @@ int amdoss_coll_allreduce_f32(amdoss_coll_group *g,
     return 0;
 }
 
-int amdoss_coll_allreduce_bf16(amdoss_coll_group *g,
-                               amdoss_gpu_buffer *const *bufs,
+int kiln_coll_allreduce_bf16(kiln_coll_group *g,
+                               kiln_gpu_buffer *const *bufs,
                                uint64_t count,
-                               enum amdoss_coll_op op) {
+                               enum kiln_coll_op op) {
     if (!g || !bufs) return -EINVAL;
     if (count == 0 || g->world_size == 1) return 0;
     if (count > UINT64_MAX / sizeof(uint16_t)) return -EOVERFLOW;
@@ -589,19 +589,19 @@ int amdoss_coll_allreduce_bf16(amdoss_coll_group *g,
         total_bytes = (total_bytes + 3ULL) & ~3ULL;
     }
     for (uint32_t i = 0; i < g->world_size; ++i) {
-        if (!bufs[i] || amdoss_gpu_buffer_size(bufs[i]) < count * sizeof(uint16_t))
+        if (!bufs[i] || kiln_gpu_buffer_size(bufs[i]) < count * sizeof(uint16_t))
             return -EINVAL;
     }
-    float scale = (op == AMDOSS_COLL_MEAN) ? (1.0f / (float)g->world_size) : 1.0f;
+    float scale = (op == KILN_COLL_MEAN) ? (1.0f / (float)g->world_size) : 1.0f;
 
     if (g->using_gpu_reduce && g->p2p_mapped && ((count & 1ULL) == 0)) {
         int r = wait_all_gpu(g);
         if (r != 0) return r;
 
         uint64_t chunk_elems = (g->staging_bytes / sizeof(uint16_t)) & ~1ULL;
-        uint64_t src_vas[AMDOSS_COLL_MAX_RANKS] = {0};
+        uint64_t src_vas[KILN_COLL_MAX_RANKS] = {0};
         for (uint32_t i = 0; i < g->world_size; ++i)
-            src_vas[i] = amdoss_kfd_buffer_address(g->staging[i]);
+            src_vas[i] = kiln_kfd_buffer_address(g->staging[i]);
 
         for (uint64_t off = 0; off < count; off += chunk_elems) {
             uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
@@ -609,9 +609,9 @@ int amdoss_coll_allreduce_bf16(amdoss_coll_group *g,
             uint64_t boff = off * sizeof(uint16_t);
 
             for (uint32_t i = 0; i < g->world_size; ++i) {
-                r = amdoss_kfd_sdma_copy_async(
+                r = kiln_kfd_sdma_copy_async(
                     g->sdma_q[i],
-                    amdoss_gpu_buffer_address(bufs[i]) + boff,
+                    kiln_gpu_buffer_address(bufs[i]) + boff,
                     src_vas[i], nb);
                 if (r != 0) return r;
             }
@@ -620,12 +620,12 @@ int amdoss_coll_allreduce_bf16(amdoss_coll_group *g,
 
             for (uint32_t i = 0; i < g->world_size; ++i) {
                 r = launch_gpu_reduce(g, i, 1, src_vas,
-                                      amdoss_gpu_buffer_address(bufs[i]) + boff,
+                                      kiln_gpu_buffer_address(bufs[i]) + boff,
                                       (uint32_t)n, scale);
                 if (r != 0) return r;
             }
             for (uint32_t i = 0; i < g->world_size; ++i) {
-                r = amdoss_gpu_flush(g->gpus[i]);
+                r = kiln_gpu_flush(g->gpus[i]);
                 if (r != 0) return r;
             }
             r = wait_all_gpu(g);
@@ -634,10 +634,10 @@ int amdoss_coll_allreduce_bf16(amdoss_coll_group *g,
         return 0;
     }
 
-    uint16_t *ptrs[AMDOSS_COLL_MAX_RANKS];
+    uint16_t *ptrs[KILN_COLL_MAX_RANKS];
     for (uint32_t i = 0; i < g->world_size; ++i) {
         void *p = NULL;
-        int r = amdoss_gpu_buffer_map(bufs[i], &p);
+        int r = kiln_gpu_buffer_map(bufs[i], &p);
         if (r != 0) return r;
         ptrs[i] = (uint16_t *)p;
     }
@@ -650,19 +650,19 @@ int amdoss_coll_allreduce_bf16(amdoss_coll_group *g,
     return 0;
 }
 
-int amdoss_coll_allreduce_f32_p2p(amdoss_coll_group *g,
-                                  amdoss_coll_buffer *const *bufs,
+int kiln_coll_allreduce_f32_p2p(kiln_coll_group *g,
+                                  kiln_coll_buffer *const *bufs,
                                   uint64_t count,
-                                  enum amdoss_coll_op op) {
+                                  enum kiln_coll_op op) {
     if (!g || !bufs) return -EINVAL;
     if (count == 0 || g->world_size == 1) return 0;
     if (count > UINT64_MAX / sizeof(float)) return -EOVERFLOW;
     uint64_t total_bytes = count * sizeof(float);
     for (uint32_t i = 0; i < g->world_size; ++i) {
-        if (!bufs[i] || bufs[i]->group != g || amdoss_coll_buffer_size(bufs[i]) < total_bytes)
+        if (!bufs[i] || bufs[i]->group != g || kiln_coll_buffer_size(bufs[i]) < total_bytes)
             return -EINVAL;
     }
-    float scale = (op == AMDOSS_COLL_MEAN) ? (1.0f / (float)g->world_size) : 1.0f;
+    float scale = (op == KILN_COLL_MEAN) ? (1.0f / (float)g->world_size) : 1.0f;
 
     if (g->using_gpu_reduce && g->p2p_mapped) {
         int r = wait_all_gpu(g);
@@ -672,19 +672,19 @@ int amdoss_coll_allreduce_f32_p2p(amdoss_coll_group *g,
         for (uint64_t off = 0; off < count; off += chunk_elems) {
             uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
             uint64_t boff = off * sizeof(float);
-            uint64_t src_vas[AMDOSS_COLL_MAX_RANKS] = {0};
+            uint64_t src_vas[KILN_COLL_MAX_RANKS] = {0};
             for (uint32_t i = 0; i < g->world_size; ++i)
-                src_vas[i] = amdoss_coll_buffer_address(bufs[i]) + boff;
+                src_vas[i] = kiln_coll_buffer_address(bufs[i]) + boff;
 
             /* Read directly from peer HBM buffers into local staging (zero input copy!). */
             for (uint32_t i = 0; i < g->world_size; ++i) {
                 r = launch_gpu_reduce(g, i, 0, src_vas,
-                                      amdoss_kfd_buffer_address(g->staging[i]),
+                                      kiln_kfd_buffer_address(g->staging[i]),
                                       (uint32_t)n, scale);
                 if (r != 0) return r;
             }
             for (uint32_t i = 0; i < g->world_size; ++i) {
-                r = amdoss_gpu_flush(g->gpus[i]);
+                r = kiln_gpu_flush(g->gpus[i]);
                 if (r != 0) return r;
             }
             r = wait_all_gpu(g);
@@ -693,12 +693,12 @@ int amdoss_coll_allreduce_f32_p2p(amdoss_coll_group *g,
             /* Local 5 TB/s HBM3E writeback on all ranks in parallel. */
             for (uint32_t i = 0; i < g->world_size; ++i) {
                 r = launch_gpu_copy_dwords(g, i,
-                                           amdoss_kfd_buffer_address(g->staging[i]),
+                                           kiln_kfd_buffer_address(g->staging[i]),
                                            src_vas[i], (uint32_t)n);
                 if (r != 0) return r;
             }
             for (uint32_t i = 0; i < g->world_size; ++i) {
-                r = amdoss_gpu_flush(g->gpus[i]);
+                r = kiln_gpu_flush(g->gpus[i]);
                 if (r != 0) return r;
             }
             r = wait_all_gpu(g);
@@ -707,9 +707,9 @@ int amdoss_coll_allreduce_f32_p2p(amdoss_coll_group *g,
         return 0;
     }
 
-    float *ptrs[AMDOSS_COLL_MAX_RANKS];
+    float *ptrs[KILN_COLL_MAX_RANKS];
     for (uint32_t i = 0; i < g->world_size; ++i) {
-        ptrs[i] = (float *)amdoss_coll_buffer_map(bufs[i]);
+        ptrs[i] = (float *)kiln_coll_buffer_map(bufs[i]);
         if (!ptrs[i]) return -ENOTSUP;
     }
     for (uint64_t idx = 0; idx < count; ++idx) {
@@ -721,11 +721,11 @@ int amdoss_coll_allreduce_f32_p2p(amdoss_coll_group *g,
     return 0;
 }
 
-int amdoss_coll_reduce_scatter_f32(amdoss_coll_group *g,
-                                   amdoss_gpu_buffer *const *send_bufs,
-                                   amdoss_gpu_buffer *const *recv_bufs,
+int kiln_coll_reduce_scatter_f32(kiln_coll_group *g,
+                                   kiln_gpu_buffer *const *send_bufs,
+                                   kiln_gpu_buffer *const *recv_bufs,
                                    uint64_t recv_count,
-                                   enum amdoss_coll_op op) {
+                                   enum kiln_coll_op op) {
     if (!g || !send_bufs || !recv_bufs) return -EINVAL;
     if (recv_count == 0) return 0;
     if (recv_count > UINT64_MAX / ((uint64_t)g->world_size * sizeof(float))) return -EOVERFLOW;
@@ -733,15 +733,15 @@ int amdoss_coll_reduce_scatter_f32(amdoss_coll_group *g,
     uint64_t send_bytes = recv_bytes * g->world_size;
     for (uint32_t i = 0; i < g->world_size; ++i) {
         if (!send_bufs[i] || !recv_bufs[i] ||
-            amdoss_gpu_buffer_size(send_bufs[i]) < send_bytes ||
-            amdoss_gpu_buffer_size(recv_bufs[i]) < recv_bytes)
+            kiln_gpu_buffer_size(send_bufs[i]) < send_bytes ||
+            kiln_gpu_buffer_size(recv_bufs[i]) < recv_bytes)
             return -EINVAL;
     }
     if (g->world_size == 1) {
-        return amdoss_gpu_copy(g->gpus[0], recv_bufs[0], 0, send_bufs[0], 0, recv_bytes);
+        return kiln_gpu_copy(g->gpus[0], recv_bufs[0], 0, send_bufs[0], 0, recv_bytes);
     }
 
-    float scale = (op == AMDOSS_COLL_MEAN) ? (1.0f / (float)g->world_size) : 1.0f;
+    float scale = (op == KILN_COLL_MEAN) ? (1.0f / (float)g->world_size) : 1.0f;
     if (g->using_gpu_reduce && g->p2p_mapped) {
         int r = wait_all_gpu(g);
         if (r != 0) return r;
@@ -760,10 +760,10 @@ int amdoss_coll_reduce_scatter_f32(amdoss_coll_group *g,
                 uint64_t src_off = ((uint64_t)s * recv_count + off) * sizeof(float);
                 uint64_t stg_off = (uint64_t)s * nb;
                 for (uint32_t i = 0; i < g->world_size; ++i) {
-                    r = amdoss_kfd_sdma_copy_async(
+                    r = kiln_kfd_sdma_copy_async(
                         g->sdma_q[i],
-                        amdoss_gpu_buffer_address(send_bufs[i]) + src_off,
-                        amdoss_kfd_buffer_address(g->staging[i]) + stg_off, nb);
+                        kiln_gpu_buffer_address(send_bufs[i]) + src_off,
+                        kiln_kfd_buffer_address(g->staging[i]) + stg_off, nb);
                     if (r != 0) return r;
                 }
                 r = wait_all_sdma(g);
@@ -772,17 +772,17 @@ int amdoss_coll_reduce_scatter_f32(amdoss_coll_group *g,
 
             /* Each rank d reduces shard d directly from staging[0..W-1] + d*nb -> recv_bufs[d]. */
             for (uint32_t d = 0; d < g->world_size; ++d) {
-                uint64_t src_vas[AMDOSS_COLL_MAX_RANKS] = {0};
+                uint64_t src_vas[KILN_COLL_MAX_RANKS] = {0};
                 uint64_t stg_off = (uint64_t)d * nb;
                 for (uint32_t i = 0; i < g->world_size; ++i)
-                    src_vas[i] = amdoss_kfd_buffer_address(g->staging[i]) + stg_off;
+                    src_vas[i] = kiln_kfd_buffer_address(g->staging[i]) + stg_off;
                 r = launch_gpu_reduce(g, d, 0, src_vas,
-                                      amdoss_gpu_buffer_address(recv_bufs[d]) + off * sizeof(float),
+                                      kiln_gpu_buffer_address(recv_bufs[d]) + off * sizeof(float),
                                       (uint32_t)n, scale);
                 if (r != 0) return r;
             }
             for (uint32_t d = 0; d < g->world_size; ++d) {
-                r = amdoss_gpu_flush(g->gpus[d]);
+                r = kiln_gpu_flush(g->gpus[d]);
                 if (r != 0) return r;
             }
             r = wait_all_gpu(g);
@@ -791,12 +791,12 @@ int amdoss_coll_reduce_scatter_f32(amdoss_coll_group *g,
         return 0;
     }
 
-    float *sptr[AMDOSS_COLL_MAX_RANKS], *rptr[AMDOSS_COLL_MAX_RANKS];
+    float *sptr[KILN_COLL_MAX_RANKS], *rptr[KILN_COLL_MAX_RANKS];
     for (uint32_t i = 0; i < g->world_size; ++i) {
         void *sp = NULL, *rp = NULL;
-        int r = amdoss_gpu_buffer_map(send_bufs[i], &sp);
+        int r = kiln_gpu_buffer_map(send_bufs[i], &sp);
         if (r != 0) return r;
-        r = amdoss_gpu_buffer_map(recv_bufs[i], &rp);
+        r = kiln_gpu_buffer_map(recv_bufs[i], &rp);
         if (r != 0) return r;
         sptr[i] = (float *)sp;
         rptr[i] = (float *)rp;
@@ -812,9 +812,9 @@ int amdoss_coll_reduce_scatter_f32(amdoss_coll_group *g,
     return 0;
 }
 
-int amdoss_coll_allgather(amdoss_coll_group *g,
-                          amdoss_gpu_buffer *const *send_bufs,
-                          amdoss_gpu_buffer *const *recv_bufs,
+int kiln_coll_allgather(kiln_coll_group *g,
+                          kiln_gpu_buffer *const *send_bufs,
+                          kiln_gpu_buffer *const *recv_bufs,
                           uint64_t send_bytes) {
     if (!g || !send_bufs || !recv_bufs) return -EINVAL;
     if (send_bytes == 0) return 0;
@@ -822,12 +822,12 @@ int amdoss_coll_allgather(amdoss_coll_group *g,
     uint64_t total_recv = send_bytes * g->world_size;
     for (uint32_t i = 0; i < g->world_size; ++i) {
         if (!send_bufs[i] || !recv_bufs[i] ||
-            amdoss_gpu_buffer_size(send_bufs[i]) < send_bytes ||
-            amdoss_gpu_buffer_size(recv_bufs[i]) < total_recv)
+            kiln_gpu_buffer_size(send_bufs[i]) < send_bytes ||
+            kiln_gpu_buffer_size(recv_bufs[i]) < total_recv)
             return -EINVAL;
     }
     if (g->world_size == 1) {
-        return amdoss_gpu_copy(g->gpus[0], recv_bufs[0], 0, send_bufs[0], 0, send_bytes);
+        return kiln_gpu_copy(g->gpus[0], recv_bufs[0], 0, send_bufs[0], 0, send_bytes);
     }
 
     if (g->p2p_mapped) {
@@ -838,9 +838,9 @@ int amdoss_coll_allgather(amdoss_coll_group *g,
             uint32_t nb = (uint32_t)((send_bytes - off < chunk) ? (send_bytes - off) : chunk);
             /* Stage each rank's send slice into its peer-mapped HBM staging buffer. */
             for (uint32_t i = 0; i < g->world_size; ++i) {
-                r = amdoss_kfd_sdma_copy_async(g->sdma_q[i],
-                                               amdoss_gpu_buffer_address(send_bufs[i]) + off,
-                                               amdoss_kfd_buffer_address(g->staging[i]), nb);
+                r = kiln_kfd_sdma_copy_async(g->sdma_q[i],
+                                               kiln_gpu_buffer_address(send_bufs[i]) + off,
+                                               kiln_kfd_buffer_address(g->staging[i]), nb);
                 if (r != 0) return r;
             }
             r = wait_all_sdma(g);
@@ -851,10 +851,10 @@ int amdoss_coll_allgather(amdoss_coll_group *g,
             for (uint32_t step = 0; step < g->world_size; ++step) {
                 for (uint32_t dst = 0; dst < g->world_size; ++dst) {
                     uint32_t src = (dst + step) % g->world_size;
-                    uint64_t dst_va = amdoss_gpu_buffer_address(recv_bufs[dst]) +
+                    uint64_t dst_va = kiln_gpu_buffer_address(recv_bufs[dst]) +
                                       (uint64_t)src * send_bytes + off;
-                    r = amdoss_kfd_sdma_copy_async(g->sdma_q[dst],
-                                                   amdoss_kfd_buffer_address(g->staging[src]),
+                    r = kiln_kfd_sdma_copy_async(g->sdma_q[dst],
+                                                   kiln_kfd_buffer_address(g->staging[src]),
                                                    dst_va, nb);
                     if (r != 0) return r;
                 }
@@ -865,12 +865,12 @@ int amdoss_coll_allgather(amdoss_coll_group *g,
         return 0;
     }
 
-    unsigned char *sptr[AMDOSS_COLL_MAX_RANKS], *rptr[AMDOSS_COLL_MAX_RANKS];
+    unsigned char *sptr[KILN_COLL_MAX_RANKS], *rptr[KILN_COLL_MAX_RANKS];
     for (uint32_t i = 0; i < g->world_size; ++i) {
         void *sp = NULL, *rp = NULL;
-        int r = amdoss_gpu_buffer_map(send_bufs[i], &sp);
+        int r = kiln_gpu_buffer_map(send_bufs[i], &sp);
         if (r != 0) return r;
-        r = amdoss_gpu_buffer_map(recv_bufs[i], &rp);
+        r = kiln_gpu_buffer_map(recv_bufs[i], &rp);
         if (r != 0) return r;
         sptr[i] = (unsigned char *)sp;
         rptr[i] = (unsigned char *)rp;
@@ -883,9 +883,9 @@ int amdoss_coll_allgather(amdoss_coll_group *g,
     return 0;
 }
 
-int amdoss_coll_ep_alltoall_v(amdoss_coll_group *g,
-                              amdoss_gpu_buffer *const *send_bufs,
-                              amdoss_gpu_buffer *const *recv_bufs,
+int kiln_coll_ep_alltoall_v(kiln_coll_group *g,
+                              kiln_gpu_buffer *const *send_bufs,
+                              kiln_gpu_buffer *const *recv_bufs,
                               const uint64_t *send_counts_bytes,
                               const uint64_t *send_displs_bytes,
                               const uint64_t *recv_counts_bytes,
@@ -896,8 +896,8 @@ int amdoss_coll_ep_alltoall_v(amdoss_coll_group *g,
     uint32_t W = g->world_size;
     for (uint32_t src = 0; src < W; ++src) {
         if (!send_bufs[src] || !recv_bufs[src]) return -EINVAL;
-        uint64_t ssz = amdoss_gpu_buffer_size(send_bufs[src]);
-        uint64_t rsz = amdoss_gpu_buffer_size(recv_bufs[src]);
+        uint64_t ssz = kiln_gpu_buffer_size(send_bufs[src]);
+        uint64_t rsz = kiln_gpu_buffer_size(recv_bufs[src]);
         for (uint32_t dst = 0; dst < W; ++dst) {
             uint64_t sc = send_counts_bytes[src * W + dst];
             uint64_t sd = send_displs_bytes[src * W + dst];
@@ -906,7 +906,7 @@ int amdoss_coll_ep_alltoall_v(amdoss_coll_group *g,
             if (sc != rc) return -EINVAL;
             if ((sc & 3ULL) || (sd & 3ULL) || (rd & 3ULL)) return -EINVAL;
             if (sd + sc > ssz) return -EINVAL;
-            if (rd + rc > amdoss_gpu_buffer_size(recv_bufs[dst])) return -EINVAL;
+            if (rd + rc > kiln_gpu_buffer_size(recv_bufs[dst])) return -EINVAL;
         }
         (void)rsz;
     }
@@ -935,15 +935,15 @@ int amdoss_coll_ep_alltoall_v(amdoss_coll_group *g,
                     uint64_t len = send_counts_bytes[src * W + dst];
                     if (off >= len) continue;
                     uint32_t nb = (uint32_t)((len - off < chunk) ? (len - off) : chunk);
-                    uint64_t sva = amdoss_gpu_buffer_address(send_bufs[src]) +
+                    uint64_t sva = kiln_gpu_buffer_address(send_bufs[src]) +
                                    send_displs_bytes[src * W + dst] + off;
                     if (src == dst) {
-                        uint64_t dva = amdoss_gpu_buffer_address(recv_bufs[dst]) +
+                        uint64_t dva = kiln_gpu_buffer_address(recv_bufs[dst]) +
                                        recv_displs_bytes[dst * W + src] + off;
-                        r = amdoss_kfd_sdma_copy_async(g->sdma_q[src], sva, dva, nb);
+                        r = kiln_kfd_sdma_copy_async(g->sdma_q[src], sva, dva, nb);
                     } else {
-                        r = amdoss_kfd_sdma_copy_async(g->sdma_q[src], sva,
-                                                       amdoss_kfd_buffer_address(g->staging[src]), nb);
+                        r = kiln_kfd_sdma_copy_async(g->sdma_q[src], sva,
+                                                       kiln_kfd_buffer_address(g->staging[src]), nb);
                     }
                     if (r != 0) return r;
                 }
@@ -958,10 +958,10 @@ int amdoss_coll_ep_alltoall_v(amdoss_coll_group *g,
                     uint64_t len = send_counts_bytes[src * W + dst];
                     if (off >= len) continue;
                     uint32_t nb = (uint32_t)((len - off < chunk) ? (len - off) : chunk);
-                    uint64_t dva = amdoss_gpu_buffer_address(recv_bufs[dst]) +
+                    uint64_t dva = kiln_gpu_buffer_address(recv_bufs[dst]) +
                                    recv_displs_bytes[dst * W + src] + off;
-                    r = amdoss_kfd_sdma_copy_async(g->sdma_q[dst],
-                                                   amdoss_kfd_buffer_address(g->staging[src]),
+                    r = kiln_kfd_sdma_copy_async(g->sdma_q[dst],
+                                                   kiln_kfd_buffer_address(g->staging[src]),
                                                    dva, nb);
                     if (r != 0) return r;
                 }
@@ -972,12 +972,12 @@ int amdoss_coll_ep_alltoall_v(amdoss_coll_group *g,
         return 0;
     }
 
-    unsigned char *sptr[AMDOSS_COLL_MAX_RANKS], *rptr[AMDOSS_COLL_MAX_RANKS];
+    unsigned char *sptr[KILN_COLL_MAX_RANKS], *rptr[KILN_COLL_MAX_RANKS];
     for (uint32_t i = 0; i < W; ++i) {
         void *sp = NULL, *rp = NULL;
-        int r = amdoss_gpu_buffer_map(send_bufs[i], &sp);
+        int r = kiln_gpu_buffer_map(send_bufs[i], &sp);
         if (r != 0) return r;
-        r = amdoss_gpu_buffer_map(recv_bufs[i], &rp);
+        r = kiln_gpu_buffer_map(recv_bufs[i], &rp);
         if (r != 0) return r;
         sptr[i] = (unsigned char *)sp;
         rptr[i] = (unsigned char *)rp;

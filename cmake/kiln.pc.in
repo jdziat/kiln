@@ -1,0 +1,10 @@
+prefix=${pcfiledir}/../..
+exec_prefix=${prefix}
+libdir=${exec_prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: kiln
+Description: Lightweight open-source C runtime and standalone kernel toolchain for AMD GPUs and XDNA NPUs
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lkiln_ops -lkiln_coll -lkiln_hetero -lkiln_ir -lkiln_gpu -lkiln_kfd -lkiln_npu -lkiln_asm
+Cflags: -I${includedir}

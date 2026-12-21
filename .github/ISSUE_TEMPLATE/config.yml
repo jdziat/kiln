@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Documentation
-    url: https://jdziat.github.io/amd-gpu-npu-oss/
+    url: https://jdziat.github.io/kiln/
     about: Architecture, Runtime & Graph API, Kernel Toolchain, and Strix Halo Benchmarks
   - name: Security Advisory
-    url: https://github.com/jdziat/amd-gpu-npu-oss/security/advisories/new
+    url: https://github.com/jdziat/kiln/security/advisories/new
     about: Privately report a security vulnerability

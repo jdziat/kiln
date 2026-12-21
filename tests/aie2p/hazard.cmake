@@ -1,4 +1,4 @@
-# amdoss-aie2p-as --check: a program with the separation the checker demands
+# kiln-aie2p-as --check: a program with the separation the checker demands
 # assembles; one shortened by two bundles and one whose delay-slot load feeds
 # the loop head too soon are refused with a read-after-write.
 execute_process(COMMAND "${AS}" --check -o "${OUT}" "${OK}" RESULT_VARIABLE rc OUTPUT_VARIABLE o ERROR_VARIABLE e)

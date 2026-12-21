@@ -1,15 +1,15 @@
 # CLI Reference
 
-`amdoss` builds and installs 13 standalone pure-C11 command-line tools covering telemetry, benchmarking, cleanroom multi-target kernel compilation, GFX11 GPU assembly, and the complete AIE2P NPU compilation and execution pipeline.
+`kiln` builds and installs 13 standalone pure-C11 command-line tools covering telemetry, benchmarking, cleanroom multi-target kernel compilation, GFX11 GPU assembly, and the complete AIE2P NPU compilation and execution pipeline.
 
 ## Telemetry & Benchmarking
 
-### `amdoss-smi`
+### `kiln-smi`
 
 Unified AMD GPU + XDNA NPU telemetry and live AIE column map, replacing both `rocm-smi` and `xrt-smi` with instant C startup and structured JSON output.
 
 ```sh
-amdoss-smi [--json] [--gpu NODE] [--npu NODE]
+kiln-smi [--json] [--gpu NODE] [--npu NODE]
 ```
 
 | Flag | Description |
@@ -22,7 +22,7 @@ Example output on Strix Halo (Ryzen AI Max+ 395):
 
 ```text
 ========================================================================
-  amdoss-smi  |  Unified AMD GPU + XDNA NPU Telemetry
+  kiln-smi  |  Unified AMD GPU + XDNA NPU Telemetry
 ========================================================================
 GPU  PCI 1002:1586  |  DRM 3.64  |  Compute IP 11.5  |  SDMA 6.1
      CUs: 40   SEs: 4   MaxClk: 2900 MHz  KFD: id=55551 gfx=110501  UserQ: true
@@ -33,12 +33,12 @@ NPU  /dev/accel/accel0  |  PCI 0000:c7:00.1 (1022:17f0)  |  FW 1.5.5.391
      AIE 2.2 (8x6 array)  |  Max TOPS: 50  |  Power: default
 ```
 
-### `amdoss-bench`
+### `kiln-bench`
 
 Reproducible latency and bandwidth benchmark suite covering in-memory GFX11 / GFX942 assembly (ISA auto-detected from KFD), KFD AQL sync and chained async dispatch, DRM PM4 CS (GFX11), batched SDMA 4.x / 6.0 copy, and NPU DMA/GEMM fixtures.
 
 ```sh
-amdoss-bench [--iters N] [--fixtures DIR]
+kiln-bench [--iters N] [--fixtures DIR]
 ```
 
 | Flag | Description |
@@ -48,12 +48,12 @@ amdoss-bench [--iters N] [--fixtures DIR]
 
 ## GPU & Multi-Target Compiler CLIs
 
-### `amdoss-cc`
+### `kiln-cc`
 
-Compile cleanroom `.amdoss.k` kernel source into a loadable GFX11 or Instinct CDNA3 (`gfx942`) AMDHSA ELF64 `.co` code object or an AIE2P NPU PDI + `insts.bin` pair with zero external dependencies.
+Compile cleanroom `.kiln.k` kernel source into a loadable GFX11 or Instinct CDNA3 (`gfx942`) AMDHSA ELF64 `.co` code object or an AIE2P NPU PDI + `insts.bin` pair with zero external dependencies.
 
 ```sh
-amdoss-cc [--target gfx1151|gfx942|aie2p] [--columns 1|2|4|8] [-o out.co] [--pdi out.pdi --insts out.insts.bin] [--emit-ir|--emit-asm|--emit-mlir] [--no-opt] kernel.k
+kiln-cc [--target gfx1151|gfx942|aie2p] [--columns 1|2|4|8] [-o out.co] [--pdi out.pdi --insts out.insts.bin] [--emit-ir|--emit-asm|--emit-mlir] [--no-opt] kernel.k
 ```
 
 | Flag | Description |
@@ -67,12 +67,12 @@ amdoss-cc [--target gfx1151|gfx942|aie2p] [--columns 1|2|4|8] [-o out.co] [--pdi
 | `--emit-mlir` | Print auto-generated placed `aie.device(npu2_1col|npu2_2col|npu2_4col|npu2)` MLIR (`--target aie2p`) |
 | `--no-opt` | Skip SSA optimization passes |
 
-### `amdoss-as`
+### `kiln-as`
 
-Assemble GFX11 or GFX942 (`.target gfx942`) `.amdoss.s` source directly into a loadable AMDHSA ELF64 `.co` code object with `.rodata` descriptors and `NT_AMDGPU_METADATA` MessagePack note.
+Assemble GFX11 or GFX942 (`.target gfx942`) `.kiln.s` source directly into a loadable AMDHSA ELF64 `.co` code object with `.rodata` descriptors and `NT_AMDGPU_METADATA` MessagePack note.
 
 ```sh
-amdoss-as [-o out.co] kernel.s
+kiln-as [-o out.co] kernel.s
 ```
 
 Pass `-` as the input path to assemble from `stdin`. See [Kernel Toolchain](kernel-toolchain.md) for supported GFX11 instructions and `.kernel` directives.
@@ -81,12 +81,12 @@ Pass `-` as the input path to assemble from `stdin`. See [Kernel Toolchain](kern
 
 All nine NPU tools implement the end-to-end AIE2P pipeline without LLVM-AIE or MLIR-AIE.
 
-### `amdoss-npu-irgen`
+### `kiln-npu-irgen`
 
 Lower placed object-FIFO MLIR into physical AIE2P locks, tile buffers, DMA buffer descriptors, and pathfinder switchbox routes, or emit per-core assembler `.equ` symbols.
 
 ```sh
-amdoss-npu-irgen [--symbols [--tile col,row]] placed.mlir output
+kiln-npu-irgen [--symbols [--tile col,row]] placed.mlir output
 ```
 
 | Flag | Description |
@@ -94,12 +94,12 @@ amdoss-npu-irgen [--symbols [--tile col,row]] placed.mlir output
 | `--symbols` | Emit AIE2P assembler `.equ` symbol definitions for FIFO buffers and locks instead of physical MLIR |
 | `--tile col,row` | Restrict `--symbols` output to one core's FIFO endpoints in that core's local address map |
 
-### `amdoss-aie2p-as`
+### `kiln-aie2p-as`
 
 Assemble AIE2P VLIW assembly into core ELFs or raw program memory images, with static pipeline hazard verification and automatic NOP scheduling.
 
 ```sh
-amdoss-aie2p-as [--raw] [--check] [--schedule] -o output input.s...
+kiln-aie2p-as [--raw] [--check] [--schedule] -o output input.s...
 ```
 
 | Flag | Description |
@@ -109,61 +109,61 @@ amdoss-aie2p-as [--raw] [--check] [--schedule] -o output input.s...
 | `--schedule` | Automatically insert NOP slots to satisfy AIE2P pipeline latencies |
 | `-o output` | Output ELF or raw binary path |
 
-### `amdoss-aie2p-objdump`
+### `kiln-aie2p-objdump`
 
 Round-trip AIE2P disassembler and binary pipeline-hazard checker.
 
 ```sh
-amdoss-aie2p-objdump [--raw] [--check] core.elf|program.bin
+kiln-aie2p-objdump [--raw] [--check] core.elf|program.bin
 ```
 
-### `amdoss-npu-cdo`
+### `kiln-npu-cdo`
 
 Emit AIE2P `elfs.cdo`, `init.cdo`, and `enable.cdo` v2 configuration binaries from physical MLIR and assembled core ELFs.
 
 ```sh
-amdoss-npu-cdo [--init init.cdo] [--enable enable.cdo] [input_physical.mlir] \
+kiln-npu-cdo [--init init.cdo] [--enable enable.cdo] [input_physical.mlir] \
                [--elfs elfs.cdo (--core COL,ROW=core.elf ... | --no-cores)]
 ```
 
-### `amdoss-npu-pdi`
+### `kiln-npu-pdi`
 
 Pack CDO binaries into a firmware-loadable PDI image.
 
 ```sh
-amdoss-npu-pdi -o out.pdi elfs.cdo init.cdo enable.cdo...
+kiln-npu-pdi -o out.pdi elfs.cdo init.cdo enable.cdo...
 ```
 
-### `amdoss-npu-runtime`
+### `kiln-npu-runtime`
 
 Lower runtime DMA transfer descriptions from physical MLIR into an `npu_insts.mlir` sequence.
 
 ```sh
-amdoss-npu-runtime physical.mlir npu_insts.mlir
+kiln-npu-runtime physical.mlir npu_insts.mlir
 ```
 
-### `amdoss-npu-insts`
+### `kiln-npu-insts`
 
 Compile an `npu_insts.mlir` transaction sequence into a binary XAie `insts.bin` stream.
 
 ```sh
-amdoss-npu-insts [--sequence NAME] -o insts.bin npu_insts.mlir
+kiln-npu-insts [--sequence NAME] -o insts.bin npu_insts.mlir
 ```
 
-### `amdoss-npu-dump`
+### `kiln-npu-dump`
 
 Decode and inspect PDI images or standalone CDO v2 configuration streams.
 
 ```sh
-amdoss-npu-dump [-v] image.pdi|file.cdo
+kiln-npu-dump [-v] image.pdi|file.cdo
 ```
 
-### `amdoss-npu-run`
+### `kiln-npu-run`
 
 Execute any compiled PDI + `insts.bin` on live XDNA hardware from the command line, with optional file I/O, byte fill, and exact or prefix output verification.
 
 ```sh
-amdoss-npu-run [--columns N] [--timeout-ms N] image.pdi insts.bin \
+kiln-npu-run [--columns N] [--timeout-ms N] image.pdi insts.bin \
                --buffer SIZE[:in=FILE][:out=FILE][:expect=FILE][:expect_prefix=FILE][:fill=BYTE] ...
 ```
 

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* libamdoss_ops Module 5: QAT (QuEST FHT + Trust-Region STE & GSQ SmoothSign)
+/* libkiln_ops Module 5: QAT (QuEST FHT + Trust-Region STE & GSQ SmoothSign)
  * and RLVR Turbocharger (Zero-copy BF16->Q4/FP8 Repack, Fused CISPO/DAPO/GRPO
  * + Schulman K3-KL, and PM4_IB Q4 Decode / FFN / Split-K GQA FlashDecoding). */
 #ifndef _POSIX_C_SOURCE
@@ -812,7 +812,7 @@ static char *gen_decode_gqa_s2(void) {
 
 /* ---- Module Lookup & Public Entry Points ------------------------------- */
 
-const char *ops_qat_rlvr_kernel_src(enum amdoss_ops_kid kid, char **owned_out) {
+const char *ops_qat_rlvr_kernel_src(enum kiln_ops_kid kid, char **owned_out) {
     *owned_out = NULL;
     switch (kid) {
     case OPS_KID_HADAMARD_FHT:    *owned_out = gen_hadamard_fht(); return *owned_out;
@@ -830,49 +830,49 @@ const char *ops_qat_rlvr_kernel_src(enum amdoss_ops_kid kid, char **owned_out) {
     }
 }
 
-int amdoss_ops_hadamard_fht(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *x,
-                            amdoss_gpu_buffer *y, uint32_t rows, uint32_t cols,
-                            uint32_t block_size, enum amdoss_ops_dtype io_dtype) {
+int kiln_ops_hadamard_fht(kiln_ops_ctx *ctx, const kiln_gpu_buffer *x,
+                            kiln_gpu_buffer *y, uint32_t rows, uint32_t cols,
+                            uint32_t block_size, enum kiln_ops_dtype io_dtype) {
     if (!ctx || !x || !y || !rows || !cols || (block_size != 64u && block_size != 128u) ||
         (cols % block_size) != 0)
         return -EINVAL;
     struct ka_fht ka = {
-        .x_va = amdoss_gpu_buffer_address(x), .y_va = amdoss_gpu_buffer_address(y),
+        .x_va = kiln_gpu_buffer_address(x), .y_va = kiln_gpu_buffer_address(y),
         .rows = rows, .cols = cols, .block_size = block_size,
-        .is_bf16 = (io_dtype == AMDOSS_DTYPE_BF16) ? 1u : 0u,
+        .is_bf16 = (io_dtype == KILN_DTYPE_BF16) ? 1u : 0u,
     };
     return ops_launch(ctx, OPS_KID_HADAMARD_FHT, 64u, 1u, 1u,
                       cols / block_size, rows, 1u, &ka, 1);
 }
 
-int amdoss_ops_quest_gsq_fwd(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *x,
-                             amdoss_gpu_buffer *y_q, amdoss_gpu_buffer *out_alpha_f32,
-                             uint32_t rows, uint32_t cols, enum amdoss_qat_mode mode,
-                             float scale_mult, float tau, enum amdoss_ops_dtype io_dtype) {
+int kiln_ops_quest_gsq_fwd(kiln_ops_ctx *ctx, const kiln_gpu_buffer *x,
+                             kiln_gpu_buffer *y_q, kiln_gpu_buffer *out_alpha_f32,
+                             uint32_t rows, uint32_t cols, enum kiln_qat_mode mode,
+                             float scale_mult, float tau, enum kiln_ops_dtype io_dtype) {
     if (!ctx || !x || !y_q || !out_alpha_f32 || !rows || !cols) return -EINVAL;
     struct ka_quest_gsq ka = {
-        .a_va = amdoss_gpu_buffer_address(x), .b_va = amdoss_gpu_buffer_address(y_q),
-        .alpha_va = amdoss_gpu_buffer_address(out_alpha_f32), .out_va = 0ULL,
+        .a_va = kiln_gpu_buffer_address(x), .b_va = kiln_gpu_buffer_address(y_q),
+        .alpha_va = kiln_gpu_buffer_address(out_alpha_f32), .out_va = 0ULL,
         .rows = rows, .cols = cols, .mode = (uint32_t)mode,
-        .is_bf16 = (io_dtype == AMDOSS_DTYPE_BF16) ? 1u : 0u,
+        .is_bf16 = (io_dtype == KILN_DTYPE_BF16) ? 1u : 0u,
         .mult = (scale_mult == 0.0f) ? 1.0f : scale_mult,
         .tau = (tau <= 0.0f) ? 1.0f : tau,
     };
     return ops_launch(ctx, OPS_KID_QUEST_GSQ_FWD, 64u, 1u, 1u, rows, 1u, 1u, &ka, 1);
 }
 
-int amdoss_ops_quest_gsq_bwd(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *dy,
-                             const amdoss_gpu_buffer *x, const amdoss_gpu_buffer *alpha_f32,
-                             amdoss_gpu_buffer *dx, uint32_t rows, uint32_t cols,
-                             enum amdoss_qat_mode mode, float clip_mult, float tau,
-                             enum amdoss_ops_dtype io_dtype) {
+int kiln_ops_quest_gsq_bwd(kiln_ops_ctx *ctx, const kiln_gpu_buffer *dy,
+                             const kiln_gpu_buffer *x, const kiln_gpu_buffer *alpha_f32,
+                             kiln_gpu_buffer *dx, uint32_t rows, uint32_t cols,
+                             enum kiln_qat_mode mode, float clip_mult, float tau,
+                             enum kiln_ops_dtype io_dtype) {
     if (!ctx || !dy || !x || !alpha_f32 || !dx || !rows || !cols) return -EINVAL;
     struct ka_quest_gsq ka = {
-        .a_va = amdoss_gpu_buffer_address(dy), .b_va = amdoss_gpu_buffer_address(x),
-        .alpha_va = amdoss_gpu_buffer_address(alpha_f32),
-        .out_va = amdoss_gpu_buffer_address(dx),
+        .a_va = kiln_gpu_buffer_address(dy), .b_va = kiln_gpu_buffer_address(x),
+        .alpha_va = kiln_gpu_buffer_address(alpha_f32),
+        .out_va = kiln_gpu_buffer_address(dx),
         .rows = rows, .cols = cols, .mode = (uint32_t)mode,
-        .is_bf16 = (io_dtype == AMDOSS_DTYPE_BF16) ? 1u : 0u,
+        .is_bf16 = (io_dtype == KILN_DTYPE_BF16) ? 1u : 0u,
         .mult = (clip_mult == 0.0f) ? 1.0f : clip_mult,
         .tau = (tau <= 0.0f) ? 1.0f : tau,
     };
@@ -880,29 +880,29 @@ int amdoss_ops_quest_gsq_bwd(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *dy,
                       (cols + 255u) / 256u, rows, 1u, &ka, 1);
 }
 
-int amdoss_ops_repack_bf16_to_q4(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *w_bf16,
-                                 amdoss_gpu_buffer *out_q4_nibbles,
-                                 amdoss_gpu_buffer *out_q4_scales_f32,
+int kiln_ops_repack_bf16_to_q4(kiln_ops_ctx *ctx, const kiln_gpu_buffer *w_bf16,
+                                 kiln_gpu_buffer *out_q4_nibbles,
+                                 kiln_gpu_buffer *out_q4_scales_f32,
                                  uint32_t rows, uint32_t cols) {
     if (!ctx || !w_bf16 || !out_q4_nibbles || !out_q4_scales_f32 || !rows || !cols || (cols & 31u))
         return -EINVAL;
     uint32_t total_blocks = rows * (cols / 32u);
     struct ka_repack_q4 ka = {
-        .src_va = amdoss_gpu_buffer_address(w_bf16),
-        .q4_va = amdoss_gpu_buffer_address(out_q4_nibbles),
-        .scales_va = amdoss_gpu_buffer_address(out_q4_scales_f32),
+        .src_va = kiln_gpu_buffer_address(w_bf16),
+        .q4_va = kiln_gpu_buffer_address(out_q4_nibbles),
+        .scales_va = kiln_gpu_buffer_address(out_q4_scales_f32),
         .total_blocks = total_blocks, .pad = 0,
     };
     return ops_launch(ctx, OPS_KID_REPACK_BF16_Q4, 64u, 1u, 1u,
                       (total_blocks + 1u) / 2u, 1u, 1u, &ka, 1);
 }
 
-int amdoss_ops_repack_bf16_to_fp8(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *w_bf16,
-                                  amdoss_gpu_buffer *out_fp8, uint64_t count, float inv_scale) {
+int kiln_ops_repack_bf16_to_fp8(kiln_ops_ctx *ctx, const kiln_gpu_buffer *w_bf16,
+                                  kiln_gpu_buffer *out_fp8, uint64_t count, float inv_scale) {
     if (!ctx || !w_bf16 || !out_fp8 || !count || count > UINT32_MAX) return -EINVAL;
     struct ka_repack_fp8 ka = {
-        .src_va = amdoss_gpu_buffer_address(w_bf16),
-        .dst_va = amdoss_gpu_buffer_address(out_fp8),
+        .src_va = kiln_gpu_buffer_address(w_bf16),
+        .dst_va = kiln_gpu_buffer_address(out_fp8),
         .count = (uint32_t)count,
         .inv_scale = (inv_scale == 0.0f) ? 1.0f : inv_scale,
     };
@@ -910,24 +910,24 @@ int amdoss_ops_repack_bf16_to_fp8(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *
                       ((uint32_t)count + 255u) / 256u, 1u, 1u, &ka, 1);
 }
 
-int amdoss_ops_cispo_kl_loss(amdoss_ops_ctx *ctx, const struct amdoss_ops_cispo_desc *d) {
+int kiln_ops_cispo_kl_loss(kiln_ops_ctx *ctx, const struct kiln_ops_cispo_desc *d) {
     if (!ctx || !d || !d->hidden || !d->lm_head || !d->targets || !d->old_logp ||
         !d->advantages || !d->out_logp || !d->out_loss || !d->out_lse ||
         !d->num_tokens || !d->hidden_dim || !d->vocab_size)
         return -EINVAL;
     struct ka_cispo ka = {
-        .hidden_va = amdoss_gpu_buffer_address(d->hidden),
-        .lm_head_va = amdoss_gpu_buffer_address(d->lm_head),
-        .targets_va = amdoss_gpu_buffer_address(d->targets),
-        .old_logp_va = amdoss_gpu_buffer_address(d->old_logp),
-        .ref_logp_va = d->ref_logp ? amdoss_gpu_buffer_address(d->ref_logp) : 0ULL,
-        .adv_va = amdoss_gpu_buffer_address(d->advantages),
-        .out_logp_va = amdoss_gpu_buffer_address(d->out_logp),
-        .out_loss_va = amdoss_gpu_buffer_address(d->out_loss),
-        .out_lse_va = amdoss_gpu_buffer_address(d->out_lse),
-        .d_hidden_va = d->d_hidden ? amdoss_gpu_buffer_address(d->d_hidden) : 0ULL,
+        .hidden_va = kiln_gpu_buffer_address(d->hidden),
+        .lm_head_va = kiln_gpu_buffer_address(d->lm_head),
+        .targets_va = kiln_gpu_buffer_address(d->targets),
+        .old_logp_va = kiln_gpu_buffer_address(d->old_logp),
+        .ref_logp_va = d->ref_logp ? kiln_gpu_buffer_address(d->ref_logp) : 0ULL,
+        .adv_va = kiln_gpu_buffer_address(d->advantages),
+        .out_logp_va = kiln_gpu_buffer_address(d->out_logp),
+        .out_loss_va = kiln_gpu_buffer_address(d->out_loss),
+        .out_lse_va = kiln_gpu_buffer_address(d->out_lse),
+        .d_hidden_va = d->d_hidden ? kiln_gpu_buffer_address(d->d_hidden) : 0ULL,
         .num_tokens = d->num_tokens, .hidden_dim = d->hidden_dim, .vocab_size = d->vocab_size,
-        .flags = (d->dtype == AMDOSS_DTYPE_BF16 ? 1u : 0u) |
+        .flags = (d->dtype == KILN_DTYPE_BF16 ? 1u : 0u) |
                  ((d->ref_logp && d->kl_beta > 0.0f) ? 2u : 0u),
         .eps_low = d->eps_low, .eps_high = d->eps_high,
         .kl_beta = d->kl_beta,
@@ -941,51 +941,51 @@ int amdoss_ops_cispo_kl_loss(amdoss_ops_ctx *ctx, const struct amdoss_ops_cispo_
     return r;
 }
 
-int amdoss_ops_decode_q4_gemv(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *x_f32,
-                              const amdoss_gpu_buffer *w_q4_nibbles,
-                              const amdoss_gpu_buffer *w_q4_scales_f32,
-                              amdoss_gpu_buffer *y_f32, uint32_t n_out, uint32_t k_in,
+int kiln_ops_decode_q4_gemv(kiln_ops_ctx *ctx, const kiln_gpu_buffer *x_f32,
+                              const kiln_gpu_buffer *w_q4_nibbles,
+                              const kiln_gpu_buffer *w_q4_scales_f32,
+                              kiln_gpu_buffer *y_f32, uint32_t n_out, uint32_t k_in,
                               int residual_add) {
     if (!ctx || !x_f32 || !w_q4_nibbles || !w_q4_scales_f32 || !y_f32 ||
         !n_out || !k_in || (k_in & 31u))
         return -EINVAL;
     struct ka_decode_q4 ka = {
-        .x_va = amdoss_gpu_buffer_address(x_f32),
-        .w_va = amdoss_gpu_buffer_address(w_q4_nibbles),
-        .s_va = amdoss_gpu_buffer_address(w_q4_scales_f32),
-        .y_va = amdoss_gpu_buffer_address(y_f32),
+        .x_va = kiln_gpu_buffer_address(x_f32),
+        .w_va = kiln_gpu_buffer_address(w_q4_nibbles),
+        .s_va = kiln_gpu_buffer_address(w_q4_scales_f32),
+        .y_va = kiln_gpu_buffer_address(y_f32),
         .n_out = n_out, .k_in = k_in, .residual_add = residual_add ? 1u : 0u, .pad = 0,
     };
     return ops_launch(ctx, OPS_KID_DECODE_Q4_GEMV, 64u, 1u, 1u, n_out, 1u, 1u, &ka, 1);
 }
 
-int amdoss_ops_decode_ffn_q4_swiglu(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *x_f32,
-                                    const amdoss_gpu_buffer *w_gate_q4,
-                                    const amdoss_gpu_buffer *s_gate_f32,
-                                    const amdoss_gpu_buffer *w_up_q4,
-                                    const amdoss_gpu_buffer *s_up_f32,
-                                    amdoss_gpu_buffer *y_f32, uint32_t n_inter, uint32_t k_in) {
+int kiln_ops_decode_ffn_q4_swiglu(kiln_ops_ctx *ctx, const kiln_gpu_buffer *x_f32,
+                                    const kiln_gpu_buffer *w_gate_q4,
+                                    const kiln_gpu_buffer *s_gate_f32,
+                                    const kiln_gpu_buffer *w_up_q4,
+                                    const kiln_gpu_buffer *s_up_f32,
+                                    kiln_gpu_buffer *y_f32, uint32_t n_inter, uint32_t k_in) {
     if (!ctx || !x_f32 || !w_gate_q4 || !s_gate_f32 || !w_up_q4 || !s_up_f32 || !y_f32 ||
         !n_inter || !k_in || (k_in & 31u))
         return -EINVAL;
     struct ka_decode_ffn_q4 ka = {
-        .x_va = amdoss_gpu_buffer_address(x_f32),
-        .wg_va = amdoss_gpu_buffer_address(w_gate_q4),
-        .sg_va = amdoss_gpu_buffer_address(s_gate_f32),
-        .wu_va = amdoss_gpu_buffer_address(w_up_q4),
-        .su_va = amdoss_gpu_buffer_address(s_up_f32),
-        .y_va = amdoss_gpu_buffer_address(y_f32),
+        .x_va = kiln_gpu_buffer_address(x_f32),
+        .wg_va = kiln_gpu_buffer_address(w_gate_q4),
+        .sg_va = kiln_gpu_buffer_address(s_gate_f32),
+        .wu_va = kiln_gpu_buffer_address(w_up_q4),
+        .su_va = kiln_gpu_buffer_address(s_up_f32),
+        .y_va = kiln_gpu_buffer_address(y_f32),
         .n_inter = n_inter, .k_in = k_in,
     };
     return ops_launch(ctx, OPS_KID_DECODE_FFN_Q4, 64u, 1u, 1u, n_inter, 1u, 1u, &ka, 1);
 }
 
-int amdoss_ops_decode_gqa_flash(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *q_f32,
-                                const amdoss_gpu_buffer *k_cache_f32,
-                                const amdoss_gpu_buffer *v_cache_f32,
-                                amdoss_gpu_buffer *partial_out_f32,
-                                amdoss_gpu_buffer *partial_lse_f32,
-                                amdoss_gpu_buffer *out_f32,
+int kiln_ops_decode_gqa_flash(kiln_ops_ctx *ctx, const kiln_gpu_buffer *q_f32,
+                                const kiln_gpu_buffer *k_cache_f32,
+                                const kiln_gpu_buffer *v_cache_f32,
+                                kiln_gpu_buffer *partial_out_f32,
+                                kiln_gpu_buffer *partial_lse_f32,
+                                kiln_gpu_buffer *out_f32,
                                 uint32_t heads_q, uint32_t heads_kv,
                                 uint32_t seq_len, uint32_t head_dim, uint32_t split_k) {
     if (!ctx || !q_f32 || !k_cache_f32 || !v_cache_f32 || !partial_out_f32 ||
@@ -993,12 +993,12 @@ int amdoss_ops_decode_gqa_flash(amdoss_ops_ctx *ctx, const amdoss_gpu_buffer *q_
         !head_dim || head_dim > 128u || !split_k || (heads_q % heads_kv) != 0)
         return -EINVAL;
     struct ka_decode_gqa ka = {
-        .q_va = amdoss_gpu_buffer_address(q_f32),
-        .k_va = amdoss_gpu_buffer_address(k_cache_f32),
-        .v_va = amdoss_gpu_buffer_address(v_cache_f32),
-        .po_va = amdoss_gpu_buffer_address(partial_out_f32),
-        .plse_va = amdoss_gpu_buffer_address(partial_lse_f32),
-        .out_va = amdoss_gpu_buffer_address(out_f32),
+        .q_va = kiln_gpu_buffer_address(q_f32),
+        .k_va = kiln_gpu_buffer_address(k_cache_f32),
+        .v_va = kiln_gpu_buffer_address(v_cache_f32),
+        .po_va = kiln_gpu_buffer_address(partial_out_f32),
+        .plse_va = kiln_gpu_buffer_address(partial_lse_f32),
+        .out_va = kiln_gpu_buffer_address(out_f32),
         .heads_q = heads_q, .heads_kv = heads_kv,
         .seq_len = seq_len, .head_dim = head_dim, .split_k = split_k,
         .sm_scale = 1.0f / sqrtf((float)head_dim),

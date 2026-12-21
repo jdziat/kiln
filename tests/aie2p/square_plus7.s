@@ -2,7 +2,7 @@
 // AIE2P core program written from scratch for the in-repo toolchain:
 // out[i] = in[i] * in[i] + 7 for every 32-word buffer the in_fwd FIFO
 // delivers, double-buffered on both FIFOs. Buffer addresses and lock ids
-// come from amdoss-npu-irgen --symbols; nothing here is copied from a
+// come from kiln-npu-irgen --symbols; nothing here is copied from a
 // vendor kernel.
 //
 // AIE2P exposes its pipeline, so the spacing is explicit: a loaded value

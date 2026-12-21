@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-#ifndef AMDOSS_NPU_PLACED_H
-#define AMDOSS_NPU_PLACED_H
+#ifndef KILN_NPU_PLACED_H
+#define KILN_NPU_PLACED_H
 #include <stddef.h>
 #include <stdint.h>
 

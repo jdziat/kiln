@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
-/* Offline compilation tests for Layer 1 (GFX11), Layer 2 (.amdoss.k), and Layer 3 (AIE2P). */
-#include "amdoss/ir.h"
-#include "amdoss/npu_pdi.h"
+/* Offline compilation tests for Layer 1 (GFX11), Layer 2 (.kiln.k), and Layer 3 (AIE2P). */
+#include "kiln/ir.h"
+#include "kiln/npu_pdi.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,11 +25,11 @@ static int compile_gfx11_case(const char *name, const char *src, int check_speed
     unsigned char *co = NULL;
     size_t co_sz = 0u;
     char *asm_txt = NULL;
-    struct amdoss_ir_diag diag;
+    struct kiln_ir_diag diag;
     memset(&diag, 0, sizeof(diag));
 
     double t0 = now_ms();
-    int rc = amdoss_ir_compile_source_gfx11(src, "gfx1151", &co, &co_sz, &asm_txt, &diag);
+    int rc = kiln_ir_compile_source_gfx11(src, "gfx1151", &co, &co_sz, &asm_txt, &diag);
     double dt = now_ms() - t0;
     if (rc != 0) {
         fprintf(stderr, "FAIL [%s]: compile_source_gfx11 rc=%d at %u:%u: %s\n",
@@ -40,9 +40,9 @@ static int compile_gfx11_case(const char *name, const char *src, int check_speed
     CHECK(co[0] == 0x7f && co[1] == 'E' && co[2] == 'L' && co[3] == 'F', "valid ELF magic");
     CHECK(asm_txt != NULL && strlen(asm_txt) > 32u, "asm output must be non-empty");
 
-    struct amdoss_gfx11_hazard hz[4];
+    struct kiln_gfx11_hazard hz[4];
     size_t hcnt = 99u;
-    CHECK(amdoss_gfx11_check_hazards(asm_txt, hz, 4u, &hcnt) == 0, "hazard checker ran");
+    CHECK(kiln_gfx11_check_hazards(asm_txt, hz, 4u, &hcnt) == 0, "hazard checker ran");
     CHECK(hcnt == 0u, "emitted GFX11 asm must have 0 hazards");
 
     printf("  [gfx11] %-18s: %5zu B ELF64, 0 hazards, %.3f ms\n", name, co_sz, dt);
@@ -50,18 +50,18 @@ static int compile_gfx11_case(const char *name, const char *src, int check_speed
         fprintf(stderr, "WARN: %s compile took %.2f ms\n", name, dt);
     }
 
-    amdoss_ir_free(co);
-    amdoss_ir_free(asm_txt);
+    kiln_ir_free(co);
+    kiln_ir_free(asm_txt);
     return 0;
 }
 
 static int compile_aie2p_case(const char *name, const char *src, uint32_t expected_cols) {
-    struct amdoss_ir_aie2p_output out;
-    struct amdoss_ir_diag diag;
+    struct kiln_ir_aie2p_output out;
+    struct kiln_ir_diag diag;
     memset(&out, 0, sizeof(out));
     memset(&diag, 0, sizeof(diag));
 
-    int rc = amdoss_ir_compile_source_aie2p(src, &out, &diag);
+    int rc = kiln_ir_compile_source_aie2p(src, &out, &diag);
     if (rc != 0) {
         fprintf(stderr, "FAIL [%s]: compile_source_aie2p rc=%d at %u:%u: %s\n",
                 name, rc, diag.line, diag.col, diag.message);
@@ -79,12 +79,12 @@ static int compile_aie2p_case(const char *name, const char *src, uint32_t expect
     CHECK(out.core_asm != NULL && strstr(out.core_asm, "__start:") != NULL, "core asm generated");
     CHECK(out.packed_bundles > 0u, "VLIW bundler must pack at least 1 multi-slot bundle");
 
-    struct amdoss_npu_pdi_partition part;
-    CHECK(amdoss_npu_pdi_decode(out.pdi, out.pdi_size, &part) == 0, "PDI must decode cleanly");
+    struct kiln_npu_pdi_partition part;
+    CHECK(kiln_npu_pdi_decode(out.pdi, out.pdi_size, &part) == 0, "PDI must decode cleanly");
 
     printf("  [aie2p] %-18s: %u col, %5zu B PDI, %4zu B insts, %u bundles (%u VLIW-packed), 0 hazards\n",
            name, out.columns, out.pdi_size, out.insts_size, out.bundle_count, out.packed_bundles);
-    amdoss_ir_aie2p_output_free(&out);
+    kiln_ir_aie2p_output_free(&out);
     return 0;
 }
 
@@ -234,11 +234,11 @@ int main(void) {
         "              global i32* b[160 : tile 32 : depth 2]) columns(8) {\n"
         "  b[lane_id.x] = a[lane_id.x] + 1;\n"
         "}\n";
-    struct amdoss_ir_aie2p_output bad_mc;
-    struct amdoss_ir_diag bad_mc_diag;
+    struct kiln_ir_aie2p_output bad_mc;
+    struct kiln_ir_diag bad_mc_diag;
     memset(&bad_mc, 0, sizeof(bad_mc));
     memset(&bad_mc_diag, 0, sizeof(bad_mc_diag));
-    CHECK(amdoss_ir_compile_source_aie2p(src_npu_bad_shard, &bad_mc, &bad_mc_diag) != 0,
+    CHECK(kiln_ir_compile_source_aie2p(src_npu_bad_shard, &bad_mc, &bad_mc_diag) != 0,
           "non-divisible 8-column shard must be rejected");
 
     const char *src_npu_long_name =
@@ -248,7 +248,7 @@ int main(void) {
         "}\n";
     memset(&bad_mc, 0, sizeof(bad_mc));
     memset(&bad_mc_diag, 0, sizeof(bad_mc_diag));
-    CHECK(amdoss_ir_compile_source_aie2p(src_npu_long_name, &bad_mc, &bad_mc_diag) != 0,
+    CHECK(kiln_ir_compile_source_aie2p(src_npu_long_name, &bad_mc, &bad_mc_diag) != 0,
           "multi-column param name > 32 chars must be rejected");
 
     /* Negative AIE2P check: exceed 63 KiB tile RAM must fail cleanly. */
@@ -257,11 +257,11 @@ int main(void) {
         "               global i32* b[16384 : tile 16384 : depth 2]) {\n"
         "  b[lane_id.x] = a[lane_id.x] + 1;\n"
         "}\n";
-    struct amdoss_ir_aie2p_output bad_out;
-    struct amdoss_ir_diag bad_diag;
+    struct kiln_ir_aie2p_output bad_out;
+    struct kiln_ir_diag bad_diag;
     memset(&bad_out, 0, sizeof(bad_out));
     memset(&bad_diag, 0, sizeof(bad_diag));
-    int rc = amdoss_ir_compile_source_aie2p(src_npu_oom, &bad_out, &bad_diag);
+    int rc = kiln_ir_compile_source_aie2p(src_npu_oom, &bad_out, &bad_diag);
     CHECK(rc != 0, "oversized AIE2P tile RAM must be rejected");
     CHECK(strstr(bad_diag.message, "RAM") != NULL, "OOM diagnostic should mention RAM");
 
@@ -274,7 +274,7 @@ int main(void) {
         "}\n";
     memset(&bad_out, 0, sizeof(bad_out));
     memset(&bad_diag, 0, sizeof(bad_diag));
-    CHECK(amdoss_ir_compile_source_aie2p(src_npu_cf, &bad_out, &bad_diag) != 0,
+    CHECK(kiln_ir_compile_source_aie2p(src_npu_cf, &bad_out, &bad_diag) != 0,
           "AIE2P control-flow kernel must be rejected");
 
     const char *src_npu_shift_idx =
@@ -285,7 +285,7 @@ int main(void) {
         "}\n";
     memset(&bad_out, 0, sizeof(bad_out));
     memset(&bad_diag, 0, sizeof(bad_diag));
-    CHECK(amdoss_ir_compile_source_aie2p(src_npu_shift_idx, &bad_out, &bad_diag) != 0,
+    CHECK(kiln_ir_compile_source_aie2p(src_npu_shift_idx, &bad_out, &bad_diag) != 0,
           "AIE2P non-matching elementwise load/store index must be rejected");
 
     /* GFX11 uniform abs(i32) must emit s_abs_i32 (not s_mov_b32). */
@@ -298,12 +298,12 @@ int main(void) {
     size_t uco_sz = 0u;
     char *uasm = NULL;
     memset(&bad_diag, 0, sizeof(bad_diag));
-    CHECK(amdoss_ir_compile_source_gfx11(src_uabs, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
+    CHECK(kiln_ir_compile_source_gfx11(src_uabs, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
           "uniform abs(i32) should compile");
     CHECK(uasm != NULL && strstr(uasm, "s_abs_i32") != NULL,
           "uniform abs(i32) must emit s_abs_i32");
-    amdoss_ir_free(uco);
-    amdoss_ir_free(uasm);
+    kiln_ir_free(uco);
+    kiln_ir_free(uasm);
 
     /* GFX11 Track 1 checks: dot4_i32_i8 (neg_lo:[1,1,0]), load4 (b128), FIFO vmcnt(N),
      * u64 64-bit VADDR, wmma_bf16 + frag_load_shared + frag_store, unroll(4), mbcnt wave_reduce. */
@@ -322,14 +322,14 @@ int main(void) {
         "  }\n"
         "  out[row] = acc;\n"
         "}\n";
-    CHECK(amdoss_ir_compile_source_gfx11(src_q8_pipe, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
+    CHECK(kiln_ir_compile_source_gfx11(src_q8_pipe, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
           "q8_pipe should compile");
     CHECK(uasm && strstr(uasm, "global_load_b128") != NULL, "load4 must emit global_load_b128");
     CHECK(strstr(uasm, "v_dot4_i32_iu8") != NULL && strstr(uasm, "neg_lo:[1,1,0]") != NULL,
           "dot4_i32_i8 must emit v_dot4_i32_iu8 with neg_lo:[1,1,0]");
     CHECK(strstr(uasm, "s_waitcnt vmcnt(1)\n") != NULL, "paired loads must emit FIFO s_waitcnt vmcnt(1)");
-    amdoss_ir_free(uco);
-    amdoss_ir_free(uasm);
+    kiln_ir_free(uco);
+    kiln_ir_free(uasm);
 
     const char *src_u64 =
         "kernel addr64(global const f32* a, global f32* b, uniform u64 base_off, uniform u32 n) workgroup(64) {\n"
@@ -339,15 +339,15 @@ int main(void) {
         "    b[idx] = a[idx] * 2.0f;\n"
         "  }\n"
         "}\n";
-    CHECK(amdoss_ir_compile_source_gfx11(src_u64, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
+    CHECK(kiln_ir_compile_source_gfx11(src_u64, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
           "u64 VADDR kernel should compile");
     CHECK(uasm && strstr(uasm, "v_lshlrev_b64") != NULL &&
           strstr(uasm, "v_add_co_u32") != NULL &&
           strstr(uasm, "v_add_co_ci_u32_e64") != NULL &&
           strstr(uasm, ", off") != NULL,
           "u64 indexing must scale in 64-bit and use VADDR off mode");
-    amdoss_ir_free(uco);
-    amdoss_ir_free(uasm);
+    kiln_ir_free(uco);
+    kiln_ir_free(uasm);
 
     const char *src_wmma_bf16 =
         "kernel wmma_bf16_sh(global const bf16* a, global const bf16* b, global f32* c) workgroup(32) {\n"
@@ -363,17 +363,17 @@ int main(void) {
         "  acc = wmma_f32_16x16x16_bf16(fa, fb, acc);\n"
         "  frag_store_f32x8(c, 0u, 16u, acc);\n"
         "}\n";
-    CHECK(amdoss_ir_compile_source_gfx11(src_wmma_bf16, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
+    CHECK(kiln_ir_compile_source_gfx11(src_wmma_bf16, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
           "wmma_bf16_sh should compile");
     CHECK(uasm && strstr(uasm, "ds_load_b128") != NULL &&
           strstr(uasm, "v_wmma_f32_16x16x16_bf16") != NULL &&
           strstr(uasm, "v_mbcnt_lo_u32_b32") != NULL,
           "wmma_bf16_sh must emit ds_load_b128, v_wmma_f32_16x16x16_bf16, and v_mbcnt_lo_u32_b32");
-    amdoss_ir_free(uco);
-    amdoss_ir_free(uasm);
+    kiln_ir_free(uco);
+    kiln_ir_free(uasm);
 
     /* Divergent continue before barrier, barrier before divergent break, and divergent frag_load
-     * must all be rejected by amdoss_ir_verify. */
+     * must all be rejected by kiln_ir_verify. */
     const char *src_div_cont =
         "kernel div_cont(global f32* a, uniform u32 n) workgroup(64) {\n"
         "  for (uniform u32 i = 0u; i < n; i += 1u) {\n"
@@ -381,7 +381,7 @@ int main(void) {
         "    barrier();\n"
         "  }\n"
         "}\n";
-    CHECK(amdoss_ir_compile_source_gfx11(src_div_cont, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) != 0,
+    CHECK(kiln_ir_compile_source_gfx11(src_div_cont, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) != 0,
           "divergent continue followed by barrier must be rejected");
 
     const char *src_bar_before_brk =
@@ -391,7 +391,7 @@ int main(void) {
         "    if (lane_id.x == i) { break; }\n"
         "  }\n"
         "}\n";
-    CHECK(amdoss_ir_compile_source_gfx11(src_bar_before_brk, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) != 0,
+    CHECK(kiln_ir_compile_source_gfx11(src_bar_before_brk, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) != 0,
           "barrier before divergent break in same loop must be rejected");
 
     const char *src_div_frag =
@@ -402,7 +402,7 @@ int main(void) {
         "    c[lane_id.x] = frag_extract(acc, 0) + f32(lane_id.x);\n"
         "  }\n"
         "}\n";
-    CHECK(amdoss_ir_compile_source_gfx11(src_div_frag, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) != 0,
+    CHECK(kiln_ir_compile_source_gfx11(src_div_frag, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) != 0,
           "frag_load inside divergent if must be rejected");
 
     /* 64-bit VGPR multiply with two uniform/staged operands and uniform CAST from VGPR source. */
@@ -413,10 +413,10 @@ int main(void) {
         "  lane u64 p = x * y + u64(u32(b)) + u64(a[lane_id.x]);\n"
         "  out[lane_id.x] = p;\n"
         "}\n";
-    CHECK(amdoss_ir_compile_source_gfx11(src_u64_mul_cast, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
+    CHECK(kiln_ir_compile_source_gfx11(src_u64_mul_cast, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
           "u64 staged mul and float-to-u8 uniform cast must compile cleanly with 0 hazards");
-    amdoss_ir_free(uco);
-    amdoss_ir_free(uasm);
+    kiln_ir_free(uco);
+    kiln_ir_free(uasm);
 
     /* Statement-form atomic_add (unused return value) followed immediately by 32-bit ALU
      * reusing the expired VGPR must emit s_waitcnt vmcnt(0) to prevent WAW corruption. */
@@ -427,12 +427,12 @@ int main(void) {
         "  lane u32 x = i + 3u;\n"
         "  out[i] = x;\n"
         "}\n";
-    CHECK(amdoss_ir_compile_source_gfx11(src_atomic_waw, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
+    CHECK(kiln_ir_compile_source_gfx11(src_atomic_waw, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
           "statement-form atomic_add followed by ALU must compile with 0 WAW hazards");
     CHECK(uasm && strstr(uasm, "s_waitcnt vmcnt(0)") != NULL,
           "unused atomic_add destination reuse must emit s_waitcnt vmcnt(0)");
-    amdoss_ir_free(uco);
-    amdoss_ir_free(uasm);
+    kiln_ir_free(uco);
+    kiln_ir_free(uasm);
 
     /* 64-bit signed arithmetic right shift (s_ashr_i64 / v_ashrrev_i64) and u64->u8 SGPR cast. */
     const char *src_i64_shr_u8 =
@@ -444,12 +444,12 @@ int main(void) {
         "  out_a[lane_id.x] = lv + ushr;\n"
         "  if (lane_id.x == 0u) { out_b[0u] = lo8; }\n"
         "}\n";
-    CHECK(amdoss_ir_compile_source_gfx11(src_i64_shr_u8, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
+    CHECK(kiln_ir_compile_source_gfx11(src_i64_shr_u8, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
           "i64 SHR and u64->u8 uniform cast must compile with 0 hazards");
     CHECK(uasm && strstr(uasm, "s_ashr_i64") != NULL && strstr(uasm, "v_ashrrev_i64") != NULL,
           "signed i64 SHR must emit s_ashr_i64 and v_ashrrev_i64");
-    amdoss_ir_free(uco);
-    amdoss_ir_free(uasm);
+    kiln_ir_free(uco);
+    kiln_ir_free(uasm);
 
     /* unroll(N) guardrails: reject lane-varying init and shared decl inside unroll body,
      * while allowing break inside a nested inner loop. */
@@ -457,14 +457,14 @@ int main(void) {
         "kernel bad_uinit(global f32* a, uniform u32 n) workgroup(64) {\n"
         "  unroll(2) for (uniform u32 i = lane_id.x; i < n; i += 1u) { a[i] = 1.0f; }\n"
         "}\n";
-    CHECK(amdoss_ir_compile_source_gfx11(src_unroll_lane_init, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) != 0,
+    CHECK(kiln_ir_compile_source_gfx11(src_unroll_lane_init, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) != 0,
           "unroll(N) with lane-varying init must be rejected");
 
     const char *src_unroll_shared =
         "kernel bad_ushared(global f32* a, uniform u32 n) workgroup(64) {\n"
         "  unroll(2) for (uniform u32 i = 0u; i < n; i += 1u) { shared f32 t[16]; a[i] = t[0u]; }\n"
         "}\n";
-    CHECK(amdoss_ir_compile_source_gfx11(src_unroll_shared, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) != 0,
+    CHECK(kiln_ir_compile_source_gfx11(src_unroll_shared, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) != 0,
           "shared declaration inside unroll(N) body must be rejected");
 
     const char *src_unroll_nested_brk =
@@ -476,9 +476,9 @@ int main(void) {
         "    }\n"
         "  }\n"
         "}\n";
-    CHECK(amdoss_ir_compile_source_gfx11(src_unroll_nested_brk, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) == 0,
+    CHECK(kiln_ir_compile_source_gfx11(src_unroll_nested_brk, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) == 0,
           "break inside a nested loop inside unroll(N) must be allowed");
-    amdoss_ir_free(uco);
+    kiln_ir_free(uco);
 
     /* f16/bf16 to u8/i8 numeric conversion must convert via f32, not raw bit masking. */
     const char *src_fp16_to_i8 =
@@ -487,14 +487,14 @@ int main(void) {
         "  oi[i] = i8(a[i]);\n"
         "  ou[i] = u8(b[i]);\n"
         "}\n";
-    CHECK(amdoss_ir_compile_source_gfx11(src_fp16_to_i8, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
+    CHECK(kiln_ir_compile_source_gfx11(src_fp16_to_i8, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
           "f16/bf16 to i8/u8 cast must compile cleanly");
     CHECK(uasm && strstr(uasm, "v_cvt_f32_f16_e32") != NULL &&
           strstr(uasm, "v_cvt_i32_f32_e32") != NULL &&
           strstr(uasm, "v_cvt_u32_f32_e32") != NULL,
           "f16/bf16 to i8/u8 cast must emit float-to-int conversion");
-    amdoss_ir_free(uco);
-    amdoss_ir_free(uasm);
+    kiln_ir_free(uco);
+    kiln_ir_free(uasm);
 
     const char *src_bar_before_cont =
         "kernel bar_before_cont(global f32* a, uniform u32 n) workgroup(64) {\n"
@@ -503,7 +503,7 @@ int main(void) {
         "    if (lane_id.x == i) { continue; }\n"
         "  }\n"
         "}\n";
-    CHECK(amdoss_ir_compile_source_gfx11(src_bar_before_cont, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) != 0,
+    CHECK(kiln_ir_compile_source_gfx11(src_bar_before_cont, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) != 0,
           "barrier before divergent continue in same loop must be rejected");
 
     printf("ir-compile: all offline GFX11 & AIE2P compiler checks passed\n");

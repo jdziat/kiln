@@ -20,8 +20,8 @@ file(MAKE_DIRECTORY "${FIXDIR}")
 # 1. With the real fixtures the test either runs (0) or finds no accelerator (77).
 execute_process(
   COMMAND "${CMAKE_COMMAND}" -E env
-          "AMDOSS_TEST_FIXTURES_DIR=${REAL_FIXTURES}"
-          "AMDOSS_TEST_GENERATED_DIR=${REAL_GENERATED}"
+          "KILN_TEST_FIXTURES_DIR=${REAL_FIXTURES}"
+          "KILN_TEST_GENERATED_DIR=${REAL_GENERATED}"
           "${BIN}"
   RESULT_VARIABLE rc_real
   OUTPUT_VARIABLE out_real
@@ -30,8 +30,8 @@ execute_process(
 # 2. With no fixtures at all it must fail if an accelerator opened, else skip.
 execute_process(
   COMMAND "${CMAKE_COMMAND}" -E env
-          "AMDOSS_TEST_FIXTURES_DIR=${FIXDIR}"
-          "AMDOSS_TEST_GENERATED_DIR=${FIXDIR}"
+          "KILN_TEST_FIXTURES_DIR=${FIXDIR}"
+          "KILN_TEST_GENERATED_DIR=${FIXDIR}"
           "${BIN}"
   RESULT_VARIABLE rc_empty
   OUTPUT_VARIABLE out_empty

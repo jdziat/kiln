@@ -2,7 +2,7 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
-#include "amdoss/npu_asm.h"
+#include "kiln/npu_asm.h"
 #include "aie2p_tables.h"
 
 #include <ctype.h>
@@ -16,7 +16,7 @@
 enum { MAX_TOKENS = 32, TOKEN_SIZE = 64, MAX_SLOTS = 8 };
 static _Thread_local char last_error[160];
 
-const char *amdoss_aie2p_last_error(void) { return last_error; }
+const char *kiln_aie2p_last_error(void) { return last_error; }
 
 /* fmt holds at most one %s. Long arguments are cut so the message fits. */
 static int fail(int rc, const char *fmt, const char *arg) {
@@ -249,7 +249,7 @@ static int encode_slot(const char *text, int *slot, uint64_t *bits) {
     return fail(-EINVAL, "no AIE2P instruction matches: %s", text);
 }
 
-int amdoss_aie2p_encode(const char *bundle, uint8_t out[AMDOSS_AIE2P_MAX_BUNDLE]) {
+int kiln_aie2p_encode(const char *bundle, uint8_t out[KILN_AIE2P_MAX_BUNDLE]) {
     last_error[0] = 0;
     if (!bundle || !out) return fail(-EINVAL, "missing argument", NULL);
     char copy[512];
@@ -448,8 +448,8 @@ static int pad_to(struct program *p, size_t align) {
     /* A 16-bit "nop" is the only 2-byte bundle; fill the rest with the
      * four-slot NOP bundle LLVM-AIE emits for alignment where possible. */
     while (p->size % align) {
-        uint8_t b[AMDOSS_AIE2P_MAX_BUNDLE];
-        int n = amdoss_aie2p_encode("nop", b);
+        uint8_t b[KILN_AIE2P_MAX_BUNDLE];
+        int n = kiln_aie2p_encode("nop", b);
         if (n < 0) return n;
         int rc = append_bytes(p, b, (size_t)n);
         if (rc) return rc;
@@ -536,8 +536,8 @@ static int assemble_pass(struct program *p, const char *source, int final, unsig
             continue;
         }
         if ((rc = substitute_labels(p, s, resolved, sizeof resolved, final))) return rc;
-        uint8_t bytes[AMDOSS_AIE2P_MAX_BUNDLE];
-        int n = amdoss_aie2p_encode(resolved, bytes);
+        uint8_t bytes[KILN_AIE2P_MAX_BUNDLE];
+        int n = kiln_aie2p_encode(resolved, bytes);
         if (n < 0) return n;
         size_t at = p->size;
         if ((rc = append_bytes(p, bytes, (size_t)n))) return rc;
@@ -558,7 +558,7 @@ static int assemble_pass(struct program *p, const char *source, int final, unsig
     return 0;
 }
 
-int amdoss_aie2p_assemble_lines(const char *source, uint8_t **out, size_t *out_size,
+int kiln_aie2p_assemble_lines(const char *source, uint8_t **out, size_t *out_size,
                                 unsigned **lines, unsigned *error_line) {
     if (out) *out = NULL;
     if (out_size) *out_size = 0;
@@ -586,14 +586,14 @@ int amdoss_aie2p_assemble_lines(const char *source, uint8_t **out, size_t *out_s
     return 0;
 }
 
-int amdoss_aie2p_assemble(const char *source, uint8_t **out, size_t *out_size, unsigned *error_line) {
-    return amdoss_aie2p_assemble_lines(source, out, out_size, NULL, error_line);
+int kiln_aie2p_assemble(const char *source, uint8_t **out, size_t *out_size, unsigned *error_line) {
+    return kiln_aie2p_assemble_lines(source, out, out_size, NULL, error_line);
 }
 
 static void le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void le32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = (uint8_t)(v >> (8 * i)); }
 
-int amdoss_aie2p_write_elf(const uint8_t *code, size_t code_size, uint8_t **out, size_t *out_size) {
+int kiln_aie2p_write_elf(const uint8_t *code, size_t code_size, uint8_t **out, size_t *out_size) {
     enum { EHDR = 52, PHDR = 32, TEXT = 0x80, PROGRAM_MEMORY = 16384, EM_AIE = 264 };
     last_error[0] = 0;
     if (out) *out = NULL;
@@ -834,8 +834,8 @@ static int decode_bundle(const uint8_t *code, size_t size, char *text, size_t te
             n += (size_t)w;
             ++kept;
         }
-        uint8_t again[AMDOSS_AIE2P_MAX_BUNDLE];
-        if (!kept || amdoss_aie2p_encode(text, again) != bytes || memcmp(again, code, (size_t)bytes)) {
+        uint8_t again[KILN_AIE2P_MAX_BUNDLE];
+        if (!kept || kiln_aie2p_encode(text, again) != bytes || memcmp(again, code, (size_t)bytes)) {
             /* Keep every slot spelled out. */
             n = 0;
             for (unsigned s = 0; s < fmt->slots; ++s) {
@@ -843,7 +843,7 @@ static int decode_bundle(const uint8_t *code, size_t size, char *text, size_t te
                 if (w < 0 || (size_t)w >= text_size - n) return -EOVERFLOW;
                 n += (size_t)w;
             }
-            if (amdoss_aie2p_encode(text, again) != bytes || memcmp(again, code, (size_t)bytes)) continue;
+            if (kiln_aie2p_encode(text, again) != bytes || memcmp(again, code, (size_t)bytes)) continue;
         }
         found = 1;
         if (d) {
@@ -858,11 +858,11 @@ static int decode_bundle(const uint8_t *code, size_t size, char *text, size_t te
     return found ? bytes : -EINVAL;
 }
 
-int amdoss_aie2p_decode(const uint8_t *code, size_t size, char *text, size_t text_size) {
+int kiln_aie2p_decode(const uint8_t *code, size_t size, char *text, size_t text_size) {
     return decode_bundle(code, size, text, text_size, NULL);
 }
 
-int amdoss_aie2p_disassemble(const uint8_t *code, size_t size, char **out, size_t *error_offset) {
+int kiln_aie2p_disassemble(const uint8_t *code, size_t size, char **out, size_t *error_offset) {
     if (out) *out = NULL;
     if (error_offset) *error_offset = 0;
     if (!out || (!code && size)) return -EINVAL;
@@ -872,7 +872,7 @@ int amdoss_aie2p_disassemble(const uint8_t *code, size_t size, char **out, size_
     n = (size_t)snprintf(buf, cap, ".return_align 0\n");
     for (size_t at = 0; at < size;) {
         char text[1024];
-        int bytes = amdoss_aie2p_decode(code + at, size - at, text, sizeof text);
+        int bytes = kiln_aie2p_decode(code + at, size - at, text, sizeof text);
         if (bytes < 0) {
             free(buf);
             if (error_offset) *error_offset = at;
@@ -922,7 +922,7 @@ struct bundle_info { size_t offset; int bytes; struct decoded d; };
 struct hazard_ctx {
     const struct bundle_info *b;
     size_t nb;
-    struct amdoss_aie2p_hazard *out;
+    struct kiln_aie2p_hazard *out;
     size_t max, count;
 };
 
@@ -970,7 +970,7 @@ static unsigned slot_accesses(const struct aie2p_inst *in, const uint64_t *slot,
 static void add_hazard(struct hazard_ctx *c, int kind, size_t writer, size_t reader, int reg,
                        unsigned need, unsigned distance) {
     for (size_t i = 0; i < c->count && i < c->max; ++i) {
-        struct amdoss_aie2p_hazard *h = &c->out[i];
+        struct kiln_aie2p_hazard *h = &c->out[i];
         if (h->kind == kind && h->writer == writer && h->reader == reader &&
             !strcmp(h->reg, aie2p_regs[reg].name)) {
             if (distance < h->distance) h->distance = distance;
@@ -978,7 +978,7 @@ static void add_hazard(struct hazard_ctx *c, int kind, size_t writer, size_t rea
         }
     }
     if (c->count < c->max) {
-        struct amdoss_aie2p_hazard *h = &c->out[c->count];
+        struct kiln_aie2p_hazard *h = &c->out[c->count];
         h->kind = kind;
         h->writer = writer;
         h->reader = reader;
@@ -1041,11 +1041,11 @@ static void walk(struct hazard_ctx *c, const struct pending_write *w, size_t i, 
                         int need = (int)w->cycle - (int)a[k].cycle + 1 -
                                    (w->bypass && w->bypass == a[k].bypass ? 1 : 0);
                         if ((int)dist < need)
-                            add_hazard(c, AMDOSS_AIE2P_HAZARD_RAW, c->b[w->writer].offset, bi->offset,
+                            add_hazard(c, KILN_AIE2P_HAZARD_RAW, c->b[w->writer].offset, bi->offset,
                                        w->reg, (unsigned)need, dist);
                     } else {
                         if (dist + a[k].cycle <= w->cycle)
-                            add_hazard(c, AMDOSS_AIE2P_HAZARD_WAW, c->b[w->writer].offset, bi->offset,
+                            add_hazard(c, KILN_AIE2P_HAZARD_WAW, c->b[w->writer].offset, bi->offset,
                                        w->reg, w->cycle - a[k].cycle + 1, dist);
                         killed = 1;
                     }
@@ -1082,7 +1082,7 @@ static void walk(struct hazard_ctx *c, const struct pending_write *w, size_t i, 
     }
 }
 
-int amdoss_aie2p_check(const uint8_t *code, size_t size, struct amdoss_aie2p_hazard *out, size_t max,
+int kiln_aie2p_check(const uint8_t *code, size_t size, struct kiln_aie2p_hazard *out, size_t max,
                        size_t *count, size_t *error_offset) {
     if (count) *count = 0;
     if (error_offset) *error_offset = 0;

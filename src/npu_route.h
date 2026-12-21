@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-#ifndef AMDOSS_NPU_ROUTE_H
-#define AMDOSS_NPU_ROUTE_H
+#ifndef KILN_NPU_ROUTE_H
+#define KILN_NPU_ROUTE_H
 
 #include "npu_route_model.h"
 #include <stddef.h>

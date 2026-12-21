@@ -7,7 +7,7 @@
  * only produces the reference result if the firmware ran all three in order
  * from one submission. With V = identity the PV output must equal the softmax
  * output bit for bit, which isolates the fusion from numeric error. */
-#include "amdoss/npu.h"
+#include "kiln/npu.h"
 #include "npu_design_shapes.h"
 #include "npu_fixture_file.h"
 
@@ -22,8 +22,8 @@
 #define DK 2048u
 #define N 1024u
 #define COLUMNS 8u
-#define SOFT_ROWS AMDOSS_TEST_NPU_SOFTMAX_ROWS
-#define SOFT_COLS AMDOSS_TEST_NPU_SOFTMAX_COLS
+#define SOFT_ROWS KILN_TEST_NPU_SOFTMAX_ROWS
+#define SOFT_COLS KILN_TEST_NPU_SOFTMAX_COLS
 
 static int check_rc(int rc, const char *what)
 {
@@ -50,33 +50,33 @@ static float from_bf16(uint16_t bits)
 
 /* Patch a GEMM-style layer with A/B/C addresses (three patches) and encode an
  * ERT_START_NPU command on cu_index. */
-static int encode_gemm(amdoss_npu_buffer *instruction, amdoss_npu_buffer *command,
+static int encode_gemm(kiln_npu_buffer *instruction, kiln_npu_buffer *command,
                        const uint8_t *insts, size_t insts_size,
-                       amdoss_npu_buffer *a, amdoss_npu_buffer *b,
-                       amdoss_npu_buffer *c, size_t a_bytes, size_t b_bytes,
+                       kiln_npu_buffer *a, kiln_npu_buffer *b,
+                       kiln_npu_buffer *c, size_t a_bytes, size_t b_bytes,
                        size_t c_bytes, uint32_t cu_index)
 {
   int rc;
-  uint32_t *words = amdoss_npu_buffer_map(instruction);
+  uint32_t *words = kiln_npu_buffer_map(instruction);
   memcpy(words, insts, insts_size);
   size_t word_count = insts_size / 4;
   uint64_t addresses[3] = {
-    amdoss_npu_buffer_device_address(a),
-    amdoss_npu_buffer_device_address(b),
-    amdoss_npu_buffer_device_address(c),
+    kiln_npu_buffer_device_address(a),
+    kiln_npu_buffer_device_address(b),
+    kiln_npu_buffer_device_address(c),
   };
   for (int i = 0; i < 3; ++i)
     if (!addresses[i] || addresses[i] == UINT64_MAX)
       return -EINVAL;
-  if ((rc = amdoss_npu_transaction_resolve_ddr_patches(
+  if ((rc = kiln_npu_transaction_resolve_ddr_patches(
          words, &word_count, addresses, 3, UINT64_C(0x80000000))))
     return rc;
-  if ((rc = amdoss_npu_buffer_sync(a, 0, 0, a_bytes))) return rc;
-  if ((rc = amdoss_npu_buffer_sync(b, 0, 0, b_bytes))) return rc;
-  if ((rc = amdoss_npu_buffer_sync(c, 0, 0, c_bytes))) return rc;
-  if ((rc = amdoss_npu_buffer_sync(instruction, 0, 0, word_count * sizeof(uint32_t)))) return rc;
+  if ((rc = kiln_npu_buffer_sync(a, 0, 0, a_bytes))) return rc;
+  if ((rc = kiln_npu_buffer_sync(b, 0, 0, b_bytes))) return rc;
+  if ((rc = kiln_npu_buffer_sync(c, 0, 0, c_bytes))) return rc;
+  if ((rc = kiln_npu_buffer_sync(instruction, 0, 0, word_count * sizeof(uint32_t)))) return rc;
 
-  uint64_t ia = amdoss_npu_buffer_device_address(instruction);
+  uint64_t ia = kiln_npu_buffer_device_address(instruction);
   uint32_t regs[5 + 6];
   regs[0] = 3;
   regs[1] = 0;
@@ -87,49 +87,49 @@ static int encode_gemm(amdoss_npu_buffer *instruction, amdoss_npu_buffer *comman
     regs[5 + i * 2] = (uint32_t)addresses[i];
     regs[6 + i * 2] = (uint32_t)(addresses[i] >> 32);
   }
-  return amdoss_npu_command_build_npu(command, instruction, cu_index, regs, 11);
+  return kiln_npu_command_build_npu(command, instruction, cu_index, regs, 11);
 }
 
 /* Patch a two-address layer (softmax) and encode its command. */
-static int encode_pair(amdoss_npu_buffer *instruction, amdoss_npu_buffer *command,
+static int encode_pair(kiln_npu_buffer *instruction, kiln_npu_buffer *command,
                        const uint8_t *insts, size_t insts_size,
-                       amdoss_npu_buffer *in, amdoss_npu_buffer *out,
+                       kiln_npu_buffer *in, kiln_npu_buffer *out,
                        size_t in_bytes, size_t out_bytes, uint32_t cu_index)
 {
   int rc;
-  uint32_t *words = amdoss_npu_buffer_map(instruction);
+  uint32_t *words = kiln_npu_buffer_map(instruction);
   memcpy(words, insts, insts_size);
   size_t word_count = insts_size / 4;
   uint64_t addresses[2] = {
-    amdoss_npu_buffer_device_address(in),
-    amdoss_npu_buffer_device_address(out),
+    kiln_npu_buffer_device_address(in),
+    kiln_npu_buffer_device_address(out),
   };
   if (!addresses[0] || addresses[0] == UINT64_MAX ||
       !addresses[1] || addresses[1] == UINT64_MAX)
     return -EINVAL;
-  if ((rc = amdoss_npu_transaction_resolve_ddr_patches(
+  if ((rc = kiln_npu_transaction_resolve_ddr_patches(
          words, &word_count, addresses, 2, UINT64_C(0x80000000))))
     return rc;
-  if ((rc = amdoss_npu_buffer_sync(in, 0, 0, in_bytes))) return rc;
-  if ((rc = amdoss_npu_buffer_sync(out, 0, 0, out_bytes))) return rc;
-  if ((rc = amdoss_npu_buffer_sync(instruction, 0, 0, word_count * sizeof(uint32_t)))) return rc;
+  if ((rc = kiln_npu_buffer_sync(in, 0, 0, in_bytes))) return rc;
+  if ((rc = kiln_npu_buffer_sync(out, 0, 0, out_bytes))) return rc;
+  if ((rc = kiln_npu_buffer_sync(instruction, 0, 0, word_count * sizeof(uint32_t)))) return rc;
 
-  uint64_t ia = amdoss_npu_buffer_device_address(instruction);
+  uint64_t ia = kiln_npu_buffer_device_address(instruction);
   uint32_t regs[9] = {
     3, 0, (uint32_t)ia, (uint32_t)(ia >> 32), (uint32_t)word_count,
     (uint32_t)addresses[0], (uint32_t)(addresses[0] >> 32),
     (uint32_t)addresses[1], (uint32_t)(addresses[1] >> 32),
   };
-  return amdoss_npu_command_build_npu(command, instruction, cu_index, regs, 9);
+  return kiln_npu_command_build_npu(command, instruction, cu_index, regs, 9);
 }
 
 int main(void)
 {
   size_t qk_pdi_size = 0, qk_insts_size = 0, pv_pdi_size = 0, pv_insts_size = 0;
-  uint8_t *qk_pdi = amdoss_test_read_named_fixture("npu_attn_qk_bf16.pdi", &qk_pdi_size);
-  uint8_t *qk_insts = amdoss_test_read_named_fixture("npu_attn_qk_bf16.insts.bin", &qk_insts_size);
-  uint8_t *pv_pdi = amdoss_test_read_named_fixture("npu_attn_pv_bf16.pdi", &pv_pdi_size);
-  uint8_t *pv_insts = amdoss_test_read_named_fixture("npu_attn_pv_bf16.insts.bin", &pv_insts_size);
+  uint8_t *qk_pdi = kiln_test_read_named_fixture("npu_attn_qk_bf16.pdi", &qk_pdi_size);
+  uint8_t *qk_insts = kiln_test_read_named_fixture("npu_attn_qk_bf16.insts.bin", &qk_insts_size);
+  uint8_t *pv_pdi = kiln_test_read_named_fixture("npu_attn_pv_bf16.pdi", &pv_pdi_size);
+  uint8_t *pv_insts = kiln_test_read_named_fixture("npu_attn_pv_bf16.insts.bin", &pv_insts_size);
 
   const size_t q_bytes = (size_t)M * DK * sizeof(uint16_t);
   const size_t k_bytes = (size_t)DK * N * sizeof(uint16_t);
@@ -138,20 +138,20 @@ int main(void)
   const size_t v_bytes = (size_t)N * N * sizeof(uint16_t);
   const size_t o_bytes = (size_t)M * N * sizeof(uint16_t);
 
-  amdoss_npu *npu = NULL;
-  amdoss_npu_buffer *q = NULL, *k = NULL, *s = NULL, *p = NULL, *v = NULL, *o = NULL;
-  amdoss_npu_buffer *qk_pdi_bo = NULL, *qk_inst = NULL, *qk_cmd = NULL;
-  amdoss_npu_buffer *sm_pdi_bo = NULL, *sm_inst = NULL, *sm_cmd = NULL;
-  amdoss_npu_buffer *pv_pdi_bo = NULL, *pv_inst = NULL, *pv_cmd = NULL, *chain = NULL;
+  kiln_npu *npu = NULL;
+  kiln_npu_buffer *q = NULL, *k = NULL, *s = NULL, *p = NULL, *v = NULL, *o = NULL;
+  kiln_npu_buffer *qk_pdi_bo = NULL, *qk_inst = NULL, *qk_cmd = NULL;
+  kiln_npu_buffer *sm_pdi_bo = NULL, *sm_inst = NULL, *sm_cmd = NULL;
+  kiln_npu_buffer *pv_pdi_bo = NULL, *pv_inst = NULL, *pv_cmd = NULL, *chain = NULL;
   uint32_t context = 0;
   int result = 1;
-  size_t amdoss_test_npu_softmax_pdi_len = 0, amdoss_test_npu_softmax_insts_len = 0;
-  uint8_t *amdoss_test_npu_softmax_pdi = amdoss_test_read_named_fixture(
-      "npu_softmax.pdi", &amdoss_test_npu_softmax_pdi_len);
-  uint8_t *amdoss_test_npu_softmax_insts = amdoss_test_read_named_fixture(
-      "npu_softmax.insts.bin", &amdoss_test_npu_softmax_insts_len);
+  size_t kiln_test_npu_softmax_pdi_len = 0, kiln_test_npu_softmax_insts_len = 0;
+  uint8_t *kiln_test_npu_softmax_pdi = kiln_test_read_named_fixture(
+      "npu_softmax.pdi", &kiln_test_npu_softmax_pdi_len);
+  uint8_t *kiln_test_npu_softmax_insts = kiln_test_read_named_fixture(
+      "npu_softmax.insts.bin", &kiln_test_npu_softmax_insts_len);
 
-  int rc = amdoss_npu_open(&npu, NULL);
+  int rc = kiln_npu_open(&npu, NULL);
   if (rc == -ENODEV || rc == -ENOENT || rc == -EACCES) {
     fprintf(stderr, "SKIP: no usable AMDXDNA accelerator (%s)\n", strerror(-rc));
     result = 77;
@@ -160,45 +160,45 @@ int main(void)
   if (check_rc(rc, "open"))
     goto out;
 
-  if (!qk_pdi || !qk_insts || !pv_pdi || !pv_insts || !amdoss_test_npu_softmax_pdi ||
-      !amdoss_test_npu_softmax_insts ||
-      amdoss_test_npu_softmax_insts_len % 4) {
-    fprintf(stderr, "FAIL: attention fixtures not found (set AMDOSS_TEST_FIXTURES_DIR)\n");
+  if (!qk_pdi || !qk_insts || !pv_pdi || !pv_insts || !kiln_test_npu_softmax_pdi ||
+      !kiln_test_npu_softmax_insts ||
+      kiln_test_npu_softmax_insts_len % 4) {
+    fprintf(stderr, "FAIL: attention fixtures not found (set KILN_TEST_FIXTURES_DIR)\n");
     free(qk_pdi); free(qk_insts); free(pv_pdi); free(pv_insts);
-    free(amdoss_test_npu_softmax_pdi); free(amdoss_test_npu_softmax_insts);
-    amdoss_npu_close(npu);
+    free(kiln_test_npu_softmax_pdi); free(kiln_test_npu_softmax_insts);
+    kiln_npu_close(npu);
     return 1;
   }
 
-  if (check_rc(amdoss_npu_buffer_create(npu, q_bytes, AMDOSS_NPU_BUFFER_SHMEM, &q), "Q") ||
-      check_rc(amdoss_npu_buffer_create(npu, k_bytes, AMDOSS_NPU_BUFFER_SHMEM, &k), "K") ||
-      check_rc(amdoss_npu_buffer_create(npu, s_bytes, AMDOSS_NPU_BUFFER_SHMEM, &s), "S") ||
-      check_rc(amdoss_npu_buffer_create(npu, p_bytes, AMDOSS_NPU_BUFFER_SHMEM, &p), "P") ||
-      check_rc(amdoss_npu_buffer_create(npu, v_bytes, AMDOSS_NPU_BUFFER_SHMEM, &v), "V") ||
-      check_rc(amdoss_npu_buffer_create(npu, o_bytes, AMDOSS_NPU_BUFFER_SHMEM, &o), "O") ||
-      check_rc(amdoss_npu_buffer_create(npu, qk_pdi_size, AMDOSS_NPU_BUFFER_DEVICE, &qk_pdi_bo), "qk pdi") ||
-      check_rc(amdoss_npu_buffer_create(npu, qk_insts_size, AMDOSS_NPU_BUFFER_DEVICE, &qk_inst), "qk inst") ||
-      check_rc(amdoss_npu_buffer_create(npu, 4096, AMDOSS_NPU_BUFFER_COMMAND, &qk_cmd), "qk cmd") ||
-      check_rc(amdoss_npu_buffer_create(npu, amdoss_test_npu_softmax_pdi_len, AMDOSS_NPU_BUFFER_DEVICE, &sm_pdi_bo), "sm pdi") ||
-      check_rc(amdoss_npu_buffer_create(npu, amdoss_test_npu_softmax_insts_len, AMDOSS_NPU_BUFFER_DEVICE, &sm_inst), "sm inst") ||
-      check_rc(amdoss_npu_buffer_create(npu, 4096, AMDOSS_NPU_BUFFER_COMMAND, &sm_cmd), "sm cmd") ||
-      check_rc(amdoss_npu_buffer_create(npu, pv_pdi_size, AMDOSS_NPU_BUFFER_DEVICE, &pv_pdi_bo), "pv pdi") ||
-      check_rc(amdoss_npu_buffer_create(npu, pv_insts_size, AMDOSS_NPU_BUFFER_DEVICE, &pv_inst), "pv inst") ||
-      check_rc(amdoss_npu_buffer_create(npu, 4096, AMDOSS_NPU_BUFFER_COMMAND, &pv_cmd), "pv cmd") ||
-      check_rc(amdoss_npu_buffer_create(npu, 4096, AMDOSS_NPU_BUFFER_COMMAND, &chain), "chain"))
+  if (check_rc(kiln_npu_buffer_create(npu, q_bytes, KILN_NPU_BUFFER_SHMEM, &q), "Q") ||
+      check_rc(kiln_npu_buffer_create(npu, k_bytes, KILN_NPU_BUFFER_SHMEM, &k), "K") ||
+      check_rc(kiln_npu_buffer_create(npu, s_bytes, KILN_NPU_BUFFER_SHMEM, &s), "S") ||
+      check_rc(kiln_npu_buffer_create(npu, p_bytes, KILN_NPU_BUFFER_SHMEM, &p), "P") ||
+      check_rc(kiln_npu_buffer_create(npu, v_bytes, KILN_NPU_BUFFER_SHMEM, &v), "V") ||
+      check_rc(kiln_npu_buffer_create(npu, o_bytes, KILN_NPU_BUFFER_SHMEM, &o), "O") ||
+      check_rc(kiln_npu_buffer_create(npu, qk_pdi_size, KILN_NPU_BUFFER_DEVICE, &qk_pdi_bo), "qk pdi") ||
+      check_rc(kiln_npu_buffer_create(npu, qk_insts_size, KILN_NPU_BUFFER_DEVICE, &qk_inst), "qk inst") ||
+      check_rc(kiln_npu_buffer_create(npu, 4096, KILN_NPU_BUFFER_COMMAND, &qk_cmd), "qk cmd") ||
+      check_rc(kiln_npu_buffer_create(npu, kiln_test_npu_softmax_pdi_len, KILN_NPU_BUFFER_DEVICE, &sm_pdi_bo), "sm pdi") ||
+      check_rc(kiln_npu_buffer_create(npu, kiln_test_npu_softmax_insts_len, KILN_NPU_BUFFER_DEVICE, &sm_inst), "sm inst") ||
+      check_rc(kiln_npu_buffer_create(npu, 4096, KILN_NPU_BUFFER_COMMAND, &sm_cmd), "sm cmd") ||
+      check_rc(kiln_npu_buffer_create(npu, pv_pdi_size, KILN_NPU_BUFFER_DEVICE, &pv_pdi_bo), "pv pdi") ||
+      check_rc(kiln_npu_buffer_create(npu, pv_insts_size, KILN_NPU_BUFFER_DEVICE, &pv_inst), "pv inst") ||
+      check_rc(kiln_npu_buffer_create(npu, 4096, KILN_NPU_BUFFER_COMMAND, &pv_cmd), "pv cmd") ||
+      check_rc(kiln_npu_buffer_create(npu, 4096, KILN_NPU_BUFFER_COMMAND, &chain), "chain"))
     goto out;
 
-  memcpy(amdoss_npu_buffer_map(qk_pdi_bo), qk_pdi, qk_pdi_size);
-  memcpy(amdoss_npu_buffer_map(sm_pdi_bo), amdoss_test_npu_softmax_pdi, amdoss_test_npu_softmax_pdi_len);
-  memcpy(amdoss_npu_buffer_map(pv_pdi_bo), pv_pdi, pv_pdi_size);
+  memcpy(kiln_npu_buffer_map(qk_pdi_bo), qk_pdi, qk_pdi_size);
+  memcpy(kiln_npu_buffer_map(sm_pdi_bo), kiln_test_npu_softmax_pdi, kiln_test_npu_softmax_pdi_len);
+  memcpy(kiln_npu_buffer_map(pv_pdi_bo), pv_pdi, pv_pdi_size);
 
   /* Q and K: small integers divided by 16 (exact powers of two in bf16), so
    * scores are reproducible and stay in a range the bf16 softmax can represent.
    * This is the scaling role of the usual 1/sqrt(d_k) factor. V = identity, so
    * the PV output must equal P exactly. */
-  uint16_t *qp = amdoss_npu_buffer_map(q);
-  uint16_t *kp = amdoss_npu_buffer_map(k);
-  uint16_t *vp = amdoss_npu_buffer_map(v);
+  uint16_t *qp = kiln_npu_buffer_map(q);
+  uint16_t *kp = kiln_npu_buffer_map(k);
+  uint16_t *vp = kiln_npu_buffer_map(v);
   for (unsigned i = 0; i < M; ++i)
     for (unsigned j = 0; j < DK; ++j)
       qp[i * DK + j] = to_bf16((float)((int)((i * 17 + j * 31) % 9) - 4) / 16.0f);
@@ -208,61 +208,61 @@ int main(void)
   memset(vp, 0, v_bytes);
   for (unsigned i = 0; i < N; ++i)
     vp[i * N + i] = to_bf16(1.0f);
-  memset(amdoss_npu_buffer_map(s), 0xcd, s_bytes);
-  memset(amdoss_npu_buffer_map(p), 0xcd, p_bytes);
-  memset(amdoss_npu_buffer_map(o), 0xcd, o_bytes);
+  memset(kiln_npu_buffer_map(s), 0xcd, s_bytes);
+  memset(kiln_npu_buffer_map(p), 0xcd, p_bytes);
+  memset(kiln_npu_buffer_map(o), 0xcd, o_bytes);
 
-  if (check_rc(amdoss_npu_context_create(npu, COLUMNS, 0, &context), "context create"))
+  if (check_rc(kiln_npu_context_create(npu, COLUMNS, 0, &context), "context create"))
     goto out;
-  struct amdoss_npu_cu cus[3] = {
+  struct kiln_npu_cu cus[3] = {
     {.pdi = qk_pdi_bo, .function = 0},
     {.pdi = sm_pdi_bo, .function = 0},
     {.pdi = pv_pdi_bo, .function = 0},
   };
-  if (check_rc(amdoss_npu_context_configure(npu, context, cus, 3), "configure three CUs"))
+  if (check_rc(kiln_npu_context_configure(npu, context, cus, 3), "configure three CUs"))
     goto out;
 
   if (check_rc(encode_gemm(qk_inst, qk_cmd, qk_insts, qk_insts_size, q, k, s,
                            q_bytes, k_bytes, s_bytes, 0), "encode QK") ||
-      check_rc(encode_pair(sm_inst, sm_cmd, amdoss_test_npu_softmax_insts,
-                           amdoss_test_npu_softmax_insts_len, s, p,
+      check_rc(encode_pair(sm_inst, sm_cmd, kiln_test_npu_softmax_insts,
+                           kiln_test_npu_softmax_insts_len, s, p,
                            s_bytes, p_bytes, 1), "encode softmax") ||
       check_rc(encode_gemm(pv_inst, pv_cmd, pv_insts, pv_insts_size, p, v, o,
                            p_bytes, v_bytes, o_bytes, 2), "encode PV"))
     goto out;
 
-  amdoss_npu_buffer *cmds[3] = {qk_cmd, sm_cmd, pv_cmd};
-  if (check_rc(amdoss_npu_command_chain_build(chain, cmds, 3), "encode chain"))
+  kiln_npu_buffer *cmds[3] = {qk_cmd, sm_cmd, pv_cmd};
+  if (check_rc(kiln_npu_command_chain_build(chain, cmds, 3), "encode chain"))
     goto out;
 
   uint32_t argument_bos[8] = {
-    amdoss_npu_buffer_handle(qk_inst), amdoss_npu_buffer_handle(sm_inst),
-    amdoss_npu_buffer_handle(pv_inst),
-    amdoss_npu_buffer_handle(q), amdoss_npu_buffer_handle(k),
-    amdoss_npu_buffer_handle(s), amdoss_npu_buffer_handle(p),
-    amdoss_npu_buffer_handle(v),
+    kiln_npu_buffer_handle(qk_inst), kiln_npu_buffer_handle(sm_inst),
+    kiln_npu_buffer_handle(pv_inst),
+    kiln_npu_buffer_handle(q), kiln_npu_buffer_handle(k),
+    kiln_npu_buffer_handle(s), kiln_npu_buffer_handle(p),
+    kiln_npu_buffer_handle(v),
   };
   uint64_t seq = 0;
-  if (check_rc(amdoss_npu_submit(npu, context, amdoss_npu_buffer_handle(chain),
+  if (check_rc(kiln_npu_submit(npu, context, kiln_npu_buffer_handle(chain),
                                  argument_bos, 8, &seq), "submit chain") ||
-      check_rc(amdoss_npu_wait(npu, context, seq, 30000), "wait chain"))
+      check_rc(kiln_npu_wait(npu, context, seq, 30000), "wait chain"))
     goto out;
 
   uint32_t state = 0;
-  if (check_rc(amdoss_npu_command_state(chain, &state), "chain state"))
+  if (check_rc(kiln_npu_command_state(chain, &state), "chain state"))
     goto out;
   if (state != 4) {
     fprintf(stderr, "chain finished in ERT state %u\n", state);
     goto out;
   }
-  if (check_rc(amdoss_npu_buffer_sync(s, 1, 0, s_bytes), "sync S") ||
-      check_rc(amdoss_npu_buffer_sync(p, 1, 0, p_bytes), "sync P") ||
-      check_rc(amdoss_npu_buffer_sync(o, 1, 0, o_bytes), "sync O"))
+  if (check_rc(kiln_npu_buffer_sync(s, 1, 0, s_bytes), "sync S") ||
+      check_rc(kiln_npu_buffer_sync(p, 1, 0, p_bytes), "sync P") ||
+      check_rc(kiln_npu_buffer_sync(o, 1, 0, o_bytes), "sync O"))
     goto out;
 
-  const uint16_t *sp = amdoss_npu_buffer_map(s);
-  const uint16_t *pp = amdoss_npu_buffer_map(p);
-  const uint16_t *op = amdoss_npu_buffer_map(o);
+  const uint16_t *sp = kiln_npu_buffer_map(s);
+  const uint16_t *pp = kiln_npu_buffer_map(p);
+  const uint16_t *op = kiln_npu_buffer_map(o);
 
   /* (1) V = I means PV must reproduce P exactly. */
   for (unsigned i = 0; i < M * N; ++i) {
@@ -319,18 +319,18 @@ int main(void)
   result = 0;
 
 out:
-  free(amdoss_test_npu_softmax_pdi);
-  free(amdoss_test_npu_softmax_insts);
+  free(kiln_test_npu_softmax_pdi);
+  free(kiln_test_npu_softmax_insts);
   if (context)
-    amdoss_npu_context_destroy(npu, context);
-  amdoss_npu_buffer_destroy(chain);
-  amdoss_npu_buffer_destroy(pv_cmd); amdoss_npu_buffer_destroy(pv_inst); amdoss_npu_buffer_destroy(pv_pdi_bo);
-  amdoss_npu_buffer_destroy(sm_cmd); amdoss_npu_buffer_destroy(sm_inst); amdoss_npu_buffer_destroy(sm_pdi_bo);
-  amdoss_npu_buffer_destroy(qk_cmd); amdoss_npu_buffer_destroy(qk_inst); amdoss_npu_buffer_destroy(qk_pdi_bo);
-  amdoss_npu_buffer_destroy(o); amdoss_npu_buffer_destroy(v); amdoss_npu_buffer_destroy(p);
-  amdoss_npu_buffer_destroy(s); amdoss_npu_buffer_destroy(k); amdoss_npu_buffer_destroy(q);
+    kiln_npu_context_destroy(npu, context);
+  kiln_npu_buffer_destroy(chain);
+  kiln_npu_buffer_destroy(pv_cmd); kiln_npu_buffer_destroy(pv_inst); kiln_npu_buffer_destroy(pv_pdi_bo);
+  kiln_npu_buffer_destroy(sm_cmd); kiln_npu_buffer_destroy(sm_inst); kiln_npu_buffer_destroy(sm_pdi_bo);
+  kiln_npu_buffer_destroy(qk_cmd); kiln_npu_buffer_destroy(qk_inst); kiln_npu_buffer_destroy(qk_pdi_bo);
+  kiln_npu_buffer_destroy(o); kiln_npu_buffer_destroy(v); kiln_npu_buffer_destroy(p);
+  kiln_npu_buffer_destroy(s); kiln_npu_buffer_destroy(k); kiln_npu_buffer_destroy(q);
   if (npu)
-    amdoss_npu_close(npu);
+    kiln_npu_close(npu);
   free(qk_pdi); free(qk_insts); free(pv_pdi); free(pv_insts);
   return result;
 }

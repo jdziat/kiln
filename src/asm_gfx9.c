@@ -2,7 +2,7 @@
 /* Cleanroom GFX942 (CDNA3, AMD Instinct MI300X / MI325X) AMDGCN encoder.
  * Encodings were verified byte-for-byte against ROCm LLVM llvm-mc -mcpu=gfx942
  * via tests/asm_gfx9_corpus.h. Zero external tools required at build or runtime. */
-#include <amdoss/asm.h>
+#include <kiln/asm.h>
 
 #include <ctype.h>
 #include <errno.h>
@@ -48,7 +48,7 @@ struct mem_def { const char *name; uint8_t op, has_args; };
 
 static _Thread_local const char *g9_err;
 
-const char *amdoss_asm_gfx9_last_error(void) { return g9_err; }
+const char *kiln_asm_gfx9_last_error(void) { return g9_err; }
 static int g9_rej(const char *m) { g9_err = m; return -EINVAL; }
 static int g9_range(const char *m) { g9_err = m; return -ERANGE; }
 
@@ -1009,7 +1009,7 @@ static int g9_bare_valu(const char *m, size_t n) {
     return 1;
 }
 
-int amdoss_asm_encode_gfx9(const char *text, uint32_t words[3]) {
+int kiln_asm_encode_gfx9(const char *text, uint32_t words[3]) {
     int r = g9_encode_line(text, words);
     if (r > 0) return r;
     const char *m = text;

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-#ifndef AMDOSS_NPU_PATHFINDER_H
-#define AMDOSS_NPU_PATHFINDER_H
+#ifndef KILN_NPU_PATHFINDER_H
+#define KILN_NPU_PATHFINDER_H
 #include "npu_route.h"
 /* Deterministic MLIR-AIE-compatible routing for the placed FIFO lowering.
  * control_columns is a bitset of shim TileControl -> South:0 packet routes. */

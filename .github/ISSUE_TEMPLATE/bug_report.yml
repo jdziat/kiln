@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a bug in amdoss runtime, assemblers, CLIs, or kernel modules
+description: Report a bug in kiln runtime, assemblers, CLIs, or kernel modules
 labels: ["bug"]
 body:
   - type: textarea
@@ -20,11 +20,11 @@ body:
     id: repro
     attributes:
       label: Reproduction steps
-      description: Exact commands, CTest name, or minimal `.amdoss.s` / C reproducer.
+      description: Exact commands, CTest name, or minimal `.kiln.s` / C reproducer.
     validations:
       required: true
   - type: textarea
     id: smi
     attributes:
-      label: "`amdoss-smi --json` output (if applicable)"
+      label: "`kiln-smi --json` output (if applicable)"
       render: json

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Generated from llvm-mc for gfx942 by tools/asm/gen_gfx9_mod_tables.py. */
-#ifndef AMDOSS_ASM_GFX9_MOD_TABLES_H
-#define AMDOSS_ASM_GFX9_MOD_TABLES_H
+#ifndef KILN_ASM_GFX9_MOD_TABLES_H
+#define KILN_ASM_GFX9_MOD_TABLES_H
 static const struct name_op gfx9_vop3_mod_defs[] = {
     { "v_accvgpr_mov_b32", 0x0 },
     { "v_add3_u32", 0x0 },

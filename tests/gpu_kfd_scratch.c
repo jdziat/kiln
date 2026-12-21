@@ -2,8 +2,8 @@
 /* Run the scratch-spilling kernel through KFD. The render-node launcher must
  * reject this kernel because it cannot program scratch; the AQL queue gives it
  * a scratch descriptor and every output proves the private array round-trip. */
-#include "amdoss/gpu.h"
-#include "amdoss/kfd.h"
+#include "kiln/gpu.h"
+#include "kiln/kfd.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -39,57 +39,57 @@ static uint32_t expected(uint32_t i) {
 
 int main(int argc, char **argv) {
   if (argc != 2) { fprintf(stderr, "usage: %s scratch.co\n", argv[0]); return 2; }
-  amdoss_gpu *gpu = NULL;
-  amdoss_kfd *kfd = NULL;
-  amdoss_kfd_queue *queue = NULL;
-  amdoss_kfd_buffer *kernarg = NULL;
-  amdoss_gpu_code_object *object = NULL;
-  amdoss_gpu_buffer *c = NULL;
+  kiln_gpu *gpu = NULL;
+  kiln_kfd *kfd = NULL;
+  kiln_kfd_queue *queue = NULL;
+  kiln_kfd_buffer *kernarg = NULL;
+  kiln_gpu_code_object *object = NULL;
+  kiln_gpu_buffer *c = NULL;
   void *image = NULL;
   size_t image_size = 0;
   int result = 1;
 
-  int r = amdoss_gpu_open(NULL, &gpu);
+  int r = kiln_gpu_open(NULL, &gpu);
   if (r == -ENOENT || r == -EACCES || r == -ENODEV) return 77;
   if (r) goto out;
-  r = amdoss_kfd_open(NULL, amdoss_gpu_fd(gpu), &kfd);
+  r = kiln_kfd_open(NULL, kiln_gpu_fd(gpu), &kfd);
   if (r == -ENOENT || r == -EACCES || r == -ENODEV) { result = 77; goto out; }
   if (r) goto out;
   if ((r = read_file(argv[1], &image, &image_size))) goto out;
-  if ((r = amdoss_gpu_code_object_load(gpu, image, image_size, &object))) {
+  if ((r = kiln_gpu_code_object_load(gpu, image, image_size, &object))) {
     if (r == -ENOTSUP) result = 77;
     goto out;
   }
-  int index = amdoss_gpu_code_object_find_kernel(object, "scratch");
+  int index = kiln_gpu_code_object_find_kernel(object, "scratch");
   if (index < 0) { r = index; goto out; }
-  struct amdoss_gpu_kernel_info info;
-  if ((r = amdoss_gpu_code_object_kernel_info(object, index, &info))) goto out;
+  struct kiln_gpu_kernel_info info;
+  if ((r = kiln_gpu_code_object_kernel_info(object, index, &info))) goto out;
   if (!info.private_segment_size) { r = -EINVAL; goto out; }
 
-  if ((r = amdoss_gpu_buffer_alloc(gpu, (COUNT + 1) * sizeof(uint32_t), AMDOSS_GPU_HEAP_GTT, &c))) goto out;
+  if ((r = kiln_gpu_buffer_alloc(gpu, (COUNT + 1) * sizeof(uint32_t), KILN_GPU_HEAP_GTT, &c))) goto out;
   void *map = NULL;
-  if ((r = amdoss_gpu_buffer_map(c, &map))) goto out;
+  if ((r = kiln_gpu_buffer_map(c, &map))) goto out;
   memset(map, 0xcd, (COUNT + 1) * sizeof(uint32_t));
-  if ((r = amdoss_gpu_buffer_unmap(c))) goto out;
+  if ((r = kiln_gpu_buffer_unmap(c))) goto out;
 
   uint32_t n = COUNT, seed = SEED;
-  struct amdoss_gpu_kernel_arg_value values[] = {{.buffer = c}, {.data = &n}, {.data = &seed}};
-  if ((r = amdoss_kfd_buffer_alloc(kfd, info.kernarg_size, &kernarg))) goto out;
-  void *kernarg_map = amdoss_kfd_buffer_map(kernarg);
+  struct kiln_gpu_kernel_arg_value values[] = {{.buffer = c}, {.data = &n}, {.data = &seed}};
+  if ((r = kiln_kfd_buffer_alloc(kfd, info.kernarg_size, &kernarg))) goto out;
+  void *kernarg_map = kiln_kfd_buffer_map(kernarg);
   if (!kernarg_map) { r = -ENOMEM; goto out; }
-  if ((r = amdoss_gpu_kernel_pack_kernarg(object, index, values, 3, kernarg_map,
-                                          amdoss_kfd_buffer_size(kernarg)))) goto out;
-  if ((r = amdoss_kfd_queue_create(kfd, 64, &queue))) goto out;
-  struct amdoss_kfd_dispatch dispatch = {
-      .kernel_object = amdoss_gpu_code_object_kernel_descriptor(object, index),
-      .kernarg_address = amdoss_kfd_buffer_address(kernarg),
+  if ((r = kiln_gpu_kernel_pack_kernarg(object, index, values, 3, kernarg_map,
+                                          kiln_kfd_buffer_size(kernarg)))) goto out;
+  if ((r = kiln_kfd_queue_create(kfd, 64, &queue))) goto out;
+  struct kiln_kfd_dispatch dispatch = {
+      .kernel_object = kiln_gpu_code_object_kernel_descriptor(object, index),
+      .kernarg_address = kiln_kfd_buffer_address(kernarg),
       .grid = {COUNT, 1, 1},
       .block = {GROUP, 1, 1},
       .private_segment_size = info.private_segment_size,
       .group_segment_size = info.group_segment_size};
-  if ((r = amdoss_kfd_dispatch(queue, &dispatch))) goto out;
+  if ((r = kiln_kfd_dispatch(queue, &dispatch))) goto out;
 
-  if ((r = amdoss_gpu_buffer_map(c, &map))) goto out;
+  if ((r = kiln_gpu_buffer_map(c, &map))) goto out;
   const uint32_t *words = map;
   for (uint32_t i = 0; i < COUNT; ++i) {
     if (words[i] != expected(i)) {
@@ -102,7 +102,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "kernel wrote past c[%u]\n", (unsigned)(COUNT - 1));
     r = -EIO;
   }
-  int unmap = amdoss_gpu_buffer_unmap(c);
+  int unmap = kiln_gpu_buffer_unmap(c);
   if (!r) r = unmap;
   if (r) goto out;
   printf("PASS: KFD AQL scratch kernel used %u private bytes per work-item\n",
@@ -111,13 +111,13 @@ int main(int argc, char **argv) {
 
 out:
   if (result == 1 && r) fprintf(stderr, "gpu kfd scratch failed: %s\n", strerror(-r));
-  amdoss_kfd_queue_destroy(queue);
-  amdoss_kfd_buffer_free(kernarg);
-  amdoss_kfd_close(kfd);
-  amdoss_gpu_buffer_free(c);
-  amdoss_gpu_code_object_free(object);
+  kiln_kfd_queue_destroy(queue);
+  kiln_kfd_buffer_free(kernarg);
+  kiln_kfd_close(kfd);
+  kiln_gpu_buffer_free(c);
+  kiln_gpu_code_object_free(object);
   free(image);
-  amdoss_gpu_close(gpu);
+  kiln_gpu_close(gpu);
   return result;
 }
 

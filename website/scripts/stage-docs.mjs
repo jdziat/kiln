@@ -17,8 +17,8 @@ const srcDocsDir = path.join(repoRoot, 'docs');
 const stagedDocsDir = path.join(websiteDir, 'src', 'content', 'docs', 'docs');
 const publicDir = path.join(websiteDir, 'public');
 
-const REPO_BLOB_BASE = 'https://github.com/jdziat/amd-gpu-npu-oss/blob/main/';
-const SITE_BASE = '/amd-gpu-npu-oss';
+const REPO_BLOB_BASE = 'https://github.com/jdziat/kiln/blob/main/';
+const SITE_BASE = '/kiln';
 
 // Long reference pages use a shallow right-hand TOC so the outline stays scannable.
 const SHALLOW_TOC_FILES = new Set([

@@ -8,15 +8,15 @@ import BuildTabs from './BuildTabs.astro';
       <div class="ao-eyebrow">MIT &middot; ~2 MB C11 &middot; Zero ROCm / XRT / LLVM</div>
       <h1 id="ao-hero-heading" class="ao-hero-title">Bare-metal AMD GPU &amp; NPU without the 15 GB stack.</h1>
       <p class="ao-hero-lead">
-        amdoss talks directly to Linux AMDGPU DRM, KFD AQL/SDMA user queues, and AMDXDNA accelerator
+        kiln talks directly to Linux AMDGPU DRM, KFD AQL/SDMA user queues, and AMDXDNA accelerator
         UAPIs from one pure-C11 codebase. Assemble GFX11 and AIE2P kernels in memory, share zero-copy
         DMA-BUF buffers across CPU, GPU, and NPU, and replay AQL graphs with zero syscalls.
       </p>
 
       <div class="ao-actions">
-        <a class="ao-btn ao-btn-primary" href="/amd-gpu-npu-oss/docs/getting-started/">Build &amp; run first test</a>
-        <a class="ao-btn ao-btn-secondary" href="/amd-gpu-npu-oss/docs/runtime-api/">Runtime &amp; Graph API</a>
-        <a class="ao-btn ao-btn-secondary" href="/amd-gpu-npu-oss/docs/benchmarks/">Strix Halo benchmarks</a>
+        <a class="ao-btn ao-btn-primary" href="/kiln/docs/getting-started/">Build &amp; run first test</a>
+        <a class="ao-btn ao-btn-secondary" href="/kiln/docs/runtime-api/">Runtime &amp; Graph API</a>
+        <a class="ao-btn ao-btn-secondary" href="/kiln/docs/benchmarks/">Strix Halo benchmarks</a>
       </div>
 
       <BuildTabs />
@@ -24,7 +24,7 @@ import BuildTabs from './BuildTabs.astro';
 
     <aside class="ao-preview" aria-label="Strix Halo hardware telemetry and benchmark readout">
       <div class="ao-preview-bar">
-        <span class="ao-preview-cmd">$ amdoss-smi &amp;&amp; amdoss-bench --iters 1000</span>
+        <span class="ao-preview-cmd">$ kiln-smi &amp;&amp; kiln-bench --iters 1000</span>
         <span class="ao-preview-meta">
           <span>gfx1151</span>
           <span>&middot;</span>
@@ -42,7 +42,7 @@ import BuildTabs from './BuildTabs.astro';
           <h2 class="ao-card-title">Zero-syscall AQL dispatch &amp; persistent graph replay</h2>
           <p class="ao-card-desc">
             Chained async AQL retires at <code>2.15 µs/kernel</code> (465k dispatches/s) and sync AQL
-            at <code>4.51 µs</code>. In-memory <code>amdoss-as</code> builds loadable GFX11 ELF64
+            at <code>4.51 µs</code>. In-memory <code>kiln-as</code> builds loadable GFX11 ELF64
             code objects in <code>42.55 µs</code>.
           </p>
         </article>
@@ -55,7 +55,7 @@ import BuildTabs from './BuildTabs.astro';
           </div>
           <h2 class="ao-card-title">Standalone AIE2P compiler + zero-copy DMA-BUF</h2>
           <p class="ao-card-desc">
-            <code>amdoss-npu-irgen</code>, <code>amdoss-aie2p-as --schedule</code>, and CDO/PDI packers
+            <code>kiln-npu-irgen</code>, <code>kiln-aie2p-as --schedule</code>, and CDO/PDI packers
             drive 8-column bf16 GEMM at <code>1.41 TFLOPS</code> (<code>190.0 µs</code>) and 16 MiB
             DMA passthrough at <code>8.66 GB/s</code> with zero MLIR-AIE.
           </p>
@@ -84,13 +84,13 @@ import BuildTabs from './BuildTabs.astro';
     <div class="ao-tiers">
       <article class="ao-tier ao-tier-featured">
         <div class="ao-tier-top">
-          <span class="ao-tier-cmd">libamdoss_gpu + kfd</span>
+          <span class="ao-tier-cmd">libkiln_gpu + kfd</span>
           <span class="ao-badge">Zero-syscall AQL</span>
         </div>
         <p class="ao-tier-desc">
           Direct DRM render-node + <code>/dev/kfd</code> AQL/SDMA user queues, multi-arch ELF64
           loading (GFX11, GFX12 RDNA4, GFX9 CDNA), batched SDMA 6.0 copy/fill, and
-          <code>amdoss_gpu_graph</code> capture &amp; replay.
+          <code>kiln_gpu_graph</code> capture &amp; replay.
         </p>
         <div class="ao-tier-stats">
           <div>
@@ -110,7 +110,7 @@ import BuildTabs from './BuildTabs.astro';
 
       <article class="ao-tier">
         <div class="ao-tier-top">
-          <span class="ao-tier-cmd">libamdoss_npu</span>
+          <span class="ao-tier-cmd">libkiln_npu</span>
           <span class="ao-badge ao-badge-muted">AIE2P</span>
         </div>
         <p class="ao-tier-desc">
@@ -136,7 +136,7 @@ import BuildTabs from './BuildTabs.astro';
 
       <article class="ao-tier">
         <div class="ao-tier-top">
-          <span class="ao-tier-cmd">libamdoss_hetero</span>
+          <span class="ao-tier-cmd">libkiln_hetero</span>
           <span class="ao-badge ao-badge-muted">Unified memory</span>
         </div>
         <p class="ao-tier-desc">
@@ -163,8 +163,8 @@ import BuildTabs from './BuildTabs.astro';
 
     <p class="ao-footnote">
       Full hardware test matrix, compiler microbenchmarks, and end-to-end LLM throughput live in{' '}
-      <a href="/amd-gpu-npu-oss/docs/benchmarks/">Benchmarks</a> and{' '}
-      <a href="/amd-gpu-npu-oss/docs/hardware-validation/">Hardware validation</a>.
+      <a href="/kiln/docs/benchmarks/">Benchmarks</a> and{' '}
+      <a href="/kiln/docs/hardware-validation/">Hardware validation</a>.
     </p>
   </section>
 
@@ -183,8 +183,8 @@ import BuildTabs from './BuildTabs.astro';
         <div class="ao-stage-num">01 / ASSEMBLE</div>
         <h3>Build code objects in memory</h3>
         <p>
-          <code>libamdoss_asm</code> encodes GFX11 SOP/VOP/WMMA/DS instructions into ELF64
-          <code>.co</code> images in microseconds; <code>amdoss-aie2p-as</code> schedules and packs
+          <code>libkiln_asm</code> encodes GFX11 SOP/VOP/WMMA/DS instructions into ELF64
+          <code>.co</code> images in microseconds; <code>kiln-aie2p-as</code> schedules and packs
           NPU PDIs without LLVM.
         </p>
       </div>
@@ -192,8 +192,8 @@ import BuildTabs from './BuildTabs.astro';
         <div class="ao-stage-num">02 / ALLOCATE</div>
         <h3>Map unified zero-copy buffers</h3>
         <p>
-          Allocate directly in <code>AMDOSS_GPU_HEAP_GTT</code> or shared DMA-BUF via
-          <code>amdoss_hetero_buffer_alloc()</code> so host pointers, GPU VAs, and NPU PASIDs share
+          Allocate directly in <code>KILN_GPU_HEAP_GTT</code> or shared DMA-BUF via
+          <code>kiln_hetero_buffer_alloc()</code> so host pointers, GPU VAs, and NPU PASIDs share
           physical memory.
         </p>
       </div>
@@ -202,7 +202,7 @@ import BuildTabs from './BuildTabs.astro';
         <h3>Ring BAR2 doorbells directly</h3>
         <p>
           Write 64-byte AQL packets straight into the KFD ring with exact agent-scope barriers, or
-          capture repeated decode sequences into an <code>amdoss_gpu_graph</code> persistent pool.
+          capture repeated decode sequences into a <code>kiln_gpu_graph</code> persistent pool.
         </p>
       </div>
       <div class="ao-stage">
@@ -221,9 +221,9 @@ import BuildTabs from './BuildTabs.astro';
       <p class="ao-section-kicker">Production workload validation</p>
       <h3 id="ao-llm-heading">Strix Halo runtime &amp; LLM benchmarks</h3>
       <p>
-        Validated both through standalone <code>amdoss-bench</code> microbenchmarks and as a
-        pure-<code>amdoss</code> <code>llama.cpp</code> backend (in-memory <code>libamdoss_asm</code>
-        GFX11 kernels, zero-copy GTT weights, and <code>amdoss_gpu_graph</code> decode replay):
+        Validated both through standalone <code>kiln-bench</code> microbenchmarks and as a
+        pure-<code>kiln</code> <code>llama.cpp</code> backend (in-memory <code>libkiln_asm</code>
+        GFX11 kernels, zero-copy GTT weights, and <code>kiln_gpu_graph</code> decode replay):
       </p>
       <div class="ao-bench-list">
         <div class="ao-bench-row">
@@ -244,7 +244,7 @@ import BuildTabs from './BuildTabs.astro';
         </div>
       </div>
       <p class="ao-footnote">
-        See <a href="/amd-gpu-npu-oss/docs/benchmarks/">Benchmarks</a> for full <code>-r 5</code>
+        See <a href="/kiln/docs/benchmarks/">Benchmarks</a> for full <code>-r 5</code>
         averages, speedups vs. baseline, and Strix Halo unified-memory analysis.
       </p>
     </div>
@@ -258,49 +258,49 @@ import BuildTabs from './BuildTabs.astro';
       </p>
       <ul class="ao-link-list ao-link-list-2col">
         <li>
-          <a href="/amd-gpu-npu-oss/docs/getting-started/">
+          <a href="/kiln/docs/getting-started/">
             <span class="ao-link-title">Getting started</span>
             <span class="ao-link-desc">Presets, device permissions, CMake &amp; pkg-config</span>
           </a>
         </li>
         <li>
-          <a href="/amd-gpu-npu-oss/docs/architecture/">
+          <a href="/kiln/docs/architecture/">
             <span class="ao-link-title">Architecture overview</span>
             <span class="ao-link-desc">DRM, KFD AQL, AMDXDNA, and unified memory</span>
           </a>
         </li>
         <li>
-          <a href="/amd-gpu-npu-oss/docs/runtime-api/">
+          <a href="/kiln/docs/runtime-api/">
             <span class="ao-link-title">Runtime &amp; Graph API</span>
             <span class="ao-link-desc">C11 guide for GPU, KFD, NPU, and Hetero</span>
           </a>
         </li>
         <li>
-          <a href="/amd-gpu-npu-oss/docs/kernel-toolchain/">
+          <a href="/kiln/docs/kernel-toolchain/">
             <span class="ao-link-title">Kernel toolchain</span>
             <span class="ao-link-desc">GFX11 assembler and AIE2P compiler pipeline</span>
           </a>
         </li>
         <li>
-          <a href="/amd-gpu-npu-oss/docs/cli-reference/">
+          <a href="/kiln/docs/cli-reference/">
             <span class="ao-link-title">CLI reference</span>
             <span class="ao-link-desc">All 13 standalone tools and exact flags</span>
           </a>
         </li>
         <li>
-          <a href="/amd-gpu-npu-oss/docs/python-bindings/">
+          <a href="/kiln/docs/python-bindings/">
             <span class="ao-link-title">Python bindings</span>
             <span class="ao-link-desc">Zero-dependency ctypes assembly &amp; buffers</span>
           </a>
         </li>
         <li>
-          <a href="/amd-gpu-npu-oss/docs/drivers/">
+          <a href="/kiln/docs/drivers/">
             <span class="ao-link-title">Kernel drivers</span>
-            <span class="ao-link-desc">Stock drivers vs. amdoss.ko &amp; amdoss_gpu.ko</span>
+            <span class="ao-link-desc">Stock drivers vs. kiln.ko &amp; kiln_gpu.ko</span>
           </a>
         </li>
         <li>
-          <a href="/amd-gpu-npu-oss/docs/hardware-validation/">
+          <a href="/kiln/docs/hardware-validation/">
             <span class="ao-link-title">Hardware validation</span>
             <span class="ao-link-desc">Live Strix Halo bring-up &amp; CTest matrix</span>
           </a>

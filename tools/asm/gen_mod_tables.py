@@ -73,8 +73,8 @@ def main():
             rows[name] |= bit
     print("/* SPDX-License-Identifier: MIT */")
     print("/* Generated from llvm-mc for gfx1151 by tools/asm/gen_mod_tables.py. */")
-    print("#ifndef AMDOSS_ASM_MOD_TABLES_H")
-    print("#define AMDOSS_ASM_MOD_TABLES_H")
+    print("#ifndef KILN_ASM_MOD_TABLES_H")
+    print("#define KILN_ASM_MOD_TABLES_H")
     print("enum { MOD_CLAMP = %d, MOD_OMOD = %d, MOD_OPSEL = %d, MOD_NEG = %d, MOD_ABS = %d };"
           % (MOD_CLAMP, MOD_OMOD, MOD_OPSEL, MOD_NEG, MOD_ABS))
     print("static const struct name_op vop3_mod_defs[] = {")

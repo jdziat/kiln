@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 // Custom AIE2P core program: the MLIR-AIE vector_scalar_add kernel
 // (tile 0,2) with every +1 fused on the scalar add changed to +3, so a
-// hardware run proves the PDI was built from *this* source by amdoss'
+// hardware run proves the PDI was built from *this* source by kiln'
 // own assembler/CDO/PDI toolchain rather than copied from the vendor
 // vector-add fixture. The rest is identical to vector_scalar_add.s.
-// Buffer addresses and lock ids are the names amdoss-npu-irgen --symbols
-// derives from the placed design (in_fwd_*, out_*); amdoss_add_npu_kernel
+// Buffer addresses and lock ids are the names kiln-npu-irgen --symbols
+// derives from the placed design (in_fwd_*, out_*); kiln_add_npu_kernel
 // assembles that generated file ahead of this one.
 // Like vector_scalar_add.s, keep LLVM-AIE's unaligned return addresses.
 .return_align 0

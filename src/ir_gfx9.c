@@ -6,9 +6,9 @@
  * - CDNA3 Matrix Core MFMA (v_mfma_f32_16x16x16_f16 & v_mfma_f32_16x16x16bf16_1k)
  *   with dedicated AccVGPR accumulators and direct AccVGPR global stores
  * - 6-stage wave64 partial-EXEC-safe reductions via ds_bpermute_b32
- * - Self-verifying via amdoss_gfx9_check_hazards() + amdoss_co_assemble_source() */
+ * - Self-verifying via kiln_gfx9_check_hazards() + kiln_co_assemble_source() */
 #include "ir_internal.h"
-#include "amdoss/codeobj.h"
+#include "kiln/codeobj.h"
 
 #include <errno.h>
 
@@ -42,7 +42,7 @@ struct g9_cf {
 };
 
 struct g9_ctx {
-    const amdoss_ir_kernel *k;
+    const kiln_ir_kernel *k;
     struct ir_strbuf *sb;
     struct g9_loc *locs;
     uint32_t n;
@@ -73,12 +73,12 @@ struct g9_ctx {
     int error;
 };
 
-static uint8_t g9_width_for(enum amdoss_ir_type t, enum amdoss_ir_scope sc) {
-    if (t == AMDOSS_IR_BOOL && sc == AMDOSS_IR_LANE) return 2u; /* 64-bit wave64 mask */
-    if (t == AMDOSS_IR_PTR_GLOBAL || t == AMDOSS_IR_I64 || t == AMDOSS_IR_U64) return 2u;
-    if (t == AMDOSS_IR_F16X16) return 2u; /* 4 f16/bf16 per lane in wave64 MFMA */
-    if (t == AMDOSS_IR_F32X8) return 4u;  /* 4 f32 AccVGPRs per lane in wave64 MFMA */
-    if (t == AMDOSS_IR_F32X4 || t == AMDOSS_IR_U32X4) return 4u;
+static uint8_t g9_width_for(enum kiln_ir_type t, enum kiln_ir_scope sc) {
+    if (t == KILN_IR_BOOL && sc == KILN_IR_LANE) return 2u; /* 64-bit wave64 mask */
+    if (t == KILN_IR_PTR_GLOBAL || t == KILN_IR_I64 || t == KILN_IR_U64) return 2u;
+    if (t == KILN_IR_F16X16) return 2u; /* 4 f16/bf16 per lane in wave64 MFMA */
+    if (t == KILN_IR_F32X8) return 4u;  /* 4 f32 AccVGPRs per lane in wave64 MFMA */
+    if (t == KILN_IR_F32X4 || t == KILN_IR_U32X4) return 4u;
     return 1u;
 }
 
@@ -168,7 +168,7 @@ static void g9_wait_s(struct g9_ctx *c, uint16_t base, uint8_t w, int for_mem) {
     }
 }
 
-static void g9_wait_val(struct g9_ctx *c, amdoss_ir_val v, int for_mem) {
+static void g9_wait_val(struct g9_ctx *c, kiln_ir_val v, int for_mem) {
     if (!v || v > c->n) return;
     struct g9_loc loc = c->locs[v];
     if (loc.bank == 'v' || loc.bank == 'a') g9_wait_v(c, loc.bank, loc.reg, loc.width);
@@ -233,8 +233,8 @@ static int g9_pool_alloc(struct g9_pool *p, uint32_t start_pos, uint32_t end_pos
     return -ENOSPC;
 }
 
-static int g9_allocate_regs(struct g9_ctx *c, struct amdoss_ir_diag *diag) {
-    const amdoss_ir_kernel *k = c->k;
+static int g9_allocate_regs(struct g9_ctx *c, struct kiln_ir_diag *diag) {
+    const kiln_ir_kernel *k = c->k;
     uint32_t n = k->inst_count;
 
     c->workitem_id_dims = 0u;
@@ -243,12 +243,12 @@ static int g9_allocate_regs(struct g9_ctx *c, struct amdoss_ir_diag *diag) {
 
     for (uint32_t i = 0; i < n; ++i) {
         const struct ir_inst *in = &k->insts[i];
-        if (in->dead || in->op != AMDOSS_IR_OP_BUILTIN) continue;
-        if (in->imm_u32 == AMDOSS_IR_BUILTIN_WORKGROUP_ID_X) c->use_wg_x = 1;
-        else if (in->imm_u32 == AMDOSS_IR_BUILTIN_WORKGROUP_ID_Y) c->use_wg_y = 1;
-        else if (in->imm_u32 == AMDOSS_IR_BUILTIN_WORKGROUP_ID_Z) c->use_wg_z = 1;
-        else if (in->imm_u32 == AMDOSS_IR_BUILTIN_LANE_ID_Y && c->workitem_id_dims < 1u) c->workitem_id_dims = 1u;
-        else if (in->imm_u32 == AMDOSS_IR_BUILTIN_LANE_ID_Z && c->workitem_id_dims < 2u) c->workitem_id_dims = 2u;
+        if (in->dead || in->op != KILN_IR_OP_BUILTIN) continue;
+        if (in->imm_u32 == KILN_IR_BUILTIN_WORKGROUP_ID_X) c->use_wg_x = 1;
+        else if (in->imm_u32 == KILN_IR_BUILTIN_WORKGROUP_ID_Y) c->use_wg_y = 1;
+        else if (in->imm_u32 == KILN_IR_BUILTIN_WORKGROUP_ID_Z) c->use_wg_z = 1;
+        else if (in->imm_u32 == KILN_IR_BUILTIN_LANE_ID_Y && c->workitem_id_dims < 1u) c->workitem_id_dims = 1u;
+        else if (in->imm_u32 == KILN_IR_BUILTIN_LANE_ID_Z && c->workitem_id_dims < 2u) c->workitem_id_dims = 2u;
     }
 
     uint32_t *last_use = calloc((size_t)n + 1u, sizeof(uint32_t));
@@ -265,19 +265,19 @@ static int g9_allocate_regs(struct g9_ctx *c, struct amdoss_ir_diag *diag) {
         if (in->b && in->b <= n && pos > last_use[in->b]) last_use[in->b] = pos;
         if (in->c && in->c <= n && pos > last_use[in->c]) last_use[in->c] = pos;
         if (in->d && in->d <= n && pos > last_use[in->d]) last_use[in->d] = pos;
-        if (in->op == AMDOSS_IR_OP_LOOP_BEGIN && loop_depth < IR_MAX_CF_DEPTH)
+        if (in->op == KILN_IR_OP_LOOP_BEGIN && loop_depth < IR_MAX_CF_DEPTH)
             loop_start[loop_depth++] = pos;
-        else if (in->op == AMDOSS_IR_OP_LOOP_END && loop_depth > 0u) {
+        else if (in->op == KILN_IR_OP_LOOP_END && loop_depth > 0u) {
             uint32_t ls = loop_start[--loop_depth];
             for (uint32_t v = 1u; v <= n; ++v) {
                 if (v < ls && last_use[v] >= ls && last_use[v] < pos) last_use[v] = pos;
-                if (k->insts[v - 1u].op == AMDOSS_IR_OP_SLOT_ALLOC && last_use[v] < pos && v < pos)
+                if (k->insts[v - 1u].op == KILN_IR_OP_SLOT_ALLOC && last_use[v] < pos && v < pos)
                     last_use[v] = pos;
             }
         }
     }
     for (uint32_t i = 0; i < n; ++i) {
-        if (k->insts[i].op == AMDOSS_IR_OP_PARAM) last_use[i + 1u] = n + 1u;
+        if (k->insts[i].op == KILN_IR_OP_PARAM) last_use[i + 1u] = n + 1u;
     }
 
     uint32_t s_free[GFX9_MAX_SGPR];
@@ -319,30 +319,30 @@ static int g9_allocate_regs(struct g9_ctx *c, struct amdoss_ir_diag *diag) {
     for (uint32_t i = 0; i < n; ++i) {
         const struct ir_inst *in = &k->insts[i];
         uint32_t pos = i + 1u;
-        if (in->dead || in->type == AMDOSS_IR_VOID) continue;
+        if (in->dead || in->type == KILN_IR_VOID) continue;
 
-        if (in->op == AMDOSS_IR_OP_BUILTIN) {
-            if (in->imm_u32 == AMDOSS_IR_BUILTIN_WORKGROUP_ID_X) {
+        if (in->op == KILN_IR_OP_BUILTIN) {
+            if (in->imm_u32 == KILN_IR_BUILTIN_WORKGROUP_ID_X) {
                 c->locs[pos] = (struct g9_loc){ 's', c->s_wg_x, 1u }; continue;
-            } else if (in->imm_u32 == AMDOSS_IR_BUILTIN_WORKGROUP_ID_Y) {
+            } else if (in->imm_u32 == KILN_IR_BUILTIN_WORKGROUP_ID_Y) {
                 c->locs[pos] = (struct g9_loc){ 's', c->s_wg_y, 1u }; continue;
-            } else if (in->imm_u32 == AMDOSS_IR_BUILTIN_WORKGROUP_ID_Z) {
+            } else if (in->imm_u32 == KILN_IR_BUILTIN_WORKGROUP_ID_Z) {
                 c->locs[pos] = (struct g9_loc){ 's', c->s_wg_z, 1u }; continue;
-            } else if (in->imm_u32 == AMDOSS_IR_BUILTIN_LANE_ID_X) {
+            } else if (in->imm_u32 == KILN_IR_BUILTIN_LANE_ID_X) {
                 c->locs[pos] = (struct g9_loc){ 'v', c->v_lane_x, 1u }; continue;
-            } else if (in->imm_u32 == AMDOSS_IR_BUILTIN_LANE_ID_Y) {
+            } else if (in->imm_u32 == KILN_IR_BUILTIN_LANE_ID_Y) {
                 c->locs[pos] = (struct g9_loc){ 'v', c->v_lane_y, 1u }; continue;
-            } else if (in->imm_u32 == AMDOSS_IR_BUILTIN_LANE_ID_Z) {
+            } else if (in->imm_u32 == KILN_IR_BUILTIN_LANE_ID_Z) {
                 c->locs[pos] = (struct g9_loc){ 'v', c->v_lane_z, 1u }; continue;
             }
         }
 
         uint8_t w = g9_width_for(in->type, in->scope);
         uint32_t end = last_use[pos] + 1u;
-        if (in->op == AMDOSS_IR_OP_SLOT_ALLOC) end = n + 2u;
+        if (in->op == KILN_IR_OP_SLOT_ALLOC) end = n + 2u;
 
         /* CDNA3 MFMA accumulator fragments live in AccVGPRs ('a'), 4-aligned. */
-        if (in->type == AMDOSS_IR_F32X8) {
+        if (in->type == KILN_IR_F32X8) {
             uint16_t reg = 0u;
             if (g9_pool_alloc(&ap, pos, end, 4u, 4u, &reg) != 0) {
                 free(last_use);
@@ -354,20 +354,20 @@ static int g9_allocate_regs(struct g9_ctx *c, struct amdoss_ir_diag *diag) {
             continue;
         }
 
-        int use_sgpr = (in->scope == AMDOSS_IR_UNIFORM &&
-                        in->type != AMDOSS_IR_F32 && in->type != AMDOSS_IR_F16 &&
-                        in->type != AMDOSS_IR_BF16 && in->type != AMDOSS_IR_F16X16 &&
-                        in->type != AMDOSS_IR_F32X4 && in->type != AMDOSS_IR_U32X4 &&
-                        in->op != AMDOSS_IR_OP_LOAD_GLOBAL && in->op != AMDOSS_IR_OP_LOAD_SHARED &&
-                        in->op != AMDOSS_IR_OP_LOAD_GLOBAL_V4 && in->op != AMDOSS_IR_OP_LOAD_SHARED_V4 &&
-                        in->op != AMDOSS_IR_OP_ATOMIC_ADD_U32 &&
-                        in->op != AMDOSS_IR_OP_DOT2_F32_F16 && in->op != AMDOSS_IR_OP_DOT2_F32_BF16 &&
-                        in->op != AMDOSS_IR_OP_DOT4_I32_I8 && in->op != AMDOSS_IR_OP_DOT4_U32_U8 &&
-                        in->op != AMDOSS_IR_OP_WAVE_SHUFFLE &&
-                        in->op != AMDOSS_IR_OP_WAVE_REDUCE_SUM && in->op != AMDOSS_IR_OP_WAVE_REDUCE_MAX) ||
-                       (in->type == AMDOSS_IR_BOOL);
+        int use_sgpr = (in->scope == KILN_IR_UNIFORM &&
+                        in->type != KILN_IR_F32 && in->type != KILN_IR_F16 &&
+                        in->type != KILN_IR_BF16 && in->type != KILN_IR_F16X16 &&
+                        in->type != KILN_IR_F32X4 && in->type != KILN_IR_U32X4 &&
+                        in->op != KILN_IR_OP_LOAD_GLOBAL && in->op != KILN_IR_OP_LOAD_SHARED &&
+                        in->op != KILN_IR_OP_LOAD_GLOBAL_V4 && in->op != KILN_IR_OP_LOAD_SHARED_V4 &&
+                        in->op != KILN_IR_OP_ATOMIC_ADD_U32 &&
+                        in->op != KILN_IR_OP_DOT2_F32_F16 && in->op != KILN_IR_OP_DOT2_F32_BF16 &&
+                        in->op != KILN_IR_OP_DOT4_I32_I8 && in->op != KILN_IR_OP_DOT4_U32_U8 &&
+                        in->op != KILN_IR_OP_WAVE_SHUFFLE &&
+                        in->op != KILN_IR_OP_WAVE_REDUCE_SUM && in->op != KILN_IR_OP_WAVE_REDUCE_MAX) ||
+                       (in->type == KILN_IR_BOOL);
 
-        if (in->op == AMDOSS_IR_OP_PARAM) use_sgpr = 1;
+        if (in->op == KILN_IR_OP_PARAM) use_sgpr = 1;
 
         uint16_t reg = 0u;
         if (use_sgpr) {
@@ -399,7 +399,7 @@ static int g9_allocate_regs(struct g9_ctx *c, struct amdoss_ir_diag *diag) {
     return 0;
 }
 
-static uint16_t g9_ensure_vgpr(struct g9_ctx *c, amdoss_ir_val v, uint16_t tmp) {
+static uint16_t g9_ensure_vgpr(struct g9_ctx *c, kiln_ir_val v, uint16_t tmp) {
     struct g9_loc loc = c->locs[v];
     if (loc.bank == 'v') return loc.reg;
     g9_wait_v(c, 'v', tmp, 1);
@@ -408,15 +408,15 @@ static uint16_t g9_ensure_vgpr(struct g9_ctx *c, amdoss_ir_val v, uint16_t tmp) 
     return tmp;
 }
 
-static void g9_fmt_op(struct g9_ctx *c, amdoss_ir_val v, char out[32]) {
+static void g9_fmt_op(struct g9_ctx *c, kiln_ir_val v, char out[32]) {
     struct g9_loc loc = c->locs[v];
     snprintf(out, 32, "%c%u", loc.bank, loc.reg);
 }
 
-static int g9_is_idx64(const amdoss_ir_kernel *k, amdoss_ir_val v) {
+static int g9_is_idx64(const kiln_ir_kernel *k, kiln_ir_val v) {
     if (!v || v > k->inst_count) return 0;
-    enum amdoss_ir_type t = k->insts[v - 1u].type;
-    return t == AMDOSS_IR_U64 || t == AMDOSS_IR_I64;
+    enum kiln_ir_type t = k->insts[v - 1u].type;
+    return t == KILN_IR_U64 || t == KILN_IR_I64;
 }
 
 static void g9_emit_wave_lane(struct g9_ctx *c, uint16_t vdst) {
@@ -425,25 +425,25 @@ static void g9_emit_wave_lane(struct g9_ctx *c, uint16_t vdst) {
     ir_sb_printf(c->sb, "  v_mbcnt_hi_u32_b32 v%u, -1, v%u\n", vdst, vdst);
 }
 
-static void g9_emit_vaddr64(struct g9_ctx *c, amdoss_ir_val ptr, amdoss_ir_val idx, uint32_t elem_bytes) {
+static void g9_emit_vaddr64(struct g9_ctx *c, kiln_ir_val ptr, kiln_ir_val idx, uint32_t elem_bytes) {
     struct ir_strbuf *sb = c->sb;
     struct g9_loc ploc = c->locs[ptr];
     struct g9_loc iloc = c->locs[idx];
-    enum amdoss_ir_type it = c->k->insts[idx - 1u].type;
+    enum kiln_ir_type it = c->k->insts[idx - 1u].type;
     g9_wait_v(c, 'v', c->v_tmp0, 3);
     if (iloc.bank == 's') {
         ir_sb_printf(sb, "  v_mov_b32_e32 v%u, s%u\n", c->v_tmp0, iloc.reg);
-        if (it == AMDOSS_IR_U64 || it == AMDOSS_IR_I64)
+        if (it == KILN_IR_U64 || it == KILN_IR_I64)
             ir_sb_printf(sb, "  v_mov_b32_e32 v%u, s%u\n", c->v_tmp1, (unsigned)(iloc.reg + 1u));
-        else if (it == AMDOSS_IR_I32)
+        else if (it == KILN_IR_I32)
             ir_sb_printf(sb, "  v_ashrrev_i32_e32 v%u, 31, v%u\n", c->v_tmp1, c->v_tmp0);
         else
             ir_sb_printf(sb, "  v_mov_b32_e32 v%u, 0\n", c->v_tmp1);
     } else {
         ir_sb_printf(sb, "  v_mov_b32_e32 v%u, v%u\n", c->v_tmp0, iloc.reg);
-        if (it == AMDOSS_IR_U64 || it == AMDOSS_IR_I64)
+        if (it == KILN_IR_U64 || it == KILN_IR_I64)
             ir_sb_printf(sb, "  v_mov_b32_e32 v%u, v%u\n", c->v_tmp1, (unsigned)(iloc.reg + 1u));
-        else if (it == AMDOSS_IR_I32)
+        else if (it == KILN_IR_I32)
             ir_sb_printf(sb, "  v_ashrrev_i32_e32 v%u, 31, v%u\n", c->v_tmp1, c->v_tmp0);
         else
             ir_sb_printf(sb, "  v_mov_b32_e32 v%u, 0\n", c->v_tmp1);
@@ -487,7 +487,7 @@ static uint16_t g9_alloc_cf_pair(struct g9_ctx *c) {
 }
 
 static void g9_emit_body(struct g9_ctx *c) {
-    const amdoss_ir_kernel *k = c->k;
+    const kiln_ir_kernel *k = c->k;
     struct ir_strbuf *sb = c->sb;
 
     /* Load kernargs via GFX9 SMEM (s_load_dword / s_load_dwordx2). */
@@ -519,20 +519,20 @@ static void g9_emit_body(struct g9_ctx *c) {
     for (uint32_t i = 0; i < k->inst_count; ++i) {
         const struct ir_inst *in = &k->insts[i];
         if (in->dead) continue;
-        amdoss_ir_val id = i + 1u;
+        kiln_ir_val id = i + 1u;
         struct g9_loc dst = c->locs[id];
         char oa[32], ob[32];
 
         switch (in->op) {
-        case AMDOSS_IR_OP_NOP:
-        case AMDOSS_IR_OP_PARAM:
+        case KILN_IR_OP_NOP:
+        case KILN_IR_OP_PARAM:
             break;
 
-        case AMDOSS_IR_OP_BUILTIN:
-            if (in->imm_u32 >= AMDOSS_IR_BUILTIN_WORKGROUP_SIZE_X &&
-                in->imm_u32 <= AMDOSS_IR_BUILTIN_WORKGROUP_SIZE_Z) {
-                uint32_t wv = (in->imm_u32 == AMDOSS_IR_BUILTIN_WORKGROUP_SIZE_X) ? k->wg_x
-                              : (in->imm_u32 == AMDOSS_IR_BUILTIN_WORKGROUP_SIZE_Y ? k->wg_y : k->wg_z);
+        case KILN_IR_OP_BUILTIN:
+            if (in->imm_u32 >= KILN_IR_BUILTIN_WORKGROUP_SIZE_X &&
+                in->imm_u32 <= KILN_IR_BUILTIN_WORKGROUP_SIZE_Z) {
+                uint32_t wv = (in->imm_u32 == KILN_IR_BUILTIN_WORKGROUP_SIZE_X) ? k->wg_x
+                              : (in->imm_u32 == KILN_IR_BUILTIN_WORKGROUP_SIZE_Y ? k->wg_y : k->wg_z);
                 if (dst.bank == 's') {
                     ir_sb_printf(sb, "  s_mov_b32 s%u, 0x%x\n", dst.reg, wv);
                     g9_clear_s(c, dst.reg, 1);
@@ -544,9 +544,9 @@ static void g9_emit_body(struct g9_ctx *c) {
             }
             break;
 
-        case AMDOSS_IR_OP_CONST_I32:
-        case AMDOSS_IR_OP_CONST_U32:
-        case AMDOSS_IR_OP_CONST_F32:
+        case KILN_IR_OP_CONST_I32:
+        case KILN_IR_OP_CONST_U32:
+        case KILN_IR_OP_CONST_F32:
             if (dst.bank == 's') {
                 ir_sb_printf(sb, "  s_mov_b32 s%u, 0x%x\n", dst.reg, in->imm_u32);
                 g9_clear_s(c, dst.reg, 1);
@@ -557,7 +557,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             }
             break;
 
-        case AMDOSS_IR_OP_CONST_U64:
+        case KILN_IR_OP_CONST_U64:
             if (dst.bank == 's') {
                 ir_sb_printf(sb, "  s_mov_b32 s%u, 0x%x\n", dst.reg, in->imm_u32);
                 ir_sb_printf(sb, "  s_mov_b32 s%u, 0x%x\n", (unsigned)(dst.reg + 1u), in->imm2_u32);
@@ -570,15 +570,15 @@ static void g9_emit_body(struct g9_ctx *c) {
             }
             break;
 
-        case AMDOSS_IR_OP_CAST: {
-            enum amdoss_ir_type st = k->insts[in->a - 1u].type;
+        case KILN_IR_OP_CAST: {
+            enum kiln_ir_type st = k->insts[in->a - 1u].type;
             g9_wait_val(c, in->a, 0);
             struct g9_loc sl = c->locs[in->a];
-            if (in->type == AMDOSS_IR_U64 || in->type == AMDOSS_IR_I64) {
-                int sext = (st == AMDOSS_IR_I32 || st == AMDOSS_IR_I8);
+            if (in->type == KILN_IR_U64 || in->type == KILN_IR_I64) {
+                int sext = (st == KILN_IR_I32 || st == KILN_IR_I8);
                 if (dst.bank == 's') {
                     ir_sb_printf(sb, "  s_mov_b32 s%u, s%u\n", dst.reg, sl.reg);
-                    if (st == AMDOSS_IR_U64 || st == AMDOSS_IR_I64)
+                    if (st == KILN_IR_U64 || st == KILN_IR_I64)
                         ir_sb_printf(sb, "  s_mov_b32 s%u, s%u\n", (unsigned)(dst.reg + 1u), (unsigned)(sl.reg + 1u));
                     else if (sext)
                         ir_sb_printf(sb, "  s_ashr_i32 s%u, s%u, 31\n", (unsigned)(dst.reg + 1u), sl.reg);
@@ -587,7 +587,7 @@ static void g9_emit_body(struct g9_ctx *c) {
                     g9_clear_s(c, dst.reg, 2);
                 } else {
                     g9_wait_v(c, 'v', dst.reg, 2);
-                    if (st == AMDOSS_IR_U64 || st == AMDOSS_IR_I64) {
+                    if (st == KILN_IR_U64 || st == KILN_IR_I64) {
                         ir_sb_printf(sb, "  v_mov_b32_e32 v%u, %c%u\n", dst.reg, sl.bank, sl.reg);
                         ir_sb_printf(sb, "  v_mov_b32_e32 v%u, %c%u\n",
                                      (unsigned)(dst.reg + 1u), sl.bank, (unsigned)(sl.reg + 1u));
@@ -601,8 +601,8 @@ static void g9_emit_body(struct g9_ctx *c) {
                     }
                     g9_clear_v(c, dst.reg, 2);
                 }
-            } else if ((st == AMDOSS_IR_U64 || st == AMDOSS_IR_I64) &&
-                       (in->type == AMDOSS_IR_U32 || in->type == AMDOSS_IR_I32)) {
+            } else if ((st == KILN_IR_U64 || st == KILN_IR_I64) &&
+                       (in->type == KILN_IR_U32 || in->type == KILN_IR_I32)) {
                 if (dst.bank == 's') {
                     ir_sb_printf(sb, "  s_mov_b32 s%u, s%u\n", dst.reg, sl.reg);
                     g9_clear_s(c, dst.reg, 1);
@@ -611,12 +611,12 @@ static void g9_emit_body(struct g9_ctx *c) {
                     ir_sb_printf(sb, "  v_mov_b32_e32 v%u, %c%u\n", dst.reg, sl.bank, sl.reg);
                     g9_clear_v(c, dst.reg, 1);
                 }
-            } else if (st == AMDOSS_IR_BF16 && in->type == AMDOSS_IR_F32) {
+            } else if (st == KILN_IR_BF16 && in->type == KILN_IR_F32) {
                 g9_wait_v(c, 'v', dst.reg, 1);
                 uint16_t va = g9_ensure_vgpr(c, in->a, c->v_tmp0);
                 ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 16, v%u\n", dst.reg, va);
                 g9_clear_v(c, dst.reg, 1);
-            } else if (st == AMDOSS_IR_F32 && in->type == AMDOSS_IR_BF16) {
+            } else if (st == KILN_IR_F32 && in->type == KILN_IR_BF16) {
                 /* Bitwise RNE f32 -> bf16. */
                 g9_wait_v(c, 'v', dst.reg, 1);
                 uint16_t va = g9_ensure_vgpr(c, in->a, c->v_tmp0);
@@ -626,37 +626,37 @@ static void g9_emit_body(struct g9_ctx *c) {
                 ir_sb_printf(sb, "  v_add_u32_e32 v%u, v%u, v%u\n", c->v_tmp1, va, c->v_tmp1);
                 ir_sb_printf(sb, "  v_lshrrev_b32_e32 v%u, 16, v%u\n", dst.reg, c->v_tmp1);
                 g9_clear_v(c, dst.reg, 1);
-            } else if (st == AMDOSS_IR_F16 && in->type == AMDOSS_IR_F32) {
+            } else if (st == KILN_IR_F16 && in->type == KILN_IR_F32) {
                 g9_wait_v(c, 'v', dst.reg, 1);
                 uint16_t va = g9_ensure_vgpr(c, in->a, c->v_tmp0);
                 ir_sb_printf(sb, "  v_cvt_f32_f16_e32 v%u, v%u\n", dst.reg, va);
                 g9_clear_v(c, dst.reg, 1);
-            } else if (st == AMDOSS_IR_F32 && in->type == AMDOSS_IR_F16) {
+            } else if (st == KILN_IR_F32 && in->type == KILN_IR_F16) {
                 g9_wait_v(c, 'v', dst.reg, 1);
                 uint16_t va = g9_ensure_vgpr(c, in->a, c->v_tmp0);
                 ir_sb_printf(sb, "  v_cvt_f16_f32_e32 v%u, v%u\n", dst.reg, va);
                 g9_clear_v(c, dst.reg, 1);
-            } else if ((st == AMDOSS_IR_I32 || st == AMDOSS_IR_I8) && in->type == AMDOSS_IR_F32) {
+            } else if ((st == KILN_IR_I32 || st == KILN_IR_I8) && in->type == KILN_IR_F32) {
                 g9_wait_v(c, 'v', dst.reg, 1);
                 uint16_t va = g9_ensure_vgpr(c, in->a, c->v_tmp0);
                 ir_sb_printf(sb, "  v_cvt_f32_i32_e32 v%u, v%u\n", dst.reg, va);
                 g9_clear_v(c, dst.reg, 1);
-            } else if ((st == AMDOSS_IR_U32 || st == AMDOSS_IR_U8) && in->type == AMDOSS_IR_F32) {
+            } else if ((st == KILN_IR_U32 || st == KILN_IR_U8) && in->type == KILN_IR_F32) {
                 g9_wait_v(c, 'v', dst.reg, 1);
                 uint16_t va = g9_ensure_vgpr(c, in->a, c->v_tmp0);
                 ir_sb_printf(sb, "  v_cvt_f32_u32_e32 v%u, v%u\n", dst.reg, va);
                 g9_clear_v(c, dst.reg, 1);
-            } else if (st == AMDOSS_IR_F32 && in->type == AMDOSS_IR_I32) {
+            } else if (st == KILN_IR_F32 && in->type == KILN_IR_I32) {
                 g9_wait_v(c, 'v', dst.reg, 1);
                 uint16_t va = g9_ensure_vgpr(c, in->a, c->v_tmp0);
                 ir_sb_printf(sb, "  v_cvt_i32_f32_e32 v%u, v%u\n", dst.reg, va);
                 g9_clear_v(c, dst.reg, 1);
-            } else if (st == AMDOSS_IR_F32 && in->type == AMDOSS_IR_U32) {
+            } else if (st == KILN_IR_F32 && in->type == KILN_IR_U32) {
                 g9_wait_v(c, 'v', dst.reg, 1);
                 uint16_t va = g9_ensure_vgpr(c, in->a, c->v_tmp0);
                 ir_sb_printf(sb, "  v_cvt_u32_f32_e32 v%u, v%u\n", dst.reg, va);
                 g9_clear_v(c, dst.reg, 1);
-            } else if (in->type == AMDOSS_IR_U8) {
+            } else if (in->type == KILN_IR_U8) {
                 if (dst.bank == 's') {
                     ir_sb_printf(sb, "  s_and_b32 s%u, s%u, 0xff\n", dst.reg, sl.reg);
                     g9_clear_s(c, dst.reg, 1);
@@ -666,7 +666,7 @@ static void g9_emit_body(struct g9_ctx *c) {
                     ir_sb_printf(sb, "  v_and_b32_e32 v%u, 0xff, v%u\n", dst.reg, va);
                     g9_clear_v(c, dst.reg, 1);
                 }
-            } else if (in->type == AMDOSS_IR_I8) {
+            } else if (in->type == KILN_IR_I8) {
                 if (dst.bank == 's') {
                     ir_sb_printf(sb, "  s_sext_i32_i8 s%u, s%u\n", dst.reg, sl.reg);
                     g9_clear_s(c, dst.reg, 1);
@@ -689,42 +689,42 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_NEG:
-        case AMDOSS_IR_OP_ABS:
-        case AMDOSS_IR_OP_NOT:
-        case AMDOSS_IR_OP_SQRT:
-        case AMDOSS_IR_OP_RSQ:
-        case AMDOSS_IR_OP_EXP2:
-        case AMDOSS_IR_OP_LOG2:
-        case AMDOSS_IR_OP_RCP: {
+        case KILN_IR_OP_NEG:
+        case KILN_IR_OP_ABS:
+        case KILN_IR_OP_NOT:
+        case KILN_IR_OP_SQRT:
+        case KILN_IR_OP_RSQ:
+        case KILN_IR_OP_EXP2:
+        case KILN_IR_OP_LOG2:
+        case KILN_IR_OP_RCP: {
             g9_wait_val(c, in->a, 0);
             if (dst.bank == 's') {
                 g9_fmt_op(c, in->a, oa);
-                if (in->op == AMDOSS_IR_OP_NEG) ir_sb_printf(sb, "  s_sub_i32 s%u, 0, %s\n", dst.reg, oa);
-                else if (in->op == AMDOSS_IR_OP_ABS) ir_sb_printf(sb, "  s_abs_i32 s%u, %s\n", dst.reg, oa);
+                if (in->op == KILN_IR_OP_NEG) ir_sb_printf(sb, "  s_sub_i32 s%u, 0, %s\n", dst.reg, oa);
+                else if (in->op == KILN_IR_OP_ABS) ir_sb_printf(sb, "  s_abs_i32 s%u, %s\n", dst.reg, oa);
                 else ir_sb_printf(sb, "  s_not_b32 s%u, %s\n", dst.reg, oa);
                 g9_clear_s(c, dst.reg, 1);
             } else {
                 g9_wait_v(c, 'v', dst.reg, 1);
                 uint16_t va = g9_ensure_vgpr(c, in->a, c->v_tmp0);
-                if (in->op == AMDOSS_IR_OP_NEG) {
-                    if (in->type == AMDOSS_IR_F32) ir_sb_printf(sb, "  v_xor_b32_e32 v%u, 0x80000000, v%u\n", dst.reg, va);
+                if (in->op == KILN_IR_OP_NEG) {
+                    if (in->type == KILN_IR_F32) ir_sb_printf(sb, "  v_xor_b32_e32 v%u, 0x80000000, v%u\n", dst.reg, va);
                     else ir_sb_printf(sb, "  v_sub_u32_e32 v%u, 0, v%u\n", dst.reg, va);
-                } else if (in->op == AMDOSS_IR_OP_ABS) {
-                    if (in->type == AMDOSS_IR_F32) ir_sb_printf(sb, "  v_and_b32_e32 v%u, 0x7fffffff, v%u\n", dst.reg, va);
+                } else if (in->op == KILN_IR_OP_ABS) {
+                    if (in->type == KILN_IR_F32) ir_sb_printf(sb, "  v_and_b32_e32 v%u, 0x7fffffff, v%u\n", dst.reg, va);
                     else {
                         ir_sb_printf(sb, "  v_sub_u32_e32 v%u, 0, v%u\n", c->v_tmp1, va);
                         ir_sb_printf(sb, "  v_max_i32_e32 v%u, v%u, v%u\n", dst.reg, va, c->v_tmp1);
                     }
-                } else if (in->op == AMDOSS_IR_OP_NOT) {
+                } else if (in->op == KILN_IR_OP_NOT) {
                     ir_sb_printf(sb, "  v_not_b32_e32 v%u, v%u\n", dst.reg, va);
-                } else if (in->op == AMDOSS_IR_OP_SQRT) {
+                } else if (in->op == KILN_IR_OP_SQRT) {
                     ir_sb_printf(sb, "  v_sqrt_f32_e32 v%u, v%u\n  s_nop 0\n", dst.reg, va);
-                } else if (in->op == AMDOSS_IR_OP_RSQ) {
+                } else if (in->op == KILN_IR_OP_RSQ) {
                     ir_sb_printf(sb, "  v_rsq_f32_e32 v%u, v%u\n  s_nop 0\n", dst.reg, va);
-                } else if (in->op == AMDOSS_IR_OP_EXP2) {
+                } else if (in->op == KILN_IR_OP_EXP2) {
                     ir_sb_printf(sb, "  v_exp_f32_e32 v%u, v%u\n  s_nop 0\n", dst.reg, va);
-                } else if (in->op == AMDOSS_IR_OP_LOG2) {
+                } else if (in->op == KILN_IR_OP_LOG2) {
                     ir_sb_printf(sb, "  v_log_f32_e32 v%u, v%u\n  s_nop 0\n", dst.reg, va);
                 } else {
                     ir_sb_printf(sb, "  v_rcp_f32_e32 v%u, v%u\n  s_nop 0\n", dst.reg, va);
@@ -734,38 +734,38 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_ADD:
-        case AMDOSS_IR_OP_SUB:
-        case AMDOSS_IR_OP_MUL:
-        case AMDOSS_IR_OP_DIV_F32:
-        case AMDOSS_IR_OP_MIN:
-        case AMDOSS_IR_OP_MAX:
-        case AMDOSS_IR_OP_AND:
-        case AMDOSS_IR_OP_OR:
-        case AMDOSS_IR_OP_XOR:
-        case AMDOSS_IR_OP_SHL:
-        case AMDOSS_IR_OP_SHR: {
+        case KILN_IR_OP_ADD:
+        case KILN_IR_OP_SUB:
+        case KILN_IR_OP_MUL:
+        case KILN_IR_OP_DIV_F32:
+        case KILN_IR_OP_MIN:
+        case KILN_IR_OP_MAX:
+        case KILN_IR_OP_AND:
+        case KILN_IR_OP_OR:
+        case KILN_IR_OP_XOR:
+        case KILN_IR_OP_SHL:
+        case KILN_IR_OP_SHR: {
             g9_wait_val(c, in->a, 0);
             g9_wait_val(c, in->b, 0);
-            if (in->type == AMDOSS_IR_U64 || in->type == AMDOSS_IR_I64) {
+            if (in->type == KILN_IR_U64 || in->type == KILN_IR_I64) {
                 struct g9_loc la = c->locs[in->a], lb = c->locs[in->b];
                 if (dst.bank == 's') {
-                    if (in->op == AMDOSS_IR_OP_ADD) {
+                    if (in->op == KILN_IR_OP_ADD) {
                         ir_sb_printf(sb, "  s_add_u32 s%u, s%u, s%u\n", dst.reg, la.reg, lb.reg);
                         ir_sb_printf(sb, "  s_addc_u32 s%u, s%u, s%u\n",
                                      (unsigned)(dst.reg + 1u), (unsigned)(la.reg + 1u), (unsigned)(lb.reg + 1u));
-                    } else if (in->op == AMDOSS_IR_OP_SUB) {
+                    } else if (in->op == KILN_IR_OP_SUB) {
                         ir_sb_printf(sb, "  s_sub_u32 s%u, s%u, s%u\n", dst.reg, la.reg, lb.reg);
                         ir_sb_printf(sb, "  s_subb_u32 s%u, s%u, s%u\n",
                                      (unsigned)(dst.reg + 1u), (unsigned)(la.reg + 1u), (unsigned)(lb.reg + 1u));
-                    } else if (in->op == AMDOSS_IR_OP_SHL) {
+                    } else if (in->op == KILN_IR_OP_SHL) {
                         ir_sb_printf(sb, "  s_lshl_b64 s[%u:%u], s[%u:%u], s%u\n",
                                      dst.reg, (unsigned)(dst.reg + 1u), la.reg, (unsigned)(la.reg + 1u), lb.reg);
-                    } else if (in->op == AMDOSS_IR_OP_SHR) {
+                    } else if (in->op == KILN_IR_OP_SHR) {
                         ir_sb_printf(sb, "  %s s[%u:%u], s[%u:%u], s%u\n",
-                                     in->type == AMDOSS_IR_I64 ? "s_ashr_i64" : "s_lshr_b64",
+                                     in->type == KILN_IR_I64 ? "s_ashr_i64" : "s_lshr_b64",
                                      dst.reg, (unsigned)(dst.reg + 1u), la.reg, (unsigned)(la.reg + 1u), lb.reg);
-                    } else if (in->op == AMDOSS_IR_OP_MUL) {
+                    } else if (in->op == KILN_IR_OP_MUL) {
                         ir_sb_printf(sb, "  s_mul_i32 s%u, s%u, s%u\n", c->s_tmp0, la.reg, (unsigned)(lb.reg + 1u));
                         ir_sb_printf(sb, "  s_mul_i32 s%u, s%u, s%u\n", (unsigned)(c->s_tmp0 + 1u), (unsigned)(la.reg + 1u), lb.reg);
                         ir_sb_printf(sb, "  s_add_u32 s%u, s%u, s%u\n", c->s_tmp0, c->s_tmp0, (unsigned)(c->s_tmp0 + 1u));
@@ -773,8 +773,8 @@ static void g9_emit_body(struct g9_ctx *c) {
                         ir_sb_printf(sb, "  s_mul_i32 s%u, s%u, s%u\n", dst.reg, la.reg, lb.reg);
                         ir_sb_printf(sb, "  s_add_u32 s%u, s%u, s%u\n", (unsigned)(dst.reg + 1u), (unsigned)(dst.reg + 1u), c->s_tmp0);
                     } else {
-                        const char *mn = (in->op == AMDOSS_IR_OP_AND) ? "s_and_b64"
-                                         : (in->op == AMDOSS_IR_OP_OR ? "s_or_b64" : "s_xor_b64");
+                        const char *mn = (in->op == KILN_IR_OP_AND) ? "s_and_b64"
+                                         : (in->op == KILN_IR_OP_OR ? "s_or_b64" : "s_xor_b64");
                         ir_sb_printf(sb, "  %s s[%u:%u], s[%u:%u], s[%u:%u]\n", mn,
                                      dst.reg, (unsigned)(dst.reg + 1u),
                                      la.reg, (unsigned)(la.reg + 1u), lb.reg, (unsigned)(lb.reg + 1u));
@@ -794,21 +794,21 @@ static void g9_emit_body(struct g9_ctx *c) {
                         ir_sb_printf(sb, "  v_mov_b32_e32 v%u, s%u\n", blo, lb.reg);
                         ir_sb_printf(sb, "  v_mov_b32_e32 v%u, s%u\n", bhi, (unsigned)(lb.reg + 1u));
                     }
-                    if (in->op == AMDOSS_IR_OP_ADD) {
+                    if (in->op == KILN_IR_OP_ADD) {
                         ir_sb_printf(sb, "  v_add_co_u32_e64 v%u, s[%u:%u], v%u, v%u\n",
                                      dst.reg, c->s_tmp0, (unsigned)(c->s_tmp0 + 1u), alo, blo);
                         ir_sb_printf(sb, "  v_addc_co_u32_e64 v%u, s[%u:%u], v%u, v%u, s[%u:%u]\n",
                                      (unsigned)(dst.reg + 1u), c->s_tmp0, (unsigned)(c->s_tmp0 + 1u),
                                      ahi, bhi, c->s_tmp0, (unsigned)(c->s_tmp0 + 1u));
                         c->valu_s_dirty[c->s_tmp0] = 1; c->valu_s_dirty[c->s_tmp0 + 1u] = 1;
-                    } else if (in->op == AMDOSS_IR_OP_SUB) {
+                    } else if (in->op == KILN_IR_OP_SUB) {
                         ir_sb_printf(sb, "  v_sub_co_u32_e64 v%u, s[%u:%u], v%u, v%u\n",
                                      dst.reg, c->s_tmp0, (unsigned)(c->s_tmp0 + 1u), alo, blo);
                         ir_sb_printf(sb, "  v_subb_co_u32_e64 v%u, s[%u:%u], v%u, v%u, s[%u:%u]\n",
                                      (unsigned)(dst.reg + 1u), c->s_tmp0, (unsigned)(c->s_tmp0 + 1u),
                                      ahi, bhi, c->s_tmp0, (unsigned)(c->s_tmp0 + 1u));
                         c->valu_s_dirty[c->s_tmp0] = 1; c->valu_s_dirty[c->s_tmp0 + 1u] = 1;
-                    } else if (in->op == AMDOSS_IR_OP_MUL) {
+                    } else if (in->op == KILN_IR_OP_MUL) {
                         /* Copy both operands to v_tmp0..v_tmp3 so cross-terms never
                          * clobber alo/blo and dst may safely alias either source. */
                         if (alo != c->v_tmp0) {
@@ -826,16 +826,16 @@ static void g9_emit_body(struct g9_ctx *c) {
                         ir_sb_printf(sb, "  v_mul_lo_u32 v%u, v%u, v%u\n", dst.reg, c->v_tmp0, c->v_tmp2);
                         ir_sb_printf(sb, "  v_add_u32_e32 v%u, v%u, v%u\n",
                                      (unsigned)(dst.reg + 1u), c->v_tmp3, c->v_tmp1);
-                    } else if (in->op == AMDOSS_IR_OP_SHL) {
+                    } else if (in->op == KILN_IR_OP_SHL) {
                         ir_sb_printf(sb, "  v_lshlrev_b64 v[%u:%u], v%u, v[%u:%u]\n",
                                      dst.reg, (unsigned)(dst.reg + 1u), blo, alo, ahi);
-                    } else if (in->op == AMDOSS_IR_OP_SHR) {
+                    } else if (in->op == KILN_IR_OP_SHR) {
                         ir_sb_printf(sb, "  %s v[%u:%u], v%u, v[%u:%u]\n",
-                                     in->type == AMDOSS_IR_I64 ? "v_ashrrev_i64" : "v_lshrrev_b64",
+                                     in->type == KILN_IR_I64 ? "v_ashrrev_i64" : "v_lshrrev_b64",
                                      dst.reg, (unsigned)(dst.reg + 1u), blo, alo, ahi);
                     } else {
-                        const char *mn = (in->op == AMDOSS_IR_OP_AND) ? "v_and_b32_e32"
-                                         : (in->op == AMDOSS_IR_OP_OR ? "v_or_b32_e32" : "v_xor_b32_e32");
+                        const char *mn = (in->op == KILN_IR_OP_AND) ? "v_and_b32_e32"
+                                         : (in->op == KILN_IR_OP_OR ? "v_or_b32_e32" : "v_xor_b32_e32");
                         ir_sb_printf(sb, "  %s v%u, v%u, v%u\n", mn, dst.reg, alo, blo);
                         ir_sb_printf(sb, "  %s v%u, v%u, v%u\n", mn, (unsigned)(dst.reg + 1u), ahi, bhi);
                     }
@@ -846,18 +846,18 @@ static void g9_emit_body(struct g9_ctx *c) {
             if (dst.bank == 's') {
                 g9_fmt_op(c, in->a, oa); g9_fmt_op(c, in->b, ob);
                 const char *mn = "s_add_u32";
-                int is_signed = (in->type == AMDOSS_IR_I32 || in->type == AMDOSS_IR_I8);
+                int is_signed = (in->type == KILN_IR_I32 || in->type == KILN_IR_I8);
                 switch (in->op) {
-                case AMDOSS_IR_OP_ADD: mn = is_signed ? "s_add_i32" : "s_add_u32"; break;
-                case AMDOSS_IR_OP_SUB: mn = is_signed ? "s_sub_i32" : "s_sub_u32"; break;
-                case AMDOSS_IR_OP_MUL: mn = "s_mul_i32"; break;
-                case AMDOSS_IR_OP_MIN: mn = is_signed ? "s_min_i32" : "s_min_u32"; break;
-                case AMDOSS_IR_OP_MAX: mn = is_signed ? "s_max_i32" : "s_max_u32"; break;
-                case AMDOSS_IR_OP_AND: mn = "s_and_b32"; break;
-                case AMDOSS_IR_OP_OR:  mn = "s_or_b32"; break;
-                case AMDOSS_IR_OP_XOR: mn = "s_xor_b32"; break;
-                case AMDOSS_IR_OP_SHL: mn = "s_lshl_b32"; break;
-                case AMDOSS_IR_OP_SHR: mn = is_signed ? "s_ashr_i32" : "s_lshr_b32"; break;
+                case KILN_IR_OP_ADD: mn = is_signed ? "s_add_i32" : "s_add_u32"; break;
+                case KILN_IR_OP_SUB: mn = is_signed ? "s_sub_i32" : "s_sub_u32"; break;
+                case KILN_IR_OP_MUL: mn = "s_mul_i32"; break;
+                case KILN_IR_OP_MIN: mn = is_signed ? "s_min_i32" : "s_min_u32"; break;
+                case KILN_IR_OP_MAX: mn = is_signed ? "s_max_i32" : "s_max_u32"; break;
+                case KILN_IR_OP_AND: mn = "s_and_b32"; break;
+                case KILN_IR_OP_OR:  mn = "s_or_b32"; break;
+                case KILN_IR_OP_XOR: mn = "s_xor_b32"; break;
+                case KILN_IR_OP_SHL: mn = "s_lshl_b32"; break;
+                case KILN_IR_OP_SHR: mn = is_signed ? "s_ashr_i32" : "s_lshr_b32"; break;
                 default: break;
                 }
                 ir_sb_printf(sb, "  %s s%u, %s, %s\n", mn, dst.reg, oa, ob);
@@ -866,29 +866,29 @@ static void g9_emit_body(struct g9_ctx *c) {
                 g9_wait_v(c, 'v', dst.reg, 1);
                 uint16_t va = g9_ensure_vgpr(c, in->a, c->v_tmp0);
                 uint16_t vb = g9_ensure_vgpr(c, in->b, c->v_tmp1);
-                int is_f = (in->type == AMDOSS_IR_F32);
-                int is_s = (in->type == AMDOSS_IR_I32 || in->type == AMDOSS_IR_I8);
-                if (in->op == AMDOSS_IR_OP_DIV_F32) {
+                int is_f = (in->type == KILN_IR_F32);
+                int is_s = (in->type == KILN_IR_I32 || in->type == KILN_IR_I8);
+                if (in->op == KILN_IR_OP_DIV_F32) {
                     ir_sb_printf(sb, "  v_rcp_f32_e32 v%u, v%u\n  s_nop 0\n", c->v_tmp2, vb);
                     ir_sb_printf(sb, "  v_mul_f32_e32 v%u, v%u, v%u\n", dst.reg, va, c->v_tmp2);
-                } else if (in->op == AMDOSS_IR_OP_MUL && !is_f) {
+                } else if (in->op == KILN_IR_OP_MUL && !is_f) {
                     ir_sb_printf(sb, "  v_mul_lo_u32 v%u, v%u, v%u\n", dst.reg, va, vb);
-                } else if (in->op == AMDOSS_IR_OP_SHL) {
+                } else if (in->op == KILN_IR_OP_SHL) {
                     ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, v%u, v%u\n", dst.reg, vb, va);
-                } else if (in->op == AMDOSS_IR_OP_SHR) {
+                } else if (in->op == KILN_IR_OP_SHR) {
                     ir_sb_printf(sb, "  %s v%u, v%u, v%u\n",
                                  is_s ? "v_ashrrev_i32_e32" : "v_lshrrev_b32_e32", dst.reg, vb, va);
                 } else {
                     const char *mn = "v_add_u32_e32";
                     switch (in->op) {
-                    case AMDOSS_IR_OP_ADD: mn = is_f ? "v_add_f32_e32" : "v_add_u32_e32"; break;
-                    case AMDOSS_IR_OP_SUB: mn = is_f ? "v_sub_f32_e32" : "v_sub_u32_e32"; break;
-                    case AMDOSS_IR_OP_MUL: mn = "v_mul_f32_e32"; break;
-                    case AMDOSS_IR_OP_MIN: mn = is_f ? "v_min_f32_e32" : (is_s ? "v_min_i32_e32" : "v_min_u32_e32"); break;
-                    case AMDOSS_IR_OP_MAX: mn = is_f ? "v_max_f32_e32" : (is_s ? "v_max_i32_e32" : "v_max_u32_e32"); break;
-                    case AMDOSS_IR_OP_AND: mn = "v_and_b32_e32"; break;
-                    case AMDOSS_IR_OP_OR:  mn = "v_or_b32_e32"; break;
-                    case AMDOSS_IR_OP_XOR: mn = "v_xor_b32_e32"; break;
+                    case KILN_IR_OP_ADD: mn = is_f ? "v_add_f32_e32" : "v_add_u32_e32"; break;
+                    case KILN_IR_OP_SUB: mn = is_f ? "v_sub_f32_e32" : "v_sub_u32_e32"; break;
+                    case KILN_IR_OP_MUL: mn = "v_mul_f32_e32"; break;
+                    case KILN_IR_OP_MIN: mn = is_f ? "v_min_f32_e32" : (is_s ? "v_min_i32_e32" : "v_min_u32_e32"); break;
+                    case KILN_IR_OP_MAX: mn = is_f ? "v_max_f32_e32" : (is_s ? "v_max_i32_e32" : "v_max_u32_e32"); break;
+                    case KILN_IR_OP_AND: mn = "v_and_b32_e32"; break;
+                    case KILN_IR_OP_OR:  mn = "v_or_b32_e32"; break;
+                    case KILN_IR_OP_XOR: mn = "v_xor_b32_e32"; break;
                     default: break;
                     }
                     ir_sb_printf(sb, "  %s v%u, v%u, v%u\n", mn, dst.reg, va, vb);
@@ -898,7 +898,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_FMA: {
+        case KILN_IR_OP_FMA: {
             g9_wait_val(c, in->a, 0);
             g9_wait_val(c, in->b, 0);
             g9_wait_val(c, in->c, 0);
@@ -911,7 +911,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_SELECT: {
+        case KILN_IR_OP_SELECT: {
             g9_wait_val(c, in->a, 0);
             g9_wait_val(c, in->b, 0);
             g9_wait_val(c, in->c, 0);
@@ -941,33 +941,33 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_CMP_EQ:
-        case AMDOSS_IR_OP_CMP_NE:
-        case AMDOSS_IR_OP_CMP_LT:
-        case AMDOSS_IR_OP_CMP_LE:
-        case AMDOSS_IR_OP_CMP_GT:
-        case AMDOSS_IR_OP_CMP_GE: {
+        case KILN_IR_OP_CMP_EQ:
+        case KILN_IR_OP_CMP_NE:
+        case KILN_IR_OP_CMP_LT:
+        case KILN_IR_OP_CMP_LE:
+        case KILN_IR_OP_CMP_GT:
+        case KILN_IR_OP_CMP_GE: {
             g9_wait_val(c, in->a, 0);
             g9_wait_val(c, in->b, 0);
-            enum amdoss_ir_type ot = k->insts[in->a - 1u].type;
-            if (in->scope == AMDOSS_IR_UNIFORM && ot != AMDOSS_IR_F32 &&
-                ot != AMDOSS_IR_U64 && ot != AMDOSS_IR_I64) {
+            enum kiln_ir_type ot = k->insts[in->a - 1u].type;
+            if (in->scope == KILN_IR_UNIFORM && ot != KILN_IR_F32 &&
+                ot != KILN_IR_U64 && ot != KILN_IR_I64) {
                 g9_fmt_op(c, in->a, oa); g9_fmt_op(c, in->b, ob);
-                int is_s = (ot == AMDOSS_IR_I32 || ot == AMDOSS_IR_I8);
+                int is_s = (ot == KILN_IR_I32 || ot == KILN_IR_I8);
                 const char *mn = "s_cmp_eq_u32";
                 switch (in->op) {
-                case AMDOSS_IR_OP_CMP_EQ: mn = is_s ? "s_cmp_eq_i32" : "s_cmp_eq_u32"; break;
-                case AMDOSS_IR_OP_CMP_NE: mn = is_s ? "s_cmp_lg_i32" : "s_cmp_lg_u32"; break;
-                case AMDOSS_IR_OP_CMP_LT: mn = is_s ? "s_cmp_lt_i32" : "s_cmp_lt_u32"; break;
-                case AMDOSS_IR_OP_CMP_LE: mn = is_s ? "s_cmp_le_i32" : "s_cmp_le_u32"; break;
-                case AMDOSS_IR_OP_CMP_GT: mn = is_s ? "s_cmp_gt_i32" : "s_cmp_gt_u32"; break;
-                case AMDOSS_IR_OP_CMP_GE: mn = is_s ? "s_cmp_ge_i32" : "s_cmp_ge_u32"; break;
+                case KILN_IR_OP_CMP_EQ: mn = is_s ? "s_cmp_eq_i32" : "s_cmp_eq_u32"; break;
+                case KILN_IR_OP_CMP_NE: mn = is_s ? "s_cmp_lg_i32" : "s_cmp_lg_u32"; break;
+                case KILN_IR_OP_CMP_LT: mn = is_s ? "s_cmp_lt_i32" : "s_cmp_lt_u32"; break;
+                case KILN_IR_OP_CMP_LE: mn = is_s ? "s_cmp_le_i32" : "s_cmp_le_u32"; break;
+                case KILN_IR_OP_CMP_GT: mn = is_s ? "s_cmp_gt_i32" : "s_cmp_gt_u32"; break;
+                case KILN_IR_OP_CMP_GE: mn = is_s ? "s_cmp_ge_i32" : "s_cmp_ge_u32"; break;
                 default: break;
                 }
                 ir_sb_printf(sb, "  %s %s, %s\n", mn, oa, ob);
                 ir_sb_printf(sb, "  s_cselect_b32 s%u, 1, 0\n", dst.reg);
                 g9_clear_s(c, dst.reg, 1);
-            } else if (ot == AMDOSS_IR_U64 || ot == AMDOSS_IR_I64) {
+            } else if (ot == KILN_IR_U64 || ot == KILN_IR_I64) {
                 struct g9_loc la = c->locs[in->a], lb = c->locs[in->b];
                 uint16_t alo = c->v_tmp0, blo = c->v_tmp2;
                 if (la.bank == 'v') alo = la.reg;
@@ -980,15 +980,15 @@ static void g9_emit_body(struct g9_ctx *c) {
                     ir_sb_printf(sb, "  v_mov_b32_e32 v%u, s%u\n", c->v_tmp2, lb.reg);
                     ir_sb_printf(sb, "  v_mov_b32_e32 v%u, s%u\n", c->v_tmp3, (unsigned)(lb.reg + 1u));
                 }
-                int is_s = (ot == AMDOSS_IR_I64);
+                int is_s = (ot == KILN_IR_I64);
                 const char *mn = "v_cmp_eq_u64_e64";
                 switch (in->op) {
-                case AMDOSS_IR_OP_CMP_EQ: mn = is_s ? "v_cmp_eq_i64_e64" : "v_cmp_eq_u64_e64"; break;
-                case AMDOSS_IR_OP_CMP_NE: mn = is_s ? "v_cmp_ne_i64_e64" : "v_cmp_ne_u64_e64"; break;
-                case AMDOSS_IR_OP_CMP_LT: mn = is_s ? "v_cmp_lt_i64_e64" : "v_cmp_lt_u64_e64"; break;
-                case AMDOSS_IR_OP_CMP_LE: mn = is_s ? "v_cmp_le_i64_e64" : "v_cmp_le_u64_e64"; break;
-                case AMDOSS_IR_OP_CMP_GT: mn = is_s ? "v_cmp_gt_i64_e64" : "v_cmp_gt_u64_e64"; break;
-                case AMDOSS_IR_OP_CMP_GE: mn = is_s ? "v_cmp_ge_i64_e64" : "v_cmp_ge_u64_e64"; break;
+                case KILN_IR_OP_CMP_EQ: mn = is_s ? "v_cmp_eq_i64_e64" : "v_cmp_eq_u64_e64"; break;
+                case KILN_IR_OP_CMP_NE: mn = is_s ? "v_cmp_ne_i64_e64" : "v_cmp_ne_u64_e64"; break;
+                case KILN_IR_OP_CMP_LT: mn = is_s ? "v_cmp_lt_i64_e64" : "v_cmp_lt_u64_e64"; break;
+                case KILN_IR_OP_CMP_LE: mn = is_s ? "v_cmp_le_i64_e64" : "v_cmp_le_u64_e64"; break;
+                case KILN_IR_OP_CMP_GT: mn = is_s ? "v_cmp_gt_i64_e64" : "v_cmp_gt_u64_e64"; break;
+                case KILN_IR_OP_CMP_GE: mn = is_s ? "v_cmp_ge_i64_e64" : "v_cmp_ge_u64_e64"; break;
                 default: break;
                 }
                 if (dst.width == 1u) {
@@ -1009,16 +1009,16 @@ static void g9_emit_body(struct g9_ctx *c) {
             } else {
                 uint16_t va = g9_ensure_vgpr(c, in->a, c->v_tmp0);
                 uint16_t vb = g9_ensure_vgpr(c, in->b, c->v_tmp1);
-                int is_f = (ot == AMDOSS_IR_F32);
-                int is_s = (ot == AMDOSS_IR_I32 || ot == AMDOSS_IR_I8);
+                int is_f = (ot == KILN_IR_F32);
+                int is_s = (ot == KILN_IR_I32 || ot == KILN_IR_I8);
                 const char *mn = "v_cmp_eq_u32_e64";
                 switch (in->op) {
-                case AMDOSS_IR_OP_CMP_EQ: mn = is_f ? "v_cmp_eq_f32_e64" : (is_s ? "v_cmp_eq_i32_e64" : "v_cmp_eq_u32_e64"); break;
-                case AMDOSS_IR_OP_CMP_NE: mn = is_f ? "v_cmp_neq_f32_e64" : (is_s ? "v_cmp_ne_i32_e64" : "v_cmp_ne_u32_e64"); break;
-                case AMDOSS_IR_OP_CMP_LT: mn = is_f ? "v_cmp_lt_f32_e64" : (is_s ? "v_cmp_lt_i32_e64" : "v_cmp_lt_u32_e64"); break;
-                case AMDOSS_IR_OP_CMP_LE: mn = is_f ? "v_cmp_le_f32_e64" : (is_s ? "v_cmp_le_i32_e64" : "v_cmp_le_u32_e64"); break;
-                case AMDOSS_IR_OP_CMP_GT: mn = is_f ? "v_cmp_gt_f32_e64" : (is_s ? "v_cmp_gt_i32_e64" : "v_cmp_gt_u32_e64"); break;
-                case AMDOSS_IR_OP_CMP_GE: mn = is_f ? "v_cmp_ge_f32_e64" : (is_s ? "v_cmp_ge_i32_e64" : "v_cmp_ge_u32_e64"); break;
+                case KILN_IR_OP_CMP_EQ: mn = is_f ? "v_cmp_eq_f32_e64" : (is_s ? "v_cmp_eq_i32_e64" : "v_cmp_eq_u32_e64"); break;
+                case KILN_IR_OP_CMP_NE: mn = is_f ? "v_cmp_neq_f32_e64" : (is_s ? "v_cmp_ne_i32_e64" : "v_cmp_ne_u32_e64"); break;
+                case KILN_IR_OP_CMP_LT: mn = is_f ? "v_cmp_lt_f32_e64" : (is_s ? "v_cmp_lt_i32_e64" : "v_cmp_lt_u32_e64"); break;
+                case KILN_IR_OP_CMP_LE: mn = is_f ? "v_cmp_le_f32_e64" : (is_s ? "v_cmp_le_i32_e64" : "v_cmp_le_u32_e64"); break;
+                case KILN_IR_OP_CMP_GT: mn = is_f ? "v_cmp_gt_f32_e64" : (is_s ? "v_cmp_gt_i32_e64" : "v_cmp_gt_u32_e64"); break;
+                case KILN_IR_OP_CMP_GE: mn = is_f ? "v_cmp_ge_f32_e64" : (is_s ? "v_cmp_ge_i32_e64" : "v_cmp_ge_u32_e64"); break;
                 default: break;
                 }
                 if (dst.width == 1u) {
@@ -1038,14 +1038,14 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOAD_GLOBAL: {
+        case KILN_IR_OP_LOAD_GLOBAL: {
             g9_wait_val(c, in->a, 1);
             g9_wait_val(c, in->b, 0);
             struct g9_loc ploc = c->locs[in->a];
             uint32_t eb = ir_type_bytes(in->type);
             const char *mn = "global_load_dword";
-            if (in->type == AMDOSS_IR_U8) mn = "global_load_ubyte";
-            else if (in->type == AMDOSS_IR_I8) mn = "global_load_sbyte";
+            if (in->type == KILN_IR_U8) mn = "global_load_ubyte";
+            else if (in->type == KILN_IR_I8) mn = "global_load_sbyte";
             else if (eb == 2u) mn = "global_load_ushort";
             else if (eb == 8u) mn = "global_load_dwordx2";
             g9_push_vmcnt(c, 'v', dst.reg, (uint16_t)(dst.reg + dst.width - 1u));
@@ -1072,12 +1072,12 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_STORE_GLOBAL: {
+        case KILN_IR_OP_STORE_GLOBAL: {
             g9_wait_val(c, in->a, 1);
             g9_wait_val(c, in->b, 0);
             g9_wait_val(c, in->c, 0);
             struct g9_loc ploc = c->locs[in->a];
-            enum amdoss_ir_type vt = k->insts[in->c - 1u].type;
+            enum kiln_ir_type vt = k->insts[in->c - 1u].type;
             uint32_t eb = ir_type_bytes(vt);
             const char *mn = "global_store_dword";
             if (eb == 1u) mn = "global_store_byte";
@@ -1125,7 +1125,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOAD_GLOBAL_V4: {
+        case KILN_IR_OP_LOAD_GLOBAL_V4: {
             g9_wait_val(c, in->a, 1);
             g9_wait_val(c, in->b, 0);
             struct g9_loc ploc = c->locs[in->a];
@@ -1147,7 +1147,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_STORE_GLOBAL_V4: {
+        case KILN_IR_OP_STORE_GLOBAL_V4: {
             g9_wait_val(c, in->a, 1);
             g9_wait_val(c, in->b, 0);
             g9_wait_val(c, in->c, 0);
@@ -1171,7 +1171,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOAD_SHARED: {
+        case KILN_IR_OP_LOAD_SHARED: {
             const struct ir_shared *sh = &k->shared[in->imm_u32];
             g9_wait_val(c, in->a, 0);
             g9_wait_v(c, 'v', dst.reg, dst.width);
@@ -1186,8 +1186,8 @@ static void g9_emit_body(struct g9_ctx *c) {
                 voff = c->v_tmp0;
             }
             const char *mn = "ds_read_b32";
-            if (sh->elem_type == AMDOSS_IR_U8) mn = "ds_read_u8";
-            else if (sh->elem_type == AMDOSS_IR_I8) mn = "ds_read_i8";
+            if (sh->elem_type == KILN_IR_U8) mn = "ds_read_u8";
+            else if (sh->elem_type == KILN_IR_I8) mn = "ds_read_i8";
             else if (eb == 2u) mn = "ds_read_u16";
             else if (eb == 8u) mn = "ds_read_b64";
             if (dst.width == 2u)
@@ -1198,7 +1198,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_STORE_SHARED: {
+        case KILN_IR_OP_STORE_SHARED: {
             const struct ir_shared *sh = &k->shared[in->imm_u32];
             g9_wait_val(c, in->a, 0);
             g9_wait_val(c, in->b, 0);
@@ -1232,7 +1232,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOAD_SHARED_V4: {
+        case KILN_IR_OP_LOAD_SHARED_V4: {
             const struct ir_shared *sh = &k->shared[in->imm_u32];
             g9_wait_val(c, in->a, 0);
             g9_wait_v(c, 'v', dst.reg, 4);
@@ -1250,7 +1250,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_STORE_SHARED_V4: {
+        case KILN_IR_OP_STORE_SHARED_V4: {
             const struct ir_shared *sh = &k->shared[in->imm_u32];
             g9_wait_val(c, in->a, 0);
             g9_wait_val(c, in->b, 0);
@@ -1268,8 +1268,8 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_VEC4_MAKE: {
-            amdoss_ir_val vs[4] = { in->a, in->b, in->c, in->d };
+        case KILN_IR_OP_VEC4_MAKE: {
+            kiln_ir_val vs[4] = { in->a, in->b, in->c, in->d };
             for (int r = 0; r < 4; ++r) g9_wait_val(c, vs[r], 0);
             g9_wait_v(c, 'v', dst.reg, 4);
             for (int r = 0; r < 4; ++r) {
@@ -1280,7 +1280,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_VEC4_EXTRACT: {
+        case KILN_IR_OP_VEC4_EXTRACT: {
             g9_wait_val(c, in->a, 0);
             g9_wait_v(c, 'v', dst.reg, 1);
             struct g9_loc vl = c->locs[in->a];
@@ -1289,7 +1289,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_ATOMIC_ADD_U32: {
+        case KILN_IR_OP_ATOMIC_ADD_U32: {
             g9_wait_val(c, in->a, 1);
             g9_wait_val(c, in->b, 0);
             g9_wait_val(c, in->c, 0);
@@ -1304,12 +1304,12 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_BARRIER:
+        case KILN_IR_OP_BARRIER:
             g9_flush_all(c, 1);
             ir_sb_append(sb, "  s_barrier\n");
             break;
 
-        case AMDOSS_IR_OP_WAVE_SHUFFLE: {
+        case KILN_IR_OP_WAVE_SHUFFLE: {
             g9_wait_val(c, in->a, 0);
             g9_wait_val(c, in->b, 0);
             g9_wait_v(c, 'v', dst.reg, 1);
@@ -1321,14 +1321,14 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_WAVE_REDUCE_SUM:
-        case AMDOSS_IR_OP_WAVE_REDUCE_MAX: {
+        case KILN_IR_OP_WAVE_REDUCE_SUM:
+        case KILN_IR_OP_WAVE_REDUCE_MAX: {
             /* Safe partial-EXEC 6-stage wave64 butterfly reduction via ds_bpermute_b32. */
             g9_wait_val(c, in->a, 0);
             g9_wait_v(c, 'v', dst.reg, 1);
             uint16_t va = g9_ensure_vgpr(c, in->a, c->v_tmp0);
-            uint32_t ident = (in->op == AMDOSS_IR_OP_WAVE_REDUCE_MAX) ? 0xff800000u : 0u;
-            const char *op_mn = (in->op == AMDOSS_IR_OP_WAVE_REDUCE_MAX) ? "v_max_f32_e32" : "v_add_f32_e32";
+            uint32_t ident = (in->op == KILN_IR_OP_WAVE_REDUCE_MAX) ? 0xff800000u : 0u;
+            const char *op_mn = (in->op == KILN_IR_OP_WAVE_REDUCE_MAX) ? "v_max_f32_e32" : "v_add_f32_e32";
             ir_sb_printf(sb, "  s_mov_b64 s[%u:%u], exec\n", c->s_tmp0, (unsigned)(c->s_tmp0 + 1u));
             ir_sb_append(sb, "  s_mov_b64 exec, -1\n");
             ir_sb_printf(sb, "  v_mov_b32_e32 v%u, 0x%x\n", c->v_tmp3, ident);
@@ -1350,10 +1350,10 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_DOT2_F32_F16:
-        case AMDOSS_IR_OP_DOT2_F32_BF16:
-        case AMDOSS_IR_OP_DOT4_I32_I8:
-        case AMDOSS_IR_OP_DOT4_U32_U8: {
+        case KILN_IR_OP_DOT2_F32_F16:
+        case KILN_IR_OP_DOT2_F32_BF16:
+        case KILN_IR_OP_DOT4_I32_I8:
+        case KILN_IR_OP_DOT4_U32_U8: {
             g9_wait_val(c, in->a, 0);
             g9_wait_val(c, in->b, 0);
             g9_wait_val(c, in->c, 0);
@@ -1361,10 +1361,10 @@ static void g9_emit_body(struct g9_ctx *c) {
             uint16_t va = g9_ensure_vgpr(c, in->a, c->v_tmp0);
             uint16_t vb = g9_ensure_vgpr(c, in->b, c->v_tmp1);
             uint16_t vc = g9_ensure_vgpr(c, in->c, c->v_tmp2);
-            if (in->op == AMDOSS_IR_OP_DOT2_F32_F16) {
+            if (in->op == KILN_IR_OP_DOT2_F32_F16) {
                 ir_sb_printf(sb, "  v_dot2_f32_f16 v%u, v%u, v%u, v%u\n", dst.reg, va, vb, vc);
                 ir_sb_append(sb, "  s_nop 2\n");
-            } else if (in->op == AMDOSS_IR_OP_DOT2_F32_BF16) {
+            } else if (in->op == KILN_IR_OP_DOT2_F32_BF16) {
                 /* Lower packed bf16x2 dot2 on CDNA3 (which lacks v_dot2_f32_bf16). */
                 ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 16, v%u\n", c->v_tmp2, va);
                 ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 16, v%u\n", c->v_tmp3, vb);
@@ -1372,7 +1372,7 @@ static void g9_emit_body(struct g9_ctx *c) {
                 ir_sb_printf(sb, "  v_and_b32_e32 v%u, 0xffff0000, v%u\n", c->v_tmp2, va);
                 ir_sb_printf(sb, "  v_and_b32_e32 v%u, 0xffff0000, v%u\n", c->v_tmp3, vb);
                 ir_sb_printf(sb, "  v_fma_f32 v%u, v%u, v%u, v%u\n", dst.reg, c->v_tmp2, c->v_tmp3, dst.reg);
-            } else if (in->op == AMDOSS_IR_OP_DOT4_I32_I8) {
+            } else if (in->op == KILN_IR_OP_DOT4_I32_I8) {
                 ir_sb_printf(sb, "  v_dot4_i32_i8 v%u, v%u, v%u, v%u\n", dst.reg, va, vb, vc);
                 ir_sb_append(sb, "  s_nop 2\n");
             } else {
@@ -1384,12 +1384,12 @@ static void g9_emit_body(struct g9_ctx *c) {
         }
 
         /* ---- CDNA3 Wave64 Matrix Core MFMA (AccVGPR accumulators!) ---- */
-        case AMDOSS_IR_OP_FRAG_ZERO_F32X8:
+        case KILN_IR_OP_FRAG_ZERO_F32X8:
             for (uint8_t r = 0; r < 4u; ++r)
                 ir_sb_printf(sb, "  v_accvgpr_write_b32 a%u, 0\n", (unsigned)(dst.reg + r));
             break;
 
-        case AMDOSS_IR_OP_FRAG_SPLAT_F16X16: {
+        case KILN_IR_OP_FRAG_SPLAT_F16X16: {
             g9_wait_val(c, in->a, 0);
             g9_wait_v(c, 'v', dst.reg, 2);
             uint16_t va = g9_ensure_vgpr(c, in->a, c->v_tmp0);
@@ -1400,7 +1400,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_FRAG_SPLAT_BF16X16: {
+        case KILN_IR_OP_FRAG_SPLAT_BF16X16: {
             g9_wait_val(c, in->a, 0);
             g9_wait_v(c, 'v', dst.reg, 2);
             uint16_t va = g9_ensure_vgpr(c, in->a, c->v_tmp0);
@@ -1417,7 +1417,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_FRAG_LOAD_F16X16: {
+        case KILN_IR_OP_FRAG_LOAD_F16X16: {
             /* CDNA3 wave64 MFMA 16x16x16 A/B layout:
              *   row = lane & 15, k_group = (lane >> 4) & 3 (4 contiguous f16/bf16 = 8 bytes!). */
             g9_wait_val(c, in->a, 1);
@@ -1441,7 +1441,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_FRAG_LOAD_SHARED_F16X16: {
+        case KILN_IR_OP_FRAG_LOAD_SHARED_F16X16: {
             const struct ir_shared *sh = &k->shared[in->imm_u32];
             g9_wait_val(c, in->a, 0);
             g9_wait_val(c, in->b, 0);
@@ -1465,7 +1465,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_FRAG_STORE_F32X8: {
+        case KILN_IR_OP_FRAG_STORE_F32X8: {
             /* CDNA3 wave64 MFMA 16x16x16 C/D layout:
              *   col = lane & 15, row(r) = ((lane >> 4) * 4) + r for r = 0..3.
              * Direct AccVGPR global stores (global_store_dword v_off, aN, s[p:p+1])! */
@@ -1497,7 +1497,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_FRAG_EXTRACT_F32: {
+        case KILN_IR_OP_FRAG_EXTRACT_F32: {
             g9_wait_val(c, in->a, 0);
             g9_wait_v(c, 'v', dst.reg, 1);
             struct g9_loc floc = c->locs[in->a];
@@ -1507,8 +1507,8 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_WMMA_F32_16X16X16:
-        case AMDOSS_IR_OP_WMMA_F32_16X16X16_BF16: {
+        case KILN_IR_OP_WMMA_F32_16X16X16:
+        case KILN_IR_OP_WMMA_F32_16X16X16_BF16: {
             /* CDNA3 Matrix Core MFMA:
              *   v_mfma_f32_16x16x16_f16     a[dst:dst+3], v[a:a+1], v[b:b+1], a[c:c+3]
              *   v_mfma_f32_16x16x16bf16_1k  a[dst:dst+3], v[a:a+1], v[b:b+1], a[c:c+3]
@@ -1519,7 +1519,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             struct g9_loc la = c->locs[in->a];
             struct g9_loc lb = c->locs[in->b];
             struct g9_loc lc = c->locs[in->c];
-            const char *mn = (in->op == AMDOSS_IR_OP_WMMA_F32_16X16X16_BF16)
+            const char *mn = (in->op == KILN_IR_OP_WMMA_F32_16X16X16_BF16)
                                  ? "v_mfma_f32_16x16x16bf16_1k"
                                  : "v_mfma_f32_16x16x16_f16";
             ir_sb_printf(sb, "  %s a[%u:%u], v[%u:%u], v[%u:%u], a[%u:%u]\n", mn,
@@ -1531,7 +1531,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_SLOT_ALLOC:
+        case KILN_IR_OP_SLOT_ALLOC:
             if (in->a) {
                 g9_wait_val(c, in->a, 0);
                 struct g9_loc sl = c->locs[in->a];
@@ -1554,7 +1554,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             }
             break;
 
-        case AMDOSS_IR_OP_SLOT_LOAD: {
+        case KILN_IR_OP_SLOT_LOAD: {
             g9_wait_val(c, in->a, 0);
             struct g9_loc sl = c->locs[in->a];
             if (dst.bank == 'a') {
@@ -1576,7 +1576,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_SLOT_STORE: {
+        case KILN_IR_OP_SLOT_STORE: {
             g9_wait_val(c, in->b, 0);
             struct g9_loc sl = c->locs[in->a];
             struct g9_loc vl = c->locs[in->b];
@@ -1606,13 +1606,13 @@ static void g9_emit_body(struct g9_ctx *c) {
         }
 
         /* ---- Structured Wave64 Control Flow (64-bit exec) ---- */
-        case AMDOSS_IR_OP_IF_BEGIN: {
+        case KILN_IR_OP_IF_BEGIN: {
             g9_flush_all(c, 0);
             g9_wait_val(c, in->a, 0);
             struct g9_cf *f = &c->cf[c->cf_sp++];
             memset(f, 0, sizeof(*f));
             f->is_loop = 0;
-            f->divergent = (in->scope == AMDOSS_IR_LANE);
+            f->divergent = (in->scope == KILN_IR_LANE);
             f->label_id = c->next_label++;
             struct g9_loc cl = c->locs[in->a];
             if (!f->divergent) {
@@ -1629,7 +1629,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_IF_ELSE: {
+        case KILN_IR_OP_IF_ELSE: {
             struct g9_cf *f = &c->cf[c->cf_sp - 1u];
             f->has_else = 1;
             g9_flush_all(c, 0);
@@ -1646,7 +1646,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_IF_END: {
+        case KILN_IR_OP_IF_END: {
             struct g9_cf *f = &c->cf[--c->cf_sp];
             g9_flush_all(c, 0);
             if (!f->has_else) ir_sb_printf(sb, ".Lelse_%u:\n", f->label_id);
@@ -1669,7 +1669,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOOP_BEGIN: {
+        case KILN_IR_OP_LOOP_BEGIN: {
             g9_flush_all(c, 0);
             struct g9_cf *f = &c->cf[c->cf_sp++];
             memset(f, 0, sizeof(*f));
@@ -1689,12 +1689,12 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOOP_COND: {
+        case KILN_IR_OP_LOOP_COND: {
             g9_wait_val(c, in->a, 0);
             int li = g9_find_loop(c);
             struct g9_cf *lf = &c->cf[li];
             struct g9_loc cl = c->locs[in->a];
-            if (in->scope == AMDOSS_IR_UNIFORM) {
+            if (in->scope == KILN_IR_UNIFORM) {
                 ir_sb_printf(sb, "  s_cmp_eq_u32 s%u, 0\n", cl.reg);
                 ir_sb_printf(sb, "  s_cbranch_scc1 .Lloop_end_%u\n", lf->label_id);
             } else {
@@ -1711,7 +1711,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOOP_BREAK: {
+        case KILN_IR_OP_LOOP_BREAK: {
             int li = g9_find_loop(c);
             struct g9_cf *lf = &c->cf[li];
             ir_sb_printf(sb, "  s_or_b64 s[%u:%u], s[%u:%u], exec\n",
@@ -1720,7 +1720,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOOP_CONTINUE: {
+        case KILN_IR_OP_LOOP_CONTINUE: {
             int li = g9_find_loop(c);
             struct g9_cf *lf = &c->cf[li];
             ir_sb_printf(sb, "  s_or_b64 s[%u:%u], s[%u:%u], exec\n",
@@ -1729,7 +1729,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOOP_STEP: {
+        case KILN_IR_OP_LOOP_STEP: {
             g9_flush_all(c, 0);
             int li = g9_find_loop(c);
             struct g9_cf *lf = &c->cf[li];
@@ -1738,7 +1738,7 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOOP_END: {
+        case KILN_IR_OP_LOOP_END: {
             g9_flush_all(c, 0);
             struct g9_cf *f = &c->cf[--c->cf_sp];
             ir_sb_printf(sb, "  s_branch .Lloop_%u\n", f->label_id);
@@ -1757,26 +1757,26 @@ static void g9_emit_body(struct g9_ctx *c) {
     ir_sb_append(sb, "  s_endpgm\n");
 }
 
-int amdoss_ir_emit_gfx9_asm(const amdoss_ir_module *mod, const char *target,
-                            char **out_asm, struct amdoss_ir_diag *diag) {
+int kiln_ir_emit_gfx9_asm(const kiln_ir_module *mod, const char *target,
+                            char **out_asm, struct kiln_ir_diag *diag) {
     if (!mod || !out_asm) return -EINVAL;
     *out_asm = NULL;
     if (!target || !target[0]) target = "gfx942";
-    int mach = amdoss_co_target_mach(target);
+    int mach = kiln_co_target_mach(target);
     if (mach < 0 || strncmp(target, "gfx9", 4) != 0) {
         ir_diag_set(diag, 0, 0, "unsupported GFX9 target '%s'", target);
         return -ENOTSUP;
     }
-    int rc = amdoss_ir_verify(mod, diag);
+    int rc = kiln_ir_verify(mod, diag);
     if (rc) return rc;
 
     struct ir_strbuf full;
     ir_sb_init(&full);
-    ir_sb_printf(&full, "; Generated by libamdoss_ir (cleanroom GFX942 CDNA3 wave64 backend)\n.target %s\n\n",
+    ir_sb_printf(&full, "; Generated by libkiln_ir (cleanroom GFX942 CDNA3 wave64 backend)\n.target %s\n\n",
                  target);
 
     for (uint32_t ki = 0; ki < mod->kernel_count; ++ki) {
-        const amdoss_ir_kernel *k = mod->kernels[ki];
+        const kiln_ir_kernel *k = mod->kernels[ki];
         struct ir_strbuf body;
         ir_sb_init(&body);
 
@@ -1834,7 +1834,7 @@ int amdoss_ir_emit_gfx9_asm(const amdoss_ir_module *mod, const char *target,
 
         for (uint32_t pi = 0; pi < k->param_count; ++pi) {
             const struct ir_param *p = &k->params[pi];
-            if (p->type == AMDOSS_IR_PTR_GLOBAL)
+            if (p->type == KILN_IR_PTR_GLOBAL)
                 ir_sb_printf(&full, "  .arg global_buffer %u %u%s\n",
                              p->offset, p->size, p->is_const ? " const" : "");
             else
@@ -1850,9 +1850,9 @@ int amdoss_ir_emit_gfx9_asm(const amdoss_ir_module *mod, const char *target,
     if (!asm_text) return -ENOMEM;
 
     /* Self-verify emitted CDNA3 assembly with static hazard checker. */
-    struct amdoss_gfx9_hazard hz[4];
+    struct kiln_gfx9_hazard hz[4];
     size_t hz_count = 0u;
-    rc = amdoss_gfx9_check_hazards(asm_text, hz, 4u, &hz_count);
+    rc = kiln_gfx9_check_hazards(asm_text, hz, 4u, &hz_count);
     if (rc) { free(asm_text); return rc; }
     if (hz_count > 0u) {
         ir_diag_set(diag, hz[0].line, 0, "GFX942 hazard check failed (%zu): %s",
@@ -1865,21 +1865,21 @@ int amdoss_ir_emit_gfx9_asm(const amdoss_ir_module *mod, const char *target,
     return 0;
 }
 
-int amdoss_ir_compile_gfx9(const amdoss_ir_module *mod, const char *target,
+int kiln_ir_compile_gfx9(const kiln_ir_module *mod, const char *target,
                            unsigned char **out_co, size_t *out_co_size,
-                           char **out_asm, struct amdoss_ir_diag *diag) {
+                           char **out_asm, struct kiln_ir_diag *diag) {
     if (!mod || !out_co || !out_co_size) return -EINVAL;
     *out_co = NULL;
     *out_co_size = 0u;
     if (out_asm) *out_asm = NULL;
 
     char *asm_text = NULL;
-    int rc = amdoss_ir_emit_gfx9_asm(mod, target, &asm_text, diag);
+    int rc = kiln_ir_emit_gfx9_asm(mod, target, &asm_text, diag);
     if (rc) return rc;
 
-    struct amdoss_co_diag co_diag;
+    struct kiln_co_diag co_diag;
     memset(&co_diag, 0, sizeof(co_diag));
-    rc = amdoss_co_assemble_source(asm_text, out_co, out_co_size, &co_diag);
+    rc = kiln_co_assemble_source(asm_text, out_co, out_co_size, &co_diag);
     if (rc) {
         ir_diag_set(diag, co_diag.line, 0, "GFX942 assemble failed: %s (%s)",
                     co_diag.message, co_diag.text);

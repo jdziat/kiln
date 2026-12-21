@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 /* A kernel that needs a private (scratch) segment must run through
- * amdoss_gpu_launch_kernel, not be refused. The launcher routes it through the
+ * kiln_gpu_launch_kernel, not be refused. The launcher routes it through the
  * KFD AQL queue, which programs the scratch descriptor the render-node CS path
  * cannot; this test dispatches tests/kernels/scratch.cl compiled to scratch.co
  * and checks every output against the same CPU model gpu_kfd_scratch.c uses. */
-#include <amdoss/gpu.h>
+#include <kiln/gpu.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -52,56 +52,56 @@ static int kfd_node_available(void) {
 
 int main(int argc, char **argv) {
     if (argc != 2) { fprintf(stderr, "usage: %s scratch.co\n", argv[0]); return 2; }
-    amdoss_gpu *gpu = NULL;
-    amdoss_gpu_code_object *object = NULL;
-    amdoss_gpu_buffer *c = NULL;
+    kiln_gpu *gpu = NULL;
+    kiln_gpu_code_object *object = NULL;
+    kiln_gpu_buffer *c = NULL;
     void *image = NULL, *kernarg = NULL;
     size_t image_size = 0;
     int result = 1, r;
 
     r = read_file(argv[1], &image, &image_size);
     if (r) goto out;
-    r = amdoss_gpu_open(NULL, &gpu);
+    r = kiln_gpu_open(NULL, &gpu);
     if (r == -ENOENT || r == -EACCES || r == -ENODEV) { result = 77; goto out; }
     if (r) goto out;
-    if ((r = amdoss_gpu_code_object_load(gpu, image, image_size, &object))) {
+    if ((r = kiln_gpu_code_object_load(gpu, image, image_size, &object))) {
         if (r == -ENOTSUP) result = 77;
         goto out;
     }
-    int index = amdoss_gpu_code_object_find_kernel(object, "scratch");
+    int index = kiln_gpu_code_object_find_kernel(object, "scratch");
     if (index < 0) { r = index; goto out; }
-    struct amdoss_gpu_kernel_info info;
-    if ((r = amdoss_gpu_code_object_kernel_info(object, index, &info))) goto out;
+    struct kiln_gpu_kernel_info info;
+    if ((r = kiln_gpu_code_object_kernel_info(object, index, &info))) goto out;
     if (info.private_segment_size == 0) {
         fprintf(stderr, "expected a kernel needing scratch memory\n");
         r = -EIO; goto out;
     }
 
-    if ((r = amdoss_gpu_buffer_alloc(gpu, (COUNT + 1) * sizeof(uint32_t),
-                                     AMDOSS_GPU_HEAP_GTT, &c))) goto out;
+    if ((r = kiln_gpu_buffer_alloc(gpu, (COUNT + 1) * sizeof(uint32_t),
+                                     KILN_GPU_HEAP_GTT, &c))) goto out;
     void *map = NULL;
-    if ((r = amdoss_gpu_buffer_map(c, &map))) goto out;
+    if ((r = kiln_gpu_buffer_map(c, &map))) goto out;
     memset(map, 0xcd, (COUNT + 1) * sizeof(uint32_t));
-    if ((r = amdoss_gpu_buffer_unmap(c))) goto out;
+    if ((r = kiln_gpu_buffer_unmap(c))) goto out;
 
     uint32_t n = COUNT, seed = SEED;
-    struct amdoss_gpu_kernel_arg_value values[] = {{.buffer = c}, {.data = &n}, {.data = &seed}};
+    struct kiln_gpu_kernel_arg_value values[] = {{.buffer = c}, {.data = &n}, {.data = &seed}};
     uint64_t kernarg_size = info.kernarg_size ? info.kernarg_size : 8;
     kernarg = calloc(1, (size_t)kernarg_size);
     if (!kernarg) { r = -ENOMEM; goto out; }
-    if ((r = amdoss_gpu_kernel_pack_kernarg(object, index, values, 3, kernarg, kernarg_size)))
+    if ((r = kiln_gpu_kernel_pack_kernarg(object, index, values, 3, kernarg, kernarg_size)))
         goto out;
 
-    amdoss_gpu_buffer *buffers[] = { c };
-    struct amdoss_gpu_kernel kernel = {
+    kiln_gpu_buffer *buffers[] = { c };
+    struct kiln_gpu_kernel kernel = {
         .kernel_index = index, .workgroup_size = { GROUP, 1, 1 },
         .grid_workgroups = { COUNT / GROUP, 1, 1 }, .kernarg = kernarg,
         .buffers = buffers, .buffer_count = 1 };
-    r = amdoss_gpu_launch_kernel(gpu, object, &kernel);
+    r = kiln_gpu_launch_kernel(gpu, object, &kernel);
     if (r == -ENOTSUP && !kfd_node_available()) { result = 77; goto out; }
     if (r) goto out;
 
-    if ((r = amdoss_gpu_buffer_map(c, &map))) goto out;
+    if ((r = kiln_gpu_buffer_map(c, &map))) goto out;
     const uint32_t *words = map;
     for (uint32_t i = 0; i < COUNT; ++i) {
         if (words[i] != expected(i)) {
@@ -114,19 +114,19 @@ int main(int argc, char **argv) {
         fprintf(stderr, "kernel wrote past c[%u]\n", (unsigned)(COUNT - 1));
         r = -EIO;
     }
-    int unmap = amdoss_gpu_buffer_unmap(c);
+    int unmap = kiln_gpu_buffer_unmap(c);
     if (!r) r = unmap;
     if (r) goto out;
-    printf("PASS: amdoss_gpu_launch_kernel ran the scratch kernel through KFD "
+    printf("PASS: kiln_gpu_launch_kernel ran the scratch kernel through KFD "
            "(%u private bytes per work-item)\n", info.private_segment_size);
     result = 0;
 
 out:
     if (result == 1 && r) fprintf(stderr, "gpu scratch guard failed: %s\n", strerror(-r));
     free(kernarg);
-    amdoss_gpu_buffer_free(c);
-    amdoss_gpu_code_object_free(object);
+    kiln_gpu_buffer_free(c);
+    kiln_gpu_code_object_free(object);
     free(image);
-    amdoss_gpu_close(gpu);
+    kiln_gpu_close(gpu);
     return result;
 }

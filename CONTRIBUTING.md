@@ -1,6 +1,6 @@
-# Contributing to `amdoss`
+# Contributing to `kiln`
 
-Thanks for contributing to `amdoss`.
+Thanks for contributing to `kiln`.
 
 ## Design Principles
 

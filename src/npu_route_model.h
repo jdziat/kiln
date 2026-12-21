@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-#ifndef AMDOSS_NPU_ROUTE_MODEL_H
-#define AMDOSS_NPU_ROUTE_MODEL_H
+#ifndef KILN_NPU_ROUTE_MODEL_H
+#define KILN_NPU_ROUTE_MODEL_H
 
 /* AIE2P stream-switch topology used by the physical-IR router. Bundle values
  * match MLIR-AIE's WireBundle enum, so sorting by value reproduces its order.

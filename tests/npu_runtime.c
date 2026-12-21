@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-#include "amdoss/npu_runtime.h"
-#include "amdoss/npu_insts.h"
+#include "kiln/npu_runtime.h"
+#include "kiln/npu_insts.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,13 +37,13 @@ static int matches_vendor(const char *root, const char *corpus, const char *name
     int ok = 0;
     char diagnostic[256];
     if (!placed || !vendor_mlir) goto done;
-    if (amdoss_npu_runtime(placed, placed_size, &ours, &ours_size, diagnostic, sizeof diagnostic)) {
+    if (kiln_npu_runtime(placed, placed_size, &ours, &ours_size, diagnostic, sizeof diagnostic)) {
         fprintf(stderr, "FAIL %s: %s\n", name, diagnostic);
         goto done;
     }
-    if (amdoss_npu_insts_generate(ours, ours_size, NULL, &ours_bin, &ours_bin_size) ||
-        amdoss_npu_insts_generate(vendor_mlir, mlir_size, NULL, &vendor_bin, &vendor_bin_size)) {
-        fprintf(stderr, "FAIL %s: %s\n", name, amdoss_npu_insts_last_error());
+    if (kiln_npu_insts_generate(ours, ours_size, NULL, &ours_bin, &ours_bin_size) ||
+        kiln_npu_insts_generate(vendor_mlir, mlir_size, NULL, &vendor_bin, &vendor_bin_size)) {
+        fprintf(stderr, "FAIL %s: %s\n", name, kiln_npu_insts_last_error());
         goto done;
     }
     if (ours_bin_size != vendor_bin_size || memcmp(ours_bin, vendor_bin, vendor_bin_size)) {
@@ -72,7 +72,7 @@ static int empty_sequence(const char *root) {
     int ok = 0;
     char diagnostic[256];
     if (!placed) return 0;
-    if (amdoss_npu_runtime(placed, size, &out, &out_size, diagnostic, sizeof diagnostic)) {
+    if (kiln_npu_runtime(placed, size, &out, &out_size, diagnostic, sizeof diagnostic)) {
         fprintf(stderr, "FAIL empty runtime sequence: %s\n", diagnostic);
     } else if (out_size == 0 || !strstr(out, "aie.runtime_sequence(%arg0")) {
         fprintf(stderr, "FAIL empty runtime sequence lost its arguments\n");
@@ -88,7 +88,7 @@ static int rejects(const char *text, const char *needle) {
     char *out = NULL;
     size_t size = 0;
     char diagnostic[256];
-    int rc = amdoss_npu_runtime(text, strlen(text), &out, &size, diagnostic, sizeof diagnostic);
+    int rc = kiln_npu_runtime(text, strlen(text), &out, &size, diagnostic, sizeof diagnostic);
     int ok = rc != 0 && out == NULL && size == 0 && strstr(diagnostic, needle);
     if (!ok) fprintf(stderr, "FAIL expected rejection (%s): rc=%d out=%s error=%s\n",
                      needle, rc, out ? out : "(allocated)", diagnostic);
@@ -107,7 +107,7 @@ static int strided_layout(const char *base) {
              "      %0 = aiex.dma_configure_task_for @in_shim_alloc {\n"
              "        aie.dma_bd(%arg0 : memref<16xi32>, 0, 8, [<size = 8, stride = 2>]) {burst_length = 0 : i32}\n"
              "        aie.end\n      }\n");
-    int rc = amdoss_npu_runtime(text, strlen(text), &out, &size, diagnostic, sizeof diagnostic);
+    int rc = kiln_npu_runtime(text, strlen(text), &out, &size, diagnostic, sizeof diagnostic);
     int ok = !rc && strstr(out, "dense<[8, 0, 0, 8388609, 3222274048, 33554432, 0, 33554432]>");
     if (!ok) fprintf(stderr, "FAIL strided layout: %s\n", rc ? diagnostic : out);
     free(out);
@@ -132,7 +132,7 @@ static int queues_retire_separately(void) {
     char text[2048], *out = NULL, diagnostic[256];
     size_t size = 0;
     snprintf(text, sizeof text, base, 0u); /* the input queue was retired */
-    int rc = amdoss_npu_runtime(text, strlen(text), &out, &size, diagnostic, sizeof diagnostic);
+    int rc = kiln_npu_runtime(text, strlen(text), &out, &size, diagnostic, sizeof diagnostic);
     int ok = !rc;
     if (!ok) fprintf(stderr, "FAIL retired input BD: %s\n", diagnostic);
     free(out);
@@ -171,7 +171,7 @@ static int rejections(void) {
         size_t size = 0;
         snprintf(text, sizeof text, base,
                  "      aiex.npu.dma_memcpy_nd(%arg0[0, 0, 0, 0][200, 1, 1, 16][0, 0, 0, 1]) {id = 0 : i64, metadata = @in_shim_alloc} : memref<16xi32>\n");
-        int rc = amdoss_npu_runtime(text, strlen(text), &out, &size, diagnostic, sizeof diagnostic);
+        int rc = kiln_npu_runtime(text, strlen(text), &out, &size, diagnostic, sizeof diagnostic);
         if (rc || !strstr(out, "value = 13041664 : ui32")) {
             fprintf(stderr, "FAIL zero-stride repeat of 200: %s\n", rc ? diagnostic : out);
             ok = 0;
@@ -222,7 +222,7 @@ static int rejections(void) {
 }
 
 int main(void) {
-    const char *root = getenv("AMDOSS_TEST_FIXTURES_DIR");
+    const char *root = getenv("KILN_TEST_FIXTURES_DIR");
     if (!root) root = "tests/fixtures";
     const char *cases[] = {"big", "ctl", "depth3", "direct", "lk_eq", "lk_out_big",
                            "lk_out_small", "lk_up", "mt", "twocol", "vadd",

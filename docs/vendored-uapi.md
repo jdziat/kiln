@@ -1,8 +1,8 @@
 # Vendored kernel UAPI headers
 
-`amdoss` talks to the `amdgpu`, `amdkfd`, and `amdxdna` kernel drivers through
+`kiln` talks to the `amdgpu`, `amdkfd`, and `amdxdna` kernel drivers through
 their public ioctl interfaces. The kernel UAPI headers that define those
-interfaces are vendored under `include/amdoss/uapi/` so the library builds
+interfaces are vendored under `include/kiln/uapi/` so the library builds
 against a fixed, self-contained set of definitions without requiring kernel or
 distribution headers at build time.
 

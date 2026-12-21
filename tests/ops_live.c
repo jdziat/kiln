@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: MIT */
 /* Live CDNA3 (gfx942) numerical correctness & PM4_IB graph capture suite for
- * libamdoss_ops. Every primitive is verified against an exact CPU reference in
+ * libkiln_ops. Every primitive is verified against an exact CPU reference in
  * host RAM. Exits 77 (CTest SKIP) on non-gfx942 hosts. */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
-#include <amdoss/gpu.h>
-#include <amdoss/kfd.h>
-#include <amdoss/ops.h>
+#include <kiln/gpu.h>
+#include <kiln/kfd.h>
+#include <kiln/ops.h>
 
 #include <math.h>
 #include <stdint.h>
@@ -33,21 +33,21 @@ static void *xcalloc(size_t nmemb, size_t sz) {
     return p;
 }
 
-static amdoss_gpu_buffer *alloc_upload(amdoss_gpu *gpu, const void *src, size_t bytes) {
-    amdoss_gpu_buffer *b = NULL;
+static kiln_gpu_buffer *alloc_upload(kiln_gpu *gpu, const void *src, size_t bytes) {
+    kiln_gpu_buffer *b = NULL;
     size_t sz = (bytes + 4095u) & ~4095u;
     if (sz == 0) sz = 4096u;
-    if (amdoss_gpu_buffer_alloc(gpu, sz, AMDOSS_GPU_HEAP_VRAM, &b) != 0) return NULL;
+    if (kiln_gpu_buffer_alloc(gpu, sz, KILN_GPU_HEAP_VRAM, &b) != 0) return NULL;
     void *m = NULL;
-    if (amdoss_gpu_buffer_map(b, &m) != 0) { amdoss_gpu_buffer_free(b); return NULL; }
+    if (kiln_gpu_buffer_map(b, &m) != 0) { kiln_gpu_buffer_free(b); return NULL; }
     if (src) memcpy(m, src, bytes);
     else memset(m, 0, sz);
     return b;
 }
 
-static void download_buf(amdoss_gpu_buffer *b, void *dst, size_t bytes) {
+static void download_buf(kiln_gpu_buffer *b, void *dst, size_t bytes) {
     void *m = NULL;
-    if (!b || !dst || amdoss_gpu_buffer_map(b, &m) != 0 || !m) {
+    if (!b || !dst || kiln_gpu_buffer_map(b, &m) != 0 || !m) {
         fprintf(stderr, "FAIL: download_buf map failed\n");
         exit(1);
     }
@@ -75,7 +75,7 @@ static uint8_t f32_to_fp8_cpu(float x) {
         if (m > 7) m = 7;
         return (uint8_t)(sign | (uint8_t)m);
     }
-    uint32_t u = amdoss_opt_f2u(ax) + 0x00080000u;
+    uint32_t u = kiln_opt_f2u(ax) + 0x00080000u;
     uint32_t q = (u >> 20) - 952u;
     if (q > 0x7fu) q = 0x7fu;
     return (uint8_t)(sign | (uint8_t)q);
@@ -103,39 +103,39 @@ static int check_max_err(const char *name, const float *got, const float *ref,
 }
 
 /* 1. GEMM (BF16 MFMA + Gen, FP8, 2:4 Prune + Sparse FP8) + Grouped MoE + LoRA */
-static int test_gemm_and_moe(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
+static int test_gemm_and_moe(kiln_gpu *gpu, kiln_ops_ctx *ctx) {
     /* 1a. BF16 MFMA NT GEMM (64x64x32) with bias + SiLU -> F32 */
     const uint32_t M = 64, N = 64, K = 32;
     uint16_t *hA = xmalloc(M * K * 2), *hB = xmalloc(N * K * 2);
     float *hBias = xmalloc(N * 4), *hRef = xmalloc(M * N * 4), *hGot = xmalloc(M * N * 4);
-    for (uint32_t i = 0; i < M * K; ++i) hA[i] = amdoss_opt_f32_to_bf16_rn(((int)(i % 13) - 6) * 0.125f);
-    for (uint32_t i = 0; i < N * K; ++i) hB[i] = amdoss_opt_f32_to_bf16_rn(((int)((i * 3) % 11) - 5) * 0.125f);
+    for (uint32_t i = 0; i < M * K; ++i) hA[i] = kiln_opt_f32_to_bf16_rn(((int)(i % 13) - 6) * 0.125f);
+    for (uint32_t i = 0; i < N * K; ++i) hB[i] = kiln_opt_f32_to_bf16_rn(((int)((i * 3) % 11) - 5) * 0.125f);
     for (uint32_t j = 0; j < N; ++j) hBias[j] = ((int)(j % 7) - 3) * 0.1f;
     for (uint32_t i = 0; i < M; ++i) {
         for (uint32_t j = 0; j < N; ++j) {
             float s = 0.0f;
             for (uint32_t k = 0; k < K; ++k)
-                s += amdoss_opt_bf16_to_f32(hA[i * K + k]) * amdoss_opt_bf16_to_f32(hB[j * K + k]);
+                s += kiln_opt_bf16_to_f32(hA[i * K + k]) * kiln_opt_bf16_to_f32(hB[j * K + k]);
             s += hBias[j];
             hRef[i * N + j] = s / (1.0f + expf(-s));
         }
     }
-    amdoss_gpu_buffer *bA = alloc_upload(gpu, hA, M * K * 2);
-    amdoss_gpu_buffer *bB = alloc_upload(gpu, hB, N * K * 2);
-    amdoss_gpu_buffer *bBias = alloc_upload(gpu, hBias, N * 4);
-    amdoss_gpu_buffer *bC = alloc_upload(gpu, NULL, M * N * 4);
-    struct amdoss_ops_gemm_desc gd = {
+    kiln_gpu_buffer *bA = alloc_upload(gpu, hA, M * K * 2);
+    kiln_gpu_buffer *bB = alloc_upload(gpu, hB, N * K * 2);
+    kiln_gpu_buffer *bBias = alloc_upload(gpu, hBias, N * 4);
+    kiln_gpu_buffer *bC = alloc_upload(gpu, NULL, M * N * 4);
+    struct kiln_ops_gemm_desc gd = {
         .a = bA, .b = bB, .c = bC, .bias = bBias,
         .m = M, .n = N, .k = K, .trans_a = 0, .trans_b = 1,
         .alpha = 1.0f, .beta = 0.0f,
-        .out_dtype = AMDOSS_DTYPE_F32, .epilogue = AMDOSS_EPILOGUE_SILU,
+        .out_dtype = KILN_DTYPE_F32, .epilogue = KILN_EPILOGUE_SILU,
     };
-    int r = amdoss_ops_gemm_bf16(ctx, &gd);
-    if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
+    int r = kiln_ops_gemm_bf16(ctx, &gd);
+    if (r || kiln_ops_sync(ctx, 10000u)) return 1;
     download_buf(bC, hGot, M * N * 4);
     int fail = check_max_err("gemm_bf16_mfma_silu", hGot, hRef, M * N, 1e-3f);
-    amdoss_gpu_buffer_free(bA); amdoss_gpu_buffer_free(bB);
-    amdoss_gpu_buffer_free(bBias); amdoss_gpu_buffer_free(bC);
+    kiln_gpu_buffer_free(bA); kiln_gpu_buffer_free(bB);
+    kiln_gpu_buffer_free(bBias); kiln_gpu_buffer_free(bC);
     free(hA); free(hB); free(hBias); free(hRef); free(hGot);
     if (fail) return 1;
 
@@ -147,18 +147,18 @@ static int test_gemm_and_moe(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     for (uint32_t i = 0; i < FN * FK; ++i) {
         float v = ((int)((i * 7) % 11) - 5) * 0.25f;
         fB[i] = f32_to_fp8_cpu(v);
-        fB16[i] = amdoss_opt_f32_to_bf16_rn(fp8_to_f32_cpu(fB[i]));
+        fB16[i] = kiln_opt_f32_to_bf16_rn(fp8_to_f32_cpu(fB[i]));
     }
-    amdoss_gpu_buffer *bfA = alloc_upload(gpu, fA, FM * FK);
-    amdoss_gpu_buffer *bfB = alloc_upload(gpu, fB, FN * FK);
-    amdoss_gpu_buffer *bfB16 = alloc_upload(gpu, fB16, FN * FK * 2);
-    amdoss_gpu_buffer *bfC = alloc_upload(gpu, NULL, FM * FN * 4);
-    amdoss_gpu_buffer *bSpV = alloc_upload(gpu, NULL, FN * (FK / 2));
-    amdoss_gpu_buffer *bSpM = alloc_upload(gpu, NULL, FN * (FK / 8));
-    r = amdoss_ops_gemm_fp8(ctx, bfA, bfB, bfC, NULL, FM, FN, FK, 1.0f,
-                            AMDOSS_DTYPE_F32, AMDOSS_EPILOGUE_NONE);
-    r |= amdoss_ops_prune_2to4_fp8(ctx, bfB16, AMDOSS_DTYPE_BF16, bSpV, bSpM, FN, FK, 1.0f);
-    if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
+    kiln_gpu_buffer *bfA = alloc_upload(gpu, fA, FM * FK);
+    kiln_gpu_buffer *bfB = alloc_upload(gpu, fB, FN * FK);
+    kiln_gpu_buffer *bfB16 = alloc_upload(gpu, fB16, FN * FK * 2);
+    kiln_gpu_buffer *bfC = alloc_upload(gpu, NULL, FM * FN * 4);
+    kiln_gpu_buffer *bSpV = alloc_upload(gpu, NULL, FN * (FK / 2));
+    kiln_gpu_buffer *bSpM = alloc_upload(gpu, NULL, FN * (FK / 8));
+    r = kiln_ops_gemm_fp8(ctx, bfA, bfB, bfC, NULL, FM, FN, FK, 1.0f,
+                            KILN_DTYPE_F32, KILN_EPILOGUE_NONE);
+    r |= kiln_ops_prune_2to4_fp8(ctx, bfB16, KILN_DTYPE_BF16, bSpV, bSpM, FN, FK, 1.0f);
+    if (r || kiln_ops_sync(ctx, 10000u)) return 1;
     float *fpGot = xmalloc(FM * FN * 4), *fpRef = xmalloc(FM * FN * 4);
     download_buf(bfC, fpGot, FM * FN * 4);
     for (uint32_t i = 0; i < FM; ++i)
@@ -169,9 +169,9 @@ static int test_gemm_and_moe(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
         }
     fail = check_max_err("gemm_fp8_gen", fpGot, fpRef, FM * FN, 1e-3f);
     if (!fail) {
-        r = amdoss_ops_gemm_sparse_fp8(ctx, bfA, bSpV, bSpM, bfC, NULL, FM, FN, FK, 1.0f,
-                                       AMDOSS_DTYPE_F32, AMDOSS_EPILOGUE_NONE);
-        if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
+        r = kiln_ops_gemm_sparse_fp8(ctx, bfA, bSpV, bSpM, bfC, NULL, FM, FN, FK, 1.0f,
+                                       KILN_DTYPE_F32, KILN_EPILOGUE_NONE);
+        if (r || kiln_ops_sync(ctx, 10000u)) return 1;
         uint8_t *spV = xmalloc(FN * (FK / 2)), *spM = xmalloc(FN * (FK / 8));
         download_buf(bSpV, spV, FN * (FK / 2));
         download_buf(bSpM, spM, FN * (FK / 8));
@@ -190,8 +190,8 @@ static int test_gemm_and_moe(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
         fail = check_max_err("prune_2to4 + gemm_sparse_fp8", fpGot, fpRef, FM * FN, 1e-3f);
         free(spV); free(spM);
     }
-    amdoss_gpu_buffer_free(bfA); amdoss_gpu_buffer_free(bfB); amdoss_gpu_buffer_free(bfB16);
-    amdoss_gpu_buffer_free(bfC); amdoss_gpu_buffer_free(bSpV); amdoss_gpu_buffer_free(bSpM);
+    kiln_gpu_buffer_free(bfA); kiln_gpu_buffer_free(bfB); kiln_gpu_buffer_free(bfB16);
+    kiln_gpu_buffer_free(bfC); kiln_gpu_buffer_free(bSpV); kiln_gpu_buffer_free(bSpM);
     free(fA); free(fB); free(fB16); free(fpGot); free(fpRef);
     if (fail) return 1;
 
@@ -203,33 +203,33 @@ static int test_gemm_and_moe(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     uint16_t *hW = xmalloc(E * mN * mK * 2), *hLA = xmalloc(E * R * mK * 2), *hLB = xmalloc(E * mN * R * 2);
     for (uint32_t s = 0; s < slots; ++s) { hIds[s] = (s * 3u + 1u) % E; hWts[s] = 0.5f; }
     for (uint32_t i = 0; i < T * mK; ++i) hX[i] = ((int)(i % 9) - 4) * 0.1f;
-    for (uint32_t i = 0; i < E * mN * mK; ++i) hW[i] = amdoss_opt_f32_to_bf16_rn(((int)(i % 7) - 3) * 0.1f);
-    for (uint32_t i = 0; i < E * R * mK; ++i) hLA[i] = amdoss_opt_f32_to_bf16_rn(((int)(i % 5) - 2) * 0.1f);
-    for (uint32_t i = 0; i < E * mN * R; ++i) hLB[i] = amdoss_opt_f32_to_bf16_rn(((int)(i % 5) - 2) * 0.1f);
+    for (uint32_t i = 0; i < E * mN * mK; ++i) hW[i] = kiln_opt_f32_to_bf16_rn(((int)(i % 7) - 3) * 0.1f);
+    for (uint32_t i = 0; i < E * R * mK; ++i) hLA[i] = kiln_opt_f32_to_bf16_rn(((int)(i % 5) - 2) * 0.1f);
+    for (uint32_t i = 0; i < E * mN * R; ++i) hLB[i] = kiln_opt_f32_to_bf16_rn(((int)(i % 5) - 2) * 0.1f);
 
-    amdoss_gpu_buffer *bIds = alloc_upload(gpu, hIds, slots * 4);
-    amdoss_gpu_buffer *bWts = alloc_upload(gpu, hWts, slots * 4);
-    amdoss_gpu_buffer *bCnt = alloc_upload(gpu, NULL, E * 4);
-    amdoss_gpu_buffer *bOff = alloc_upload(gpu, NULL, (E + 1) * 4);
-    amdoss_gpu_buffer *bST = alloc_upload(gpu, NULL, slots * 4);
-    amdoss_gpu_buffer *bSS = alloc_upload(gpu, NULL, slots * 4);
-    amdoss_gpu_buffer *bSW = alloc_upload(gpu, NULL, slots * 4);
-    amdoss_gpu_buffer *bX = alloc_upload(gpu, hX, T * mK * 4);
-    amdoss_gpu_buffer *bW = alloc_upload(gpu, hW, E * mN * mK * 2);
-    amdoss_gpu_buffer *bLA = alloc_upload(gpu, hLA, E * R * mK * 2);
-    amdoss_gpu_buffer *bLB = alloc_upload(gpu, hLB, E * mN * R * 2);
-    amdoss_gpu_buffer *bY = alloc_upload(gpu, NULL, slots * mN * 4);
+    kiln_gpu_buffer *bIds = alloc_upload(gpu, hIds, slots * 4);
+    kiln_gpu_buffer *bWts = alloc_upload(gpu, hWts, slots * 4);
+    kiln_gpu_buffer *bCnt = alloc_upload(gpu, NULL, E * 4);
+    kiln_gpu_buffer *bOff = alloc_upload(gpu, NULL, (E + 1) * 4);
+    kiln_gpu_buffer *bST = alloc_upload(gpu, NULL, slots * 4);
+    kiln_gpu_buffer *bSS = alloc_upload(gpu, NULL, slots * 4);
+    kiln_gpu_buffer *bSW = alloc_upload(gpu, NULL, slots * 4);
+    kiln_gpu_buffer *bX = alloc_upload(gpu, hX, T * mK * 4);
+    kiln_gpu_buffer *bW = alloc_upload(gpu, hW, E * mN * mK * 2);
+    kiln_gpu_buffer *bLA = alloc_upload(gpu, hLA, E * R * mK * 2);
+    kiln_gpu_buffer *bLB = alloc_upload(gpu, hLB, E * mN * R * 2);
+    kiln_gpu_buffer *bY = alloc_upload(gpu, NULL, slots * mN * 4);
 
-    r = amdoss_ops_moe_plan(ctx, bIds, bWts, bCnt, bOff, bST, bSS, bSW, T, top_k, E);
-    struct amdoss_ops_moe_gemm_desc md = {
+    r = kiln_ops_moe_plan(ctx, bIds, bWts, bCnt, bOff, bST, bSS, bSW, T, top_k, E);
+    struct kiln_ops_moe_gemm_desc md = {
         .x = bX, .w = bW, .lora_a = bLA, .lora_b = bLB,
         .expert_offsets = bOff, .sorted_tokens = bST, .y = bY,
         .num_tokens = T, .total_slots = slots, .num_experts = E,
         .n = mN, .k = mK, .lora_rank = R, .lora_scale = 0.25f,
-        .x_dtype = AMDOSS_DTYPE_F32, .y_dtype = AMDOSS_DTYPE_F32,
+        .x_dtype = KILN_DTYPE_F32, .y_dtype = KILN_DTYPE_F32,
     };
-    r |= amdoss_ops_grouped_moe_gemm(ctx, &md);
-    if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
+    r |= kiln_ops_grouped_moe_gemm(ctx, &md);
+    if (r || kiln_ops_sync(ctx, 10000u)) return 1;
 
     uint32_t *gOff = xmalloc((E + 1) * 4), *gST = xmalloc(slots * 4);
     float *gY = xmalloc(slots * mN * 4), *refY = xmalloc(slots * mN * 4);
@@ -243,32 +243,32 @@ static int test_gemm_and_moe(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
             for (uint32_t rr = 0; rr < R; ++rr) {
                 float a = 0.0f;
                 for (uint32_t k = 0; k < mK; ++k)
-                    a += hX[tok * mK + k] * amdoss_opt_bf16_to_f32(hLA[(e * R + rr) * mK + k]);
+                    a += hX[tok * mK + k] * kiln_opt_bf16_to_f32(hLA[(e * R + rr) * mK + k]);
                 hmid[rr] = a;
             }
             for (uint32_t n = 0; n < mN; ++n) {
                 float acc = 0.0f;
                 for (uint32_t k = 0; k < mK; ++k)
-                    acc += hX[tok * mK + k] * amdoss_opt_bf16_to_f32(hW[(e * mN + n) * mK + k]);
+                    acc += hX[tok * mK + k] * kiln_opt_bf16_to_f32(hW[(e * mN + n) * mK + k]);
                 float la = 0.0f;
                 for (uint32_t rr = 0; rr < R; ++rr)
-                    la += hmid[rr] * amdoss_opt_bf16_to_f32(hLB[(e * mN + n) * R + rr]);
+                    la += hmid[rr] * kiln_opt_bf16_to_f32(hLB[(e * mN + n) * R + rr]);
                 refY[s * mN + n] = acc + 0.25f * la;
             }
         }
     }
     fail = check_max_err("moe_plan + grouped_moe_lora", gY, refY, slots * mN, 1e-3f);
-    amdoss_gpu_buffer_free(bIds); amdoss_gpu_buffer_free(bWts); amdoss_gpu_buffer_free(bCnt);
-    amdoss_gpu_buffer_free(bOff); amdoss_gpu_buffer_free(bST); amdoss_gpu_buffer_free(bSS);
-    amdoss_gpu_buffer_free(bSW); amdoss_gpu_buffer_free(bX); amdoss_gpu_buffer_free(bW);
-    amdoss_gpu_buffer_free(bLA); amdoss_gpu_buffer_free(bLB); amdoss_gpu_buffer_free(bY);
+    kiln_gpu_buffer_free(bIds); kiln_gpu_buffer_free(bWts); kiln_gpu_buffer_free(bCnt);
+    kiln_gpu_buffer_free(bOff); kiln_gpu_buffer_free(bST); kiln_gpu_buffer_free(bSS);
+    kiln_gpu_buffer_free(bSW); kiln_gpu_buffer_free(bX); kiln_gpu_buffer_free(bW);
+    kiln_gpu_buffer_free(bLA); kiln_gpu_buffer_free(bLB); kiln_gpu_buffer_free(bY);
     free(hIds); free(hWts); free(hX); free(hW); free(hLA); free(hLB);
     free(gOff); free(gST); free(gY); free(refY);
     return fail;
 }
 
 /* 2. Cut-Cross-Entropy + Top-K KL + Rho-1 Mask + Direct BF16 CE */
-static int test_loss_and_rho1(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
+static int test_loss_and_rho1(kiln_gpu *gpu, kiln_ops_ctx *ctx) {
     const uint32_t T = 8, D = 32, V = 64, TK = 2;
     float *hH = xmalloc(T * D * 4), *hW = xmalloc(V * D * 4);
     int32_t *hTgt = xmalloc(T * 4);
@@ -287,27 +287,27 @@ static int test_loss_and_rho1(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
         hTeaP[t * TK + 1] = 0.3f;
     }
 
-    amdoss_gpu_buffer *bH = alloc_upload(gpu, hH, T * D * 4);
-    amdoss_gpu_buffer *bW = alloc_upload(gpu, hW, V * D * 4);
-    amdoss_gpu_buffer *bTgt = alloc_upload(gpu, hTgt, T * 4);
-    amdoss_gpu_buffer *bTw = alloc_upload(gpu, hTw, T * 4);
-    amdoss_gpu_buffer *bTIds = alloc_upload(gpu, hTeaIds, T * TK * 4);
-    amdoss_gpu_buffer *bTP = alloc_upload(gpu, hTeaP, T * TK * 4);
-    amdoss_gpu_buffer *bLoss = alloc_upload(gpu, NULL, T * 4);
-    amdoss_gpu_buffer *bLse = alloc_upload(gpu, NULL, T * 4);
-    amdoss_gpu_buffer *bDH = alloc_upload(gpu, NULL, T * D * 4);
-    amdoss_gpu_buffer *bDW = alloc_upload(gpu, NULL, V * D * 4);
+    kiln_gpu_buffer *bH = alloc_upload(gpu, hH, T * D * 4);
+    kiln_gpu_buffer *bW = alloc_upload(gpu, hW, V * D * 4);
+    kiln_gpu_buffer *bTgt = alloc_upload(gpu, hTgt, T * 4);
+    kiln_gpu_buffer *bTw = alloc_upload(gpu, hTw, T * 4);
+    kiln_gpu_buffer *bTIds = alloc_upload(gpu, hTeaIds, T * TK * 4);
+    kiln_gpu_buffer *bTP = alloc_upload(gpu, hTeaP, T * TK * 4);
+    kiln_gpu_buffer *bLoss = alloc_upload(gpu, NULL, T * 4);
+    kiln_gpu_buffer *bLse = alloc_upload(gpu, NULL, T * 4);
+    kiln_gpu_buffer *bDH = alloc_upload(gpu, NULL, T * D * 4);
+    kiln_gpu_buffer *bDW = alloc_upload(gpu, NULL, V * D * 4);
 
-    struct amdoss_ops_cce_desc cd = {
+    struct kiln_ops_cce_desc cd = {
         .hidden = bH, .lm_head = bW, .targets = bTgt, .token_weights = bTw,
         .teacher_topk_ids = bTIds, .teacher_topk_probs = bTP,
         .out_loss = bLoss, .out_lse = bLse, .d_hidden = bDH, .d_lm_head = bDW,
         .num_tokens = T, .hidden_dim = D, .vocab_size = V,
         .kl_topk = TK, .kl_weight = 0.2f, .inv_scale = 1.0f / (float)T,
-        .dtype = AMDOSS_DTYPE_F32, .zero_d_lm_head = 1,
+        .dtype = KILN_DTYPE_F32, .zero_d_lm_head = 1,
     };
-    int r = amdoss_ops_cut_cross_entropy_fb(ctx, &cd);
-    if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
+    int r = kiln_ops_cut_cross_entropy_fb(ctx, &cd);
+    if (r || kiln_ops_sync(ctx, 10000u)) return 1;
 
     float *gLoss = xmalloc(T * 4), *gDH = xmalloc(T * D * 4), *gDW = xmalloc(V * D * 4);
     float *rLoss = xcalloc(T, 4), *rDH = xcalloc(T * D, 4), *rDW = xcalloc(V * D, 4);
@@ -347,26 +347,26 @@ static int test_loss_and_rho1(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
                check_max_err("cce_dlmhead_rho1", gDW, rDW, V * D, 1e-3f);
 
     /* Rho-1 mask check */
-    amdoss_gpu_buffer *bRef = alloc_upload(gpu, hRefLoss, T * 4);
-    amdoss_gpu_buffer *bMask = alloc_upload(gpu, NULL, T * 4);
-    r = amdoss_ops_rho1_mask(ctx, bLoss, bRef, bMask, T, 0.5f, 0.25f);
-    if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
+    kiln_gpu_buffer *bRef = alloc_upload(gpu, hRefLoss, T * 4);
+    kiln_gpu_buffer *bMask = alloc_upload(gpu, NULL, T * 4);
+    r = kiln_ops_rho1_mask(ctx, bLoss, bRef, bMask, T, 0.5f, 0.25f);
+    if (r || kiln_ops_sync(ctx, 10000u)) return 1;
     float *gMask = xmalloc(T * 4), *rMask = xmalloc(T * 4);
     download_buf(bMask, gMask, T * 4);
     for (uint32_t t = 0; t < T; ++t) rMask[t] = (gLoss[t] - hRefLoss[t] >= 0.5f) ? 0.25f : 0.0f;
     fail |= check_max_err("rho1_mask", gMask, rMask, T, 1e-6f);
 
-    amdoss_gpu_buffer_free(bH); amdoss_gpu_buffer_free(bW); amdoss_gpu_buffer_free(bTgt);
-    amdoss_gpu_buffer_free(bTw); amdoss_gpu_buffer_free(bTIds); amdoss_gpu_buffer_free(bTP);
-    amdoss_gpu_buffer_free(bLoss); amdoss_gpu_buffer_free(bLse); amdoss_gpu_buffer_free(bDH);
-    amdoss_gpu_buffer_free(bDW); amdoss_gpu_buffer_free(bRef); amdoss_gpu_buffer_free(bMask);
+    kiln_gpu_buffer_free(bH); kiln_gpu_buffer_free(bW); kiln_gpu_buffer_free(bTgt);
+    kiln_gpu_buffer_free(bTw); kiln_gpu_buffer_free(bTIds); kiln_gpu_buffer_free(bTP);
+    kiln_gpu_buffer_free(bLoss); kiln_gpu_buffer_free(bLse); kiln_gpu_buffer_free(bDH);
+    kiln_gpu_buffer_free(bDW); kiln_gpu_buffer_free(bRef); kiln_gpu_buffer_free(bMask);
     free(hH); free(hW); free(hTgt); free(hTw); free(hRefLoss); free(hTeaIds); free(hTeaP);
     free(gLoss); free(gDH); free(gDW); free(rLoss); free(rDH); free(rDW); free(gMask); free(rMask);
     return fail;
 }
 
 /* 3. FlashAttention Fwd+Bwd (GQA + Causal + Window + Doc-ID) + RMSNorm + RoPE + Activations + MoD */
-static int test_attn_norm_mod(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
+static int test_attn_norm_mod(kiln_gpu *gpu, kiln_ops_ctx *ctx) {
     const uint32_t B = 1, Hq = 4, Hkv = 2, S = 12, D = 64, WIN = 6;
     const size_t qn = B * Hq * S * D, kvn = B * Hkv * S * D;
     float *hQ = xmalloc(qn * 4), *hK = xmalloc(kvn * 4), *hV = xmalloc(kvn * 4), *hDO = xmalloc(qn * 4);
@@ -381,26 +381,26 @@ static int test_attn_norm_mod(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     }
     for (uint32_t s = 0; s < S; ++s) hDoc[s] = (s < 5) ? 0 : 1; /* 2 packed documents! */
 
-    amdoss_gpu_buffer *bQ = alloc_upload(gpu, hQ, qn * 4);
-    amdoss_gpu_buffer *bK = alloc_upload(gpu, hK, kvn * 4);
-    amdoss_gpu_buffer *bV = alloc_upload(gpu, hV, kvn * 4);
-    amdoss_gpu_buffer *bDoc = alloc_upload(gpu, hDoc, B * S * 4);
-    amdoss_gpu_buffer *bO = alloc_upload(gpu, NULL, qn * 4);
-    amdoss_gpu_buffer *bLse = alloc_upload(gpu, NULL, B * Hq * S * 4);
-    amdoss_gpu_buffer *bDO = alloc_upload(gpu, hDO, qn * 4);
-    amdoss_gpu_buffer *bDQ = alloc_upload(gpu, NULL, qn * 4);
-    amdoss_gpu_buffer *bDK = alloc_upload(gpu, NULL, kvn * 4);
-    amdoss_gpu_buffer *bDV = alloc_upload(gpu, NULL, kvn * 4);
+    kiln_gpu_buffer *bQ = alloc_upload(gpu, hQ, qn * 4);
+    kiln_gpu_buffer *bK = alloc_upload(gpu, hK, kvn * 4);
+    kiln_gpu_buffer *bV = alloc_upload(gpu, hV, kvn * 4);
+    kiln_gpu_buffer *bDoc = alloc_upload(gpu, hDoc, B * S * 4);
+    kiln_gpu_buffer *bO = alloc_upload(gpu, NULL, qn * 4);
+    kiln_gpu_buffer *bLse = alloc_upload(gpu, NULL, B * Hq * S * 4);
+    kiln_gpu_buffer *bDO = alloc_upload(gpu, hDO, qn * 4);
+    kiln_gpu_buffer *bDQ = alloc_upload(gpu, NULL, qn * 4);
+    kiln_gpu_buffer *bDK = alloc_upload(gpu, NULL, kvn * 4);
+    kiln_gpu_buffer *bDV = alloc_upload(gpu, NULL, kvn * 4);
 
-    struct amdoss_ops_flash_attn_desc fd = {
+    struct kiln_ops_flash_attn_desc fd = {
         .q = bQ, .k = bK, .v = bV, .doc_ids = bDoc, .o = bO, .lse = bLse,
         .d_o = bDO, .d_q = bDQ, .d_k = bDK, .d_v = bDV,
         .batch = B, .heads_q = Hq, .heads_kv = Hkv, .seq_len = S, .head_dim = D,
-        .window_size = WIN, .causal = 1, .sm_scale = 0.0f, .dtype = AMDOSS_DTYPE_F32,
+        .window_size = WIN, .causal = 1, .sm_scale = 0.0f, .dtype = KILN_DTYPE_F32,
     };
-    int r = amdoss_ops_flash_attn_fwd(ctx, &fd);
-    r |= amdoss_ops_flash_attn_bwd(ctx, &fd);
-    if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
+    int r = kiln_ops_flash_attn_fwd(ctx, &fd);
+    r |= kiln_ops_flash_attn_bwd(ctx, &fd);
+    if (r || kiln_ops_sync(ctx, 10000u)) return 1;
 
     float *gO = xmalloc(qn * 4), *gDQ = xmalloc(qn * 4), *gDK = xmalloc(kvn * 4), *gDV = xmalloc(kvn * 4);
     float *rO = xcalloc(qn, 4), *rDQ = xcalloc(qn, 4), *rDK = xcalloc(kvn, 4), *rDV = xcalloc(kvn, 4);
@@ -452,10 +452,10 @@ static int test_attn_norm_mod(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
                check_max_err("flash_attn_bwd_dk", gDK, rDK, kvn, 1e-4f) |
                check_max_err("flash_attn_bwd_dv", gDV, rDV, kvn, 1e-4f);
 
-    amdoss_gpu_buffer_free(bQ); amdoss_gpu_buffer_free(bK); amdoss_gpu_buffer_free(bV);
-    amdoss_gpu_buffer_free(bDoc); amdoss_gpu_buffer_free(bO); amdoss_gpu_buffer_free(bLse);
-    amdoss_gpu_buffer_free(bDO); amdoss_gpu_buffer_free(bDQ); amdoss_gpu_buffer_free(bDK);
-    amdoss_gpu_buffer_free(bDV);
+    kiln_gpu_buffer_free(bQ); kiln_gpu_buffer_free(bK); kiln_gpu_buffer_free(bV);
+    kiln_gpu_buffer_free(bDoc); kiln_gpu_buffer_free(bO); kiln_gpu_buffer_free(bLse);
+    kiln_gpu_buffer_free(bDO); kiln_gpu_buffer_free(bDQ); kiln_gpu_buffer_free(bDK);
+    kiln_gpu_buffer_free(bDV);
     free(hQ); free(hK); free(hV); free(hDO); free(hDoc);
     free(gO); free(gDQ); free(gDK); free(gDV); free(rO); free(rDQ); free(rDK); free(rDV);
     if (fail) return 1;
@@ -475,16 +475,16 @@ static int test_attn_norm_mod(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
             hcs[t * 64 + 2 * p + 0] = cosf(ang);
             hcs[t * 64 + 2 * p + 1] = sinf(ang);
         }
-    amdoss_gpu_buffer *bx = alloc_upload(gpu, hx, R * C * 4);
-    amdoss_gpu_buffer *bw = alloc_upload(gpu, hw, C * 4);
-    amdoss_gpu_buffer *by = alloc_upload(gpu, NULL, R * C * 4);
-    amdoss_gpu_buffer *brstd = alloc_upload(gpu, NULL, R * 4);
-    amdoss_gpu_buffer *bdy = alloc_upload(gpu, hdy, R * C * 4);
-    amdoss_gpu_buffer *bdx = alloc_upload(gpu, NULL, R * C * 4);
-    amdoss_gpu_buffer *bdw = alloc_upload(gpu, NULL, C * 4);
-    r = amdoss_ops_rmsnorm_fwd(ctx, bx, bw, by, brstd, R, C, 1e-5f, AMDOSS_DTYPE_F32);
-    r |= amdoss_ops_rmsnorm_bwd(ctx, bdy, bx, bw, brstd, bdx, bdw, NULL, R, C, AMDOSS_DTYPE_F32);
-    if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
+    kiln_gpu_buffer *bx = alloc_upload(gpu, hx, R * C * 4);
+    kiln_gpu_buffer *bw = alloc_upload(gpu, hw, C * 4);
+    kiln_gpu_buffer *by = alloc_upload(gpu, NULL, R * C * 4);
+    kiln_gpu_buffer *brstd = alloc_upload(gpu, NULL, R * 4);
+    kiln_gpu_buffer *bdy = alloc_upload(gpu, hdy, R * C * 4);
+    kiln_gpu_buffer *bdx = alloc_upload(gpu, NULL, R * C * 4);
+    kiln_gpu_buffer *bdw = alloc_upload(gpu, NULL, C * 4);
+    r = kiln_ops_rmsnorm_fwd(ctx, bx, bw, by, brstd, R, C, 1e-5f, KILN_DTYPE_F32);
+    r |= kiln_ops_rmsnorm_bwd(ctx, bdy, bx, bw, brstd, bdx, bdw, NULL, R, C, KILN_DTYPE_F32);
+    if (r || kiln_ops_sync(ctx, 10000u)) return 1;
     float *gy = xmalloc(R * C * 4), *gdx = xmalloc(R * C * 4), *gdw = xmalloc(C * 4);
     float *ry = xmalloc(R * C * 4), *rdx = xmalloc(R * C * 4), *rdw = xcalloc(C, 4);
     download_buf(by, gy, R * C * 4); download_buf(bdx, gdx, R * C * 4); download_buf(bdw, gdw, C * 4);
@@ -506,19 +506,19 @@ static int test_attn_norm_mod(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
             check_max_err("rmsnorm_bwd_dw", gdw, rdw, C, 1e-4f);
 
     /* RoPE Fwd -> Bwd roundtrip (exact inverse!) */
-    amdoss_gpu_buffer *bcs = alloc_upload(gpu, hcs, R * 64 * 4);
-    r = amdoss_ops_rope_fwd(ctx, bx, bcs, NULL, by, R, 2u, 64u, AMDOSS_DTYPE_F32);
-    r |= amdoss_ops_rope_bwd(ctx, by, bcs, NULL, bdx, R, 2u, 64u, AMDOSS_DTYPE_F32);
-    if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
+    kiln_gpu_buffer *bcs = alloc_upload(gpu, hcs, R * 64 * 4);
+    r = kiln_ops_rope_fwd(ctx, bx, bcs, NULL, by, R, 2u, 64u, KILN_DTYPE_F32);
+    r |= kiln_ops_rope_bwd(ctx, by, bcs, NULL, bdx, R, 2u, 64u, KILN_DTYPE_F32);
+    if (r || kiln_ops_sync(ctx, 10000u)) return 1;
     download_buf(bdx, gdx, R * C * 4);
     fail |= check_max_err("rope_fwd_bwd_roundtrip", gdx, hx, R * C, 1e-5f);
 
     /* SwiGLU + ReLU^2 Fwd+Bwd */
-    r = amdoss_ops_swiglu_fwd(ctx, bx, bdy, by, R * C, AMDOSS_DTYPE_F32);
-    r |= amdoss_ops_swiglu_bwd(ctx, by, bx, bdy, bdx, by, R * C, AMDOSS_DTYPE_F32);
-    r |= amdoss_ops_relu2_fwd(ctx, bx, by, R * C, AMDOSS_DTYPE_F32);
-    r |= amdoss_ops_relu2_bwd(ctx, bdy, bx, bdx, R * C, AMDOSS_DTYPE_F32);
-    if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
+    r = kiln_ops_swiglu_fwd(ctx, bx, bdy, by, R * C, KILN_DTYPE_F32);
+    r |= kiln_ops_swiglu_bwd(ctx, by, bx, bdy, bdx, by, R * C, KILN_DTYPE_F32);
+    r |= kiln_ops_relu2_fwd(ctx, bx, by, R * C, KILN_DTYPE_F32);
+    r |= kiln_ops_relu2_bwd(ctx, bdy, bx, bdx, R * C, KILN_DTYPE_F32);
+    if (r || kiln_ops_sync(ctx, 10000u)) return 1;
     download_buf(by, gy, R * C * 4); download_buf(bdx, gdx, R * C * 4);
     for (uint32_t i = 0; i < R * C; ++i) {
         float m = hx[i] > 0.0f ? hx[i] : 0.0f;
@@ -531,63 +531,63 @@ static int test_attn_norm_mod(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     /* MoD Compact + Scatter-Add */
     uint32_t hIdx[4] = { 1, 3, 5, 7 };
     float hRw[4] = { 0.5f, 1.0f, 0.25f, 0.75f };
-    amdoss_gpu_buffer *bIdx = alloc_upload(gpu, hIdx, 16);
-    amdoss_gpu_buffer *bRw = alloc_upload(gpu, hRw, 16);
-    amdoss_gpu_buffer *bCmp = alloc_upload(gpu, NULL, 4 * C * 4);
-    amdoss_gpu_buffer *bFull = alloc_upload(gpu, NULL, R * C * 4);
-    r = amdoss_ops_mod_compact(ctx, bx, bIdx, bCmp, 4u, C, AMDOSS_DTYPE_F32);
-    r |= amdoss_ops_mod_scatter_add(ctx, bCmp, bIdx, bRw, bFull, 4u, C, AMDOSS_DTYPE_F32);
-    if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
+    kiln_gpu_buffer *bIdx = alloc_upload(gpu, hIdx, 16);
+    kiln_gpu_buffer *bRw = alloc_upload(gpu, hRw, 16);
+    kiln_gpu_buffer *bCmp = alloc_upload(gpu, NULL, 4 * C * 4);
+    kiln_gpu_buffer *bFull = alloc_upload(gpu, NULL, R * C * 4);
+    r = kiln_ops_mod_compact(ctx, bx, bIdx, bCmp, 4u, C, KILN_DTYPE_F32);
+    r |= kiln_ops_mod_scatter_add(ctx, bCmp, bIdx, bRw, bFull, 4u, C, KILN_DTYPE_F32);
+    if (r || kiln_ops_sync(ctx, 10000u)) return 1;
     download_buf(bFull, gy, R * C * 4);
     memset(ry, 0, R * C * 4);
     for (uint32_t a = 0; a < 4; ++a)
         for (uint32_t j = 0; j < C; ++j) ry[hIdx[a] * C + j] = hRw[a] * hx[hIdx[a] * C + j];
     fail |= check_max_err("mod_compact + scatter_add", gy, ry, R * C, 1e-6f);
 
-    amdoss_gpu_buffer_free(bx); amdoss_gpu_buffer_free(bw); amdoss_gpu_buffer_free(by);
-    amdoss_gpu_buffer_free(brstd); amdoss_gpu_buffer_free(bdy); amdoss_gpu_buffer_free(bdx);
-    amdoss_gpu_buffer_free(bdw); amdoss_gpu_buffer_free(bcs); amdoss_gpu_buffer_free(bIdx);
-    amdoss_gpu_buffer_free(bRw); amdoss_gpu_buffer_free(bCmp); amdoss_gpu_buffer_free(bFull);
+    kiln_gpu_buffer_free(bx); kiln_gpu_buffer_free(bw); kiln_gpu_buffer_free(by);
+    kiln_gpu_buffer_free(brstd); kiln_gpu_buffer_free(bdy); kiln_gpu_buffer_free(bdx);
+    kiln_gpu_buffer_free(bdw); kiln_gpu_buffer_free(bcs); kiln_gpu_buffer_free(bIdx);
+    kiln_gpu_buffer_free(bRw); kiln_gpu_buffer_free(bCmp); kiln_gpu_buffer_free(bFull);
     free(hx); free(hw); free(hdy); free(hcs); free(gy); free(gdx); free(gdw); free(ry); free(rdx); free(rdw);
     return fail;
 }
 
 /* 4. Bit-Exact Quantized & Polar Express Optimizers (AdamW BF16+SR, 8-bit, 4-bit ZIP-SR, Dion3) */
-static int test_optimizers(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
-    /* 4a. Bit-exact AdamW BF16+SR parity against CPU amdoss_opt_sr_rand()! */
+static int test_optimizers(kiln_gpu *gpu, kiln_ops_ctx *ctx) {
+    /* 4a. Bit-exact AdamW BF16+SR parity against CPU kiln_opt_sr_rand()! */
     const uint32_t N = 512;
     uint16_t *hP = xmalloc(N * 2), *hRefP = xmalloc(N * 2), *hGotP = xmalloc(N * 2);
     float *hG = xmalloc(N * 4), *hM = xcalloc(N, 4), *hV = xcalloc(N, 4);
     for (uint32_t i = 0; i < N; ++i) {
-        hP[i] = amdoss_opt_f32_to_bf16_rn(0.5f + (float)(i % 17) * 0.05f);
+        hP[i] = kiln_opt_f32_to_bf16_rn(0.5f + (float)(i % 17) * 0.05f);
         hG[i] = ((int)(i % 11) - 5) * 0.03f;
     }
-    const uint32_t seed = 1337u, salt = amdoss_opt_name_salt("test.weight"), step = 3u;
+    const uint32_t seed = 1337u, salt = kiln_opt_name_salt("test.weight"), step = 3u;
     const uint64_t off = 1024ULL;
     const float lr = 1e-2f, b1 = 0.9f, b2 = 0.999f, eps = 1e-8f, wd = 0.01f;
     float b1h = 1.0f / (1.0f - powf(b1, (float)step)), b2h = 1.0f / (1.0f - powf(b2, (float)step));
     for (uint32_t i = 0; i < N; ++i) {
-        float w = amdoss_opt_bf16_to_f32(hP[i]), g = hG[i];
+        float w = kiln_opt_bf16_to_f32(hP[i]), g = hG[i];
         float m = (1.0f - b1) * g, v = (1.0f - b2) * g * g;
         float upd = (m * b1h) / (sqrtf(v * b2h) + eps);
-        float wnew = amdoss_opt_apply_update(w, lr, wd, true, upd, lr * upd);
-        uint32_t rnd = amdoss_opt_sr_rand(seed, salt, step, 0u, off + i);
-        hRefP[i] = amdoss_opt_f32_to_bf16_sr(wnew, rnd);
+        float wnew = kiln_opt_apply_update(w, lr, wd, true, upd, lr * upd);
+        uint32_t rnd = kiln_opt_sr_rand(seed, salt, step, 0u, off + i);
+        hRefP[i] = kiln_opt_f32_to_bf16_sr(wnew, rnd);
     }
-    amdoss_gpu_buffer *bP = alloc_upload(gpu, hP, N * 2);
-    amdoss_gpu_buffer *bG = alloc_upload(gpu, hG, N * 4);
-    amdoss_gpu_buffer *bM = alloc_upload(gpu, hM, N * 4);
-    amdoss_gpu_buffer *bV = alloc_upload(gpu, hV, N * 4);
-    struct amdoss_ops_opt_desc od = {
-        .rule = AMDOSS_OPT_ADAMW, .round_mode = AMDOSS_OPT_ROUND_STOCHASTIC,
-        .param_dtype = AMDOSS_DTYPE_BF16, .grad_dtype = AMDOSS_DTYPE_F32,
+    kiln_gpu_buffer *bP = alloc_upload(gpu, hP, N * 2);
+    kiln_gpu_buffer *bG = alloc_upload(gpu, hG, N * 4);
+    kiln_gpu_buffer *bM = alloc_upload(gpu, hM, N * 4);
+    kiln_gpu_buffer *bV = alloc_upload(gpu, hV, N * 4);
+    struct kiln_ops_opt_desc od = {
+        .rule = KILN_OPT_ADAMW, .round_mode = KILN_OPT_ROUND_STOCHASTIC,
+        .param_dtype = KILN_DTYPE_BF16, .grad_dtype = KILN_DTYPE_F32,
         .param = bP, .grad = bG, .state_m = bM, .state_v = bV,
         .numel = N, .elem_offset = off, .lr = lr, .beta1 = b1, .beta2 = b2,
         .eps = eps, .weight_decay = wd, .step = step, .seed = seed, .salt = salt,
         .cautious = 0, .cwd = 1,
     };
-    int r = amdoss_ops_opt_step_ex(ctx, &od);
-    if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
+    int r = kiln_ops_opt_step_ex(ctx, &od);
+    if (r || kiln_ops_sync(ctx, 10000u)) return 1;
     download_buf(bP, hGotP, N * 2);
     int mismatches = 0;
     for (uint32_t i = 0; i < N; ++i) if (hGotP[i] != hRefP[i]) ++mismatches;
@@ -596,29 +596,29 @@ static int test_optimizers(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
         return 1;
     }
     printf("  OK   %-32s bit_exact=%u/%u (mismatches=%d)\n", "opt_adamw_bf16_sr_cwd", N - (uint32_t)mismatches, N, mismatches);
-    amdoss_gpu_buffer_free(bP); amdoss_gpu_buffer_free(bG);
-    amdoss_gpu_buffer_free(bM); amdoss_gpu_buffer_free(bV);
+    kiln_gpu_buffer_free(bP); kiln_gpu_buffer_free(bG);
+    kiln_gpu_buffer_free(bM); kiln_gpu_buffer_free(bV);
 
     /* 4b. Smoke + numerical sanity for 8-bit AdamW, 4-bit ZIP-SR AdamW, Lion4bit, Polar Express Dion3 */
     bP = alloc_upload(gpu, hP, N * 2);
     bG = alloc_upload(gpu, hG, N * 4);
-    amdoss_gpu_buffer *bMq = alloc_upload(gpu, NULL, N);
-    amdoss_gpu_buffer *bVq = alloc_upload(gpu, NULL, N);
-    amdoss_gpu_buffer *bMs = alloc_upload(gpu, NULL, (N / 256) * 4);
-    amdoss_gpu_buffer *bVs = alloc_upload(gpu, NULL, (N / 256) * 4);
+    kiln_gpu_buffer *bMq = alloc_upload(gpu, NULL, N);
+    kiln_gpu_buffer *bVq = alloc_upload(gpu, NULL, N);
+    kiln_gpu_buffer *bMs = alloc_upload(gpu, NULL, (N / 256) * 4);
+    kiln_gpu_buffer *bVs = alloc_upload(gpu, NULL, (N / 256) * 4);
     od.param = bP; od.grad = bG; od.state_m = bMq; od.state_v = bVq;
     od.state_ms = bMs; od.state_vs = bVs; od.cautious = 1;
-    od.rule = AMDOSS_OPT_ADAMW8BIT;
-    r = amdoss_ops_opt_step_ex(ctx, &od);
-    od.rule = AMDOSS_OPT_ADAMW4BIT;
-    r |= amdoss_ops_opt_step_ex(ctx, &od);
-    od.rule = AMDOSS_OPT_LION4BIT;
-    r |= amdoss_ops_opt_step_ex(ctx, &od);
-    if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
+    od.rule = KILN_OPT_ADAMW8BIT;
+    r = kiln_ops_opt_step_ex(ctx, &od);
+    od.rule = KILN_OPT_ADAMW4BIT;
+    r |= kiln_ops_opt_step_ex(ctx, &od);
+    od.rule = KILN_OPT_LION4BIT;
+    r |= kiln_ops_opt_step_ex(ctx, &od);
+    if (r || kiln_ops_sync(ctx, 10000u)) return 1;
     printf("  OK   %-32s (8-bit + 4-bit ZIP-SR + Lion4bit Cautious+CWD+SR)\n", "opt_quantized_suite");
-    amdoss_gpu_buffer_free(bP); amdoss_gpu_buffer_free(bG);
-    amdoss_gpu_buffer_free(bMq); amdoss_gpu_buffer_free(bVq);
-    amdoss_gpu_buffer_free(bMs); amdoss_gpu_buffer_free(bVs);
+    kiln_gpu_buffer_free(bP); kiln_gpu_buffer_free(bG);
+    kiln_gpu_buffer_free(bMq); kiln_gpu_buffer_free(bVq);
+    kiln_gpu_buffer_free(bMs); kiln_gpu_buffer_free(bVs);
 
     /* 4c. Polar Express Gram-NS Dion3 on 32x32 matrix -> verify orthogonality! */
     const uint32_t R = 32, C = 32;
@@ -630,16 +630,16 @@ static int test_optimizers(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     bP = alloc_upload(gpu, hW32, R * C * 4);
     bG = alloc_upload(gpu, hG32, R * C * 4);
     bM = alloc_upload(gpu, hM32, R * C * 4);
-    amdoss_gpu_buffer *bScr = alloc_upload(gpu, NULL, R * C * 4 * 6);
-    struct amdoss_ops_opt_desc md = {
-        .rule = AMDOSS_OPT_DION3, .round_mode = AMDOSS_OPT_ROUND_NEAREST,
-        .param_dtype = AMDOSS_DTYPE_F32, .grad_dtype = AMDOSS_DTYPE_F32,
+    kiln_gpu_buffer *bScr = alloc_upload(gpu, NULL, R * C * 4 * 6);
+    struct kiln_ops_opt_desc md = {
+        .rule = KILN_OPT_DION3, .round_mode = KILN_OPT_ROUND_NEAREST,
+        .param_dtype = KILN_DTYPE_F32, .grad_dtype = KILN_DTYPE_F32,
         .param = bP, .grad = bG, .state_m = bM, .scratch = bScr,
         .numel = R * C, .mat_slices = 1, .mat_rows = R, .mat_cols = C,
         .lr = 1.0f, .beta1 = 0.9f, .rho = 1.0f, .step = 1, .polar_express = 1,
     };
-    r = amdoss_ops_opt_step_ex(ctx, &md);
-    if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
+    r = kiln_ops_opt_step_ex(ctx, &md);
+    if (r || kiln_ops_sync(ctx, 10000u)) return 1;
     download_buf(bP, hW32, R * C * 4);
     /* Since W_0 = 0 and lr*rho*aspect = 1, W_1 = -U where U = PolarExpress(G) is orthogonal: U*U^T ~= I! */
     float max_ortho_err = 0.0f;
@@ -650,8 +650,8 @@ static int test_optimizers(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
             float e = fabsf(dot - (i == j ? 1.0f : 0.0f));
             if (e > max_ortho_err) max_ortho_err = e;
         }
-    amdoss_gpu_buffer_free(bP); amdoss_gpu_buffer_free(bG);
-    amdoss_gpu_buffer_free(bM); amdoss_gpu_buffer_free(bScr);
+    kiln_gpu_buffer_free(bP); kiln_gpu_buffer_free(bG);
+    kiln_gpu_buffer_free(bM); kiln_gpu_buffer_free(bScr);
     free(hW32); free(hG32); free(hM32); free(hP); free(hRefP); free(hGotP); free(hG); free(hM); free(hV);
     if (max_ortho_err > 0.15f) {
         fprintf(stderr, "FAIL [opt_dion3_polar_express]: ||U*U^T - I||_inf = %.4f\n", max_ortho_err);
@@ -662,34 +662,34 @@ static int test_optimizers(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
 }
 
 /* 5. QAT (FHT self-inverse + QuEST + GSQ) & RLVR (Repack Q4 + CISPO + Decode + PM4_IB Graph) */
-static int test_qat_and_rlvr(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
+static int test_qat_and_rlvr(kiln_gpu *gpu, kiln_ops_ctx *ctx) {
     /* 5a. Fast Walsh-Hadamard Transform self-inverse: FHT(FHT(x)) == x for block 64 & 128! */
     const uint32_t rows = 4, cols = 128;
     float *hX = xmalloc(rows * cols * 4), *hGot = xmalloc(rows * cols * 4);
     for (uint32_t i = 0; i < rows * cols; ++i) hX[i] = sinf((float)(i + 1) * 0.23f);
-    amdoss_gpu_buffer *bX = alloc_upload(gpu, hX, rows * cols * 4);
-    amdoss_gpu_buffer *bY = alloc_upload(gpu, NULL, rows * cols * 4);
-    amdoss_gpu_buffer *bZ = alloc_upload(gpu, NULL, rows * cols * 4);
-    int r = amdoss_ops_hadamard_fht(ctx, bX, bY, rows, cols, 128u, AMDOSS_DTYPE_F32);
-    r |= amdoss_ops_hadamard_fht(ctx, bY, bZ, rows, cols, 128u, AMDOSS_DTYPE_F32);
-    if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
+    kiln_gpu_buffer *bX = alloc_upload(gpu, hX, rows * cols * 4);
+    kiln_gpu_buffer *bY = alloc_upload(gpu, NULL, rows * cols * 4);
+    kiln_gpu_buffer *bZ = alloc_upload(gpu, NULL, rows * cols * 4);
+    int r = kiln_ops_hadamard_fht(ctx, bX, bY, rows, cols, 128u, KILN_DTYPE_F32);
+    r |= kiln_ops_hadamard_fht(ctx, bY, bZ, rows, cols, 128u, KILN_DTYPE_F32);
+    if (r || kiln_ops_sync(ctx, 10000u)) return 1;
     download_buf(bZ, hGot, rows * cols * 4);
     int fail = check_max_err("hadamard_fht_128_self_inv", hGot, hX, rows * cols, 1e-5f);
 
     /* 5b. QuEST 1.58b + GSQ SmoothSign Fwd+Bwd */
-    amdoss_gpu_buffer *bAlpha = alloc_upload(gpu, NULL, rows * 4);
-    r = amdoss_ops_quest_gsq_fwd(ctx, bX, bY, bAlpha, rows, cols, AMDOSS_QAT_QUEST_TERNARY_158,
-                                 1.0f, 1.0f, AMDOSS_DTYPE_F32);
-    r |= amdoss_ops_quest_gsq_bwd(ctx, bX, bX, bAlpha, bZ, rows, cols, AMDOSS_QAT_QUEST_TERNARY_158,
-                                  1.5f, 1.0f, AMDOSS_DTYPE_F32);
-    r |= amdoss_ops_quest_gsq_fwd(ctx, bX, bY, bAlpha, rows, cols, AMDOSS_QAT_GSQ_SMOOTHSIGN,
-                                  1.0f, 0.5f, AMDOSS_DTYPE_F32);
-    r |= amdoss_ops_quest_gsq_bwd(ctx, bX, bX, bAlpha, bZ, rows, cols, AMDOSS_QAT_GSQ_SMOOTHSIGN,
-                                  1.5f, 0.5f, AMDOSS_DTYPE_F32);
-    if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
+    kiln_gpu_buffer *bAlpha = alloc_upload(gpu, NULL, rows * 4);
+    r = kiln_ops_quest_gsq_fwd(ctx, bX, bY, bAlpha, rows, cols, KILN_QAT_QUEST_TERNARY_158,
+                                 1.0f, 1.0f, KILN_DTYPE_F32);
+    r |= kiln_ops_quest_gsq_bwd(ctx, bX, bX, bAlpha, bZ, rows, cols, KILN_QAT_QUEST_TERNARY_158,
+                                  1.5f, 1.0f, KILN_DTYPE_F32);
+    r |= kiln_ops_quest_gsq_fwd(ctx, bX, bY, bAlpha, rows, cols, KILN_QAT_GSQ_SMOOTHSIGN,
+                                  1.0f, 0.5f, KILN_DTYPE_F32);
+    r |= kiln_ops_quest_gsq_bwd(ctx, bX, bX, bAlpha, bZ, rows, cols, KILN_QAT_GSQ_SMOOTHSIGN,
+                                  1.5f, 0.5f, KILN_DTYPE_F32);
+    if (r || kiln_ops_sync(ctx, 10000u)) return 1;
     printf("  OK   %-32s\n", "quest_158b + gsq_smoothsign");
-    amdoss_gpu_buffer_free(bX); amdoss_gpu_buffer_free(bY);
-    amdoss_gpu_buffer_free(bZ); amdoss_gpu_buffer_free(bAlpha);
+    kiln_gpu_buffer_free(bX); kiln_gpu_buffer_free(bY);
+    kiln_gpu_buffer_free(bZ); kiln_gpu_buffer_free(bAlpha);
     free(hX); free(hGot);
     if (fail) return 1;
 
@@ -697,35 +697,35 @@ static int test_qat_and_rlvr(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     const uint32_t dN = 64, dK = 128;
     uint16_t *hW16 = xmalloc(dN * dK * 2);
     float *hVx = xmalloc(dK * 4), *hVy = xmalloc(dN * 4), *hRefY = xmalloc(dN * 4);
-    for (uint32_t i = 0; i < dN * dK; ++i) hW16[i] = amdoss_opt_f32_to_bf16_rn(((int)(i % 13) - 6) * 0.125f);
+    for (uint32_t i = 0; i < dN * dK; ++i) hW16[i] = kiln_opt_f32_to_bf16_rn(((int)(i % 13) - 6) * 0.125f);
     for (uint32_t i = 0; i < dK; ++i) hVx[i] = ((int)(i % 7) - 3) * 0.25f;
     for (uint32_t n = 0; n < dN; ++n) {
         float acc = 0.0f;
-        for (uint32_t k = 0; k < dK; ++k) acc += amdoss_opt_bf16_to_f32(hW16[n * dK + k]) * hVx[k];
+        for (uint32_t k = 0; k < dK; ++k) acc += kiln_opt_bf16_to_f32(hW16[n * dK + k]) * hVx[k];
         hRefY[n] = acc;
     }
-    amdoss_gpu_buffer *bW16 = alloc_upload(gpu, hW16, dN * dK * 2);
-    amdoss_gpu_buffer *bQ4 = alloc_upload(gpu, NULL, dN * (dK / 2));
-    amdoss_gpu_buffer *bSc = alloc_upload(gpu, NULL, dN * (dK / 32) * 4);
-    amdoss_gpu_buffer *bVx = alloc_upload(gpu, hVx, dK * 4);
-    amdoss_gpu_buffer *bVy = alloc_upload(gpu, NULL, dN * 4);
+    kiln_gpu_buffer *bW16 = alloc_upload(gpu, hW16, dN * dK * 2);
+    kiln_gpu_buffer *bQ4 = alloc_upload(gpu, NULL, dN * (dK / 2));
+    kiln_gpu_buffer *bSc = alloc_upload(gpu, NULL, dN * (dK / 32) * 4);
+    kiln_gpu_buffer *bVx = alloc_upload(gpu, hVx, dK * 4);
+    kiln_gpu_buffer *bVy = alloc_upload(gpu, NULL, dN * 4);
 
     /* Capture Repack + Decode GEMV directly inside a single-packet PM4_IB graph! */
-    amdoss_gpu_graph *g = NULL;
-    r = amdoss_gpu_graph_begin(gpu, &g);
-    r |= amdoss_ops_repack_bf16_to_q4(ctx, bW16, bQ4, bSc, dN, dK);
-    r |= amdoss_ops_decode_q4_gemv(ctx, bVx, bQ4, bSc, bVy, dN, dK, 0);
-    r |= amdoss_gpu_graph_end(gpu, g);
-    r |= amdoss_ops_sync(ctx, 10000u);
-    r |= amdoss_gpu_graph_replay(gpu, g);
-    r |= amdoss_ops_sync(ctx, 10000u);
-    amdoss_gpu_graph_destroy(g);
+    kiln_gpu_graph *g = NULL;
+    r = kiln_gpu_graph_begin(gpu, &g);
+    r |= kiln_ops_repack_bf16_to_q4(ctx, bW16, bQ4, bSc, dN, dK);
+    r |= kiln_ops_decode_q4_gemv(ctx, bVx, bQ4, bSc, bVy, dN, dK, 0);
+    r |= kiln_gpu_graph_end(gpu, g);
+    r |= kiln_ops_sync(ctx, 10000u);
+    r |= kiln_gpu_graph_replay(gpu, g);
+    r |= kiln_ops_sync(ctx, 10000u);
+    kiln_gpu_graph_destroy(g);
     if (r) return 1;
     download_buf(bVy, hVy, dN * 4);
     /* Q4 quantization noise is ~5-10% of dot magnitude */
     fail = check_max_err("repack_q4 + decode_q4_pm4ib", hVy, hRefY, dN, 0.5f);
-    amdoss_gpu_buffer_free(bW16); amdoss_gpu_buffer_free(bQ4); amdoss_gpu_buffer_free(bSc);
-    amdoss_gpu_buffer_free(bVx); amdoss_gpu_buffer_free(bVy);
+    kiln_gpu_buffer_free(bW16); kiln_gpu_buffer_free(bQ4); kiln_gpu_buffer_free(bSc);
+    kiln_gpu_buffer_free(bVx); kiln_gpu_buffer_free(bVy);
     free(hW16); free(hVx); free(hVy); free(hRefY);
     if (fail) return 1;
 
@@ -738,26 +738,26 @@ static int test_qat_and_rlvr(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     float cAdv[4] = { 1.0f, -0.5f, 0.0f, 0.75f };
     for (uint32_t i = 0; i < cT * cD; ++i) cH[i] = ((int)(i % 7) - 3) * 0.1f;
     for (uint32_t i = 0; i < cV * cD; ++i) cW[i] = ((int)((i * 5) % 9) - 4) * 0.1f;
-    amdoss_gpu_buffer *bcH = alloc_upload(gpu, cH, cT * cD * 4);
-    amdoss_gpu_buffer *bcW = alloc_upload(gpu, cW, cV * cD * 4);
-    amdoss_gpu_buffer *bcTgt = alloc_upload(gpu, cTgt, 16);
-    amdoss_gpu_buffer *bcOld = alloc_upload(gpu, cOld, 16);
-    amdoss_gpu_buffer *bcRef = alloc_upload(gpu, cRef, 16);
-    amdoss_gpu_buffer *bcAdv = alloc_upload(gpu, cAdv, 16);
-    amdoss_gpu_buffer *bcLp = alloc_upload(gpu, NULL, 16);
-    amdoss_gpu_buffer *bcLs = alloc_upload(gpu, NULL, 16);
-    amdoss_gpu_buffer *bcLse = alloc_upload(gpu, NULL, 16);
-    amdoss_gpu_buffer *bcDH = alloc_upload(gpu, NULL, cT * cD * 4);
-    struct amdoss_ops_cispo_desc cis = {
+    kiln_gpu_buffer *bcH = alloc_upload(gpu, cH, cT * cD * 4);
+    kiln_gpu_buffer *bcW = alloc_upload(gpu, cW, cV * cD * 4);
+    kiln_gpu_buffer *bcTgt = alloc_upload(gpu, cTgt, 16);
+    kiln_gpu_buffer *bcOld = alloc_upload(gpu, cOld, 16);
+    kiln_gpu_buffer *bcRef = alloc_upload(gpu, cRef, 16);
+    kiln_gpu_buffer *bcAdv = alloc_upload(gpu, cAdv, 16);
+    kiln_gpu_buffer *bcLp = alloc_upload(gpu, NULL, 16);
+    kiln_gpu_buffer *bcLs = alloc_upload(gpu, NULL, 16);
+    kiln_gpu_buffer *bcLse = alloc_upload(gpu, NULL, 16);
+    kiln_gpu_buffer *bcDH = alloc_upload(gpu, NULL, cT * cD * 4);
+    struct kiln_ops_cispo_desc cis = {
         .hidden = bcH, .lm_head = bcW, .targets = bcTgt, .old_logp = bcOld,
         .ref_logp = bcRef, .advantages = bcAdv, .out_logp = bcLp, .out_loss = bcLs,
         .out_lse = bcLse, .d_hidden = bcDH,
         .num_tokens = cT, .hidden_dim = cD, .vocab_size = cV,
         .eps_low = 0.2f, .eps_high = 0.28f, .kl_beta = 0.04f, .inv_scale = 0.25f,
-        .dtype = AMDOSS_DTYPE_F32,
+        .dtype = KILN_DTYPE_F32,
     };
-    r = amdoss_ops_cispo_kl_loss(ctx, &cis);
-    if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
+    r = kiln_ops_cispo_kl_loss(ctx, &cis);
+    if (r || kiln_ops_sync(ctx, 10000u)) return 1;
     float gLp[4], gLs[4], rLp[4] = {0}, rLs[4] = {0};
     float *gDH = xmalloc(cT * cD * 4), *rDH = xcalloc(cT * cD, 4);
     download_buf(bcLp, gLp, 16); download_buf(bcLs, gLs, 16); download_buf(bcDH, gDH, cT * cD * 4);
@@ -789,10 +789,10 @@ static int test_qat_and_rlvr(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     fail |= check_max_err("cispo_logp", gLp, rLp, cT, 1e-4f) |
             check_max_err("cispo_loss_k3kl", gLs, rLs, cT, 1e-4f) |
             check_max_err("cispo_dhidden", gDH, rDH, cT * cD, 1e-4f);
-    amdoss_gpu_buffer_free(bcH); amdoss_gpu_buffer_free(bcW); amdoss_gpu_buffer_free(bcTgt);
-    amdoss_gpu_buffer_free(bcOld); amdoss_gpu_buffer_free(bcRef); amdoss_gpu_buffer_free(bcAdv);
-    amdoss_gpu_buffer_free(bcLp); amdoss_gpu_buffer_free(bcLs); amdoss_gpu_buffer_free(bcLse);
-    amdoss_gpu_buffer_free(bcDH); free(cH); free(cW); free(gDH); free(rDH);
+    kiln_gpu_buffer_free(bcH); kiln_gpu_buffer_free(bcW); kiln_gpu_buffer_free(bcTgt);
+    kiln_gpu_buffer_free(bcOld); kiln_gpu_buffer_free(bcRef); kiln_gpu_buffer_free(bcAdv);
+    kiln_gpu_buffer_free(bcLp); kiln_gpu_buffer_free(bcLs); kiln_gpu_buffer_free(bcLse);
+    kiln_gpu_buffer_free(bcDH); free(cH); free(cW); free(gDH); free(rDH);
 
     /* 5e. Cooperative Split-K GQA FlashDecoding */
     const uint32_t gHq = 4, gHkv = 2, gS = 32, gD = 64, gSK = 4;
@@ -802,14 +802,14 @@ static int test_qat_and_rlvr(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
         dk[i] = ((int)((i * 3) % 7) - 3) * 0.1f;
         dv[i] = ((int)((i * 5) % 11) - 5) * 0.1f;
     }
-    amdoss_gpu_buffer *bgQ = alloc_upload(gpu, dq, gHq * gD * 4);
-    amdoss_gpu_buffer *bgK = alloc_upload(gpu, dk, gHkv * gS * gD * 4);
-    amdoss_gpu_buffer *bgV = alloc_upload(gpu, dv, gHkv * gS * gD * 4);
-    amdoss_gpu_buffer *bgPO = alloc_upload(gpu, NULL, gHq * gSK * gD * 4);
-    amdoss_gpu_buffer *bgPL = alloc_upload(gpu, NULL, gHq * gSK * 4);
-    amdoss_gpu_buffer *bgO = alloc_upload(gpu, NULL, gHq * gD * 4);
-    r = amdoss_ops_decode_gqa_flash(ctx, bgQ, bgK, bgV, bgPO, bgPL, bgO, gHq, gHkv, gS, gD, gSK);
-    if (r || amdoss_ops_sync(ctx, 10000u)) return 1;
+    kiln_gpu_buffer *bgQ = alloc_upload(gpu, dq, gHq * gD * 4);
+    kiln_gpu_buffer *bgK = alloc_upload(gpu, dk, gHkv * gS * gD * 4);
+    kiln_gpu_buffer *bgV = alloc_upload(gpu, dv, gHkv * gS * gD * 4);
+    kiln_gpu_buffer *bgPO = alloc_upload(gpu, NULL, gHq * gSK * gD * 4);
+    kiln_gpu_buffer *bgPL = alloc_upload(gpu, NULL, gHq * gSK * 4);
+    kiln_gpu_buffer *bgO = alloc_upload(gpu, NULL, gHq * gD * 4);
+    r = kiln_ops_decode_gqa_flash(ctx, bgQ, bgK, bgV, bgPO, bgPL, bgO, gHq, gHkv, gS, gD, gSK);
+    if (r || kiln_ops_sync(ctx, 10000u)) return 1;
     float *gGO = xmalloc(gHq * gD * 4), *rGO = xcalloc(gHq * gD, 4);
     download_buf(bgO, gGO, gHq * gD * 4);
     float sm = 1.0f / sqrtf((float)gD);
@@ -828,39 +828,39 @@ static int test_qat_and_rlvr(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
         }
     }
     fail |= check_max_err("decode_gqa_flash_splitk", gGO, rGO, gHq * gD, 1e-4f);
-    amdoss_gpu_buffer_free(bgQ); amdoss_gpu_buffer_free(bgK); amdoss_gpu_buffer_free(bgV);
-    amdoss_gpu_buffer_free(bgPO); amdoss_gpu_buffer_free(bgPL); amdoss_gpu_buffer_free(bgO);
+    kiln_gpu_buffer_free(bgQ); kiln_gpu_buffer_free(bgK); kiln_gpu_buffer_free(bgV);
+    kiln_gpu_buffer_free(bgPO); kiln_gpu_buffer_free(bgPL); kiln_gpu_buffer_free(bgO);
     free(dq); free(dk); free(dv); free(gGO); free(rGO);
     return fail;
 }
 
 int main(void) {
-    amdoss_gpu *gpu = NULL;
-    if (amdoss_gpu_open(NULL, &gpu) != 0) {
+    kiln_gpu *gpu = NULL;
+    if (kiln_gpu_open(NULL, &gpu) != 0) {
         fprintf(stderr, "SKIP: no AMD GPU present\n");
         return 77;
     }
-    amdoss_kfd *kfd = NULL;
-    if (amdoss_kfd_open(NULL, amdoss_gpu_fd(gpu), &kfd) != 0) {
-        amdoss_gpu_close(gpu);
+    kiln_kfd *kfd = NULL;
+    if (kiln_kfd_open(NULL, kiln_gpu_fd(gpu), &kfd) != 0) {
+        kiln_gpu_close(gpu);
         fprintf(stderr, "SKIP: /dev/kfd unavailable\n");
         return 77;
     }
-    uint32_t gfx = amdoss_kfd_gfx_version(kfd);
-    amdoss_kfd_close(kfd);
+    uint32_t gfx = kiln_kfd_gfx_version(kfd);
+    kiln_kfd_close(kfd);
     if (gfx != 90402u) {
-        amdoss_gpu_close(gpu);
+        kiln_gpu_close(gpu);
         fprintf(stderr, "SKIP: ops-live requires gfx942 (CDNA3), found %u\n", gfx);
         return 77;
     }
 
-    amdoss_ops_ctx *ctx = NULL;
-    if (amdoss_ops_create(gpu, &ctx) != 0) {
-        amdoss_gpu_close(gpu);
+    kiln_ops_ctx *ctx = NULL;
+    if (kiln_ops_create(gpu, &ctx) != 0) {
+        kiln_gpu_close(gpu);
         return 1;
     }
 
-    printf("Running libamdoss_ops live CDNA3 (gfx942) verification suite...\n");
+    printf("Running libkiln_ops live CDNA3 (gfx942) verification suite...\n");
     int fail = 0;
     fail |= test_gemm_and_moe(gpu, ctx);
     fail |= test_loss_and_rho1(gpu, ctx);
@@ -868,12 +868,12 @@ int main(void) {
     fail |= test_optimizers(gpu, ctx);
     fail |= test_qat_and_rlvr(gpu, ctx);
 
-    amdoss_ops_destroy(ctx);
-    amdoss_gpu_close(gpu);
+    kiln_ops_destroy(ctx);
+    kiln_gpu_close(gpu);
     if (fail) {
-        fprintf(stderr, "FAIL: one or more libamdoss_ops live tests failed\n");
+        fprintf(stderr, "FAIL: one or more libkiln_ops live tests failed\n");
         return 1;
     }
-    printf("PASS: all libamdoss_ops live CDNA3 (gfx942) primitives & PM4_IB graph verified!\n");
+    printf("PASS: all libkiln_ops live CDNA3 (gfx942) primitives & PM4_IB graph verified!\n");
     return 0;
 }

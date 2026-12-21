@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Convert clang's gfx11 assembly output into the amdoss kernel source format.
+"""Convert clang's gfx11 assembly output into the kiln kernel source format.
 
-Used once to seed tests/kernels/*.amdoss.s from the OpenCL kernels; the
+Used once to seed tests/kernels/*.kiln.s from the OpenCL kernels; the
 converted files are then maintained by hand like any other source.
-    convert_clang_s.py kernel.s > kernel.amdoss.s
+    convert_clang_s.py kernel.s > kernel.kiln.s
 """
 import re
 import sys

@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /* Byte-exact verification of the cleanroom GFX942 (CDNA3) assembler and
  * AMDHSA ELF64 code-object writer against ROCm LLVM llvm-mc -mcpu=gfx942. */
-#include <amdoss/asm.h>
-#include <amdoss/codeobj.h>
+#include <kiln/asm.h>
+#include <kiln/codeobj.h>
 
 #include <errno.h>
 #include <stdint.h>
@@ -22,12 +22,12 @@ int main(void) {
     size_t count = sizeof(asm_gfx9_corpus) / sizeof(asm_gfx9_corpus[0]);
     for (size_t i = 0; i < count; ++i) {
         uint32_t got[3] = { 0, 0, 0 };
-        int n = amdoss_asm_encode_isa(AMDOSS_ISA_GFX942, asm_gfx9_corpus[i].text, got);
+        int n = kiln_asm_encode_isa(KILN_ISA_GFX942, asm_gfx9_corpus[i].text, got);
         if (n != asm_gfx9_corpus[i].nwords ||
             memcmp(got, asm_gfx9_corpus[i].words, (size_t)asm_gfx9_corpus[i].nwords * 4) != 0) {
             fprintf(stderr, "MISMATCH [%zu] %s\n  got (%d):  %08x %08x %08x (%s)\n  want (%d): %08x %08x %08x\n",
                     i, asm_gfx9_corpus[i].text,
-                    n, got[0], got[1], got[2], n < 0 ? amdoss_asm_last_error() : "ok",
+                    n, got[0], got[1], got[2], n < 0 ? kiln_asm_last_error() : "ok",
                     asm_gfx9_corpus[i].nwords,
                     asm_gfx9_corpus[i].words[0], asm_gfx9_corpus[i].words[1], asm_gfx9_corpus[i].words[2]);
             ++fails;
@@ -46,8 +46,8 @@ int main(void) {
         ".Lend:\n"
         "s_endpgm\n";
     unsigned char code[64];
-    struct amdoss_asm_diag diag = {0};
-    int bytes = amdoss_asm_assemble_diag_isa(AMDOSS_ISA_GFX942, branch_prog, code, sizeof(code), &diag);
+    struct kiln_asm_diag diag = {0};
+    int bytes = kiln_asm_assemble_diag_isa(KILN_ISA_GFX942, branch_prog, code, sizeof(code), &diag);
     if (bytes != 16) {
         fprintf(stderr, "FAIL: branch assemble got %d bytes (%s)\n", bytes, diag.message);
         return 1;
@@ -80,8 +80,8 @@ int main(void) {
         ".end_kernel\n";
     unsigned char *img = NULL;
     size_t img_sz = 0;
-    struct amdoss_co_diag cdiag = {0};
-    int r = amdoss_co_assemble_source(co_src, &img, &img_sz, &cdiag);
+    struct kiln_co_diag cdiag = {0};
+    int r = kiln_co_assemble_source(co_src, &img, &img_sz, &cdiag);
     if (r) {
         fprintf(stderr, "FAIL: gfx942 codeobj assemble failed: %d (line %u: %s)\n",
                 r, cdiag.line, cdiag.message);
@@ -98,31 +98,31 @@ int main(void) {
 
     /* Verify strict range / modifier validation and 2-operand v_cmpx_* on GFX942. */
     uint32_t tmpw[3];
-    if (amdoss_asm_encode_isa(AMDOSS_ISA_GFX942, "s_load_dword s0, s[2:3], 0x200000", tmpw) != -ERANGE) {
+    if (kiln_asm_encode_isa(KILN_ISA_GFX942, "s_load_dword s0, s[2:3], 0x200000", tmpw) != -ERANGE) {
         fprintf(stderr, "FAIL: out-of-range SMEM immediate was not rejected with -ERANGE\n");
         return 1;
     }
-    if (amdoss_asm_encode_isa(AMDOSS_ISA_GFX942, "s_branch 0x20000", tmpw) != -ERANGE) {
+    if (kiln_asm_encode_isa(KILN_ISA_GFX942, "s_branch 0x20000", tmpw) != -ERANGE) {
         fprintf(stderr, "FAIL: out-of-range SOPP displacement was not rejected with -ERANGE\n");
         return 1;
     }
-    if (amdoss_asm_encode_isa(AMDOSS_ISA_GFX942, "v_mfma_f32_16x16x16_f16 a[0:3], v[0:1], v[2:3], a[0:3] cbsz:9", tmpw) != -ERANGE) {
+    if (kiln_asm_encode_isa(KILN_ISA_GFX942, "v_mfma_f32_16x16x16_f16 a[0:3], v[0:1], v[2:3], a[0:3] cbsz:9", tmpw) != -ERANGE) {
         fprintf(stderr, "FAIL: out-of-range cbsz:9 was not rejected with -ERANGE\n");
         return 1;
     }
-    if (amdoss_asm_encode_isa(AMDOSS_ISA_GFX942, "v_cmpx_eq_u32_e32 v0, v1", tmpw) != 1) {
+    if (kiln_asm_encode_isa(KILN_ISA_GFX942, "v_cmpx_eq_u32_e32 v0, v1", tmpw) != 1) {
         fprintf(stderr, "FAIL: 2-operand v_cmpx_eq_u32_e32 failed to encode\n");
         return 1;
     }
-    if (amdoss_asm_encode_isa(AMDOSS_ISA_GFX942, "v_cmpx_eq_u32_e64 v0, v1", tmpw) != 2) {
+    if (kiln_asm_encode_isa(KILN_ISA_GFX942, "v_cmpx_eq_u32_e64 v0, v1", tmpw) != 2) {
         fprintf(stderr, "FAIL: 2-operand v_cmpx_eq_u32_e64 failed to encode\n");
         return 1;
     }
-    if (amdoss_asm_encode_isa(AMDOSS_ISA_GFX942, "s_movk_i32 s0, 0x20000", tmpw) != -ERANGE) {
+    if (kiln_asm_encode_isa(KILN_ISA_GFX942, "s_movk_i32 s0, 0x20000", tmpw) != -ERANGE) {
         fprintf(stderr, "FAIL: out-of-range SOPK immediate was not rejected with -ERANGE\n");
         return 1;
     }
-    if (amdoss_asm_encode_isa(AMDOSS_ISA_GFX942, "ds_read_b32 v0, v1 offset:-4", tmpw) != -ERANGE) {
+    if (kiln_asm_encode_isa(KILN_ISA_GFX942, "ds_read_b32 v0, v1 offset:-4", tmpw) != -ERANGE) {
         fprintf(stderr, "FAIL: negative DS offset was not rejected with -ERANGE\n");
         return 1;
     }

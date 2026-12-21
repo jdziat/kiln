@@ -1,6 +1,6 @@
 MLIR-AIE programming_examples/ml/llm_inference/norms/build/rope_128x1024.mlir.prj
 input_physical.mlir is a vendor aiecc output; insts.bin is built in-repo.
 llm_norms.py builds RMSNorm, RoPE and SwiGLU under ml/llm_inference/norms.
-input_physical.mlir is the vendor aiecc output; core_0.s is amdoss-aie2p-objdump's
+input_physical.mlir is the vendor aiecc output; core_0.s is kiln-aie2p-objdump's
 listing of the vendor core ELF. Imported with tools/npu/import_design.py, which
 required the in-repo rebuild to equal the vendor main.pdi byte for byte.

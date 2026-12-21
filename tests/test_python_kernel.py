@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Offline + live Strix Halo tests for Python @amdoss.kernel JIT (GPU & NPU),
+"""Offline + live Strix Halo tests for Python @kiln.kernel JIT (GPU & NPU),
 Hetero code-object caching, async/graph APIs, shared LDS, closure constants,
 unroll(N, uniform_range(...)), and 8-column AIE2P NPU execution."""
 
@@ -12,8 +12,8 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import amdoss  # noqa: E402
-from amdoss import (  # noqa: E402
+import kiln  # noqa: E402
+from kiln import (  # noqa: E402
     ConstGlobal,
     Global,
     Lane,
@@ -33,11 +33,11 @@ GLOBAL_SCALE = 2.0
 
 
 def main() -> int:
-    lib_dir = os.environ.get("AMDOSS_LIB_DIR")
+    lib_dir = os.environ.get("KILN_LIB_DIR")
     block_size = 64
     unroll_n = 4
 
-    @amdoss.kernel(workgroup=(64, 1, 1), target="gfx1151", lib_dir=lib_dir)
+    @kiln.kernel(workgroup=(64, 1, 1), target="gfx1151", lib_dir=lib_dir)
     def py_vadd(
         a: ConstGlobal[f32],
         b: ConstGlobal[f32],
@@ -50,9 +50,9 @@ def main() -> int:
 
     assert py_vadd.code_object is not None and py_vadd.code_object[:4] == b"\x7fELF"
     assert "v_add_f32" in py_vadd.asm
-    print(f"PASS [py-offline] @amdoss.kernel GFX11 vadd (closure/global const): {len(py_vadd.code_object)} B ELF64")
+    print(f"PASS [py-offline] @kiln.kernel GFX11 vadd (closure/global const): {len(py_vadd.code_object)} B ELF64")
 
-    @amdoss.kernel(workgroup=(64, 1, 1), target="gfx1151", lib_dir=lib_dir)
+    @kiln.kernel(workgroup=(64, 1, 1), target="gfx1151", lib_dir=lib_dir)
     def py_lds_unroll(
         src: ConstGlobal[f32],
         dst: Global[f32],
@@ -70,9 +70,9 @@ def main() -> int:
 
     assert py_lds_unroll.code_object is not None and "ds_load_b32" in py_lds_unroll.asm
     assert "s_barrier" in py_lds_unroll.asm
-    print(f"PASS [py-offline] @amdoss.kernel GFX11 shared LDS + unroll(4): {len(py_lds_unroll.code_object)} B ELF64")
+    print(f"PASS [py-offline] @kiln.kernel GFX11 shared LDS + unroll(4): {len(py_lds_unroll.code_object)} B ELF64")
 
-    @amdoss.kernel(workgroup=(64, 1, 1), target="gfx942", lib_dir=lib_dir)
+    @kiln.kernel(workgroup=(64, 1, 1), target="gfx942", lib_dir=lib_dir)
     def py_vadd_gfx9(
         a: ConstGlobal[f32],
         b: ConstGlobal[f32],
@@ -85,9 +85,9 @@ def main() -> int:
 
     assert py_vadd_gfx9.code_object is not None and py_vadd_gfx9.code_object[:4] == b"\x7fELF"
     assert ".wave64" in py_vadd_gfx9.asm and "v_add_f32" in py_vadd_gfx9.asm
-    print(f"PASS [py-offline] @amdoss.kernel GFX942 vadd (wave64): {len(py_vadd_gfx9.code_object)} B ELF64")
+    print(f"PASS [py-offline] @kiln.kernel GFX942 vadd (wave64): {len(py_vadd_gfx9.code_object)} B ELF64")
 
-    @amdoss.kernel(workgroup=(64, 1, 1), target="gfx942", lib_dir=lib_dir)
+    @kiln.kernel(workgroup=(64, 1, 1), target="gfx942", lib_dir=lib_dir)
     def py_lds_unroll_gfx9(
         src: ConstGlobal[f32],
         dst: Global[f32],
@@ -105,9 +105,9 @@ def main() -> int:
 
     assert py_lds_unroll_gfx9.code_object is not None and "ds_read_b32" in py_lds_unroll_gfx9.asm
     assert "s_barrier" in py_lds_unroll_gfx9.asm
-    print(f"PASS [py-offline] @amdoss.kernel GFX942 shared LDS + unroll(4): {len(py_lds_unroll_gfx9.code_object)} B ELF64")
+    print(f"PASS [py-offline] @kiln.kernel GFX942 shared LDS + unroll(4): {len(py_lds_unroll_gfx9.code_object)} B ELF64")
 
-    @amdoss.kernel(target="aie2p", columns=8, lib_dir=lib_dir)
+    @kiln.kernel(target="aie2p", columns=8, lib_dir=lib_dir)
     def py_npu_sq7_8c(
         in_buf: ConstGlobal[i32, 8192, 32, 2],
         out_buf: Global[i32, 8192, 32, 2],
@@ -122,14 +122,14 @@ def main() -> int:
     assert "aie.device(npu2)" in py_npu_sq7_8c.mlir
     assert py_npu_sq7_8c.packed_bundles > 0
     print(
-        f"PASS [py-offline] @amdoss.kernel AIE2P 8-col sq7: {len(py_npu_sq7_8c.pdi)} B PDI, "
+        f"PASS [py-offline] @kiln.kernel AIE2P 8-col sq7: {len(py_npu_sq7_8c.pdi)} B PDI, "
         f"{py_npu_sq7_8c.bundle_count} bundles ({py_npu_sq7_8c.packed_bundles} VLIW-packed)"
     )
 
     # Live hardware execution when GPU/NPU are available
     try:
-        ctx = amdoss.Hetero(lib_dir=lib_dir)
-    except (amdoss.AmdossError, OSError) as exc:
+        ctx = kiln.Hetero(lib_dir=lib_dir)
+    except (kiln.KilnError, OSError) as exc:
         print(f"SKIP [py-live]: no accelerator ({exc})")
         return 77
 
@@ -151,7 +151,7 @@ def main() -> int:
                 live_arch = "GFX11"
                 try:
                     live_vadd.launch(ctx, a, b, c, n, grid=((n + 63) // 64, 1, 1))
-                except amdoss.AmdossError as exc:
+                except kiln.KilnError as exc:
                     if exc.errno != errno.ENOTSUP:
                         raise
                     live_vadd = py_vadd_gfx9
@@ -214,7 +214,7 @@ def main() -> int:
                     live_vadd.launch_async(ctx, a, b, c, n, grid=((n + 63) // 64, 1, 1), with_barrier=True)
                 ctx.wait_gpu()
                 dangling_graph = graph2  # Verify Hetero.close() tears down tracked graphs safely.
-            print(f"PASS [py-live] @amdoss.kernel {live_arch} vadd + LDS/unroll + async + graph replay ({n} floats)")
+            print(f"PASS [py-live] @kiln.kernel {live_arch} vadd + LDS/unroll + async + graph replay ({n} floats)")
 
         if ctx.has_npu:
             n = 8192
@@ -228,7 +228,7 @@ def main() -> int:
                 for i in range(n):
                     want = vi[i] * vi[i] + 7
                     assert vo[i] == want, f"NPU 8-col mismatch at {i}: got {vo[i]}, want {want}"
-            print(f"PASS [py-live] @amdoss.kernel AIE2P 8-col sq7 ({n} ints bit-exact)")
+            print(f"PASS [py-live] @kiln.kernel AIE2P 8-col sq7 ({n} ints bit-exact)")
 
     if dangling_graph is not None:
         try:

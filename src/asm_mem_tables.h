@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Generated from llvm-mc for gfx1151 by tools/asm/gen_mem_tables.py. */
-#ifndef AMDOSS_ASM_MEM_TABLES_H
-#define AMDOSS_ASM_MEM_TABLES_H
+#ifndef KILN_ASM_MEM_TABLES_H
+#define KILN_ASM_MEM_TABLES_H
 /* Role ids: 1 = VDST, 2 = VADDR, 3 = DATA0, 4 = DATA1. roles[] lists them
  * in assembly operand order. */
 struct ds_def { const char *name; uint8_t op, nroles, roles[4], two_offsets; };

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-#include "amdoss/npu_cdo.h"
-#include "amdoss/npu_irgen.h"
+#include "kiln/npu_cdo.h"
+#include "kiln/npu_irgen.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -28,9 +28,9 @@ static char *read_file(const char *path, size_t *size) {
 static int same_cdo(const char *a, size_t na, const char *b, size_t nb, int kind) {
     void *x = NULL, *y = NULL;
     size_t nx = 0, ny = 0;
-    int rc = amdoss_npu_cdo_generate(kind, a, na, &x, &nx);
-    if (rc) fprintf(stderr, "generated CDO: %s\n", amdoss_npu_cdo_last_error());
-    if (!rc) rc = amdoss_npu_cdo_generate(kind, b, nb, &y, &ny);
+    int rc = kiln_npu_cdo_generate(kind, a, na, &x, &nx);
+    if (rc) fprintf(stderr, "generated CDO: %s\n", kiln_npu_cdo_last_error());
+    if (!rc) rc = kiln_npu_cdo_generate(kind, b, nb, &y, &ny);
     int same = !rc && nx == ny && !memcmp(x, y, nx);
     free(x);
     free(y);
@@ -45,12 +45,12 @@ static int check_case(const char *root, const char *name) {
     snprintf(path, sizeof path, "%s/npu_irgen/%s/input_physical.mlir", root, name);
     char *vendor = read_file(path, &vendor_size);
     CHECK(placed && vendor);
-    int rc = amdoss_npu_irgen(placed, placed_size, &out, &out_size, error, sizeof error);
+    int rc = kiln_npu_irgen(placed, placed_size, &out, &out_size, error, sizeof error);
     if (rc) fprintf(stderr, "%s: %s\n", name, error);
     CHECK(!rc && out && strlen(out) == out_size);
-    for (int kind = AMDOSS_NPU_CDO_INIT; kind <= AMDOSS_NPU_CDO_ENABLE; ++kind)
+    for (int kind = KILN_NPU_CDO_INIT; kind <= KILN_NPU_CDO_ENABLE; ++kind)
         if (!same_cdo(out, out_size, vendor, vendor_size, kind)) {
-            const char *dump_dir = getenv("AMDOSS_IRGEN_DUMP");
+            const char *dump_dir = getenv("KILN_IRGEN_DUMP");
             if (dump_dir) {
                 char dump[512];
                 snprintf(dump, sizeof dump, "%s/%s.%d.mlir", dump_dir, name, kind);
@@ -76,10 +76,10 @@ static int check_symbols(const char *root) {
     snprintf(path, sizeof path, "%s/npu_irgen/vector_scalar_add_asm/placed.mlir", root);
     char *placed = read_file(path, &placed_size), *out = NULL, *ir = NULL;
     CHECK(placed);
-    int rc = amdoss_npu_irgen_symbols(placed, placed_size, &out, &size, error, sizeof error);
+    int rc = kiln_npu_irgen_symbols(placed, placed_size, &out, &size, error, sizeof error);
     if (rc) fprintf(stderr, "symbols: %s\n", error);
     CHECK(!rc && out && strlen(out) == size);
-    CHECK(!amdoss_npu_irgen(placed, placed_size, &ir, &ir_size, error, sizeof error));
+    CHECK(!kiln_npu_irgen(placed, placed_size, &ir, &ir_size, error, sizeof error));
     static const char *const pairs[][2] = {
         {".equ in_fwd_buff_0, 0x78000\n", "address = 32768 : i32, mem_bank = 2 : i32, sym_name = \"e3_buff_0_in_fwd\""},
         {".equ in_fwd_buff_1, 0x7c000\n", "address = 49152 : i32, mem_bank = 3 : i32, sym_name = \"e3_buff_1_in_fwd\""},
@@ -115,7 +115,7 @@ static int check_symbols(const char *root) {
         {0, 3, ".equ toW_buff_0, 0x70400\n"}, {0, 3, ".equ toW_prod_lock, 0x30\n"},
     };
     for (size_t i = 0; i < sizeof views / sizeof views[0]; ++i) {
-        rc = amdoss_npu_irgen_tile_symbols(placed, placed_size, views[i].col, views[i].row,
+        rc = kiln_npu_irgen_tile_symbols(placed, placed_size, views[i].col, views[i].row,
                                            &out, &size, error, sizeof error);
         CHECK(!rc && out);
         if (!strstr(out, views[i].line))
@@ -124,11 +124,11 @@ static int check_symbols(const char *root) {
         free(out);
     }
     /* Each core sees only its own ends; an undeclared tile is refused. */
-    CHECK(!amdoss_npu_irgen_tile_symbols(placed, placed_size, 1, 4, &out, &size, error, sizeof error));
+    CHECK(!kiln_npu_irgen_tile_symbols(placed, placed_size, 1, 4, &out, &size, error, sizeof error));
     CHECK(!strstr(out, "toS") && !strstr(out, "toE"));
     free(out);
     out = (char *)1;
-    CHECK(amdoss_npu_irgen_tile_symbols(placed, placed_size, 3, 3, &out, &size, error, sizeof error) == -ENOENT);
+    CHECK(kiln_npu_irgen_tile_symbols(placed, placed_size, 3, 3, &out, &size, error, sizeof error) == -ENOENT);
     CHECK(!out && strstr(error, "(3, 3)"));
     /* FIFO names that cannot be assembler symbols are refused. */
     static const char dashed[] =
@@ -136,21 +136,21 @@ static int check_symbols(const char *root) {
         "aie.objectfifo @a-b(%s, {%t}, 2 : i32) : !aie.objectfifo<memref<64xi32>>\n"
         "%c = aie.core(%t) { aie.end } aie.runtime_sequence(%a: memref<64xi32>) { } } }";
     out = NULL;
-    CHECK(amdoss_npu_irgen_symbols(dashed, sizeof dashed - 1, &out, &size, error, sizeof error) == -EINVAL);
+    CHECK(kiln_npu_irgen_symbols(dashed, sizeof dashed - 1, &out, &size, error, sizeof error) == -EINVAL);
     CHECK(!out && strstr(error, "a-b"));
     /* So are names too long for the assembler's symbol tokens. */
     static const char longer[] =
         "module { aie.device(npu2_1col) { %t = aie.tile(0, 2) %s = aie.tile(0, 0)\n"
         "aie.objectfifo @a_fifo_name_that_is_far_too_long_for_symbols(%s, {%t}, 2 : i32) : !aie.objectfifo<memref<64xi32>>\n"
         "%c = aie.core(%t) { aie.end } aie.runtime_sequence(%a: memref<64xi32>) { } } }";
-    CHECK(amdoss_npu_irgen_symbols(longer, sizeof longer - 1, &out, &size, error, sizeof error) == -EINVAL);
+    CHECK(kiln_npu_irgen_symbols(longer, sizeof longer - 1, &out, &size, error, sizeof error) == -EINVAL);
     CHECK(!out && strstr(error, "at most"));
     free(placed);
     return 0;
 }
 
 int main(void) {
-    const char *root = getenv("AMDOSS_TEST_FIXTURES_DIR");
+    const char *root = getenv("KILN_TEST_FIXTURES_DIR");
     if (!root) root = "tests/fixtures";
     if (check_symbols(root)) return 1;
     const char *cases[] = {"big", "ctl", "depth3", "direct", "linked", "lk_eq",
@@ -161,16 +161,16 @@ int main(void) {
     for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) failed |= check_case(root, cases[i]);
     char *out = (char *)1, error[64];
     size_t size = 1;
-    CHECK(amdoss_npu_irgen("module {", 8, &out, &size, error, sizeof error) < 0 && !out && !size && error[0]);
+    CHECK(kiln_npu_irgen("module {", 8, &out, &size, error, sizeof error) < 0 && !out && !size && error[0]);
     static const char bf16[] =
         "module { aie.device(npu2_1col) { %t = aie.tile(0, 2) %s = aie.tile(0, 0)\n"
         "aie.objectfifo @in(%s, {%t}, 2 : i32) : !aie.objectfifo<memref<64xbf16>>\n"
         "%c = aie.core(%t) { aie.end } aie.runtime_sequence(%a: memref<64xbf16>) { } } }";
-    CHECK(!amdoss_npu_irgen(bf16, sizeof bf16 - 1, &out, &size, error, sizeof error));
+    CHECK(!kiln_npu_irgen(bf16, sizeof bf16 - 1, &out, &size, error, sizeof error));
     CHECK(strstr(out, "memref<64xbf16>") && !strstr(out, "xi8>"));
     void *cdo = NULL;
     size_t cdo_size = 0;
-    CHECK(!amdoss_npu_cdo_generate(AMDOSS_NPU_CDO_INIT, out, size, &cdo, &cdo_size));
+    CHECK(!kiln_npu_cdo_generate(KILN_NPU_CDO_INIT, out, size, &cdo, &cdo_size));
     free(cdo);
     free(out);
     static const char names[] =
@@ -178,9 +178,9 @@ int main(void) {
         "aie.objectfifo @x(%s, {%t}, 2 : i32) : !aie.objectfifo<memref<64xi32>>\n"
         "aie.objectfifo @x_cons(%t, {%s}, 2 : i32) : !aie.objectfifo<memref<64xi32>>\n"
         "%c = aie.core(%t) { aie.end } aie.runtime_sequence(%a: memref<64xi32>) { } } }";
-    CHECK(!amdoss_npu_irgen(names, sizeof names - 1, &out, &size, error, sizeof error));
+    CHECK(!kiln_npu_irgen(names, sizeof names - 1, &out, &size, error, sizeof error));
     cdo = NULL;
-    CHECK(!amdoss_npu_cdo_generate(AMDOSS_NPU_CDO_INIT, out, size, &cdo, &cdo_size));
+    CHECK(!kiln_npu_cdo_generate(KILN_NPU_CDO_INIT, out, size, &cdo, &cdo_size));
     free(cdo);
     free(out);
     static const char ambiguous[] =
@@ -192,7 +192,7 @@ int main(void) {
         "aie.objectfifo.link [@a] -> [@b]([] [0]) aie.objectfifo.link [@c] -> [@d]([] [0])\n"
         "%k = aie.core(%t) { aie.end } aie.runtime_sequence(%x: memref<64xi32>) { "
         "%0 = aiex.dma_configure_task_for @b { aie.end } } } }";
-    CHECK(!amdoss_npu_irgen(ambiguous, sizeof ambiguous - 1, &out, &size, error, sizeof error));
+    CHECK(!kiln_npu_irgen(ambiguous, sizeof ambiguous - 1, &out, &size, error, sizeof error));
     CHECK(strstr(out, "@a_shim_alloc") && !strstr(out, "@b_shim_alloc"));
     free(out);
     return failed;

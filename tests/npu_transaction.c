@@ -15,14 +15,14 @@ int main(void)
   memcpy(original, txn, sizeof(txn));
   size_t count = sizeof(txn) / sizeof(*txn);
   uint64_t address[] = {0, UINT64_C(0x0000567800001000)};
-  CHECK(!amdoss_npu_transaction_resolve_ddr_patches(txn, &count, address, 2,
+  CHECK(!kiln_npu_transaction_resolve_ddr_patches(txn, &count, address, 2,
                                                      UINT64_C(0x80000000)));
   CHECK(count == 10 && txn[2] == 1 && txn[3] == 40);
   CHECK(txn[8] == 0x80001020 && txn[9] == 0xffff5678);
   uint32_t bad[] = {0x0100, 0, 0, 16}; count = 4;
-  CHECK(amdoss_npu_transaction_resolve_ddr_patches(bad, &count, address, 2, 0) == 0);
+  CHECK(kiln_npu_transaction_resolve_ddr_patches(bad, &count, address, 2, 0) == 0);
   uint32_t unknown[] = {0x0100, 0, 1, 20, 0xff}; count = 5;
-  CHECK(amdoss_npu_transaction_resolve_ddr_patches(unknown, &count, address, 2, 0) == -EINVAL);
+  CHECK(kiln_npu_transaction_resolve_ddr_patches(unknown, &count, address, 2, 0) == -EINVAL);
   /* Each failure must preserve both the caller buffer and its word count. */
   const struct { unsigned index; uint32_t value; int error; } cases[] = {
     {0, 0x0200, -ENOTSUP}, {2, 3, -EINVAL}, {3, 87, -EINVAL},
@@ -36,14 +36,14 @@ int main(void)
     invalid[cases[i].index] = cases[i].value;
     memcpy(saved, invalid, sizeof(saved));
     count = 22;
-    CHECK(amdoss_npu_transaction_resolve_ddr_patches(invalid, &count, address, 2, 0)
+    CHECK(kiln_npu_transaction_resolve_ddr_patches(invalid, &count, address, 2, 0)
           == cases[i].error);
     CHECK(count == 22 && !memcmp(saved, invalid, sizeof(saved)));
   }
   memcpy(txn, original, sizeof(txn));
   count = 22;
   address[1] = UINT64_MAX;
-  CHECK(amdoss_npu_transaction_resolve_ddr_patches(txn, &count, address, 2, 1) == -ERANGE);
+  CHECK(kiln_npu_transaction_resolve_ddr_patches(txn, &count, address, 2, 1) == -ERANGE);
   CHECK(count == 22 && !memcmp(txn, original, sizeof(txn)));
   return 0;
 }

@@ -191,8 +191,8 @@ def corpus_lines():
 def main():
     print("/* SPDX-License-Identifier: MIT */")
     print("/* Generated from llvm-mc for gfx942 by tools/asm/gen_gfx9_mem_tables.py. */")
-    print("#ifndef AMDOSS_ASM_GFX9_MEM_TABLES_H")
-    print("#define AMDOSS_ASM_GFX9_MEM_TABLES_H")
+    print("#ifndef KILN_ASM_GFX9_MEM_TABLES_H")
+    print("#define KILN_ASM_GFX9_MEM_TABLES_H")
     print("static const struct ds_def gfx9_ds_defs[] = {")
     for mnem, op, roles, two in ds_table():
         print('    { "%s", 0x%02X, %d, { %s }, %d },' % (mnem, op, len(roles),

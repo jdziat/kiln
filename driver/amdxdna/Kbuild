@@ -2,11 +2,11 @@
 #
 # Copyright (C) 2022-2025, Advanced Micro Devices, Inc.
 #
-# Kbuild for the amdoss replacement module: the buildable, renamed copy of the
-# amdxdna source of record. The module and its single object are named amdoss
+# Kbuild for the kiln replacement module: the buildable, renamed copy of the
+# amdxdna source of record. The module and its single object are named kiln
 # (not amdxdna) so this is a different module from the stock amdxdna and can be
 # loaded alongside it. Object list mirrors the pristine PCI build, plus our
-# identity object amdoss_identity.o.
+# identity object kiln_identity.o.
 
 ROOT := $(src)
 
@@ -23,8 +23,8 @@ ccflags-y += -g -Werror
 
 ccflags-${UMQ_HELLO_TEST} += -DUMQ_HELLO_TEST
 
-obj-m	+= amdoss.o
-amdoss-y := \
+obj-m	+= kiln.o
+kiln-y := \
 	amdxdna_ctx.o \
 	amdxdna_dpt.o \
 	amdxdna_drm.o \
@@ -38,9 +38,9 @@ amdoss-y := \
 	amdxdna_carvedout_buf.o \
 	amdxdna_gem.o \
 	amdxdna_cma_buf.o \
-	amdoss_identity.o \
+	kiln_identity.o \
 
-amdoss-$(OFT_CONFIG_AMDXDNA_PCI) += \
+kiln-$(OFT_CONFIG_AMDXDNA_PCI) += \
 	aie2_smu.o \
 	aie2_psp.o \
 	aie2_ctx.o \
@@ -74,7 +74,7 @@ amdoss-$(OFT_CONFIG_AMDXDNA_PCI) += \
 	amdxdna_pci_drv.o \
 	amdxdna_xen.o \
 
-amdoss-$(OFT_CONFIG_AMDXDNA_OF) += \
+kiln-$(OFT_CONFIG_AMDXDNA_OF) += \
 	ve2_of.o \
 	ve2_regs.o \
 	amdxdna_of_drv.o \
@@ -85,6 +85,6 @@ amdoss-$(OFT_CONFIG_AMDXDNA_OF) += \
 	ve2_debug.o
 
 # Helper functions for amdxdna development, but not for upstreaming
-amdoss-y += amdxdna_devel.o
+kiln-y += amdxdna_devel.o
 
 -include $(src)/extra_drv.mk

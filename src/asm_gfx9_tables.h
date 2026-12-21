@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Generated from llvm-mc for gfx942 by tools/asm/gen_gfx9_tables.py. */
-#ifndef AMDOSS_ASM_GFX9_TABLES_H
-#define AMDOSS_ASM_GFX9_TABLES_H
+#ifndef KILN_ASM_GFX9_TABLES_H
+#define KILN_ASM_GFX9_TABLES_H
 static const struct name_op gfx9_sop1_defs[] = {
     { "s_abs_i32", 0x30 },
     { "s_and_saveexec_b64", 0x20 },

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Run a real MLIR-AIE compute design on the NPU through the amdoss library.
+"""Run a real MLIR-AIE compute design on the NPU through the kiln library.
 
 This is the vector_scalar_add example: one AIE core reads 32-element tiles,
 adds 1 to each element and writes them back. Unlike the passthrough example
@@ -8,7 +8,7 @@ this exercises the AIE cores, not just the DMA engines, and it checks the
 computed values instead of a byte-for-byte copy.
 
 Usage:
-    npu_vector_add.py libamdoss_npu.so main.pdi insts.bin
+    npu_vector_add.py libkiln_npu.so main.pdi insts.bin
 """
 import argparse
 import ctypes as C
@@ -32,7 +32,7 @@ def main():
     ptr, u32, u64, size = C.c_void_p, C.c_uint32, C.c_uint64, C.c_size_t
 
     def bind(name, types, result=C.c_int):
-        fn = getattr(lib, "amdoss_npu_" + name)
+        fn = getattr(lib, "kiln_npu_" + name)
         fn.argtypes, fn.restype = types, result
         return fn
 
