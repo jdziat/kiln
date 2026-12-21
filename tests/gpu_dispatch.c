@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Runs c[i] = a[i] + b[i] on the GPU's compute queue and checks every result. */
-#include <amdoss/gpu.h>
+#include <kiln/gpu.h>
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,37 +26,37 @@ static const uint32_t vector_add[] = { 0x84088607, 0x360000ff, 0x000003ff, 0x4a0
 #define COUNT 100003u /* not a multiple of the workgroup size */
 
 int main(void) {
-    amdoss_gpu *gpu = NULL;
-    amdoss_gpu_buffer *code = NULL, *a = NULL, *b = NULL, *c = NULL;
+    kiln_gpu *gpu = NULL;
+    kiln_gpu_buffer *code = NULL, *a = NULL, *b = NULL, *c = NULL;
     void *map = NULL;
-    int r = amdoss_gpu_open(NULL, &gpu);
+    int r = kiln_gpu_open(NULL, &gpu);
     if (r) return r == -ENOENT || r == -EACCES || r == -ENODEV ? 77 : 1;
     const uint64_t bytes = COUNT * sizeof(uint32_t);
-    if ((r = amdoss_gpu_buffer_alloc(gpu, 4096, AMDOSS_GPU_HEAP_GTT, &code)) ||
-        (r = amdoss_gpu_buffer_alloc(gpu, bytes, AMDOSS_GPU_HEAP_GTT, &a)) ||
-        (r = amdoss_gpu_buffer_alloc(gpu, bytes, AMDOSS_GPU_HEAP_GTT, &b)) ||
-        (r = amdoss_gpu_buffer_alloc(gpu, bytes + 4, AMDOSS_GPU_HEAP_VRAM, &c))) goto fail;
-    if ((r = amdoss_gpu_buffer_map(code, &map))) goto fail;
+    if ((r = kiln_gpu_buffer_alloc(gpu, 4096, KILN_GPU_HEAP_GTT, &code)) ||
+        (r = kiln_gpu_buffer_alloc(gpu, bytes, KILN_GPU_HEAP_GTT, &a)) ||
+        (r = kiln_gpu_buffer_alloc(gpu, bytes, KILN_GPU_HEAP_GTT, &b)) ||
+        (r = kiln_gpu_buffer_alloc(gpu, bytes + 4, KILN_GPU_HEAP_VRAM, &c))) goto fail;
+    if ((r = kiln_gpu_buffer_map(code, &map))) goto fail;
     memcpy(map, vector_add, sizeof(vector_add));
-    if ((r = amdoss_gpu_buffer_unmap(code)) || (r = amdoss_gpu_buffer_map(a, &map))) goto fail;
+    if ((r = kiln_gpu_buffer_unmap(code)) || (r = kiln_gpu_buffer_map(a, &map))) goto fail;
     for (uint32_t i = 0; i < COUNT; ++i) ((uint32_t *)map)[i] = i * 3u;
-    if ((r = amdoss_gpu_buffer_unmap(a)) || (r = amdoss_gpu_buffer_map(b, &map))) goto fail;
+    if ((r = kiln_gpu_buffer_unmap(a)) || (r = kiln_gpu_buffer_map(b, &map))) goto fail;
     for (uint32_t i = 0; i < COUNT; ++i) ((uint32_t *)map)[i] = 0x10000000u - i;
-    if ((r = amdoss_gpu_buffer_unmap(b)) || (r = amdoss_gpu_buffer_map(c, &map))) goto fail;
+    if ((r = kiln_gpu_buffer_unmap(b)) || (r = kiln_gpu_buffer_map(c, &map))) goto fail;
     memset(map, 0xcd, bytes + 4);
-    if ((r = amdoss_gpu_buffer_unmap(c))) goto fail;
+    if ((r = kiln_gpu_buffer_unmap(c))) goto fail;
 
-    uint64_t pa = amdoss_gpu_buffer_address(a), pb = amdoss_gpu_buffer_address(b);
-    uint64_t pc = amdoss_gpu_buffer_address(c);
+    uint64_t pa = kiln_gpu_buffer_address(a), pb = kiln_gpu_buffer_address(b);
+    uint64_t pc = kiln_gpu_buffer_address(c);
     uint32_t user[7] = { (uint32_t)pa, (uint32_t)(pa >> 32), (uint32_t)pb, (uint32_t)(pb >> 32),
                          (uint32_t)pc, (uint32_t)(pc >> 32), COUNT };
-    amdoss_gpu_buffer *buffers[] = { a, b, c };
-    struct amdoss_gpu_dispatch dispatch = {
+    kiln_gpu_buffer *buffers[] = { a, b, c };
+    struct kiln_gpu_dispatch dispatch = {
         .code = code, .vgpr_count = 4, .user_data = user, .user_data_count = 7,
         .workgroup_size = { 64, 1, 1 }, .grid_workgroups = { (COUNT + 63) / 64, 1, 1 },
         .buffers = buffers, .buffer_count = 3 };
-    if ((r = amdoss_gpu_dispatch(gpu, &dispatch))) goto fail;
-    if ((r = amdoss_gpu_buffer_map(c, &map))) goto fail;
+    if ((r = kiln_gpu_dispatch(gpu, &dispatch))) goto fail;
+    if ((r = kiln_gpu_buffer_map(c, &map))) goto fail;
     for (uint32_t i = 0; i < COUNT; ++i) {
         uint32_t want = i * 3u + 0x10000000u - i;
         if (((uint32_t *)map)[i] != want) {
@@ -66,17 +66,17 @@ int main(void) {
     }
     /* The bounds check must keep the shader from writing past n. */
     if (((uint32_t *)map)[COUNT] != 0xcdcdcdcdu) { r = -EIO; goto fail; }
-    if ((r = amdoss_gpu_buffer_unmap(c))) goto fail;
+    if ((r = kiln_gpu_buffer_unmap(c))) goto fail;
 
     dispatch.code_offset = 4;
-    if (amdoss_gpu_dispatch(gpu, &dispatch) != -EINVAL) { r = -EIO; goto fail; }
+    if (kiln_gpu_dispatch(gpu, &dispatch) != -EINVAL) { r = -EIO; goto fail; }
     printf("PASS: GPU computed %u vector-add results\n", COUNT);
-    amdoss_gpu_buffer_free(c); amdoss_gpu_buffer_free(b); amdoss_gpu_buffer_free(a);
-    amdoss_gpu_buffer_free(code); amdoss_gpu_close(gpu);
+    kiln_gpu_buffer_free(c); kiln_gpu_buffer_free(b); kiln_gpu_buffer_free(a);
+    kiln_gpu_buffer_free(code); kiln_gpu_close(gpu);
     return 0;
 fail:
     if (r != -ENOTSUP) fprintf(stderr, "gpu dispatch failed: %d\n", r);
-    amdoss_gpu_buffer_free(c); amdoss_gpu_buffer_free(b); amdoss_gpu_buffer_free(a);
-    amdoss_gpu_buffer_free(code); amdoss_gpu_close(gpu);
+    kiln_gpu_buffer_free(c); kiln_gpu_buffer_free(b); kiln_gpu_buffer_free(a);
+    kiln_gpu_buffer_free(code); kiln_gpu_close(gpu);
     return r == -ENOTSUP ? 77 : 1;
 }

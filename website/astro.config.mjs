@@ -3,7 +3,7 @@ import starlight from '@astrojs/starlight';
 
 export default defineConfig({
   site: 'https://jdziat.github.io',
-  base: '/amd-gpu-npu-oss',
+  base: '/kiln',
   outDir: '../public',
   trailingSlash: 'always',
   image: {
@@ -11,27 +11,27 @@ export default defineConfig({
   },
   integrations: [
     starlight({
-      title: 'amdoss',
+      title: 'kiln',
       description: 'Zero-dependency C11 runtime, standalone GPU/NPU compiler toolchain, and kernel driver suite for AMD GPUs and XDNA NPUs on Linux.',
       logo: {
         src: './assets/mark.svg',
-        alt: 'amdoss',
+        alt: 'kiln',
       },
       favicon: '/assets/favicon.svg',
       social: [
         {
           icon: 'github',
           label: 'GitHub',
-          href: 'https://github.com/jdziat/amd-gpu-npu-oss',
+          href: 'https://github.com/jdziat/kiln',
         },
       ],
       editLink: {
-        baseUrl: 'https://github.com/jdziat/amd-gpu-npu-oss/blob/main/',
+        baseUrl: 'https://github.com/jdziat/kiln/blob/main/',
       },
       components: {
         PageTitle: './src/components/PageTitle.astro',
       },
-      customCss: ['./src/styles/amdoss.css'],
+      customCss: ['./src/styles/kiln.css'],
       expressiveCode: {
         themes: ['github-dark-default', 'github-light-default'],
         styleOverrides: {
@@ -57,7 +57,7 @@ export default defineConfig({
           tag: 'meta',
           attrs: {
             property: 'og:image',
-            content: 'https://jdziat.github.io/amd-gpu-npu-oss/assets/social.png',
+            content: 'https://jdziat.github.io/kiln/assets/social.png',
           },
         },
         {

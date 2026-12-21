@@ -1,7 +1,7 @@
-# Run amdoss-aie2p-as the way a user would and check its output and errors.
+# Run kiln-aie2p-as the way a user would and check its output and errors.
 execute_process(COMMAND ${AS} --raw -o ${OUT} ${SRC} RESULT_VARIABLE rc)
 if(NOT rc EQUAL 0)
-  message(FATAL_ERROR "amdoss-aie2p-as failed: ${rc}")
+  message(FATAL_ERROR "kiln-aie2p-as failed: ${rc}")
 endif()
 execute_process(COMMAND ${CMAKE_COMMAND} -E compare_files ${OUT} ${REF} RESULT_VARIABLE rc)
 if(NOT rc EQUAL 0)

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "amdoss/npu_insts.h"
+#include "kiln/npu_insts.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,8 +31,8 @@ static int matches_vendor(const char *dir, const char *design) {
     void *got = NULL;
     int ok = 0;
     if (mlir && want) {
-        int rc = amdoss_npu_insts_generate((const char *)mlir, mlir_size, NULL, &got, &got_size);
-        if (rc) fprintf(stderr, "FAIL %s: %s\n", design, amdoss_npu_insts_last_error());
+        int rc = kiln_npu_insts_generate((const char *)mlir, mlir_size, NULL, &got, &got_size);
+        if (rc) fprintf(stderr, "FAIL %s: %s\n", design, kiln_npu_insts_last_error());
         else if (got_size != want_size || memcmp(got, want, want_size))
             fprintf(stderr, "FAIL %s: stream differs from the vendor insts.bin\n", design);
         else ok = 1;
@@ -46,14 +46,14 @@ static int matches_vendor(const char *dir, const char *design) {
 static int rejects(const char *mlir, const char *needle) {
     void *out = NULL;
     size_t size = 0;
-    int rc = amdoss_npu_insts_generate(mlir, strlen(mlir), NULL, &out, &size);
+    int rc = kiln_npu_insts_generate(mlir, strlen(mlir), NULL, &out, &size);
     free(out);
     if (rc == 0 || out != NULL) {
         fprintf(stderr, "FAIL accepted invalid IR (%s)\n", needle);
         return 0;
     }
-    if (!strstr(amdoss_npu_insts_last_error(), needle)) {
-        fprintf(stderr, "FAIL wrong error for %s: %s\n", needle, amdoss_npu_insts_last_error());
+    if (!strstr(kiln_npu_insts_last_error(), needle)) {
+        fprintf(stderr, "FAIL wrong error for %s: %s\n", needle, kiln_npu_insts_last_error());
         return 0;
     }
     return 1;
@@ -68,7 +68,7 @@ static int write32_layout(void) {
     void *out = NULL;
     size_t size = 0;
     int ok = 0;
-    if (amdoss_npu_insts_generate(mlir, strlen(mlir), NULL, &out, &size) == 0 && size == 40) {
+    if (kiln_npu_insts_generate(mlir, strlen(mlir), NULL, &out, &size) == 0 && size == 40) {
         const unsigned *w = out;
         ok = w[0] == 0x06040100u && w[2] == 1 && w[3] == 40 && w[4] == 0 && w[6] == 100782612u &&
              w[8] == 7 && w[9] == 24;
@@ -79,8 +79,8 @@ static int write32_layout(void) {
 }
 
 int main(void) {
-    const char *dir = getenv("AMDOSS_TEST_FIXTURES_DIR");
-    if (!dir) { fprintf(stderr, "AMDOSS_TEST_FIXTURES_DIR is not set\n"); return 2; }
+    const char *dir = getenv("KILN_TEST_FIXTURES_DIR");
+    if (!dir) { fprintf(stderr, "KILN_TEST_FIXTURES_DIR is not set\n"); return 2; }
     int failures = 0;
     failures += !matches_vendor(dir, "npu_vector_add_insts");
     failures += !matches_vendor(dir, "npu_passthrough_insts");

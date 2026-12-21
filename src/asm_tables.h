@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Generated from llvm-mc for gfx1151 by tools/asm/gen_asm_tables.py. */
-#ifndef AMDOSS_ASM_TABLES_H
-#define AMDOSS_ASM_TABLES_H
+#ifndef KILN_ASM_TABLES_H
+#define KILN_ASM_TABLES_H
 static const struct name_op sop1_defs[] = {
     { "s_abs_i32", 0x15 },
     { "s_and_not0_saveexec_b32", 0x2C },

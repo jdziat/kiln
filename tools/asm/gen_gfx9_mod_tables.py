@@ -68,8 +68,8 @@ def main():
             rows[name] |= bit
     print("/* SPDX-License-Identifier: MIT */")
     print("/* Generated from llvm-mc for gfx942 by tools/asm/gen_gfx9_mod_tables.py. */")
-    print("#ifndef AMDOSS_ASM_GFX9_MOD_TABLES_H")
-    print("#define AMDOSS_ASM_GFX9_MOD_TABLES_H")
+    print("#ifndef KILN_ASM_GFX9_MOD_TABLES_H")
+    print("#define KILN_ASM_GFX9_MOD_TABLES_H")
     print("static const struct name_op gfx9_vop3_mod_defs[] = {")
     for name in sorted(rows):
         print('    { "%s", 0x%X },' % (name, rows[name]))

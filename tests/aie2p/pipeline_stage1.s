@@ -3,7 +3,7 @@
 // mid is a core-to-core FIFO whose ring lives in this tile's memory; the
 // stage-2 core reads it through its south memory view. Structure, timing
 // and lock protocol follow square_plus7.s. Names come from
-// amdoss-npu-irgen --symbols --tile 0,2.
+// kiln-npu-irgen --symbols --tile 0,2.
 __start:
 	mova r0, #0x1
 	mova r1, #-0x1

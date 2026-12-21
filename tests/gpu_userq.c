@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Checks amdoss_gpu_user_queue_supported against the driver's own behaviour.
+ * Checks kiln_gpu_user_queue_supported against the driver's own behaviour.
  *
  * The accessor is only worth having if it agrees with reality, so for each IP
  * type this test compares its answer with an actual DRM_AMDGPU_USERQ create
@@ -17,8 +17,8 @@
 #include <sys/ioctl.h>
 #include <stdint.h>
 
-#include "amdoss/gpu.h"
-#include "amdoss/uapi/amdgpu_drm.h"
+#include "kiln/gpu.h"
+#include "kiln/uapi/amdgpu_drm.h"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); return 1; } } while (0)
 
@@ -26,19 +26,19 @@
 #define ENOTSUPP_ 524
 
 int main(void) {
-    amdoss_gpu *gpu = NULL;
-    if (amdoss_gpu_open(NULL, &gpu) != 0) return 77;   /* no GPU here */
+    kiln_gpu *gpu = NULL;
+    if (kiln_gpu_open(NULL, &gpu) != 0) return 77;   /* no GPU here */
 
     /* Argument checking. */
     int supported = -1;
-    CHECK(amdoss_gpu_user_queue_supported(gpu, AMDGPU_HW_IP_GFX, NULL) == -EINVAL);
-    CHECK(amdoss_gpu_user_queue_supported(gpu, 32, &supported) == -EINVAL);
+    CHECK(kiln_gpu_user_queue_supported(gpu, AMDGPU_HW_IP_GFX, NULL) == -EINVAL);
+    CHECK(kiln_gpu_user_queue_supported(gpu, 32, &supported) == -EINVAL);
     CHECK(supported == -1);
 
     /* The accessor must answer for every IP type the UAPI names. */
     for (uint32_t ip = 0; ip < AMDGPU_HW_IP_NUM; ip++) {
         supported = -1;
-        int r = amdoss_gpu_user_queue_supported(gpu, ip, &supported);
+        int r = kiln_gpu_user_queue_supported(gpu, ip, &supported);
         CHECK(r == 0);
         CHECK(supported == 0 || supported == 1);
 
@@ -48,7 +48,7 @@ int main(void) {
         u.in.op = AMDGPU_USERQ_OP_CREATE;
         u.in.ip_type = ip;
         errno = 0;
-        int rc = ioctl(amdoss_gpu_fd(gpu), DRM_IOCTL_AMDGPU_USERQ, &u);
+        int rc = ioctl(kiln_gpu_fd(gpu), DRM_IOCTL_AMDGPU_USERQ, &u);
         int refused_unsupported = (rc != 0 && errno == ENOTSUPP_);
         if (supported)
             CHECK(!refused_unsupported);
@@ -56,7 +56,7 @@ int main(void) {
             CHECK(rc != 0);
     }
 
-    amdoss_gpu_close(gpu);
-    printf("PASS: amdoss_gpu_user_queue_supported agrees with DRM_AMDGPU_USERQ\n");
+    kiln_gpu_close(gpu);
+    printf("PASS: kiln_gpu_user_queue_supported agrees with DRM_AMDGPU_USERQ\n");
     return 0;
 }

@@ -71,7 +71,7 @@ def main():
     ptr, u32, u64, size = C.c_void_p, C.c_uint32, C.c_uint64, C.c_size_t
 
     def bind(name, types, result=C.c_int):
-        fn = getattr(lib, "amdoss_npu_" + name)
+        fn = getattr(lib, "kiln_npu_" + name)
         fn.argtypes, fn.restype = types, result
         return fn
 

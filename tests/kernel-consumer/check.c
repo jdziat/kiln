@@ -1,5 +1,5 @@
 /* Check the consumer's kernels. argv[1] is the GPU code object built by
- * amdoss_add_gpu_kernel(), argv[2] is the one built by amdoss_compile_kernel();
+ * kiln_add_gpu_kernel(), argv[2] is the one built by kiln_compile_kernel();
  * the NPU images are embedded through consumer_kernel.h and consumer_cc_npu.h. */
 #include "consumer_kernel.h"
 #include "consumer_cc_npu.h"
@@ -55,6 +55,6 @@ int main(int argc, char **argv)
   CHECK(consumer_cc_npu_INSTS_SIZE > 0u && consumer_cc_npu_INSTS_SIZE % 4u == 0u);
   CHECK(sizeof(consumer_cc_npu_pdi) == consumer_cc_npu_PDI_SIZE);
   CHECK(sizeof(consumer_cc_npu_insts) == consumer_cc_npu_INSTS_SIZE);
-  printf("PASS: installed amdoss built GPU + NPU images via amdoss_add_* and amdoss_compile_kernel\n");
+  printf("PASS: installed kiln built GPU + NPU images via kiln_add_* and kiln_compile_kernel\n");
   return 0;
 }

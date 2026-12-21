@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: MIT */
-/* GFX11 GPU backend for libamdoss_ir:
+/* GFX11 GPU backend for libkiln_ir:
  * - Structured EXEC-mask lowering with per-loop break_mask & cont_mask SGPRs
  * - Separate SGPR + VGPR linear-scan register allocators with 1/2/4/8-reg tuples
  * - Dataflow s_waitcnt (vmcnt/lgkmcnt), s_waitcnt_vscnt, and s_waitcnt_depctr
  * - Safe partial-EXEC wave reductions via ds_bpermute_b32
  * - Bitwise RNE bf16 <-> f32 and wave32 v_wmma_f32_16x16x16_f16
- * - Direct verification via amdoss_gfx11_check_hazards() + amdoss_co_assemble_source() */
+ * - Direct verification via kiln_gfx11_check_hazards() + kiln_co_assemble_source() */
 #include "ir_internal.h"
-#include "amdoss/codeobj.h"
+#include "kiln/codeobj.h"
 
 #include <errno.h>
 
@@ -40,7 +40,7 @@ struct gfx11_cf {
 };
 
 struct gfx11_emit_ctx {
-    const amdoss_ir_kernel *k;
+    const kiln_ir_kernel *k;
     struct ir_strbuf *sb;
     struct reg_loc *locs;
     uint32_t n;
@@ -72,10 +72,10 @@ struct gfx11_emit_ctx {
     int error;
 };
 
-static uint8_t reg_width_for_type(enum amdoss_ir_type t) {
-    if (t == AMDOSS_IR_PTR_GLOBAL || t == AMDOSS_IR_I64 || t == AMDOSS_IR_U64) return 2u;
-    if (t == AMDOSS_IR_F32X4 || t == AMDOSS_IR_U32X4) return 4u;
-    if (t == AMDOSS_IR_F32X8 || t == AMDOSS_IR_F16X16) return 8u;
+static uint8_t reg_width_for_type(enum kiln_ir_type t) {
+    if (t == KILN_IR_PTR_GLOBAL || t == KILN_IR_I64 || t == KILN_IR_U64) return 2u;
+    if (t == KILN_IR_F32X4 || t == KILN_IR_U32X4) return 4u;
+    if (t == KILN_IR_F32X8 || t == KILN_IR_F16X16) return 8u;
     return 1u;
 }
 
@@ -198,7 +198,7 @@ static void flush_all_waits(struct gfx11_emit_ctx *c, int flush_vscnt) {
     }
 }
 
-static void wait_val(struct gfx11_emit_ctx *c, amdoss_ir_val v, int for_mem_saddr) {
+static void wait_val(struct gfx11_emit_ctx *c, kiln_ir_val v, int for_mem_saddr) {
     if (!v || v > c->n) return;
     struct reg_loc loc = c->locs[v];
     if (loc.bank == 'v') wait_vgpr(c, loc.reg, loc.width);
@@ -219,7 +219,7 @@ static void clear_sgpr_dirty(struct gfx11_emit_ctx *c, uint16_t base, uint8_t wi
 }
 
 /* Move any SSA value into a VGPR (returns its VGPR if already in 'v', else copies into scratch). */
-static uint16_t ensure_vgpr(struct gfx11_emit_ctx *c, amdoss_ir_val v, uint16_t scratch) {
+static uint16_t ensure_vgpr(struct gfx11_emit_ctx *c, kiln_ir_val v, uint16_t scratch) {
     wait_val(c, v, 0);
     struct reg_loc loc = c->locs[v];
     if (loc.bank == 'v') return loc.reg;
@@ -229,7 +229,7 @@ static uint16_t ensure_vgpr(struct gfx11_emit_ctx *c, amdoss_ir_val v, uint16_t 
 }
 
 /* Move any 64-bit SSA value into a contiguous VGPR pair (returns reg if already 'v', else scratch). */
-static uint16_t ensure_vgpr64(struct gfx11_emit_ctx *c, amdoss_ir_val v, uint16_t scratch_lo) {
+static uint16_t ensure_vgpr64(struct gfx11_emit_ctx *c, kiln_ir_val v, uint16_t scratch_lo) {
     wait_val(c, v, 0);
     struct reg_loc loc = c->locs[v];
     if (loc.bank == 'v' && loc.width == 2u) return loc.reg;
@@ -244,7 +244,7 @@ static uint16_t ensure_vgpr64(struct gfx11_emit_ctx *c, amdoss_ir_val v, uint16_
     return scratch_lo;
 }
 
-static void format_operand(const struct gfx11_emit_ctx *c, amdoss_ir_val v,
+static void format_operand(const struct gfx11_emit_ctx *c, kiln_ir_val v,
                            char buf[32]) {
     struct reg_loc loc = c->locs[v];
     if (loc.width == 1u) {
@@ -273,8 +273,8 @@ static int find_free_tuple(const uint8_t *busy, uint32_t limit, uint32_t start,
     return -ENOSPC;
 }
 
-static int allocate_registers(struct gfx11_emit_ctx *c, struct amdoss_ir_diag *diag) {
-    const amdoss_ir_kernel *k = c->k;
+static int allocate_registers(struct gfx11_emit_ctx *c, struct kiln_ir_diag *diag) {
+    const kiln_ir_kernel *k = c->k;
     uint32_t n = k->inst_count;
 
     uint32_t *def_pos = calloc((size_t)n + 1u, sizeof(*def_pos));
@@ -296,28 +296,28 @@ static int allocate_registers(struct gfx11_emit_ctx *c, struct amdoss_ir_diag *d
     for (uint32_t i = 0; i < n; ++i) {
         const struct ir_inst *in = &k->insts[i];
         if (in->dead) continue;
-        if (in->op == AMDOSS_IR_OP_BUILTIN) {
-            if (in->imm_u32 == AMDOSS_IR_BUILTIN_WORKGROUP_ID_X) c->use_wg_x = 1;
-            if (in->imm_u32 == AMDOSS_IR_BUILTIN_WORKGROUP_ID_Y) c->use_wg_y = 1;
-            if (in->imm_u32 == AMDOSS_IR_BUILTIN_WORKGROUP_ID_Z) c->use_wg_z = 1;
+        if (in->op == KILN_IR_OP_BUILTIN) {
+            if (in->imm_u32 == KILN_IR_BUILTIN_WORKGROUP_ID_X) c->use_wg_x = 1;
+            if (in->imm_u32 == KILN_IR_BUILTIN_WORKGROUP_ID_Y) c->use_wg_y = 1;
+            if (in->imm_u32 == KILN_IR_BUILTIN_WORKGROUP_ID_Z) c->use_wg_z = 1;
         }
-        if (in->op == AMDOSS_IR_OP_LOOP_BEGIN) {
+        if (in->op == KILN_IR_OP_LOOP_BEGIN) {
             cf_stack[sp] = i + 1u;
             cf_kind[sp++] = 1u;
             cur_loops++;
             if (cur_loops > max_loops) max_loops = cur_loops;
-        } else if (in->op == AMDOSS_IR_OP_LOOP_END && sp > 0u) {
+        } else if (in->op == KILN_IR_OP_LOOP_END && sp > 0u) {
             sp--;
             loop_end_of[cf_stack[sp]] = i + 1u;
             cur_loops--;
-        } else if (in->op == AMDOSS_IR_OP_IF_BEGIN) {
+        } else if (in->op == KILN_IR_OP_IF_BEGIN) {
             cf_stack[sp] = i + 1u;
-            cf_kind[sp++] = (in->scope == AMDOSS_IR_LANE) ? 2u : 0u;
-            if (in->scope == AMDOSS_IR_LANE) {
+            cf_kind[sp++] = (in->scope == KILN_IR_LANE) ? 2u : 0u;
+            if (in->scope == KILN_IR_LANE) {
                 cur_div_if++;
                 if (cur_div_if > max_div_if) max_div_if = cur_div_if;
             }
-        } else if (in->op == AMDOSS_IR_OP_IF_END && sp > 0u) {
+        } else if (in->op == KILN_IR_OP_IF_END && sp > 0u) {
             sp--;
             if (cf_kind[sp] == 2u) {
                 div_end_of[cf_stack[sp]] = i + 1u;
@@ -330,8 +330,8 @@ static int allocate_registers(struct gfx11_emit_ctx *c, struct amdoss_ir_diag *d
     for (uint32_t i = 0; i < n; ++i) {
         const struct ir_inst *in = &k->insts[i];
         if (in->dead) continue;
-        amdoss_ir_val id = i + 1u;
-        if (in->type != AMDOSS_IR_VOID || in->op == AMDOSS_IR_OP_SLOT_ALLOC) {
+        kiln_ir_val id = i + 1u;
+        if (in->type != KILN_IR_VOID || in->op == KILN_IR_OP_SLOT_ALLOC) {
             def_pos[id] = id;
             last_use[id] = id;
         }
@@ -405,14 +405,14 @@ static int allocate_registers(struct gfx11_emit_ctx *c, struct amdoss_ir_diag *d
     /* Linear scan over SSA values 1..n. */
     for (uint32_t i = 0; i < n; ++i) {
         const struct ir_inst *in = &k->insts[i];
-        amdoss_ir_val id = i + 1u;
+        kiln_ir_val id = i + 1u;
         if (in->dead) continue;
 
         /* Expire dead intervals before allocating id. Keep PARAMs and SLOT_ALLOCs live
          * through their full last_use. */
         for (uint32_t prev = 1u; prev < id; ++prev) {
             if (!c->locs[prev].bank) continue;
-            if (k->insts[prev - 1u].op == AMDOSS_IR_OP_PARAM) continue;
+            if (k->insts[prev - 1u].op == KILN_IR_OP_PARAM) continue;
             if (last_use[prev] < id) {
                 /* Already expired on an earlier step? Check exact boundary last_use == id - 1. */
                 if (last_use[prev] == id - 1u) {
@@ -436,36 +436,36 @@ static int allocate_registers(struct gfx11_emit_ctx *c, struct amdoss_ir_diag *d
             }
         }
 
-        if (in->type == AMDOSS_IR_VOID && in->op != AMDOSS_IR_OP_SLOT_ALLOC) continue;
+        if (in->type == KILN_IR_VOID && in->op != KILN_IR_OP_SLOT_ALLOC) continue;
 
         /* Zero-copy reuse for builtins already in fixed registers. */
-        if (in->op == AMDOSS_IR_OP_BUILTIN) {
-            if (in->imm_u32 == AMDOSS_IR_BUILTIN_WORKGROUP_ID_X) {
+        if (in->op == KILN_IR_OP_BUILTIN) {
+            if (in->imm_u32 == KILN_IR_BUILTIN_WORKGROUP_ID_X) {
                 c->locs[id] = (struct reg_loc){ 's', c->s_wg_x, 1u };
                 last_use[id] = n + 1u;
                 continue;
             }
-            if (in->imm_u32 == AMDOSS_IR_BUILTIN_WORKGROUP_ID_Y) {
+            if (in->imm_u32 == KILN_IR_BUILTIN_WORKGROUP_ID_Y) {
                 c->locs[id] = (struct reg_loc){ 's', c->s_wg_y, 1u };
                 last_use[id] = n + 1u;
                 continue;
             }
-            if (in->imm_u32 == AMDOSS_IR_BUILTIN_WORKGROUP_ID_Z) {
+            if (in->imm_u32 == KILN_IR_BUILTIN_WORKGROUP_ID_Z) {
                 c->locs[id] = (struct reg_loc){ 's', c->s_wg_z, 1u };
                 last_use[id] = n + 1u;
                 continue;
             }
-            if (in->imm_u32 == AMDOSS_IR_BUILTIN_LANE_ID_X) {
+            if (in->imm_u32 == KILN_IR_BUILTIN_LANE_ID_X) {
                 c->locs[id] = (struct reg_loc){ 'v', c->v_lane_x, 1u };
                 last_use[id] = n + 1u;
                 continue;
             }
-            if (in->imm_u32 == AMDOSS_IR_BUILTIN_LANE_ID_Y) {
+            if (in->imm_u32 == KILN_IR_BUILTIN_LANE_ID_Y) {
                 c->locs[id] = (struct reg_loc){ 'v', c->v_lane_y, 1u };
                 last_use[id] = n + 1u;
                 continue;
             }
-            if (in->imm_u32 == AMDOSS_IR_BUILTIN_LANE_ID_Z) {
+            if (in->imm_u32 == KILN_IR_BUILTIN_LANE_ID_Z) {
                 c->locs[id] = (struct reg_loc){ 'v', c->v_lane_z, 1u };
                 last_use[id] = n + 1u;
                 continue;
@@ -473,8 +473,8 @@ static int allocate_registers(struct gfx11_emit_ctx *c, struct amdoss_ir_diag *d
         }
 
         /* WMMA in-place accumulator reuse when src2 dies here (legal per GFX11 ABI). */
-        if ((in->op == AMDOSS_IR_OP_WMMA_F32_16X16X16 ||
-             in->op == AMDOSS_IR_OP_WMMA_F32_16X16X16_BF16) && in->c &&
+        if ((in->op == KILN_IR_OP_WMMA_F32_16X16X16 ||
+             in->op == KILN_IR_OP_WMMA_F32_16X16X16_BF16) && in->c &&
             last_use[in->c] == id && c->locs[in->c].bank == 'v' &&
             c->locs[in->c].width == 8u &&
             c->locs[in->c].reg != c->locs[in->a].reg &&
@@ -486,41 +486,41 @@ static int allocate_registers(struct gfx11_emit_ctx *c, struct amdoss_ir_diag *d
         /* BOOL lives in SGPR (0/1 uniform or 32-bit lane mask). Float ALU, 8/16-bit
          * loads, 64-bit VADDR loads, LDS loads, atomics, dot/vec4, and 8-wide WMMA
          * fragments always live in VGPRs. */
-        int is_load64 = (in->op == AMDOSS_IR_OP_LOAD_GLOBAL && in->b &&
-                         (k->insts[in->b - 1u].type == AMDOSS_IR_U64 ||
-                          k->insts[in->b - 1u].type == AMDOSS_IR_I64));
+        int is_load64 = (in->op == KILN_IR_OP_LOAD_GLOBAL && in->b &&
+                         (k->insts[in->b - 1u].type == KILN_IR_U64 ||
+                          k->insts[in->b - 1u].type == KILN_IR_I64));
         int has_vgpr_src = (in->a && c->locs[in->a].bank == 'v') ||
                            (in->b && c->locs[in->b].bank == 'v');
-        int cast_from_float = (in->op == AMDOSS_IR_OP_CAST && in->a &&
+        int cast_from_float = (in->op == KILN_IR_OP_CAST && in->a &&
                                ir_type_is_float(k->insts[in->a - 1u].type));
-        int must_vgpr = (in->type == AMDOSS_IR_F32X4 || in->type == AMDOSS_IR_U32X4 ||
-                         in->type == AMDOSS_IR_F32X8 || in->type == AMDOSS_IR_F16X16 ||
-                         in->op == AMDOSS_IR_OP_LOAD_GLOBAL_V4 ||
-                         in->op == AMDOSS_IR_OP_LOAD_SHARED ||
-                         in->op == AMDOSS_IR_OP_LOAD_SHARED_V4 ||
-                         in->op == AMDOSS_IR_OP_VEC4_MAKE ||
-                         in->op == AMDOSS_IR_OP_VEC4_EXTRACT ||
-                         in->op == AMDOSS_IR_OP_ATOMIC_ADD_U32 ||
-                         in->op == AMDOSS_IR_OP_DIV_F32 ||
-                         in->op == AMDOSS_IR_OP_FMA ||
-                         in->op == AMDOSS_IR_OP_DOT2_F32_F16 ||
-                         in->op == AMDOSS_IR_OP_DOT2_F32_BF16 ||
-                         in->op == AMDOSS_IR_OP_DOT4_I32_I8 ||
-                         in->op == AMDOSS_IR_OP_DOT4_U32_U8 ||
-                         in->op == AMDOSS_IR_OP_FRAG_SPLAT_BF16X16 ||
-                         in->op == AMDOSS_IR_OP_FRAG_LOAD_SHARED_F16X16 ||
-                         in->op == AMDOSS_IR_OP_WMMA_F32_16X16X16_BF16 ||
+        int must_vgpr = (in->type == KILN_IR_F32X4 || in->type == KILN_IR_U32X4 ||
+                         in->type == KILN_IR_F32X8 || in->type == KILN_IR_F16X16 ||
+                         in->op == KILN_IR_OP_LOAD_GLOBAL_V4 ||
+                         in->op == KILN_IR_OP_LOAD_SHARED ||
+                         in->op == KILN_IR_OP_LOAD_SHARED_V4 ||
+                         in->op == KILN_IR_OP_VEC4_MAKE ||
+                         in->op == KILN_IR_OP_VEC4_EXTRACT ||
+                         in->op == KILN_IR_OP_ATOMIC_ADD_U32 ||
+                         in->op == KILN_IR_OP_DIV_F32 ||
+                         in->op == KILN_IR_OP_FMA ||
+                         in->op == KILN_IR_OP_DOT2_F32_F16 ||
+                         in->op == KILN_IR_OP_DOT2_F32_BF16 ||
+                         in->op == KILN_IR_OP_DOT4_I32_I8 ||
+                         in->op == KILN_IR_OP_DOT4_U32_U8 ||
+                         in->op == KILN_IR_OP_FRAG_SPLAT_BF16X16 ||
+                         in->op == KILN_IR_OP_FRAG_LOAD_SHARED_F16X16 ||
+                         in->op == KILN_IR_OP_WMMA_F32_16X16X16_BF16 ||
                          is_load64 || has_vgpr_src || cast_from_float ||
-                         (in->op == AMDOSS_IR_OP_MUL &&
-                          (in->type == AMDOSS_IR_U64 || in->type == AMDOSS_IR_I64)) ||
-                         (in->op == AMDOSS_IR_OP_LOAD_GLOBAL && ir_type_bytes(in->type) != 4u) ||
+                         (in->op == KILN_IR_OP_MUL &&
+                          (in->type == KILN_IR_U64 || in->type == KILN_IR_I64)) ||
+                         (in->op == KILN_IR_OP_LOAD_GLOBAL && ir_type_bytes(in->type) != 4u) ||
                          (ir_type_is_float(in->type) &&
-                          in->op != AMDOSS_IR_OP_PARAM &&
-                          in->op != AMDOSS_IR_OP_CONST_F32 &&
-                          in->op != AMDOSS_IR_OP_LOAD_GLOBAL));
-        char bank = (in->type == AMDOSS_IR_BOOL)
+                          in->op != KILN_IR_OP_PARAM &&
+                          in->op != KILN_IR_OP_CONST_F32 &&
+                          in->op != KILN_IR_OP_LOAD_GLOBAL));
+        char bank = (in->type == KILN_IR_BOOL)
                         ? 's'
-                        : ((!must_vgpr && in->scope == AMDOSS_IR_UNIFORM) ? 's' : 'v');
+                        : ((!must_vgpr && in->scope == KILN_IR_UNIFORM) ? 's' : 'v');
         uint8_t width = reg_width_for_type(in->type);
         uint8_t align = (bank == 's' && width == 2u) ? 2u : 1u;
 
@@ -566,7 +566,7 @@ static int find_enclosing_loop(const struct gfx11_emit_ctx *c) {
     return -1;
 }
 
-static void emit_global_byte_offset(struct gfx11_emit_ctx *c, amdoss_ir_val idx_val,
+static void emit_global_byte_offset(struct gfx11_emit_ctx *c, kiln_ir_val idx_val,
                                     uint32_t elem_bytes, uint16_t dst_v) {
     uint16_t vi = ensure_vgpr(c, idx_val, dst_v);
     if (elem_bytes == 16u) {
@@ -588,7 +588,7 @@ static void emit_global_byte_offset(struct gfx11_emit_ctx *c, amdoss_ir_val idx_
 /* Compute full 64-bit global byte address (base_ptr + u64(idx) * elem_bytes) into v[v_tmp0:v_tmp1].
  * Scales idx in 64 bits via v_lshlrev_b64 before adding base_ptr. */
 static void emit_global_addr64(struct gfx11_emit_ctx *c, struct reg_loc ploc,
-                               amdoss_ir_val idx_val, uint32_t elem_bytes) {
+                               kiln_ir_val idx_val, uint32_t elem_bytes) {
     struct ir_strbuf *sb = c->sb;
     struct reg_loc iloc = c->locs[idx_val];
     ir_sb_printf(sb, "  v_mov_b32_e32 v%u, %c%u\n", c->v_tmp0, iloc.bank, iloc.reg);
@@ -617,14 +617,14 @@ static void emit_global_addr64(struct gfx11_emit_ctx *c, struct reg_loc ploc,
     clear_vgpr_dirty(c, c->v_tmp0, 3);
 }
 
-static int is_idx64(const amdoss_ir_kernel *k, amdoss_ir_val v) {
+static int is_idx64(const kiln_ir_kernel *k, kiln_ir_val v) {
     if (!v || v > k->inst_count) return 0;
-    enum amdoss_ir_type t = k->insts[v - 1u].type;
-    return t == AMDOSS_IR_U64 || t == AMDOSS_IR_I64;
+    enum kiln_ir_type t = k->insts[v - 1u].type;
+    return t == KILN_IR_U64 || t == KILN_IR_I64;
 }
 
 static void emit_kernel_body(struct gfx11_emit_ctx *c) {
-    const amdoss_ir_kernel *k = c->k;
+    const kiln_ir_kernel *k = c->k;
     struct ir_strbuf *sb = c->sb;
 
     /* Prologue: load kernargs via SMEM. */
@@ -654,20 +654,20 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
     for (uint32_t i = 0; i < k->inst_count; ++i) {
         const struct ir_inst *in = &k->insts[i];
         if (in->dead) continue;
-        amdoss_ir_val id = i + 1u;
+        kiln_ir_val id = i + 1u;
         struct reg_loc dst = c->locs[id];
         char oa[32], ob[32], oc[32];
 
         switch (in->op) {
-        case AMDOSS_IR_OP_NOP:
-        case AMDOSS_IR_OP_PARAM:
+        case KILN_IR_OP_NOP:
+        case KILN_IR_OP_PARAM:
             break;
 
-        case AMDOSS_IR_OP_BUILTIN:
-            if (in->imm_u32 >= AMDOSS_IR_BUILTIN_WORKGROUP_SIZE_X &&
-                in->imm_u32 <= AMDOSS_IR_BUILTIN_WORKGROUP_SIZE_Z) {
-                uint32_t wv = (in->imm_u32 == AMDOSS_IR_BUILTIN_WORKGROUP_SIZE_X) ? k->wg_x
-                              : (in->imm_u32 == AMDOSS_IR_BUILTIN_WORKGROUP_SIZE_Y ? k->wg_y : k->wg_z);
+        case KILN_IR_OP_BUILTIN:
+            if (in->imm_u32 >= KILN_IR_BUILTIN_WORKGROUP_SIZE_X &&
+                in->imm_u32 <= KILN_IR_BUILTIN_WORKGROUP_SIZE_Z) {
+                uint32_t wv = (in->imm_u32 == KILN_IR_BUILTIN_WORKGROUP_SIZE_X) ? k->wg_x
+                              : (in->imm_u32 == KILN_IR_BUILTIN_WORKGROUP_SIZE_Y ? k->wg_y : k->wg_z);
                 if (dst.bank == 's') {
                     ir_sb_printf(sb, "  s_mov_b32 s%u, 0x%x\n", dst.reg, wv);
                     clear_sgpr_dirty(c, dst.reg, 1);
@@ -679,9 +679,9 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             }
             break;
 
-        case AMDOSS_IR_OP_CONST_I32:
-        case AMDOSS_IR_OP_CONST_U32:
-        case AMDOSS_IR_OP_CONST_F32:
+        case KILN_IR_OP_CONST_I32:
+        case KILN_IR_OP_CONST_U32:
+        case KILN_IR_OP_CONST_F32:
             if (dst.bank == 's') {
                 ir_sb_printf(sb, "  s_mov_b32 s%u, 0x%x\n", dst.reg, in->imm_u32);
                 clear_sgpr_dirty(c, dst.reg, 1);
@@ -692,7 +692,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             }
             break;
 
-        case AMDOSS_IR_OP_CONST_U64:
+        case KILN_IR_OP_CONST_U64:
             if (dst.bank == 's') {
                 ir_sb_printf(sb, "  s_mov_b32 s%u, 0x%x\n", dst.reg, in->imm_u32);
                 ir_sb_printf(sb, "  s_mov_b32 s%u, 0x%x\n", (unsigned)(dst.reg + 1u), in->imm2_u32);
@@ -705,15 +705,15 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             }
             break;
 
-        case AMDOSS_IR_OP_CAST: {
-            enum amdoss_ir_type st = k->insts[in->a - 1u].type;
+        case KILN_IR_OP_CAST: {
+            enum kiln_ir_type st = k->insts[in->a - 1u].type;
             wait_val(c, in->a, 0);
             struct reg_loc sloc = c->locs[in->a];
-            if (in->type == AMDOSS_IR_U64 || in->type == AMDOSS_IR_I64) {
+            if (in->type == KILN_IR_U64 || in->type == KILN_IR_I64) {
                 /* Widen 32-bit/8-bit integer to 64-bit (zero-extend unsigned, sign-extend signed). */
-                int sign_ext = (st == AMDOSS_IR_I32 || st == AMDOSS_IR_I8);
+                int sign_ext = (st == KILN_IR_I32 || st == KILN_IR_I8);
                 if (dst.bank == 's') {
-                    if (st == AMDOSS_IR_U64 || st == AMDOSS_IR_I64) {
+                    if (st == KILN_IR_U64 || st == KILN_IR_I64) {
                         ir_sb_printf(sb, "  s_mov_b32 s%u, s%u\n", dst.reg, sloc.reg);
                         ir_sb_printf(sb, "  s_mov_b32 s%u, s%u\n",
                                      (unsigned)(dst.reg + 1u), (unsigned)(sloc.reg + 1u));
@@ -729,7 +729,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                     clear_sgpr_dirty(c, dst.reg, 2);
                 } else {
                     wait_vgpr_waw(c, dst.reg, 2);
-                    if (st == AMDOSS_IR_U64 || st == AMDOSS_IR_I64) {
+                    if (st == KILN_IR_U64 || st == KILN_IR_I64) {
                         ir_sb_printf(sb, "  v_mov_b32_e32 v%u, %c%u\n", dst.reg, sloc.bank, sloc.reg);
                         ir_sb_printf(sb, "  v_mov_b32_e32 v%u, %c%u\n",
                                      (unsigned)(dst.reg + 1u), sloc.bank, (unsigned)(sloc.reg + 1u));
@@ -745,8 +745,8 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                     }
                     clear_vgpr_dirty(c, dst.reg, 2);
                 }
-            } else if ((st == AMDOSS_IR_U64 || st == AMDOSS_IR_I64) &&
-                       (in->type == AMDOSS_IR_U32 || in->type == AMDOSS_IR_I32)) {
+            } else if ((st == KILN_IR_U64 || st == KILN_IR_I64) &&
+                       (in->type == KILN_IR_U32 || in->type == KILN_IR_I32)) {
                 /* Truncate 64-bit integer to low 32 bits. */
                 if (dst.bank == 's') {
                     ir_sb_printf(sb, "  s_mov_b32 s%u, s%u\n", dst.reg, sloc.reg);
@@ -756,8 +756,8 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                     ir_sb_printf(sb, "  v_mov_b32_e32 v%u, %c%u\n", dst.reg, sloc.bank, sloc.reg);
                     clear_vgpr_dirty(c, dst.reg, 1);
                 }
-            } else if ((st == AMDOSS_IR_I32 && in->type == AMDOSS_IR_U32) ||
-                       (st == AMDOSS_IR_U32 && in->type == AMDOSS_IR_I32)) {
+            } else if ((st == KILN_IR_I32 && in->type == KILN_IR_U32) ||
+                       (st == KILN_IR_U32 && in->type == KILN_IR_I32)) {
                 format_operand(c, in->a, oa);
                 if (dst.bank == 's') {
                     ir_sb_printf(sb, "  s_mov_b32 s%u, %s\n", dst.reg, oa);
@@ -767,24 +767,24 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                     ir_sb_printf(sb, "  v_mov_b32_e32 v%u, %s\n", dst.reg, oa);
                     clear_vgpr_dirty(c, dst.reg, 1);
                 }
-            } else if (in->type == AMDOSS_IR_U8 || in->type == AMDOSS_IR_I8) {
+            } else if (in->type == KILN_IR_U8 || in->type == KILN_IR_I8) {
                 if (dst.bank == 'v') {
                     uint16_t va = ensure_vgpr(c, in->a, c->v_tmp0);
-                    if (st == AMDOSS_IR_F16) {
+                    if (st == KILN_IR_F16) {
                         ir_sb_printf(sb, "  v_cvt_f32_f16_e32 v%u, v%u\n", c->v_tmp1, va);
                         va = c->v_tmp1;
-                    } else if (st == AMDOSS_IR_BF16) {
+                    } else if (st == KILN_IR_BF16) {
                         ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 16, v%u\n", c->v_tmp1, va);
                         va = c->v_tmp1;
                     }
                     if (ir_type_is_float(st)) {
                         ir_sb_printf(sb, "  %s v%u, v%u\n",
-                                     in->type == AMDOSS_IR_I8 ? "v_cvt_i32_f32_e32" : "v_cvt_u32_f32_e32",
+                                     in->type == KILN_IR_I8 ? "v_cvt_i32_f32_e32" : "v_cvt_u32_f32_e32",
                                      c->v_tmp1, va);
                         va = c->v_tmp1;
                     }
                     wait_vgpr_waw(c, dst.reg, 1);
-                    if (in->type == AMDOSS_IR_U8) {
+                    if (in->type == KILN_IR_U8) {
                         ir_sb_printf(sb, "  v_and_b32_e32 v%u, 0xff, v%u\n", dst.reg, va);
                     } else {
                         ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 24, v%u\n", dst.reg, va);
@@ -793,7 +793,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                     clear_vgpr_dirty(c, dst.reg, 1);
                 } else {
                     /* Use low 32-bit SGPR sloc.reg directly so 64-bit SGPR sources never emit a pair. */
-                    if (in->type == AMDOSS_IR_U8) {
+                    if (in->type == KILN_IR_U8) {
                         ir_sb_printf(sb, "  s_and_b32 s%u, s%u, 0xff\n", dst.reg, sloc.reg);
                     } else {
                         ir_sb_printf(sb, "  s_lshl_b32 s%u, s%u, 24\n", dst.reg, sloc.reg);
@@ -801,26 +801,26 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                     }
                     clear_sgpr_dirty(c, dst.reg, 1);
                 }
-            } else if (st == AMDOSS_IR_U8 || st == AMDOSS_IR_I8) {
+            } else if (st == KILN_IR_U8 || st == KILN_IR_I8) {
                 if (dst.bank == 'v') {
                     uint16_t va = ensure_vgpr(c, in->a, c->v_tmp0);
                     wait_vgpr_waw(c, dst.reg, 1);
-                    if (st == AMDOSS_IR_U8) {
+                    if (st == KILN_IR_U8) {
                         ir_sb_printf(sb, "  v_and_b32_e32 v%u, 0xff, v%u\n", c->v_tmp1, va);
                     } else {
                         ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 24, v%u\n", c->v_tmp1, va);
                         ir_sb_printf(sb, "  v_ashrrev_i32_e32 v%u, 24, v%u\n", c->v_tmp1, c->v_tmp1);
                     }
-                    if (in->type == AMDOSS_IR_F32) {
+                    if (in->type == KILN_IR_F32) {
                         ir_sb_printf(sb, "  %s v%u, v%u\n",
-                                     st == AMDOSS_IR_I8 ? "v_cvt_f32_i32_e32" : "v_cvt_f32_u32_e32",
+                                     st == KILN_IR_I8 ? "v_cvt_f32_i32_e32" : "v_cvt_f32_u32_e32",
                                      dst.reg, c->v_tmp1);
                     } else {
                         ir_sb_printf(sb, "  v_mov_b32_e32 v%u, v%u\n", dst.reg, c->v_tmp1);
                     }
                     clear_vgpr_dirty(c, dst.reg, 1);
                 } else {
-                    if (st == AMDOSS_IR_U8) {
+                    if (st == KILN_IR_U8) {
                         ir_sb_printf(sb, "  s_and_b32 s%u, s%u, 0xff\n", dst.reg, sloc.reg);
                     } else {
                         ir_sb_printf(sb, "  s_lshl_b32 s%u, s%u, 24\n", dst.reg, sloc.reg);
@@ -832,34 +832,34 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                 uint16_t va = ensure_vgpr(c, in->a, c->v_tmp0);
                 if (dst.bank == 'v') {
                     wait_vgpr_waw(c, dst.reg, 1);
-                    if (st == AMDOSS_IR_I32 && in->type == AMDOSS_IR_F32) {
+                    if (st == KILN_IR_I32 && in->type == KILN_IR_F32) {
                         ir_sb_printf(sb, "  v_cvt_f32_i32_e32 v%u, v%u\n", dst.reg, va);
-                    } else if (st == AMDOSS_IR_U32 && in->type == AMDOSS_IR_F32) {
+                    } else if (st == KILN_IR_U32 && in->type == KILN_IR_F32) {
                         ir_sb_printf(sb, "  v_cvt_f32_u32_e32 v%u, v%u\n", dst.reg, va);
-                    } else if (st == AMDOSS_IR_F32 && in->type == AMDOSS_IR_I32) {
+                    } else if (st == KILN_IR_F32 && in->type == KILN_IR_I32) {
                         ir_sb_printf(sb, "  v_cvt_i32_f32_e32 v%u, v%u\n", dst.reg, va);
-                    } else if (st == AMDOSS_IR_F32 && in->type == AMDOSS_IR_U32) {
+                    } else if (st == KILN_IR_F32 && in->type == KILN_IR_U32) {
                         ir_sb_printf(sb, "  v_cvt_u32_f32_e32 v%u, v%u\n", dst.reg, va);
-                    } else if (st == AMDOSS_IR_F16 && (in->type == AMDOSS_IR_I32 || in->type == AMDOSS_IR_U32)) {
+                    } else if (st == KILN_IR_F16 && (in->type == KILN_IR_I32 || in->type == KILN_IR_U32)) {
                         ir_sb_printf(sb, "  v_cvt_f32_f16_e32 v%u, v%u\n", c->v_tmp1, va);
                         ir_sb_printf(sb, "  %s v%u, v%u\n",
-                                     in->type == AMDOSS_IR_I32 ? "v_cvt_i32_f32_e32" : "v_cvt_u32_f32_e32",
+                                     in->type == KILN_IR_I32 ? "v_cvt_i32_f32_e32" : "v_cvt_u32_f32_e32",
                                      dst.reg, c->v_tmp1);
-                    } else if (st == AMDOSS_IR_BF16 && (in->type == AMDOSS_IR_I32 || in->type == AMDOSS_IR_U32)) {
+                    } else if (st == KILN_IR_BF16 && (in->type == KILN_IR_I32 || in->type == KILN_IR_U32)) {
                         ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 16, v%u\n", c->v_tmp1, va);
                         ir_sb_printf(sb, "  %s v%u, v%u\n",
-                                     in->type == AMDOSS_IR_I32 ? "v_cvt_i32_f32_e32" : "v_cvt_u32_f32_e32",
+                                     in->type == KILN_IR_I32 ? "v_cvt_i32_f32_e32" : "v_cvt_u32_f32_e32",
                                      dst.reg, c->v_tmp1);
-                    } else if (st == AMDOSS_IR_F16 && in->type == AMDOSS_IR_F32) {
+                    } else if (st == KILN_IR_F16 && in->type == KILN_IR_F32) {
                         ir_sb_printf(sb, "  v_cvt_f32_f16_e32 v%u, v%u\n", dst.reg, va);
-                    } else if (st == AMDOSS_IR_F32 && in->type == AMDOSS_IR_F16) {
+                    } else if (st == KILN_IR_F32 && in->type == KILN_IR_F16) {
                         ir_sb_printf(sb, "  v_cvt_pk_rtz_f16_f32_e32 v%u, v%u, v%u\n",
                                      dst.reg, va, va);
                         ir_sb_printf(sb, "  v_and_b32_e32 v%u, 0xffff, v%u\n", dst.reg, dst.reg);
-                    } else if (st == AMDOSS_IR_BF16 && in->type == AMDOSS_IR_F32) {
+                    } else if (st == KILN_IR_BF16 && in->type == KILN_IR_F32) {
                         /* Bitwise bf16 to f32 expansion. */
                         ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, 16, v%u\n", dst.reg, va);
-                    } else if (st == AMDOSS_IR_F32 && in->type == AMDOSS_IR_BF16) {
+                    } else if (st == KILN_IR_F32 && in->type == KILN_IR_BF16) {
                         /* Bitwise f32 to bf16 truncation with round-to-nearest-even. */
                         ir_sb_printf(sb, "  v_lshrrev_b32_e32 v%u, 16, v%u\n", c->v_tmp1, va);
                         ir_sb_printf(sb, "  v_and_b32_e32 v%u, 1, v%u\n", c->v_tmp1, c->v_tmp1);
@@ -872,13 +872,13 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                     clear_vgpr_dirty(c, dst.reg, 1);
                 } else {
                     /* Uniform float/int cast via lane0 + readfirstlane */
-                    if (st == AMDOSS_IR_I32 && in->type == AMDOSS_IR_F32) {
+                    if (st == KILN_IR_I32 && in->type == KILN_IR_F32) {
                         ir_sb_printf(sb, "  v_cvt_f32_i32_e32 v%u, v%u\n", c->v_tmp1, va);
-                    } else if (st == AMDOSS_IR_U32 && in->type == AMDOSS_IR_F32) {
+                    } else if (st == KILN_IR_U32 && in->type == KILN_IR_F32) {
                         ir_sb_printf(sb, "  v_cvt_f32_u32_e32 v%u, v%u\n", c->v_tmp1, va);
-                    } else if (st == AMDOSS_IR_F32 && in->type == AMDOSS_IR_I32) {
+                    } else if (st == KILN_IR_F32 && in->type == KILN_IR_I32) {
                         ir_sb_printf(sb, "  v_cvt_i32_f32_e32 v%u, v%u\n", c->v_tmp1, va);
-                    } else if (st == AMDOSS_IR_F32 && in->type == AMDOSS_IR_U32) {
+                    } else if (st == KILN_IR_F32 && in->type == KILN_IR_U32) {
                         ir_sb_printf(sb, "  v_cvt_u32_f32_e32 v%u, v%u\n", c->v_tmp1, va);
                     } else {
                         ir_sb_printf(sb, "  v_mov_b32_e32 v%u, v%u\n", c->v_tmp1, va);
@@ -891,22 +891,22 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_NEG:
-        case AMDOSS_IR_OP_ABS:
-        case AMDOSS_IR_OP_NOT:
-        case AMDOSS_IR_OP_SQRT:
-        case AMDOSS_IR_OP_RSQ:
-        case AMDOSS_IR_OP_EXP2:
-        case AMDOSS_IR_OP_LOG2:
-        case AMDOSS_IR_OP_RCP: {
+        case KILN_IR_OP_NEG:
+        case KILN_IR_OP_ABS:
+        case KILN_IR_OP_NOT:
+        case KILN_IR_OP_SQRT:
+        case KILN_IR_OP_RSQ:
+        case KILN_IR_OP_EXP2:
+        case KILN_IR_OP_LOG2:
+        case KILN_IR_OP_RCP: {
             wait_val(c, in->a, 0);
             if (dst.bank == 's') {
                 format_operand(c, in->a, oa);
-                if (in->op == AMDOSS_IR_OP_NEG) {
+                if (in->op == KILN_IR_OP_NEG) {
                     ir_sb_printf(sb, "  s_sub_u32 s%u, 0, %s\n", dst.reg, oa);
-                } else if (in->op == AMDOSS_IR_OP_ABS) {
+                } else if (in->op == KILN_IR_OP_ABS) {
                     ir_sb_printf(sb, "  s_abs_i32 s%u, %s\n", dst.reg, oa);
-                } else if (in->op == AMDOSS_IR_OP_NOT) {
+                } else if (in->op == KILN_IR_OP_NOT) {
                     ir_sb_printf(sb, "  s_xor_b32 s%u, %s, -1\n", dst.reg, oa);
                 } else {
                     ir_sb_printf(sb, "  s_mov_b32 s%u, %s\n", dst.reg, oa);
@@ -916,36 +916,36 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                 wait_vgpr_waw(c, dst.reg, 1);
                 uint16_t va = ensure_vgpr(c, in->a, c->v_tmp0);
                 switch (in->op) {
-                case AMDOSS_IR_OP_NEG:
-                    if (in->type == AMDOSS_IR_F32)
+                case KILN_IR_OP_NEG:
+                    if (in->type == KILN_IR_F32)
                         ir_sb_printf(sb, "  v_xor_b32_e32 v%u, 0x80000000, v%u\n", dst.reg, va);
                     else
                         ir_sb_printf(sb, "  v_sub_nc_u32_e32 v%u, 0, v%u\n", dst.reg, va);
                     break;
-                case AMDOSS_IR_OP_ABS:
-                    if (in->type == AMDOSS_IR_F32)
+                case KILN_IR_OP_ABS:
+                    if (in->type == KILN_IR_F32)
                         ir_sb_printf(sb, "  v_and_b32_e32 v%u, 0x7fffffff, v%u\n", dst.reg, va);
                     else {
                         ir_sb_printf(sb, "  v_sub_nc_u32_e32 v%u, 0, v%u\n", c->v_tmp1, va);
                         ir_sb_printf(sb, "  v_max_i32_e32 v%u, v%u, v%u\n", dst.reg, va, c->v_tmp1);
                     }
                     break;
-                case AMDOSS_IR_OP_NOT:
+                case KILN_IR_OP_NOT:
                     ir_sb_printf(sb, "  v_xor_b32_e32 v%u, -1, v%u\n", dst.reg, va);
                     break;
-                case AMDOSS_IR_OP_SQRT:
+                case KILN_IR_OP_SQRT:
                     ir_sb_printf(sb, "  v_sqrt_f32_e32 v%u, v%u\n", dst.reg, va);
                     break;
-                case AMDOSS_IR_OP_RSQ:
+                case KILN_IR_OP_RSQ:
                     ir_sb_printf(sb, "  v_rsq_f32_e32 v%u, v%u\n", dst.reg, va);
                     break;
-                case AMDOSS_IR_OP_EXP2:
+                case KILN_IR_OP_EXP2:
                     ir_sb_printf(sb, "  v_exp_f32_e32 v%u, v%u\n", dst.reg, va);
                     break;
-                case AMDOSS_IR_OP_LOG2:
+                case KILN_IR_OP_LOG2:
                     ir_sb_printf(sb, "  v_log_f32_e32 v%u, v%u\n", dst.reg, va);
                     break;
-                case AMDOSS_IR_OP_RCP:
+                case KILN_IR_OP_RCP:
                     ir_sb_printf(sb, "  v_rcp_f32_e32 v%u, v%u\n", dst.reg, va);
                     break;
                 default:
@@ -956,47 +956,47 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_ADD:
-        case AMDOSS_IR_OP_SUB:
-        case AMDOSS_IR_OP_MUL:
-        case AMDOSS_IR_OP_DIV_F32:
-        case AMDOSS_IR_OP_MIN:
-        case AMDOSS_IR_OP_MAX:
-        case AMDOSS_IR_OP_AND:
-        case AMDOSS_IR_OP_OR:
-        case AMDOSS_IR_OP_XOR:
-        case AMDOSS_IR_OP_SHL:
-        case AMDOSS_IR_OP_SHR: {
+        case KILN_IR_OP_ADD:
+        case KILN_IR_OP_SUB:
+        case KILN_IR_OP_MUL:
+        case KILN_IR_OP_DIV_F32:
+        case KILN_IR_OP_MIN:
+        case KILN_IR_OP_MAX:
+        case KILN_IR_OP_AND:
+        case KILN_IR_OP_OR:
+        case KILN_IR_OP_XOR:
+        case KILN_IR_OP_SHL:
+        case KILN_IR_OP_SHR: {
             wait_val(c, in->a, 0);
             wait_val(c, in->b, 0);
-            if (in->type == AMDOSS_IR_U64 || in->type == AMDOSS_IR_I64) {
+            if (in->type == KILN_IR_U64 || in->type == KILN_IR_I64) {
                 /* 64-bit integer arithmetic. */
                 struct reg_loc la = c->locs[in->a];
                 struct reg_loc lb = c->locs[in->b];
                 if (dst.bank == 's') {
-                    if (in->op == AMDOSS_IR_OP_ADD) {
+                    if (in->op == KILN_IR_OP_ADD) {
                         ir_sb_printf(sb, "  s_add_u32 s%u, s%u, s%u\n", dst.reg, la.reg, lb.reg);
                         ir_sb_printf(sb, "  s_addc_u32 s%u, s%u, s%u\n",
                                      (unsigned)(dst.reg + 1u), (unsigned)(la.reg + 1u),
                                      (unsigned)(lb.reg + 1u));
-                    } else if (in->op == AMDOSS_IR_OP_SUB) {
+                    } else if (in->op == KILN_IR_OP_SUB) {
                         ir_sb_printf(sb, "  s_sub_u32 s%u, s%u, s%u\n", dst.reg, la.reg, lb.reg);
                         ir_sb_printf(sb, "  s_subb_u32 s%u, s%u, s%u\n",
                                      (unsigned)(dst.reg + 1u), (unsigned)(la.reg + 1u),
                                      (unsigned)(lb.reg + 1u));
-                    } else if (in->op == AMDOSS_IR_OP_SHL) {
+                    } else if (in->op == KILN_IR_OP_SHL) {
                         ir_sb_printf(sb, "  s_lshl_b64 s[%u:%u], s[%u:%u], s%u\n",
                                      dst.reg, (unsigned)(dst.reg + 1u),
                                      la.reg, (unsigned)(la.reg + 1u), lb.reg);
-                    } else if (in->op == AMDOSS_IR_OP_SHR) {
+                    } else if (in->op == KILN_IR_OP_SHR) {
                         ir_sb_printf(sb, "  %s s[%u:%u], s[%u:%u], s%u\n",
-                                     in->type == AMDOSS_IR_I64 ? "s_ashr_i64" : "s_lshr_b64",
+                                     in->type == KILN_IR_I64 ? "s_ashr_i64" : "s_lshr_b64",
                                      dst.reg, (unsigned)(dst.reg + 1u),
                                      la.reg, (unsigned)(la.reg + 1u), lb.reg);
-                    } else if (in->op == AMDOSS_IR_OP_AND || in->op == AMDOSS_IR_OP_OR ||
-                               in->op == AMDOSS_IR_OP_XOR) {
-                        const char *mn = (in->op == AMDOSS_IR_OP_AND) ? "s_and_b64"
-                                         : (in->op == AMDOSS_IR_OP_OR ? "s_or_b64" : "s_xor_b64");
+                    } else if (in->op == KILN_IR_OP_AND || in->op == KILN_IR_OP_OR ||
+                               in->op == KILN_IR_OP_XOR) {
+                        const char *mn = (in->op == KILN_IR_OP_AND) ? "s_and_b64"
+                                         : (in->op == KILN_IR_OP_OR ? "s_or_b64" : "s_xor_b64");
                         ir_sb_printf(sb, "  %s s[%u:%u], s[%u:%u], s[%u:%u]\n", mn,
                                      dst.reg, (unsigned)(dst.reg + 1u),
                                      la.reg, (unsigned)(la.reg + 1u),
@@ -1006,31 +1006,31 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                 } else {
                     wait_vgpr_waw(c, dst.reg, 2);
                     uint16_t va = ensure_vgpr64(c, in->a, c->v_tmp0);
-                    if (in->op == AMDOSS_IR_OP_SHL || in->op == AMDOSS_IR_OP_SHR) {
+                    if (in->op == KILN_IR_OP_SHL || in->op == KILN_IR_OP_SHR) {
                         uint16_t vb = ensure_vgpr(c, in->b, c->v_tmp2);
-                        const char *sh_mn = (in->op == AMDOSS_IR_OP_SHL)
+                        const char *sh_mn = (in->op == KILN_IR_OP_SHL)
                                                 ? "v_lshlrev_b64"
-                                                : (in->type == AMDOSS_IR_I64 ? "v_ashrrev_i64" : "v_lshrrev_b64");
+                                                : (in->type == KILN_IR_I64 ? "v_ashrrev_i64" : "v_lshrrev_b64");
                         ir_sb_printf(sb, "  %s v[%u:%u], v%u, v[%u:%u]\n",
                                      sh_mn, dst.reg, (unsigned)(dst.reg + 1u), vb,
                                      va, (unsigned)(va + 1u));
                     } else {
                         uint16_t vb = ensure_vgpr64(c, in->b, c->v_tmp2);
-                        if (in->op == AMDOSS_IR_OP_ADD) {
+                        if (in->op == KILN_IR_OP_ADD) {
                             ir_sb_printf(sb, "  v_add_co_u32 v%u, s%u, v%u, v%u\n",
                                          dst.reg, c->s_tmp0, va, vb);
                             ir_sb_printf(sb, "  v_add_co_ci_u32_e64 v%u, s%u, v%u, v%u, s%u\n",
                                          (unsigned)(dst.reg + 1u), c->s_tmp0,
                                          (unsigned)(va + 1u), (unsigned)(vb + 1u), c->s_tmp0);
                             c->valu_s_dirty[c->s_tmp0] = 1;
-                        } else if (in->op == AMDOSS_IR_OP_SUB) {
+                        } else if (in->op == KILN_IR_OP_SUB) {
                             ir_sb_printf(sb, "  v_sub_co_u32 v%u, s%u, v%u, v%u\n",
                                          dst.reg, c->s_tmp0, va, vb);
                             ir_sb_printf(sb, "  v_sub_co_ci_u32_e64 v%u, s%u, v%u, v%u, s%u\n",
                                          (unsigned)(dst.reg + 1u), c->s_tmp0,
                                          (unsigned)(va + 1u), (unsigned)(vb + 1u), c->s_tmp0);
                             c->valu_s_dirty[c->s_tmp0] = 1;
-                        } else if (in->op == AMDOSS_IR_OP_MUL) {
+                        } else if (in->op == KILN_IR_OP_MUL) {
                             /* Low 64 bits of a*b mod 2^64 are identical for signed i64 and unsigned u64:
                              * a0*b0 + 2^32*(a0*b1 + a1*b0) where a0, b0 are unsigned low 32-bit limbs. */
                             if (va == c->v_tmp0 && vb == c->v_tmp2) {
@@ -1062,10 +1062,10 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                                 ir_sb_printf(sb, "  v_mov_b32_e32 v%u, v%u\n",
                                              (unsigned)(dst.reg + 1u), t1);
                             }
-                        } else if (in->op == AMDOSS_IR_OP_AND || in->op == AMDOSS_IR_OP_OR ||
-                                   in->op == AMDOSS_IR_OP_XOR) {
-                            const char *mn = (in->op == AMDOSS_IR_OP_AND) ? "v_and_b32_e32"
-                                             : (in->op == AMDOSS_IR_OP_OR ? "v_or_b32_e32" : "v_xor_b32_e32");
+                        } else if (in->op == KILN_IR_OP_AND || in->op == KILN_IR_OP_OR ||
+                                   in->op == KILN_IR_OP_XOR) {
+                            const char *mn = (in->op == KILN_IR_OP_AND) ? "v_and_b32_e32"
+                                             : (in->op == KILN_IR_OP_OR ? "v_or_b32_e32" : "v_xor_b32_e32");
                             ir_sb_printf(sb, "  %s v%u, v%u, v%u\n", mn, dst.reg, va, vb);
                             ir_sb_printf(sb, "  %s v%u, v%u, v%u\n", mn,
                                          (unsigned)(dst.reg + 1u),
@@ -1081,26 +1081,26 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                 format_operand(c, in->b, ob);
                 const char *mn = "s_add_u32";
                 switch (in->op) {
-                case AMDOSS_IR_OP_ADD: mn = "s_add_u32"; break;
-                case AMDOSS_IR_OP_SUB: mn = "s_sub_u32"; break;
-                case AMDOSS_IR_OP_MUL: mn = "s_mul_i32"; break;
-                case AMDOSS_IR_OP_AND: mn = "s_and_b32"; break;
-                case AMDOSS_IR_OP_OR:  mn = "s_or_b32"; break;
-                case AMDOSS_IR_OP_XOR: mn = "s_xor_b32"; break;
-                case AMDOSS_IR_OP_SHL: mn = "s_lshl_b32"; break;
-                case AMDOSS_IR_OP_SHR:
-                    mn = (in->type == AMDOSS_IR_I32) ? "s_ashr_i32" : "s_lshr_b32";
+                case KILN_IR_OP_ADD: mn = "s_add_u32"; break;
+                case KILN_IR_OP_SUB: mn = "s_sub_u32"; break;
+                case KILN_IR_OP_MUL: mn = "s_mul_i32"; break;
+                case KILN_IR_OP_AND: mn = "s_and_b32"; break;
+                case KILN_IR_OP_OR:  mn = "s_or_b32"; break;
+                case KILN_IR_OP_XOR: mn = "s_xor_b32"; break;
+                case KILN_IR_OP_SHL: mn = "s_lshl_b32"; break;
+                case KILN_IR_OP_SHR:
+                    mn = (in->type == KILN_IR_I32) ? "s_ashr_i32" : "s_lshr_b32";
                     break;
-                case AMDOSS_IR_OP_MIN:
+                case KILN_IR_OP_MIN:
                     ir_sb_printf(sb, "  %s %s, %s\n",
-                                 in->type == AMDOSS_IR_I32 ? "s_cmp_lt_i32" : "s_cmp_lt_u32", oa, ob);
+                                 in->type == KILN_IR_I32 ? "s_cmp_lt_i32" : "s_cmp_lt_u32", oa, ob);
                     ir_sb_printf(sb, "  s_cselect_b32 s%u, %s, %s\n", dst.reg, oa, ob);
                     clear_sgpr_dirty(c, dst.reg, 1);
                     mn = NULL;
                     break;
-                case AMDOSS_IR_OP_MAX:
+                case KILN_IR_OP_MAX:
                     ir_sb_printf(sb, "  %s %s, %s\n",
-                                 in->type == AMDOSS_IR_I32 ? "s_cmp_gt_i32" : "s_cmp_gt_u32", oa, ob);
+                                 in->type == KILN_IR_I32 ? "s_cmp_gt_i32" : "s_cmp_gt_u32", oa, ob);
                     ir_sb_printf(sb, "  s_cselect_b32 s%u, %s, %s\n", dst.reg, oa, ob);
                     clear_sgpr_dirty(c, dst.reg, 1);
                     mn = NULL;
@@ -1115,35 +1115,35 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                 wait_vgpr_waw(c, dst.reg, 1);
                 uint16_t va = ensure_vgpr(c, in->a, c->v_tmp0);
                 uint16_t vb = ensure_vgpr(c, in->b, c->v_tmp1);
-                if (in->op == AMDOSS_IR_OP_DIV_F32) {
+                if (in->op == KILN_IR_OP_DIV_F32) {
                     ir_sb_printf(sb, "  v_rcp_f32_e32 v%u, v%u\n", c->v_tmp2, vb);
                     ir_sb_printf(sb, "  v_mul_f32_e32 v%u, v%u, v%u\n", dst.reg, va, c->v_tmp2);
-                } else if (in->op == AMDOSS_IR_OP_SHL) {
+                } else if (in->op == KILN_IR_OP_SHL) {
                     ir_sb_printf(sb, "  v_lshlrev_b32_e32 v%u, v%u, v%u\n", dst.reg, vb, va);
-                } else if (in->op == AMDOSS_IR_OP_SHR) {
+                } else if (in->op == KILN_IR_OP_SHR) {
                     ir_sb_printf(sb, "  %s v%u, v%u, v%u\n",
-                                 in->type == AMDOSS_IR_I32 ? "v_ashrrev_i32_e32" : "v_lshrrev_b32_e32",
+                                 in->type == KILN_IR_I32 ? "v_ashrrev_i32_e32" : "v_lshrrev_b32_e32",
                                  dst.reg, vb, va);
-                } else if (in->op == AMDOSS_IR_OP_MUL && in->type != AMDOSS_IR_F32) {
+                } else if (in->op == KILN_IR_OP_MUL && in->type != KILN_IR_F32) {
                     ir_sb_printf(sb, "  v_mul_lo_u32 v%u, v%u, v%u\n", dst.reg, va, vb);
                 } else {
                     const char *mn = "v_add_nc_u32_e32";
-                    if (in->type == AMDOSS_IR_F32) {
-                        if (in->op == AMDOSS_IR_OP_ADD) mn = "v_add_f32_e32";
-                        else if (in->op == AMDOSS_IR_OP_SUB) mn = "v_sub_f32_e32";
-                        else if (in->op == AMDOSS_IR_OP_MUL) mn = "v_mul_f32_e32";
-                        else if (in->op == AMDOSS_IR_OP_MIN) mn = "v_min_f32_e32";
-                        else if (in->op == AMDOSS_IR_OP_MAX) mn = "v_max_f32_e32";
+                    if (in->type == KILN_IR_F32) {
+                        if (in->op == KILN_IR_OP_ADD) mn = "v_add_f32_e32";
+                        else if (in->op == KILN_IR_OP_SUB) mn = "v_sub_f32_e32";
+                        else if (in->op == KILN_IR_OP_MUL) mn = "v_mul_f32_e32";
+                        else if (in->op == KILN_IR_OP_MIN) mn = "v_min_f32_e32";
+                        else if (in->op == KILN_IR_OP_MAX) mn = "v_max_f32_e32";
                     } else {
-                        if (in->op == AMDOSS_IR_OP_ADD) mn = "v_add_nc_u32_e32";
-                        else if (in->op == AMDOSS_IR_OP_SUB) mn = "v_sub_nc_u32_e32";
-                        else if (in->op == AMDOSS_IR_OP_AND) mn = "v_and_b32_e32";
-                        else if (in->op == AMDOSS_IR_OP_OR)  mn = "v_or_b32_e32";
-                        else if (in->op == AMDOSS_IR_OP_XOR) mn = "v_xor_b32_e32";
-                        else if (in->op == AMDOSS_IR_OP_MIN)
-                            mn = in->type == AMDOSS_IR_I32 ? "v_min_i32_e32" : "v_min_u32_e32";
-                        else if (in->op == AMDOSS_IR_OP_MAX)
-                            mn = in->type == AMDOSS_IR_I32 ? "v_max_i32_e32" : "v_max_u32_e32";
+                        if (in->op == KILN_IR_OP_ADD) mn = "v_add_nc_u32_e32";
+                        else if (in->op == KILN_IR_OP_SUB) mn = "v_sub_nc_u32_e32";
+                        else if (in->op == KILN_IR_OP_AND) mn = "v_and_b32_e32";
+                        else if (in->op == KILN_IR_OP_OR)  mn = "v_or_b32_e32";
+                        else if (in->op == KILN_IR_OP_XOR) mn = "v_xor_b32_e32";
+                        else if (in->op == KILN_IR_OP_MIN)
+                            mn = in->type == KILN_IR_I32 ? "v_min_i32_e32" : "v_min_u32_e32";
+                        else if (in->op == KILN_IR_OP_MAX)
+                            mn = in->type == KILN_IR_I32 ? "v_max_i32_e32" : "v_max_u32_e32";
                     }
                     ir_sb_printf(sb, "  %s v%u, v%u, v%u\n", mn, dst.reg, va, vb);
                 }
@@ -1152,7 +1152,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_FMA: {
+        case KILN_IR_OP_FMA: {
             wait_val(c, in->a, 0);
             wait_val(c, in->b, 0);
             wait_val(c, in->c, 0);
@@ -1165,7 +1165,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_SELECT: {
+        case KILN_IR_OP_SELECT: {
             wait_val(c, in->a, 0);
             wait_val(c, in->b, 0);
             wait_val(c, in->c, 0);
@@ -1181,7 +1181,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                 uint16_t vb = ensure_vgpr(c, in->b, c->v_tmp0);
                 uint16_t vc = ensure_vgpr(c, in->c, c->v_tmp1);
                 struct reg_loc cloc = c->locs[in->a];
-                if (k->insts[in->a - 1u].scope == AMDOSS_IR_UNIFORM) {
+                if (k->insts[in->a - 1u].scope == KILN_IR_UNIFORM) {
                     /* Broadcast uniform 0/1 bool to 32-bit mask (-1 or 0). */
                     ir_sb_printf(sb, "  s_cmp_lg_u32 s%u, 0\n", cloc.reg);
                     ir_sb_printf(sb, "  s_cselect_b32 s%u, -1, 0\n", c->s_tmp0);
@@ -1197,29 +1197,29 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_CMP_EQ:
-        case AMDOSS_IR_OP_CMP_NE:
-        case AMDOSS_IR_OP_CMP_LT:
-        case AMDOSS_IR_OP_CMP_LE:
-        case AMDOSS_IR_OP_CMP_GT:
-        case AMDOSS_IR_OP_CMP_GE: {
+        case KILN_IR_OP_CMP_EQ:
+        case KILN_IR_OP_CMP_NE:
+        case KILN_IR_OP_CMP_LT:
+        case KILN_IR_OP_CMP_LE:
+        case KILN_IR_OP_CMP_GT:
+        case KILN_IR_OP_CMP_GE: {
             wait_val(c, in->a, 0);
             wait_val(c, in->b, 0);
-            enum amdoss_ir_type ot = k->insts[in->a - 1u].type;
-            if (ot == AMDOSS_IR_U64 || ot == AMDOSS_IR_I64) {
+            enum kiln_ir_type ot = k->insts[in->a - 1u].type;
+            if (ot == KILN_IR_U64 || ot == KILN_IR_I64) {
                 uint16_t va = ensure_vgpr64(c, in->a, c->v_tmp0);
                 uint16_t vb = ensure_vgpr64(c, in->b, c->v_tmp2);
-                const char *sfx = (ot == AMDOSS_IR_I64) ? "i64" : "u64";
+                const char *sfx = (ot == KILN_IR_I64) ? "i64" : "u64";
                 const char *cc = "eq";
-                if (in->op == AMDOSS_IR_OP_CMP_NE) cc = "ne";
-                else if (in->op == AMDOSS_IR_OP_CMP_LT) cc = "lt";
-                else if (in->op == AMDOSS_IR_OP_CMP_LE) cc = "le";
-                else if (in->op == AMDOSS_IR_OP_CMP_GT) cc = "gt";
-                else if (in->op == AMDOSS_IR_OP_CMP_GE) cc = "ge";
+                if (in->op == KILN_IR_OP_CMP_NE) cc = "ne";
+                else if (in->op == KILN_IR_OP_CMP_LT) cc = "lt";
+                else if (in->op == KILN_IR_OP_CMP_LE) cc = "le";
+                else if (in->op == KILN_IR_OP_CMP_GT) cc = "gt";
+                else if (in->op == KILN_IR_OP_CMP_GE) cc = "ge";
                 ir_sb_printf(sb, "  v_cmp_%s_%s_e64 s%u, v[%u:%u], v[%u:%u]\n",
                              cc, sfx, dst.reg, va, (unsigned)(va + 1u),
                              vb, (unsigned)(vb + 1u));
-                if (in->scope == AMDOSS_IR_UNIFORM) {
+                if (in->scope == KILN_IR_UNIFORM) {
                     ir_sb_append(sb, "  s_waitcnt_depctr depctr_va_sdst(0)\n");
                     memset(c->valu_s_dirty, 0, sizeof(c->valu_s_dirty));
                     ir_sb_printf(sb, "  s_cmp_lg_u32 s%u, 0\n", dst.reg);
@@ -1229,30 +1229,30 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                     clear_sgpr_dirty(c, dst.reg, 1);
                     c->valu_s_dirty[dst.reg] = 1;
                 }
-            } else if (in->scope == AMDOSS_IR_UNIFORM && ot != AMDOSS_IR_F32) {
+            } else if (in->scope == KILN_IR_UNIFORM && ot != KILN_IR_F32) {
                 format_operand(c, in->a, oa);
                 format_operand(c, in->b, ob);
-                const char *sfx = (ot == AMDOSS_IR_I32) ? "i32" : "u32";
+                const char *sfx = (ot == KILN_IR_I32) ? "i32" : "u32";
                 const char *cc = "eq";
-                if (in->op == AMDOSS_IR_OP_CMP_NE) cc = "lg";
-                else if (in->op == AMDOSS_IR_OP_CMP_LT) cc = "lt";
-                else if (in->op == AMDOSS_IR_OP_CMP_LE) cc = "le";
-                else if (in->op == AMDOSS_IR_OP_CMP_GT) cc = "gt";
-                else if (in->op == AMDOSS_IR_OP_CMP_GE) cc = "ge";
+                if (in->op == KILN_IR_OP_CMP_NE) cc = "lg";
+                else if (in->op == KILN_IR_OP_CMP_LT) cc = "lt";
+                else if (in->op == KILN_IR_OP_CMP_LE) cc = "le";
+                else if (in->op == KILN_IR_OP_CMP_GT) cc = "gt";
+                else if (in->op == KILN_IR_OP_CMP_GE) cc = "ge";
                 ir_sb_printf(sb, "  s_cmp_%s_%s %s, %s\n", cc, sfx, oa, ob);
                 ir_sb_printf(sb, "  s_cselect_b32 s%u, 1, 0\n", dst.reg);
                 clear_sgpr_dirty(c, dst.reg, 1);
             } else {
                 uint16_t va = ensure_vgpr(c, in->a, c->v_tmp0);
                 uint16_t vb = ensure_vgpr(c, in->b, c->v_tmp1);
-                const char *sfx = (ot == AMDOSS_IR_F32) ? "f32"
-                                  : (ot == AMDOSS_IR_I32 ? "i32" : "u32");
+                const char *sfx = (ot == KILN_IR_F32) ? "f32"
+                                  : (ot == KILN_IR_I32 ? "i32" : "u32");
                 const char *cc = "eq";
-                if (in->op == AMDOSS_IR_OP_CMP_NE) cc = (ot == AMDOSS_IR_F32) ? "neq" : "ne";
-                else if (in->op == AMDOSS_IR_OP_CMP_LT) cc = "lt";
-                else if (in->op == AMDOSS_IR_OP_CMP_LE) cc = "le";
-                else if (in->op == AMDOSS_IR_OP_CMP_GT) cc = "gt";
-                else if (in->op == AMDOSS_IR_OP_CMP_GE) cc = "ge";
+                if (in->op == KILN_IR_OP_CMP_NE) cc = (ot == KILN_IR_F32) ? "neq" : "ne";
+                else if (in->op == KILN_IR_OP_CMP_LT) cc = "lt";
+                else if (in->op == KILN_IR_OP_CMP_LE) cc = "le";
+                else if (in->op == KILN_IR_OP_CMP_GT) cc = "gt";
+                else if (in->op == KILN_IR_OP_CMP_GE) cc = "ge";
                 ir_sb_printf(sb, "  v_cmp_%s_%s_e64 s%u, v%u, v%u\n", cc, sfx, dst.reg, va, vb);
                 clear_sgpr_dirty(c, dst.reg, 1);
                 c->valu_s_dirty[dst.reg] = 1;
@@ -1260,7 +1260,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOAD_GLOBAL: {
+        case KILN_IR_OP_LOAD_GLOBAL: {
             const struct ir_param *p = &k->params[k->insts[in->a - 1u].imm_u32];
             uint32_t eb = ir_type_bytes(p->elem_type);
             wait_val(c, in->a, 1);
@@ -1275,7 +1275,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                 c->valu_s_dirty[dst.reg] = 0;
             } else {
                 const char *mn = "global_load_b32";
-                if (eb == 1u) mn = (p->elem_type == AMDOSS_IR_I8) ? "global_load_i8" : "global_load_u8";
+                if (eb == 1u) mn = (p->elem_type == KILN_IR_I8) ? "global_load_i8" : "global_load_u8";
                 else if (eb == 2u) mn = "global_load_u16";
                 else if (eb == 8u) mn = "global_load_b64";
                 if (is_idx64(k, in->b)) {
@@ -1304,7 +1304,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_STORE_GLOBAL: {
+        case KILN_IR_OP_STORE_GLOBAL: {
             const struct ir_param *p = &k->params[k->insts[in->a - 1u].imm_u32];
             uint32_t eb = ir_type_bytes(p->elem_type);
             wait_val(c, in->a, 1);
@@ -1342,7 +1342,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOAD_GLOBAL_V4: {
+        case KILN_IR_OP_LOAD_GLOBAL_V4: {
             const struct ir_param *p = &k->params[k->insts[in->a - 1u].imm_u32];
             uint32_t eb = ir_type_bytes(p->elem_type);
             wait_val(c, in->a, 1);
@@ -1363,7 +1363,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_STORE_GLOBAL_V4: {
+        case KILN_IR_OP_STORE_GLOBAL_V4: {
             const struct ir_param *p = &k->params[k->insts[in->a - 1u].imm_u32];
             uint32_t eb = ir_type_bytes(p->elem_type);
             wait_val(c, in->a, 1);
@@ -1385,7 +1385,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOAD_SHARED: {
+        case KILN_IR_OP_LOAD_SHARED: {
             const struct ir_shared *sh = &k->shared[in->imm_u32];
             uint32_t eb = ir_type_bytes(sh->elem_type);
             wait_val(c, in->a, 0);
@@ -1396,14 +1396,14 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                              c->v_tmp0, sh->byte_offset, c->v_tmp0);
             }
             const char *mn = (eb == 1u)
-                                 ? (sh->elem_type == AMDOSS_IR_I8 ? "ds_load_i8" : "ds_load_u8")
+                                 ? (sh->elem_type == KILN_IR_I8 ? "ds_load_i8" : "ds_load_u8")
                                  : (eb == 2u ? "ds_load_u16" : "ds_load_b32");
             ir_sb_printf(sb, "  %s v%u, v%u\n", mn, dst.reg, c->v_tmp0);
             c->lgkm_v_dirty[dst.reg] = 1;
             break;
         }
 
-        case AMDOSS_IR_OP_STORE_SHARED: {
+        case KILN_IR_OP_STORE_SHARED: {
             const struct ir_shared *sh = &k->shared[in->imm_u32];
             uint32_t eb = ir_type_bytes(sh->elem_type);
             wait_val(c, in->a, 0);
@@ -1420,7 +1420,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOAD_SHARED_V4: {
+        case KILN_IR_OP_LOAD_SHARED_V4: {
             const struct ir_shared *sh = &k->shared[in->imm_u32];
             uint32_t eb = ir_type_bytes(sh->elem_type);
             wait_val(c, in->a, 0);
@@ -1436,7 +1436,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_STORE_SHARED_V4: {
+        case KILN_IR_OP_STORE_SHARED_V4: {
             const struct ir_shared *sh = &k->shared[in->imm_u32];
             uint32_t eb = ir_type_bytes(sh->elem_type);
             wait_val(c, in->a, 0);
@@ -1452,8 +1452,8 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_VEC4_MAKE: {
-            amdoss_ir_val lanes[4] = { in->a, in->b, in->c, in->d };
+        case KILN_IR_OP_VEC4_MAKE: {
+            kiln_ir_val lanes[4] = { in->a, in->b, in->c, in->d };
             for (int li = 0; li < 4; ++li) wait_val(c, lanes[li], 0);
             wait_vgpr_waw(c, dst.reg, 4);
             /* Stage through v_tmp0..v_tmp3 so source/destination overlap is always safe. */
@@ -1470,7 +1470,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_VEC4_EXTRACT: {
+        case KILN_IR_OP_VEC4_EXTRACT: {
             wait_val(c, in->a, 0);
             wait_vgpr_waw(c, dst.reg, 1);
             struct reg_loc vloc = c->locs[in->a];
@@ -1480,7 +1480,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_ATOMIC_ADD_U32: {
+        case KILN_IR_OP_ATOMIC_ADD_U32: {
             wait_val(c, in->a, 1);
             wait_val(c, in->b, 0);
             wait_val(c, in->c, 0);
@@ -1502,13 +1502,13 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_BARRIER:
+        case KILN_IR_OP_BARRIER:
             flush_all_waits(c, 1);
             ir_sb_append(sb, "  s_waitcnt lgkmcnt(0)\n");
             ir_sb_append(sb, "  s_barrier\n");
             break;
 
-        case AMDOSS_IR_OP_WAVE_SHUFFLE: {
+        case KILN_IR_OP_WAVE_SHUFFLE: {
             /* ds_bpermute_b32 takes byte lane index (lane * 4) + lgkmcnt(0). */
             wait_val(c, in->a, 0);
             wait_val(c, in->b, 0);
@@ -1521,14 +1521,14 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_WAVE_REDUCE_SUM:
-        case AMDOSS_IR_OP_WAVE_REDUCE_MAX: {
+        case KILN_IR_OP_WAVE_REDUCE_SUM:
+        case KILN_IR_OP_WAVE_REDUCE_MAX: {
             /* Safe under partial EXEC and 2D/3D workgroups via v_mbcnt_lo_u32_b32. */
             wait_val(c, in->a, 0);
             wait_vgpr_waw(c, dst.reg, 1);
             uint16_t va = ensure_vgpr(c, in->a, c->v_tmp2);
-            uint32_t ident = (in->op == AMDOSS_IR_OP_WAVE_REDUCE_SUM) ? 0x00000000u : 0xff800000u;
-            const char *rop = (in->op == AMDOSS_IR_OP_WAVE_REDUCE_SUM)
+            uint32_t ident = (in->op == KILN_IR_OP_WAVE_REDUCE_SUM) ? 0x00000000u : 0xff800000u;
+            const char *rop = (in->op == KILN_IR_OP_WAVE_REDUCE_SUM)
                                   ? "v_add_f32_e32" : "v_max_f32_e32";
             ir_sb_printf(sb, "  s_mov_b32 s%u, exec_lo\n", c->s_tmp0);
             ir_sb_append(sb, "  s_mov_b32 exec_lo, -1\n");
@@ -1553,10 +1553,10 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_DOT2_F32_F16:
-        case AMDOSS_IR_OP_DOT2_F32_BF16:
-        case AMDOSS_IR_OP_DOT4_I32_I8:
-        case AMDOSS_IR_OP_DOT4_U32_U8: {
+        case KILN_IR_OP_DOT2_F32_F16:
+        case KILN_IR_OP_DOT2_F32_BF16:
+        case KILN_IR_OP_DOT4_I32_I8:
+        case KILN_IR_OP_DOT4_U32_U8: {
             wait_val(c, in->a, 0);
             wait_val(c, in->b, 0);
             wait_val(c, in->c, 0);
@@ -1564,11 +1564,11 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             uint16_t va = ensure_vgpr(c, in->a, c->v_tmp0);
             uint16_t vb = ensure_vgpr(c, in->b, c->v_tmp1);
             uint16_t vc = ensure_vgpr(c, in->c, c->v_tmp2);
-            if (in->op == AMDOSS_IR_OP_DOT2_F32_F16) {
+            if (in->op == KILN_IR_OP_DOT2_F32_F16) {
                 ir_sb_printf(sb, "  v_dot2_f32_f16 v%u, v%u, v%u, v%u\n", dst.reg, va, vb, vc);
-            } else if (in->op == AMDOSS_IR_OP_DOT2_F32_BF16) {
+            } else if (in->op == KILN_IR_OP_DOT2_F32_BF16) {
                 ir_sb_printf(sb, "  v_dot2_f32_bf16 v%u, v%u, v%u, v%u\n", dst.reg, va, vb, vc);
-            } else if (in->op == AMDOSS_IR_OP_DOT4_I32_I8) {
+            } else if (in->op == KILN_IR_OP_DOT4_I32_I8) {
                 /* CTO Condition 1: neg_lo:[1,1,0] sets S0=1,S1=1 for signed int8 dot product. */
                 ir_sb_printf(sb, "  v_dot4_i32_iu8 v%u, v%u, v%u, v%u neg_lo:[1,1,0]\n",
                              dst.reg, va, vb, vc);
@@ -1579,7 +1579,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_FRAG_ZERO_F32X8:
+        case KILN_IR_OP_FRAG_ZERO_F32X8:
             wait_vgpr_waw(c, dst.reg, 8);
             for (uint8_t r = 0; r < 8u; ++r) {
                 ir_sb_printf(sb, "  v_mov_b32_e32 v%u, 0\n", (unsigned)(dst.reg + r));
@@ -1587,7 +1587,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             clear_vgpr_dirty(c, dst.reg, 8);
             break;
 
-        case AMDOSS_IR_OP_FRAG_SPLAT_F16X16: {
+        case KILN_IR_OP_FRAG_SPLAT_F16X16: {
             wait_val(c, in->a, 0);
             wait_vgpr_waw(c, dst.reg, 8);
             uint16_t va = ensure_vgpr(c, in->a, c->v_tmp0);
@@ -1600,7 +1600,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_FRAG_SPLAT_BF16X16: {
+        case KILN_IR_OP_FRAG_SPLAT_BF16X16: {
             /* CTO Condition 3: pack two RNE bf16 halves into each dword (bf | (bf << 16)). */
             wait_val(c, in->a, 0);
             wait_vgpr_waw(c, dst.reg, 8);
@@ -1619,7 +1619,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_FRAG_LOAD_F16X16: {
+        case KILN_IR_OP_FRAG_LOAD_F16X16: {
             /* Load 16 contiguous f16/bf16 elements (32 bytes = 2x global_load_b128) per lane
              * starting at base_elem_idx + (wave_lane & 15) * stride_elems. */
             wait_val(c, in->a, 1);
@@ -1644,7 +1644,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_FRAG_LOAD_SHARED_F16X16: {
+        case KILN_IR_OP_FRAG_LOAD_SHARED_F16X16: {
             const struct ir_shared *sh = &k->shared[in->imm_u32];
             wait_val(c, in->a, 0);
             wait_val(c, in->b, 0);
@@ -1668,7 +1668,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_FRAG_STORE_F32X8: {
+        case KILN_IR_OP_FRAG_STORE_F32X8: {
             /* GFX11 wave32 WMMA C/D layout:
              *   col = wave_lane & 15, row(r) = 2 * r + (wave_lane >> 4), r in 0..7. */
             wait_val(c, in->a, 1);
@@ -1700,7 +1700,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_FRAG_EXTRACT_F32: {
+        case KILN_IR_OP_FRAG_EXTRACT_F32: {
             wait_val(c, in->a, 0);
             wait_vgpr_waw(c, dst.reg, 1);
             struct reg_loc floc = c->locs[in->a];
@@ -1710,8 +1710,8 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_WMMA_F32_16X16X16:
-        case AMDOSS_IR_OP_WMMA_F32_16X16X16_BF16: {
+        case KILN_IR_OP_WMMA_F32_16X16X16:
+        case KILN_IR_OP_WMMA_F32_16X16X16_BF16: {
             wait_val(c, in->a, 0);
             wait_val(c, in->b, 0);
             wait_val(c, in->c, 0);
@@ -1719,7 +1719,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             struct reg_loc la = c->locs[in->a];
             struct reg_loc lb = c->locs[in->b];
             struct reg_loc lc = c->locs[in->c];
-            const char *mn = (in->op == AMDOSS_IR_OP_WMMA_F32_16X16X16_BF16)
+            const char *mn = (in->op == KILN_IR_OP_WMMA_F32_16X16X16_BF16)
                                  ? "v_wmma_f32_16x16x16_bf16"
                                  : "v_wmma_f32_16x16x16_f16";
             ir_sb_printf(sb, "  %s v[%u:%u], v[%u:%u], v[%u:%u], v[%u:%u]\n", mn,
@@ -1731,7 +1731,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_SLOT_ALLOC:
+        case KILN_IR_OP_SLOT_ALLOC:
             if (in->a) {
                 wait_val(c, in->a, 0);
                 struct reg_loc sloc = c->locs[in->a];
@@ -1764,7 +1764,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             }
             break;
 
-        case AMDOSS_IR_OP_SLOT_LOAD: {
+        case KILN_IR_OP_SLOT_LOAD: {
             wait_val(c, in->a, 0);
             struct reg_loc sloc = c->locs[in->a];
             if (dst.width > 1u) {
@@ -1793,7 +1793,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_SLOT_STORE: {
+        case KILN_IR_OP_SLOT_STORE: {
             wait_val(c, in->b, 0);
             struct reg_loc sloc = c->locs[in->a];
             struct reg_loc vloc = c->locs[in->b];
@@ -1831,7 +1831,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
         }
 
         /* ---- Structured Control Flow (CTO Condition 1: break_mask & cont_mask) ---- */
-        case AMDOSS_IR_OP_IF_BEGIN: {
+        case KILN_IR_OP_IF_BEGIN: {
             /* Drain outstanding loads before branching so the else path never skips
              * an s_waitcnt whose dirty bits get cleared at IF_ELSE. */
             flush_all_waits(c, 0);
@@ -1839,7 +1839,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             struct gfx11_cf *f = &c->cf[c->cf_sp++];
             memset(f, 0, sizeof(*f));
             f->is_loop = 0;
-            f->divergent = (in->scope == AMDOSS_IR_LANE);
+            f->divergent = (in->scope == KILN_IR_LANE);
             f->label_id = c->next_label++;
             struct reg_loc cloc = c->locs[in->a];
             if (!f->divergent) {
@@ -1856,7 +1856,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_IF_ELSE: {
+        case KILN_IR_OP_IF_ELSE: {
             struct gfx11_cf *f = &c->cf[c->cf_sp - 1u];
             f->has_else = 1;
             flush_all_waits(c, 0);
@@ -1872,7 +1872,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_IF_END: {
+        case KILN_IR_OP_IF_END: {
             struct gfx11_cf *f = &c->cf[--c->cf_sp];
             flush_all_waits(c, 0);
             if (!f->has_else) {
@@ -1895,7 +1895,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOOP_BEGIN: {
+        case KILN_IR_OP_LOOP_BEGIN: {
             flush_all_waits(c, 0);
             struct gfx11_cf *f = &c->cf[c->cf_sp++];
             memset(f, 0, sizeof(*f));
@@ -1914,12 +1914,12 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOOP_COND: {
+        case KILN_IR_OP_LOOP_COND: {
             wait_val(c, in->a, 1);
             int li = find_enclosing_loop(c);
             struct gfx11_cf *lf = &c->cf[li];
             struct reg_loc cloc = c->locs[in->a];
-            if (in->scope == AMDOSS_IR_UNIFORM) {
+            if (in->scope == KILN_IR_UNIFORM) {
                 ir_sb_printf(sb, "  s_cmp_eq_u32 s%u, 0\n", cloc.reg);
                 ir_sb_printf(sb, "  s_cbranch_scc1 .Lloop_end_%u\n", lf->label_id);
             } else {
@@ -1933,7 +1933,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOOP_BREAK: {
+        case KILN_IR_OP_LOOP_BREAK: {
             int li = find_enclosing_loop(c);
             struct gfx11_cf *lf = &c->cf[li];
             ir_sb_printf(sb, "  s_or_b32 s%u, s%u, exec_lo\n", lf->s_brk, lf->s_brk);
@@ -1941,7 +1941,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOOP_CONTINUE: {
+        case KILN_IR_OP_LOOP_CONTINUE: {
             int li = find_enclosing_loop(c);
             struct gfx11_cf *lf = &c->cf[li];
             ir_sb_printf(sb, "  s_or_b32 s%u, s%u, exec_lo\n", lf->s_cont, lf->s_cont);
@@ -1949,7 +1949,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOOP_STEP: {
+        case KILN_IR_OP_LOOP_STEP: {
             flush_all_waits(c, 0);
             int li = find_enclosing_loop(c);
             struct gfx11_cf *lf = &c->cf[li];
@@ -1958,7 +1958,7 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
             break;
         }
 
-        case AMDOSS_IR_OP_LOOP_END: {
+        case KILN_IR_OP_LOOP_END: {
             flush_all_waits(c, 0);
             struct gfx11_cf *f = &c->cf[--c->cf_sp];
             ir_sb_printf(sb, "  s_branch .Lloop_%u\n", f->label_id);
@@ -1977,25 +1977,25 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
     ir_sb_append(sb, "  s_endpgm\n");
 }
 
-int amdoss_ir_emit_gfx11_asm(const amdoss_ir_module *mod, const char *target,
-                             char **out_asm, struct amdoss_ir_diag *diag) {
+int kiln_ir_emit_gfx11_asm(const kiln_ir_module *mod, const char *target,
+                             char **out_asm, struct kiln_ir_diag *diag) {
     if (!mod || !out_asm) return -EINVAL;
     *out_asm = NULL;
     if (!target || !target[0]) target = "gfx1151";
-    if (amdoss_co_target_mach(target) < 0) {
+    if (kiln_co_target_mach(target) < 0) {
         ir_diag_set(diag, 0, 0, "unsupported GFX11 target '%s'", target);
         return -ENOTSUP;
     }
-    int rc = amdoss_ir_verify(mod, diag);
+    int rc = kiln_ir_verify(mod, diag);
     if (rc) return rc;
 
     struct ir_strbuf full;
     ir_sb_init(&full);
-    ir_sb_printf(&full, "; Generated by libamdoss_ir (cleanroom GFX11 backend)\n.target %s\n\n",
+    ir_sb_printf(&full, "; Generated by libkiln_ir (cleanroom GFX11 backend)\n.target %s\n\n",
                  target);
 
     for (uint32_t ki = 0; ki < mod->kernel_count; ++ki) {
-        const amdoss_ir_kernel *k = mod->kernels[ki];
+        const kiln_ir_kernel *k = mod->kernels[ki];
         struct ir_strbuf body;
         ir_sb_init(&body);
 
@@ -2054,7 +2054,7 @@ int amdoss_ir_emit_gfx11_asm(const amdoss_ir_module *mod, const char *target,
 
         for (uint32_t pi = 0; pi < k->param_count; ++pi) {
             const struct ir_param *p = &k->params[pi];
-            if (p->type == AMDOSS_IR_PTR_GLOBAL) {
+            if (p->type == KILN_IR_PTR_GLOBAL) {
                 ir_sb_printf(&full, "  .arg global_buffer %u %u%s\n",
                              p->offset, p->size, p->is_const ? " const" : "");
             } else {
@@ -2071,9 +2071,9 @@ int amdoss_ir_emit_gfx11_asm(const amdoss_ir_module *mod, const char *target,
     if (!asm_text) return -ENOMEM;
 
     /* Run static GFX11 hazard checker on emitted assembly (self-verifying compiler!). */
-    struct amdoss_gfx11_hazard hz[4];
+    struct kiln_gfx11_hazard hz[4];
     size_t hz_count = 0u;
-    rc = amdoss_gfx11_check_hazards(asm_text, hz, 4u, &hz_count);
+    rc = kiln_gfx11_check_hazards(asm_text, hz, 4u, &hz_count);
     if (rc) {
         free(asm_text);
         return rc;
@@ -2089,21 +2089,21 @@ int amdoss_ir_emit_gfx11_asm(const amdoss_ir_module *mod, const char *target,
     return 0;
 }
 
-int amdoss_ir_compile_gfx11(const amdoss_ir_module *mod, const char *target,
+int kiln_ir_compile_gfx11(const kiln_ir_module *mod, const char *target,
                             unsigned char **out_co, size_t *out_co_size,
-                            char **out_asm, struct amdoss_ir_diag *diag) {
+                            char **out_asm, struct kiln_ir_diag *diag) {
     if (!mod || !out_co || !out_co_size) return -EINVAL;
     *out_co = NULL;
     *out_co_size = 0u;
     if (out_asm) *out_asm = NULL;
 
     char *asm_text = NULL;
-    int rc = amdoss_ir_emit_gfx11_asm(mod, target, &asm_text, diag);
+    int rc = kiln_ir_emit_gfx11_asm(mod, target, &asm_text, diag);
     if (rc) return rc;
 
-    struct amdoss_co_diag co_diag;
+    struct kiln_co_diag co_diag;
     memset(&co_diag, 0, sizeof(co_diag));
-    rc = amdoss_co_assemble_source(asm_text, out_co, out_co_size, &co_diag);
+    rc = kiln_co_assemble_source(asm_text, out_co, out_co_size, &co_diag);
     if (rc) {
         ir_diag_set(diag, co_diag.line, 0, "GFX11 assemble failed: %s (%s)",
                     co_diag.message, co_diag.text);

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* libamdoss_ops: Context lifecycle, kernel registry, shared assembly helpers,
+/* libkiln_ops: Context lifecycle, kernel registry, shared assembly helpers,
  * and offline static verification. */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -101,7 +101,7 @@ static void emit_mul64_const(struct ops_sb *s, int lo, int hi,
         lo, lo, t2);
 }
 
-/* Exact 64-bit SplitMix64 counter RNG matching amdoss_opt_sr_rand() bit-for-bit!
+/* Exact 64-bit SplitMix64 counter RNG matching kiln_opt_sr_rand() bit-for-bit!
  * s_klo:s_khi holds precomputed mix64(k). Computes:
  *   z = (s_klo:s_khi) + idx * 0x9E3779B97F4A7C15ULL
  *   z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL
@@ -159,7 +159,7 @@ void ops_emit_splitmix64_u32(struct ops_sb *s, int s_klo, int s_khi,
         v_t0, v_t5, v_out, v_t5, v_t0);
 }
 
-static const char *lookup_kernel_src(enum amdoss_ops_kid kid, char **owned_out) {
+static const char *lookup_kernel_src(enum kiln_ops_kid kid, char **owned_out) {
     *owned_out = NULL;
     const char *src = ops_gemm_kernel_src(kid, owned_out);
     if (src) return src;
@@ -172,15 +172,15 @@ static const char *lookup_kernel_src(enum amdoss_ops_kid kid, char **owned_out) 
     return ops_qat_rlvr_kernel_src(kid, owned_out);
 }
 
-int amdoss_ops_verify_all_kernels(struct amdoss_ops_verify_report *out) {
-    struct amdoss_ops_verify_report rep;
+int kiln_ops_verify_all_kernels(struct kiln_ops_verify_report *out) {
+    struct kiln_ops_verify_report rep;
     memset(&rep, 0, sizeof(rep));
     rep.total_kernels = (uint32_t)OPS_KID_COUNT;
     int first_rc = 0;
 
     for (int i = 0; i < (int)OPS_KID_COUNT; ++i) {
         char *owned = NULL;
-        const char *src = lookup_kernel_src((enum amdoss_ops_kid)i, &owned);
+        const char *src = lookup_kernel_src((enum kiln_ops_kid)i, &owned);
         if (!src) {
             if (!first_rc) {
                 first_rc = -ENOENT;
@@ -190,9 +190,9 @@ int amdoss_ops_verify_all_kernels(struct amdoss_ops_verify_report *out) {
             continue;
         }
 
-        struct amdoss_gfx9_hazard hz[16];
+        struct kiln_gfx9_hazard hz[16];
         size_t nhz = 0;
-        int hr = amdoss_gfx9_check_hazards(src, hz, 16, &nhz);
+        int hr = kiln_gfx9_check_hazards(src, hz, 16, &nhz);
         if (hr == 0 && nhz == 0) {
             rep.hazard_free++;
         } else {
@@ -211,9 +211,9 @@ int amdoss_ops_verify_all_kernels(struct amdoss_ops_verify_report *out) {
 
         unsigned char *img = NULL;
         size_t img_sz = 0;
-        struct amdoss_co_diag diag;
+        struct kiln_co_diag diag;
         memset(&diag, 0, sizeof(diag));
-        int ar = amdoss_co_assemble_source(src, &img, &img_sz, &diag);
+        int ar = kiln_co_assemble_source(src, &img, &img_sz, &diag);
         free(img);
         free(owned);
         if (ar == 0) {
@@ -229,37 +229,37 @@ int amdoss_ops_verify_all_kernels(struct amdoss_ops_verify_report *out) {
     return first_rc;
 }
 
-int amdoss_ops_create(amdoss_gpu *gpu, amdoss_ops_ctx **out) {
+int kiln_ops_create(kiln_gpu *gpu, kiln_ops_ctx **out) {
     if (!gpu || !out) return -EINVAL;
     *out = NULL;
-    amdoss_ops_ctx *ctx = calloc(1, sizeof(*ctx));
+    kiln_ops_ctx *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) return -ENOMEM;
     ctx->gpu = gpu;
     *out = ctx;
     return 0;
 }
 
-void amdoss_ops_destroy(amdoss_ops_ctx *ctx) {
+void kiln_ops_destroy(kiln_ops_ctx *ctx) {
     if (!ctx) return;
     for (int i = 0; i < (int)OPS_KID_COUNT; ++i) {
-        if (ctx->cache[i]) amdoss_gpu_code_object_free(ctx->cache[i]);
+        if (ctx->cache[i]) kiln_gpu_code_object_free(ctx->cache[i]);
     }
     free(ctx);
 }
 
-amdoss_gpu *amdoss_ops_gpu(const amdoss_ops_ctx *ctx) {
+kiln_gpu *kiln_ops_gpu(const kiln_ops_ctx *ctx) {
     return ctx ? ctx->gpu : NULL;
 }
 
-int amdoss_ops_sync(amdoss_ops_ctx *ctx, uint32_t timeout_ms) {
+int kiln_ops_sync(kiln_ops_ctx *ctx, uint32_t timeout_ms) {
     if (!ctx || !ctx->gpu) return -EINVAL;
-    int r = amdoss_gpu_flush(ctx->gpu);
+    int r = kiln_gpu_flush(ctx->gpu);
     if (r != 0) return r;
-    return amdoss_gpu_wait_idle(ctx->gpu, timeout_ms);
+    return kiln_gpu_wait_idle(ctx->gpu, timeout_ms);
 }
 
-int ops_get_co(amdoss_ops_ctx *ctx, enum amdoss_ops_kid kid,
-               amdoss_gpu_code_object **out_co) {
+int ops_get_co(kiln_ops_ctx *ctx, enum kiln_ops_kid kid,
+               kiln_gpu_code_object **out_co) {
     if (!ctx || !out_co || (unsigned)kid >= (unsigned)OPS_KID_COUNT) return -EINVAL;
     if (ctx->cache[kid]) {
         *out_co = ctx->cache[kid];
@@ -271,16 +271,16 @@ int ops_get_co(amdoss_ops_ctx *ctx, enum amdoss_ops_kid kid,
 
     unsigned char *img = NULL;
     size_t img_sz = 0;
-    struct amdoss_co_diag diag;
+    struct kiln_co_diag diag;
     memset(&diag, 0, sizeof(diag));
-    int r = amdoss_co_assemble_source(src, &img, &img_sz, &diag);
+    int r = kiln_co_assemble_source(src, &img, &img_sz, &diag);
     free(owned);
     if (r != 0) {
         free(img);
         return r;
     }
-    amdoss_gpu_code_object *co = NULL;
-    r = amdoss_gpu_code_object_load(ctx->gpu, img, (uint64_t)img_sz, &co);
+    kiln_gpu_code_object *co = NULL;
+    r = kiln_gpu_code_object_load(ctx->gpu, img, (uint64_t)img_sz, &co);
     free(img);
     if (r != 0) return r;
     ctx->cache[kid] = co;
@@ -288,16 +288,16 @@ int ops_get_co(amdoss_ops_ctx *ctx, enum amdoss_ops_kid kid,
     return 0;
 }
 
-int ops_launch(amdoss_ops_ctx *ctx, enum amdoss_ops_kid kid,
+int ops_launch(kiln_ops_ctx *ctx, enum kiln_ops_kid kid,
                uint32_t wg_x, uint32_t wg_y, uint32_t wg_z,
                uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
                const void *kernarg, int barrier) {
     if (!ctx || !kernarg || !wg_x || !wg_y || !wg_z || !grid_x || !grid_y || !grid_z)
         return -EINVAL;
-    amdoss_gpu_code_object *co = NULL;
+    kiln_gpu_code_object *co = NULL;
     int r = ops_get_co(ctx, kid, &co);
     if (r != 0) return r;
-    struct amdoss_gpu_kernel k = {
+    struct kiln_gpu_kernel k = {
         .kernel_index = 0,
         .workgroup_size = { wg_x, wg_y, wg_z },
         .grid_workgroups = { grid_x, grid_y, grid_z },
@@ -305,5 +305,5 @@ int ops_launch(amdoss_ops_ctx *ctx, enum amdoss_ops_kid kid,
         .buffers = NULL,
         .buffer_count = 0,
     };
-    return amdoss_gpu_launch_kernel_async(ctx->gpu, co, &k, barrier);
+    return kiln_gpu_launch_kernel_async(ctx->gpu, co, &k, barrier);
 }

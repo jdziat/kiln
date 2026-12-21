@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /* In-repo kernel toolchain, back half: assembled GFX11 code in, loadable
- * AMDHSA code object out. The layout matches what amdoss_gpu_code_object_load
+ * AMDHSA code object out. The layout matches what kiln_gpu_code_object_load
  * reads (descriptors in .rodata, ".kd" symbols in kernel order, msgpack
  * metadata in an NT_AMDGPU_METADATA note) and the descriptor words follow
  * what llvm-mc emits for gfx11 .amdhsa_kernel directives. */
-#include <amdoss/asm.h>
-#include <amdoss/codeobj.h>
+#include <kiln/asm.h>
+#include <kiln/codeobj.h>
 
 #include <ctype.h>
 #include <errno.h>
@@ -40,14 +40,14 @@ static int mach_has_unified_vgprs(uint32_t mach) {
     return mach == 0x3fu || mach == 0x4cu || mach == 0x4fu;
 }
 
-int amdoss_co_target_mach(const char *name) {
+int kiln_co_target_mach(const char *name) {
     if (!name) return -EINVAL;
     for (size_t i = 0; i < sizeof(targets) / sizeof(*targets); ++i)
         if (!strcmp(name, targets[i].name)) return (int)targets[i].mach;
     return -ENOTSUP;
 }
 
-const char *amdoss_co_target_name(uint32_t mach) {
+const char *kiln_co_target_name(uint32_t mach) {
     for (size_t i = 0; i < sizeof(targets) / sizeof(*targets); ++i)
         if (targets[i].mach == mach) return targets[i].name;
     return NULL;
@@ -106,7 +106,7 @@ static void mp_bool(struct bytes *b, int v) { put_le(b, v ? 0xc3 : 0xc2, 1); }
 
 /* ---- diagnostics ---- */
 
-static int co_fail(struct amdoss_co_diag *diag, int err, unsigned line, const char *text,
+static int co_fail(struct kiln_co_diag *diag, int err, unsigned line, const char *text,
                    const char *fmt, ...) {
     if (diag) {
         va_list ap;
@@ -121,7 +121,7 @@ static int co_fail(struct amdoss_co_diag *diag, int err, unsigned line, const ch
 
 /* ---- kernel descriptor ---- */
 
-static uint32_t kernarg_extent(const struct amdoss_co_kernel *k) {
+static uint32_t kernarg_extent(const struct kiln_co_kernel *k) {
     uint32_t end = 0;
     for (uint32_t i = 0; i < k->arg_count; ++i)
         if (k->args[i].offset + k->args[i].size > end) end = k->args[i].offset + k->args[i].size;
@@ -130,16 +130,16 @@ static uint32_t kernarg_extent(const struct amdoss_co_kernel *k) {
 
 static uint32_t user_sgpr_count(uint32_t flags) {
     uint32_t n = 2; /* kernarg segment pointer */
-    if (flags & AMDOSS_CO_DISPATCH_PTR) n += 2;
-    if (flags & AMDOSS_CO_QUEUE_PTR) n += 2;
-    if (flags & AMDOSS_CO_DISPATCH_ID) n += 2;
+    if (flags & KILN_CO_DISPATCH_PTR) n += 2;
+    if (flags & KILN_CO_QUEUE_PTR) n += 2;
+    if (flags & KILN_CO_DISPATCH_ID) n += 2;
     return n;
 }
 
-static void put_descriptor(struct bytes *b, uint32_t mach, const struct amdoss_co_kernel *k,
+static void put_descriptor(struct bytes *b, uint32_t mach, const struct kiln_co_kernel *k,
                            int64_t entry_delta) {
     int is_gfx9 = mach_is_gfx9(mach);
-    int wave64 = is_gfx9 || ((k->flags & AMDOSS_CO_WAVE64) != 0);
+    int wave64 = is_gfx9 || ((k->flags & KILN_CO_WAVE64) != 0);
     uint32_t rsrc3 = 0;
     uint32_t vgpr_blocks = 0;
     if (is_gfx9) {
@@ -170,14 +170,14 @@ static void put_descriptor(struct bytes *b, uint32_t mach, const struct amdoss_c
     uint32_t rsrc1_base = is_gfx9 ? 0x00ac0000u : 0x60af0000u;
     uint32_t rsrc1 = rsrc1_base | (vgpr_blocks & 0x3Fu) | ((sgpr_blocks & 0xFu) << 6);
     uint32_t rsrc2 = (user_sgpr_count(k->flags) << 1) | (k->private_segment_size ? 1u : 0u);
-    if (k->flags & AMDOSS_CO_WORKGROUP_ID_X) rsrc2 |= 1u << 7;
-    if (k->flags & AMDOSS_CO_WORKGROUP_ID_Y) rsrc2 |= 1u << 8;
-    if (k->flags & AMDOSS_CO_WORKGROUP_ID_Z) rsrc2 |= 1u << 9;
+    if (k->flags & KILN_CO_WORKGROUP_ID_X) rsrc2 |= 1u << 7;
+    if (k->flags & KILN_CO_WORKGROUP_ID_Y) rsrc2 |= 1u << 8;
+    if (k->flags & KILN_CO_WORKGROUP_ID_Z) rsrc2 |= 1u << 9;
     rsrc2 |= (k->workitem_id_dims & 3u) << 11;
     uint16_t props = 1u << 3;   /* kernarg segment pointer */
-    if (k->flags & AMDOSS_CO_DISPATCH_PTR) props |= 1u << 1;
-    if (k->flags & AMDOSS_CO_QUEUE_PTR) props |= 1u << 2;
-    if (k->flags & AMDOSS_CO_DISPATCH_ID) props |= 1u << 4;
+    if (k->flags & KILN_CO_DISPATCH_PTR) props |= 1u << 1;
+    if (k->flags & KILN_CO_QUEUE_PTR) props |= 1u << 2;
+    if (k->flags & KILN_CO_DISPATCH_ID) props |= 1u << 4;
     if (!wave64) props |= 1u << 10;
 
     put_le(b, k->group_segment_size, 4);
@@ -197,13 +197,13 @@ static void put_descriptor(struct bytes *b, uint32_t mach, const struct amdoss_c
 /* ---- metadata note ---- */
 
 static void put_metadata(struct bytes *b, uint32_t mach, const char *target,
-                         const struct amdoss_co_kernel *kernels, uint32_t count) {
+                         const struct kiln_co_kernel *kernels, uint32_t count) {
     int is_gfx9 = mach_is_gfx9(mach);
     mp_map(b, 3);
     mp_str(b, "amdhsa.kernels");
     mp_array(b, count);
     for (uint32_t i = 0; i < count; ++i) {
-        const struct amdoss_co_kernel *k = &kernels[i];
+        const struct kiln_co_kernel *k = &kernels[i];
         char symbol[MAX_KERNEL_NAME + 4];
         snprintf(symbol, sizeof(symbol), "%s.kd", k->name);
         mp_map(b, is_gfx9 ? 12 : 11);
@@ -213,9 +213,9 @@ static void put_metadata(struct bytes *b, uint32_t mach, const char *target,
         mp_str(b, ".args");
         mp_array(b, k->arg_count);
         for (uint32_t a = 0; a < k->arg_count; ++a) {
-            const struct amdoss_co_arg *arg = &k->args[a];
-            int buffer = arg->kind == AMDOSS_CO_ARG_GLOBAL_BUFFER;
-            int local = arg->kind == AMDOSS_CO_ARG_LOCAL_BUFFER;
+            const struct kiln_co_arg *arg = &k->args[a];
+            int buffer = arg->kind == KILN_CO_ARG_GLOBAL_BUFFER;
+            int local = arg->kind == KILN_CO_ARG_LOCAL_BUFFER;
             mp_map(b, buffer ? 5 : local ? 4 : 3);
             mp_str(b, ".offset"); mp_uint(b, arg->offset);
             mp_str(b, ".size"); mp_uint(b, arg->size);
@@ -234,7 +234,7 @@ static void put_metadata(struct bytes *b, uint32_t mach, const char *target,
         mp_str(b, ".sgpr_count"); mp_uint(b, k->sgpr_count);
         mp_str(b, ".symbol"); mp_str(b, symbol);
         mp_str(b, ".vgpr_count"); mp_uint(b, k->vgpr_count);
-        mp_str(b, ".wavefront_size"); mp_uint(b, (is_gfx9 || (k->flags & AMDOSS_CO_WAVE64)) ? 64 : 32);
+        mp_str(b, ".wavefront_size"); mp_uint(b, (is_gfx9 || (k->flags & KILN_CO_WAVE64)) ? 64 : 32);
     }
     mp_str(b, "amdhsa.target"); mp_str(b, target);
     mp_str(b, "amdhsa.version");
@@ -287,7 +287,7 @@ static unsigned register_usage(const char *code, uint32_t vgpr_limit, uint32_t a
     return over_line;
 }
 
-static int validate(uint32_t mach, const struct amdoss_co_kernel *k, struct amdoss_co_diag *diag) {
+static int validate(uint32_t mach, const struct kiln_co_kernel *k, struct kiln_co_diag *diag) {
     int is_gfx9 = mach_is_gfx9(mach);
     if (!k->name || !k->code) return co_fail(diag, -EINVAL, 0, "", "kernel needs a name and code");
     size_t n = strlen(k->name);
@@ -329,8 +329,8 @@ static int validate(uint32_t mach, const struct amdoss_co_kernel *k, struct amdo
     if (k->arg_count > MAX_ARGS || (k->arg_count && !k->args))
         return co_fail(diag, -EINVAL, 0, k->name, "too many or missing kernel arguments");
     for (uint32_t i = 0; i < k->arg_count; ++i) {
-        const struct amdoss_co_arg *a = &k->args[i];
-        if (a->kind < AMDOSS_CO_ARG_BY_VALUE || a->kind > AMDOSS_CO_ARG_LOCAL_BUFFER || !a->size)
+        const struct kiln_co_arg *a = &k->args[i];
+        if (a->kind < KILN_CO_ARG_BY_VALUE || a->kind > KILN_CO_ARG_LOCAL_BUFFER || !a->size)
             return co_fail(diag, -EINVAL, 0, k->name, "argument %u has a bad kind or size", i);
         /* Natural alignment: the size rounded up to a power of two, capped at 8. */
         uint32_t align = 1;
@@ -343,13 +343,13 @@ static int validate(uint32_t mach, const struct amdoss_co_kernel *k, struct amdo
 
 /* ---- ELF emission ---- */
 
-int amdoss_co_build(uint32_t mach, const struct amdoss_co_kernel *kernels, uint32_t count,
-                    unsigned char **out_image, size_t *out_size, struct amdoss_co_diag *diag) {
+int kiln_co_build(uint32_t mach, const struct kiln_co_kernel *kernels, uint32_t count,
+                    unsigned char **out_image, size_t *out_size, struct kiln_co_diag *diag) {
     if (out_image) *out_image = NULL;
     if (out_size) *out_size = 0;
     if (diag) memset(diag, 0, sizeof(*diag));
     if (!kernels || !count || count > MAX_KERNELS || !out_image || !out_size) return -EINVAL;
-    const char *target_name = amdoss_co_target_name(mach);
+    const char *target_name = kiln_co_target_name(mach);
     if (!target_name) return co_fail(diag, -ENOTSUP, 0, "", "unsupported target id 0x%x", mach);
 
     int r = 0;
@@ -359,7 +359,7 @@ int amdoss_co_build(uint32_t mach, const struct amdoss_co_kernel *kernels, uint3
     uint64_t *code_len = calloc(count, sizeof(*code_len));
     if (!code_off || !code_len) { r = -ENOMEM; goto done; }
 
-    enum amdoss_isa isa = mach_is_gfx9(mach) ? AMDOSS_ISA_GFX942 : AMDOSS_ISA_GFX11;
+    enum kiln_isa isa = mach_is_gfx9(mach) ? KILN_ISA_GFX942 : KILN_ISA_GFX11;
     uint32_t pad_word = mach_is_gfx9(mach) ? S_NOP_0 : S_CODE_END;
 
     /* Assemble each kernel into .text at a 256-byte boundary, followed by
@@ -378,8 +378,8 @@ int amdoss_co_build(uint32_t mach, const struct amdoss_co_kernel *kernels, uint3
         size_t cap = lines * 12;
         unsigned char *code = malloc(cap ? cap : 1);
         if (!code) { r = -ENOMEM; goto done; }
-        struct amdoss_asm_diag ad;
-        int n = amdoss_asm_assemble_diag_isa(isa, kernels[i].code, code, cap, &ad);
+        struct kiln_asm_diag ad;
+        int n = kiln_asm_assemble_diag_isa(isa, kernels[i].code, code, cap, &ad);
         if (n < 0) {
             unsigned line = ad.line ? ad.line + (kernels[i].first_line ? kernels[i].first_line - 1 : 0) : 0;
             r = co_fail(diag, n, line, ad.text, "kernel %s: %s", kernels[i].name, ad.message);
@@ -422,7 +422,7 @@ int amdoss_co_build(uint32_t mach, const struct amdoss_co_kernel *kernels, uint3
     put(&strtab, "", 1);
     put(&symtab, (unsigned char[ELF_SYMBOL_SIZE]){ 0 }, ELF_SYMBOL_SIZE);
     for (uint32_t i = 0; i < count; ++i) {
-        const struct amdoss_co_kernel *k = &kernels[i];
+        const struct kiln_co_kernel *k = &kernels[i];
         uint64_t kd_addr = rodata_off + (uint64_t)i * KD_SIZE;
         uint64_t entry = text_off + code_off[i];
         put_descriptor(&rodata, mach, k, (int64_t)entry - (int64_t)kd_addr);
@@ -516,8 +516,8 @@ done:
 /* ---- kernel source parser ---- */
 
 struct parsed_kernel {
-    struct amdoss_co_kernel k;
-    struct amdoss_co_arg args[MAX_ARGS];
+    struct kiln_co_kernel k;
+    struct kiln_co_arg args[MAX_ARGS];
     char name[MAX_KERNEL_NAME + 1];
     char *code;
 };
@@ -547,24 +547,24 @@ static int is_directive(const char *line) {
 }
 
 static int apply_directive(struct parsed_kernel *pk, char *line, unsigned lineno,
-                           struct amdoss_co_diag *diag) {
-    struct amdoss_co_kernel *k = &pk->k;
+                           struct kiln_co_diag *diag) {
+    struct kiln_co_kernel *k = &pk->k;
     char *word = strtok(line, " \t");
     char *a1 = strtok(NULL, " \t"), *a2 = strtok(NULL, " \t"), *a3 = strtok(NULL, " \t");
     char *a4 = strtok(NULL, " \t");
     uint32_t v = 0;
-    if (!strcmp(word, ".wave32")) { k->flags &= ~AMDOSS_CO_WAVE64; return 0; }
-    if (!strcmp(word, ".wave64")) { k->flags |= AMDOSS_CO_WAVE64; return 0; }
-    if (!strcmp(word, ".dispatch_ptr")) { k->flags |= AMDOSS_CO_DISPATCH_PTR; return 0; }
-    if (!strcmp(word, ".queue_ptr")) { k->flags |= AMDOSS_CO_QUEUE_PTR; return 0; }
-    if (!strcmp(word, ".dispatch_id")) { k->flags |= AMDOSS_CO_DISPATCH_ID; return 0; }
+    if (!strcmp(word, ".wave32")) { k->flags &= ~KILN_CO_WAVE64; return 0; }
+    if (!strcmp(word, ".wave64")) { k->flags |= KILN_CO_WAVE64; return 0; }
+    if (!strcmp(word, ".dispatch_ptr")) { k->flags |= KILN_CO_DISPATCH_PTR; return 0; }
+    if (!strcmp(word, ".queue_ptr")) { k->flags |= KILN_CO_QUEUE_PTR; return 0; }
+    if (!strcmp(word, ".dispatch_id")) { k->flags |= KILN_CO_DISPATCH_ID; return 0; }
     if (!strcmp(word, ".workgroup_id")) {
         if (!a1 || a4) return co_fail(diag, -EINVAL, lineno, word, ".workgroup_id takes one to three of x, y, z");
         for (char *d = a1; d; d = (d == a1) ? a2 : (d == a2) ? a3 : NULL) {
             uint32_t bit;
-            if (!strcmp(d, "x")) bit = AMDOSS_CO_WORKGROUP_ID_X;
-            else if (!strcmp(d, "y")) bit = AMDOSS_CO_WORKGROUP_ID_Y;
-            else if (!strcmp(d, "z")) bit = AMDOSS_CO_WORKGROUP_ID_Z;
+            if (!strcmp(d, "x")) bit = KILN_CO_WORKGROUP_ID_X;
+            else if (!strcmp(d, "y")) bit = KILN_CO_WORKGROUP_ID_Y;
+            else if (!strcmp(d, "z")) bit = KILN_CO_WORKGROUP_ID_Z;
             else return co_fail(diag, -EINVAL, lineno, d, "unknown workgroup id dimension");
             if (k->flags & bit) return co_fail(diag, -EINVAL, lineno, d, "workgroup id dimension repeated");
             k->flags |= bit;
@@ -587,7 +587,7 @@ static int apply_directive(struct parsed_kernel *pk, char *line, unsigned lineno
     }
     if (!strcmp(word, ".arg")) {
         /* .arg KIND OFFSET SIZE [const] */
-        struct amdoss_co_arg *arg;
+        struct kiln_co_arg *arg;
         uint32_t off, size;
         if (!a1 || !a2 || !a3 || parse_u32(a2, &off) || parse_u32(a3, &size) ||
             (a4 && strcmp(a4, "const")))
@@ -595,9 +595,9 @@ static int apply_directive(struct parsed_kernel *pk, char *line, unsigned lineno
         if (k->arg_count >= MAX_ARGS) return co_fail(diag, -E2BIG, lineno, word, "too many arguments");
         arg = &pk->args[k->arg_count];
         memset(arg, 0, sizeof(*arg));
-        if (!strcmp(a1, "global_buffer")) arg->kind = AMDOSS_CO_ARG_GLOBAL_BUFFER;
-        else if (!strcmp(a1, "by_value")) arg->kind = AMDOSS_CO_ARG_BY_VALUE;
-        else if (!strcmp(a1, "local_buffer")) arg->kind = AMDOSS_CO_ARG_LOCAL_BUFFER;
+        if (!strcmp(a1, "global_buffer")) arg->kind = KILN_CO_ARG_GLOBAL_BUFFER;
+        else if (!strcmp(a1, "by_value")) arg->kind = KILN_CO_ARG_BY_VALUE;
+        else if (!strcmp(a1, "local_buffer")) arg->kind = KILN_CO_ARG_LOCAL_BUFFER;
         else return co_fail(diag, -EINVAL, lineno, a1, "unknown argument kind");
         arg->offset = off; arg->size = size; arg->is_const = a4 != NULL;
         ++k->arg_count;
@@ -606,8 +606,8 @@ static int apply_directive(struct parsed_kernel *pk, char *line, unsigned lineno
     return co_fail(diag, -EINVAL, lineno, word, "unknown directive");
 }
 
-int amdoss_co_assemble_source(const char *source, unsigned char **out_image, size_t *out_size,
-                              struct amdoss_co_diag *diag) {
+int kiln_co_assemble_source(const char *source, unsigned char **out_image, size_t *out_size,
+                              struct kiln_co_diag *diag) {
     if (out_image) *out_image = NULL;
     if (out_size) *out_size = 0;
     if (diag) memset(diag, 0, sizeof(*diag));
@@ -615,7 +615,7 @@ int amdoss_co_assemble_source(const char *source, unsigned char **out_image, siz
 
     char *copy = strdup(source);
     struct parsed_kernel *parsed = calloc(MAX_KERNELS, sizeof(*parsed));
-    struct amdoss_co_kernel *kernels = calloc(MAX_KERNELS, sizeof(*kernels));
+    struct kiln_co_kernel *kernels = calloc(MAX_KERNELS, sizeof(*kernels));
     if (!copy || !parsed || !kernels) { free(copy); free(parsed); free(kernels); return -ENOMEM; }
 
     int r = 0;
@@ -641,7 +641,7 @@ int amdoss_co_assemble_source(const char *source, unsigned char **out_image, siz
         }
         if (!cur) {
             if (!strncmp(s, ".target", 7) && (s[7] == ' ' || s[7] == '\t')) {
-                mach = amdoss_co_target_mach(trim(s + 7));
+                mach = kiln_co_target_mach(trim(s + 7));
                 if (mach < 0) { r = co_fail(diag, mach, lineno, original, "unknown target"); goto done; }
             } else if (!strncmp(s, ".kernel", 7) && (s[7] == ' ' || s[7] == '\t')) {
                 if (count >= MAX_KERNELS) { r = co_fail(diag, -E2BIG, lineno, original, "too many kernels"); goto done; }
@@ -692,7 +692,7 @@ int amdoss_co_assemble_source(const char *source, unsigned char **out_image, siz
     if (cur) { r = co_fail(diag, -EINVAL, lineno, cur->name, "missing .end_kernel"); goto done; }
     if (mach < 0) { r = co_fail(diag, -EINVAL, 0, "", "missing .target"); goto done; }
     if (!count) { r = co_fail(diag, -EINVAL, 0, "", "no kernels"); goto done; }
-    r = amdoss_co_build((uint32_t)mach, kernels, count, out_image, out_size, diag);
+    r = kiln_co_build((uint32_t)mach, kernels, count, out_image, out_size, diag);
 done:
     for (uint32_t i = 0; i < MAX_KERNELS; ++i) free(parsed[i].code);
     free(copy); free(parsed); free(kernels);

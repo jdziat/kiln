@@ -1,4 +1,4 @@
-# End-to-end CLI smoke test for amdoss-cc (GFX11 + AIE2P + error handling).
+# End-to-end CLI smoke test for kiln-cc (GFX11 + AIE2P + error handling).
 file(MAKE_DIRECTORY "${OUT}")
 
 file(WRITE "${OUT}/vadd.k"
@@ -15,30 +15,30 @@ file(WRITE "${OUT}/npu_sq.k"
 
 execute_process(COMMAND "${CC}" --emit-ir "${OUT}/vadd.k" RESULT_VARIABLE rc OUTPUT_VARIABLE ir_out)
 if(NOT rc EQUAL 0 OR NOT ir_out MATCHES "kernel @vadd")
-  message(FATAL_ERROR "amdoss-cc --emit-ir failed: rc=${rc}")
+  message(FATAL_ERROR "kiln-cc --emit-ir failed: rc=${rc}")
 endif()
 
 execute_process(COMMAND "${CC}" --emit-asm "${OUT}/vadd.k" RESULT_VARIABLE rc OUTPUT_VARIABLE asm_out)
 if(NOT rc EQUAL 0 OR NOT asm_out MATCHES "v_add_f32")
-  message(FATAL_ERROR "amdoss-cc --emit-asm failed: rc=${rc}")
+  message(FATAL_ERROR "kiln-cc --emit-asm failed: rc=${rc}")
 endif()
 
 execute_process(COMMAND "${CC}" --target gfx1151 -o "${OUT}/vadd.co" "${OUT}/vadd.k" RESULT_VARIABLE rc)
 if(NOT rc EQUAL 0 OR NOT EXISTS "${OUT}/vadd.co")
-  message(FATAL_ERROR "amdoss-cc GFX11 compile failed: rc=${rc}")
+  message(FATAL_ERROR "kiln-cc GFX11 compile failed: rc=${rc}")
 endif()
 
 execute_process(COMMAND "${CC}" --target aie2p --pdi "${OUT}/npu.pdi" --insts "${OUT}/npu.insts.bin" "${OUT}/npu_sq.k" RESULT_VARIABLE rc)
 if(NOT rc EQUAL 0 OR NOT EXISTS "${OUT}/npu.pdi" OR NOT EXISTS "${OUT}/npu.insts.bin")
-  message(FATAL_ERROR "amdoss-cc AIE2P compile failed: rc=${rc}")
+  message(FATAL_ERROR "kiln-cc AIE2P compile failed: rc=${rc}")
 endif()
 
 execute_process(COMMAND "${CC}" --target aie2p --emit-mlir "${OUT}/npu_sq.k" RESULT_VARIABLE rc OUTPUT_VARIABLE mlir_out)
 if(NOT rc EQUAL 0 OR NOT mlir_out MATCHES "aie.device\\(npu2_1col\\)")
-  message(FATAL_ERROR "amdoss-cc --emit-mlir failed: rc=${rc}")
+  message(FATAL_ERROR "kiln-cc --emit-mlir failed: rc=${rc}")
 endif()
 
 execute_process(COMMAND "${CC}" --bogus "${OUT}/vadd.k" RESULT_VARIABLE rc ERROR_VARIABLE err_out)
 if(NOT rc EQUAL 2)
-  message(FATAL_ERROR "amdoss-cc --bogus should exit 2, got ${rc}")
+  message(FATAL_ERROR "kiln-cc --bogus should exit 2, got ${rc}")
 endif()

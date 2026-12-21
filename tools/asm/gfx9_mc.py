@@ -3,7 +3,7 @@
 """Shared llvm-mc helpers for regenerating the in-repo GFX942 (CDNA3) assembler data.
 
 Developer tool only: src/asm.c and its tests never invoke llvm-mc at build or runtime.
-Set AMDOSS_LLVM_MC to choose the llvm-mc binary (e.g. ROCm LLVM on MI300X/MI325X).
+Set KILN_LLVM_MC to choose the llvm-mc binary (e.g. ROCm LLVM on MI300X/MI325X).
 """
 import os
 import re
@@ -14,7 +14,7 @@ MCPU = "gfx942"
 
 
 def llvm_mc():
-    path = os.environ.get("AMDOSS_LLVM_MC")
+    path = os.environ.get("KILN_LLVM_MC")
     if path:
         return path
     for cand in (
@@ -27,7 +27,7 @@ def llvm_mc():
         found = shutil.which(name)
         if found:
             return found
-    raise SystemExit("llvm-mc not found; set AMDOSS_LLVM_MC")
+    raise SystemExit("llvm-mc not found; set KILN_LLVM_MC")
 
 
 def _words(text):

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* libamdoss_ops Module 2: Cut-Cross-Entropy (zero [T, V] HBM materialization),
+/* libkiln_ops Module 2: Cut-Cross-Entropy (zero [T, V] HBM materialization),
  * Top-K JSD / Self-KL distillation, Direct BF16 Cross-Entropy, and Rho-1
  * Selective Token Backprop. */
 #ifndef _POSIX_C_SOURCE
@@ -540,7 +540,7 @@ static const char k_rho1_mask_src[] =
 
 /* ---- Module Lookup & Public Entry Points ------------------------------- */
 
-const char *ops_loss_kernel_src(enum amdoss_ops_kid kid, char **owned_out) {
+const char *ops_loss_kernel_src(enum kiln_ops_kid kid, char **owned_out) {
     *owned_out = NULL;
     switch (kid) {
     case OPS_KID_CCE_LSE:      *owned_out = gen_cce_lse(); return *owned_out;
@@ -552,33 +552,33 @@ const char *ops_loss_kernel_src(enum amdoss_ops_kid kid, char **owned_out) {
     }
 }
 
-int amdoss_ops_cut_cross_entropy_fb(amdoss_ops_ctx *ctx,
-                                    const struct amdoss_ops_cce_desc *d) {
+int kiln_ops_cut_cross_entropy_fb(kiln_ops_ctx *ctx,
+                                    const struct kiln_ops_cce_desc *d) {
     if (!ctx || !d || !d->hidden || !d->lm_head || !d->targets ||
         !d->out_loss || !d->out_lse || !d->num_tokens || !d->hidden_dim || !d->vocab_size)
         return -EINVAL;
-    if (d->dtype != AMDOSS_DTYPE_F32 && d->dtype != AMDOSS_DTYPE_BF16) return -EINVAL;
+    if (d->dtype != KILN_DTYPE_F32 && d->dtype != KILN_DTYPE_BF16) return -EINVAL;
     if (d->kl_topk > 0 && (!d->teacher_topk_ids || !d->teacher_topk_probs)) return -EINVAL;
 
     struct ka_cce ka;
     memset(&ka, 0, sizeof(ka));
-    ka.hidden_va = amdoss_gpu_buffer_address(d->hidden);
-    ka.lm_head_va = amdoss_gpu_buffer_address(d->lm_head);
-    ka.targets_va = amdoss_gpu_buffer_address(d->targets);
-    ka.tok_w_va = d->token_weights ? amdoss_gpu_buffer_address(d->token_weights) : 0ULL;
-    ka.tea_ids_va = d->teacher_topk_ids ? amdoss_gpu_buffer_address(d->teacher_topk_ids) : 0ULL;
-    ka.tea_probs_va = d->teacher_topk_probs ? amdoss_gpu_buffer_address(d->teacher_topk_probs) : 0ULL;
-    ka.out_loss_va = amdoss_gpu_buffer_address(d->out_loss);
-    ka.out_lse_va = amdoss_gpu_buffer_address(d->out_lse);
-    ka.d_hidden_va = d->d_hidden ? amdoss_gpu_buffer_address(d->d_hidden) : 0ULL;
-    ka.d_lm_head_va = d->d_lm_head ? amdoss_gpu_buffer_address(d->d_lm_head) : 0ULL;
+    ka.hidden_va = kiln_gpu_buffer_address(d->hidden);
+    ka.lm_head_va = kiln_gpu_buffer_address(d->lm_head);
+    ka.targets_va = kiln_gpu_buffer_address(d->targets);
+    ka.tok_w_va = d->token_weights ? kiln_gpu_buffer_address(d->token_weights) : 0ULL;
+    ka.tea_ids_va = d->teacher_topk_ids ? kiln_gpu_buffer_address(d->teacher_topk_ids) : 0ULL;
+    ka.tea_probs_va = d->teacher_topk_probs ? kiln_gpu_buffer_address(d->teacher_topk_probs) : 0ULL;
+    ka.out_loss_va = kiln_gpu_buffer_address(d->out_loss);
+    ka.out_lse_va = kiln_gpu_buffer_address(d->out_lse);
+    ka.d_hidden_va = d->d_hidden ? kiln_gpu_buffer_address(d->d_hidden) : 0ULL;
+    ka.d_lm_head_va = d->d_lm_head ? kiln_gpu_buffer_address(d->d_lm_head) : 0ULL;
     ka.num_tokens = d->num_tokens;
     ka.hidden_dim = d->hidden_dim;
     ka.vocab_size = d->vocab_size;
     ka.kl_topk = d->kl_topk;
     ka.kl_weight = (d->kl_topk > 0) ? d->kl_weight : 0.0f;
     ka.inv_scale = (d->inv_scale == 0.0f) ? (1.0f / (float)d->num_tokens) : d->inv_scale;
-    ka.flags = (d->dtype == AMDOSS_DTYPE_BF16 ? 1u : 0u) |
+    ka.flags = (d->dtype == KILN_DTYPE_BF16 ? 1u : 0u) |
                (d->token_weights ? 2u : 0u) |
                (d->zero_d_lm_head ? 4u : 0u);
 
@@ -595,12 +595,12 @@ int amdoss_ops_cut_cross_entropy_fb(amdoss_ops_ctx *ctx,
     return 0;
 }
 
-int amdoss_ops_cross_entropy_bf16_fb(amdoss_ops_ctx *ctx,
-                                     const amdoss_gpu_buffer *logits_bf16,
-                                     const amdoss_gpu_buffer *targets_i32,
-                                     const amdoss_gpu_buffer *token_weights_f32,
-                                     amdoss_gpu_buffer *out_loss_f32,
-                                     amdoss_gpu_buffer *d_logits_bf16,
+int kiln_ops_cross_entropy_bf16_fb(kiln_ops_ctx *ctx,
+                                     const kiln_gpu_buffer *logits_bf16,
+                                     const kiln_gpu_buffer *targets_i32,
+                                     const kiln_gpu_buffer *token_weights_f32,
+                                     kiln_gpu_buffer *out_loss_f32,
+                                     kiln_gpu_buffer *d_logits_bf16,
                                      uint32_t num_tokens, uint32_t vocab_size,
                                      float inv_scale) {
     if (!ctx || !logits_bf16 || !targets_i32 || !out_loss_f32 || !d_logits_bf16 ||
@@ -608,11 +608,11 @@ int amdoss_ops_cross_entropy_bf16_fb(amdoss_ops_ctx *ctx,
         return -EINVAL;
     struct ka_ce_bf16 ka;
     memset(&ka, 0, sizeof(ka));
-    ka.logits_va = amdoss_gpu_buffer_address(logits_bf16);
-    ka.targets_va = amdoss_gpu_buffer_address(targets_i32);
-    ka.tok_w_va = token_weights_f32 ? amdoss_gpu_buffer_address(token_weights_f32) : 0ULL;
-    ka.out_loss_va = amdoss_gpu_buffer_address(out_loss_f32);
-    ka.d_logits_va = amdoss_gpu_buffer_address(d_logits_bf16);
+    ka.logits_va = kiln_gpu_buffer_address(logits_bf16);
+    ka.targets_va = kiln_gpu_buffer_address(targets_i32);
+    ka.tok_w_va = token_weights_f32 ? kiln_gpu_buffer_address(token_weights_f32) : 0ULL;
+    ka.out_loss_va = kiln_gpu_buffer_address(out_loss_f32);
+    ka.d_logits_va = kiln_gpu_buffer_address(d_logits_bf16);
     ka.num_tokens = num_tokens;
     ka.vocab_size = vocab_size;
     ka.inv_scale = (inv_scale == 0.0f) ? (1.0f / (float)num_tokens) : inv_scale;
@@ -620,19 +620,19 @@ int amdoss_ops_cross_entropy_bf16_fb(amdoss_ops_ctx *ctx,
     return ops_launch(ctx, OPS_KID_CE_BF16_FB, 64u, 1u, 1u, num_tokens, 1u, 1u, &ka, 1);
 }
 
-int amdoss_ops_rho1_mask(amdoss_ops_ctx *ctx,
-                         const amdoss_gpu_buffer *loss_f32,
-                         const amdoss_gpu_buffer *ref_loss_f32,
-                         amdoss_gpu_buffer *out_weights_f32,
+int kiln_ops_rho1_mask(kiln_ops_ctx *ctx,
+                         const kiln_gpu_buffer *loss_f32,
+                         const kiln_gpu_buffer *ref_loss_f32,
+                         kiln_gpu_buffer *out_weights_f32,
                          uint32_t num_tokens, float excess_threshold,
                          float kept_scale) {
     if (!ctx || !loss_f32 || !ref_loss_f32 || !out_weights_f32 || !num_tokens)
         return -EINVAL;
     struct ka_rho1 ka;
     memset(&ka, 0, sizeof(ka));
-    ka.loss_va = amdoss_gpu_buffer_address(loss_f32);
-    ka.ref_loss_va = amdoss_gpu_buffer_address(ref_loss_f32);
-    ka.out_w_va = amdoss_gpu_buffer_address(out_weights_f32);
+    ka.loss_va = kiln_gpu_buffer_address(loss_f32);
+    ka.ref_loss_va = kiln_gpu_buffer_address(ref_loss_f32);
+    ka.out_w_va = kiln_gpu_buffer_address(out_weights_f32);
     ka.num_tokens = num_tokens;
     ka.threshold = excess_threshold;
     ka.kept_scale = kept_scale;

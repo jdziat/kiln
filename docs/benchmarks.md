@@ -5,11 +5,11 @@ All numbers on this page were measured directly on AMD hardware:
 - **AMD Ryzen AI Max+ 395 (Strix Halo):** Radeon 8060S (`1002:1586`, `gfx1151`, 40 CUs @ 2900 MHz, 32 MiB MALL), AMD XDNA2 (`1022:17f0`, 8×6 AIE2P array, 50 TOPS), 16C/32T Zen 5, 128 GB unified LPDDR5X-8000, Linux `6.17.0-14-generic`
 - **2× AMD Instinct MI325X (CDNA3):** `2× 1002:74a5` (`gfx942`, 304 CUs / 8 XCCs @ 2100 MHz each), `512 GiB` total HBM3E (`256 GiB` CPU-visible large-BAR per GPU), `64 GB/s` direct XGMI P2P interconnect, Linux DRM `3.64`
 
-## 1. Runtime & Compiler Microbenchmarks (`amdoss-bench`)
+## 1. Runtime & Compiler Microbenchmarks (`kiln-bench`)
 
 ### Strix Halo (`gfx1151` + XDNA2)
 
-Measured with `./build/amdoss-bench --iters 1000 --fixtures build/fixtures`:
+Measured with `./build/kiln-bench --iters 1000 --fixtures build/fixtures`:
 
 | Benchmark | Measured Result | Notes |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ Measured with `./build/amdoss-bench --iters 1000 --fixtures build/fixtures`:
 
 ### 2× AMD Instinct MI325X (`gfx942`, CDNA3)
 
-Measured with `./build/amdoss-bench` and `./build/amdoss-gpu-xgmi-p2p-test`:
+Measured with `./build/kiln-bench` and `./build/kiln-gpu-xgmi-p2p-test`:
 
 | Benchmark | Measured Result | Notes |
 | --- | --- | --- |
@@ -33,13 +33,13 @@ Measured with `./build/amdoss-bench` and `./build/amdoss-gpu-xgmi-p2p-test`:
 | GPU SDMA 4.4.2 64 MiB HBM3E copy (batched IB) | **56.67 GB/s** (`1.18 ms`) | Single-engine SDMA linear copy |
 | 2× GPU XGMI SDMA P2P 64 MiB HBM3E→HBM3E copy | **49.03 GB/s** | Direct GPU0→GPU1 peer-mapped HBM over `KFD_IOC_QUEUE_TYPE_SDMA_XGMI` |
 
-## 2. Head-to-Head CDNA3 Benchmark: `amdoss` vs Stock ROCm 7.14 / PyTorch 2.12 (MI325X)
+## 2. Head-to-Head CDNA3 Benchmark: `kiln` vs Stock ROCm 7.14 / PyTorch 2.12 (MI325X)
 
-Measured back-to-back on the exact same **AMD Instinct MI325X** (`gfx942`, 304 CUs / 8 XCCs, 256 GiB HBM3E, 256 MiB Infinity Cache / MALL) against stock **ROCm `7.14.60850` / PyTorch `2.12.0+rocm7.14.0` / `hipcc` (AMD Clang 23) / `torch.compile` (Triton) / `rocBLAS` / `hipGraph` / `CUDAGraph`**. Every `amdoss` kernel is assembled and static hazard-checked in-memory by `libamdoss_asm` / `libamdoss_ir` with zero LLVM/ROCm/HIP runtime dependencies and verified against CPU references on live silicon.
+Measured back-to-back on the exact same **AMD Instinct MI325X** (`gfx942`, 304 CUs / 8 XCCs, 256 GiB HBM3E, 256 MiB Infinity Cache / MALL) against stock **ROCm `7.14.60850` / PyTorch `2.12.0+rocm7.14.0` / `hipcc` (AMD Clang 23) / `torch.compile` (Triton) / `rocBLAS` / `hipGraph` / `CUDAGraph`**. Every `kiln` kernel is assembled and static hazard-checked in-memory by `libkiln_asm` / `libkiln_ir` with zero LLVM/ROCm/HIP runtime dependencies and verified against CPU references on live silicon.
 
-### Runtime, Compiler & Graph Replay (`amdoss_gpu_graph` AQL `PM4_IB`)
+### Runtime, Compiler & Graph Replay (`kiln_gpu_graph` AQL `PM4_IB`)
 
-| Workload (`gfx942`, MI325X) | Stock ROCm / PyTorch Best | `amdoss` (Pure C11) | Speedup |
+| Workload (`gfx942`, MI325X) | Stock ROCm / PyTorch Best | `kiln` (Pure C11) | Speedup |
 | --- | ---: | ---: | ---: |
 | **Cold JIT compile (`RMSNorm`)** | `345,503 µs` (`hipcc -O3 --genco`, 10,128 B) | **`161.65 µs`** (2,384 B ELF64) | **2,137×** |
 | **Sync kernel launch (`noop`)** | `11.35 µs` (`hipLaunchKernel`) | **`9.01 µs`** (KFD AQL) | **1.26×** |
@@ -50,7 +50,7 @@ Measured back-to-back on the exact same **AMD Instinct MI325X** (`gfx942`, 304 C
 
 ### Inference Workloads (Transformer Layers, Decode GEMV & Fused FFN)
 
-| Workload (`gfx942`, MI325X) | Stock ROCm / PyTorch Best | `amdoss` (Pure C11) | Speedup |
+| Workload (`gfx942`, MI325X) | Stock ROCm / PyTorch Best | `kiln` (Pure C11) | Speedup |
 | --- | ---: | ---: | ---: |
 | **RMSNorm `[4096, 4096]` f32** | `121.39 µs` eager / `44.86 µs` `F.rms_norm` / `31.26 µs` `torch.compile` | **`29.22 µs`** (**4,594 GB/s**) | **1.07× vs `torch.compile`** (`4.15×` eager, `1.54×` `F.rms_norm`) |
 | **RMSNorm `[8192, 4096]` f32** | `219.39 µs` eager / `87.83 µs` `F.rms_norm` / `59.97 µs` `torch.compile` | **`59.66 µs`** (**4,500 GB/s**) | **1.01× vs `torch.compile`** (`3.68×` eager, `1.47×` `F.rms_norm`) |
@@ -77,7 +77,7 @@ Measured back-to-back on the exact same **AMD Instinct MI325X** (`gfx942`, 304 C
 
 ### Training Workloads (BF16 / FP8 / 2:4 Sparse FP8 Matrix Cores, Backward Passes, Fused Optimizers & E2E Step)
 
-| Workload (`gfx942`, MI325X) | Stock ROCm / PyTorch Best | `amdoss` (Pure C11) | Speedup |
+| Workload (`gfx942`, MI325X) | Stock ROCm / PyTorch Best | `kiln` (Pure C11) | Speedup |
 | --- | ---: | ---: | ---: |
 | **BF16 GEMM `4096×14336×4096` (Llama-3 8B FFN)** | `656.65 µs` (`732.6 TF/s`, rocBLAS) | **`590.83 µs`** (**814.2 TF/s**, 8-wave `256×256×64` MFMA) | **1.11× vs rocBLAS** (`+81.6 TF/s`) |
 | **BF16 GEMM + Bias + SiLU `4096×14336×4096`** | `711.14 µs` (`676.4 TF/s`, PyTorch/rocBLAS) | **`595.90 µs`** (**807.3 TF/s**, fused epilogue) | **1.19× vs PyTorch/rocBLAS** (`+130.9 TF/s`) |
@@ -108,18 +108,18 @@ Measured back-to-back on the exact same **AMD Instinct MI325X** (`gfx942`, 304 C
 
 ### What Drove the CDNA3 Gains
 
-1. **Single-Packet AQL `PM4_IB` Graph Replay (`src/kfd.c`, `src/gpu.c`):** On CDNA3 (`gfx942`), `amdoss_gpu_graph_end()` compiles captured graphs into a state-deduplicated VRAM PM4 indirect buffer and replays the entire graph via a single 64-byte `AMD_AQL_FORMAT_PM4_IB` (`VENDOR_SPECIFIC`) packet on the existing KFD AQL queue. General cached graphs (`barrier=1`, minimal 8-XCC `CP_COHER_CNTL` bit-18 L2 writeback + L1/L2 `ACQUIRE_MEM`) replay at **`0.653 µs/kernel`** (**2.36×** faster than `hipGraphLaunch`), shader-coherent serialized graphs (`barrier=3`, `CS_PARTIAL_FLUSH`) replay at **`0.191 µs/kernel`** (**8.06×** faster than `hipGraphLaunch`, **8.93×** faster than PyTorch `CUDAGraph`), and concurrent fan-outs (`barrier=0`) replay at **`0.112 µs/kernel`** (**13.74×** faster).
+1. **Single-Packet AQL `PM4_IB` Graph Replay (`src/kfd.c`, `src/gpu.c`):** On CDNA3 (`gfx942`), `kiln_gpu_graph_end()` compiles captured graphs into a state-deduplicated VRAM PM4 indirect buffer and replays the entire graph via a single 64-byte `AMD_AQL_FORMAT_PM4_IB` (`VENDOR_SPECIFIC`) packet on the existing KFD AQL queue. General cached graphs (`barrier=1`, minimal 8-XCC `CP_COHER_CNTL` bit-18 L2 writeback + L1/L2 `ACQUIRE_MEM`) replay at **`0.653 µs/kernel`** (**2.36×** faster than `hipGraphLaunch`), shader-coherent serialized graphs (`barrier=3`, `CS_PARTIAL_FLUSH`) replay at **`0.191 µs/kernel`** (**8.06×** faster than `hipGraphLaunch`, **8.93×** faster than PyTorch `CUDAGraph`), and concurrent fan-outs (`barrier=0`) replay at **`0.112 µs/kernel`** (**13.74×** faster).
 2. **8-Wave `256×256` CDNA3 Matrix Core BF16, FP8 & 2:4 Structured Sparse FP8 GEMM (`src/asm_gfx9.c`):** Pairing 8 wave64s (`2 waves/SIMD`, 128 AccVGPRs + 120–128 ArchVGPRs = 248–256 unified VGPRs) with an XOR-swizzled bank-conflict-free LDS tile, exact 128-byte HBM3E/L2 cache-line loads, and interleaved `global_load_dwordx4` / `ds_read` inside the `v_mfma_*` / `v_smfmac_*` stream beats stock `rocBLAS` BF16 (**814.2 TF/s**, **+11.1%**, and **807.3 TF/s** fused `+Bias+SiLU`, **+19.4%**), beats stock `hipBLASLt` Dense FP8 (**1,445.7 TF/s** on `4096×14336×4096`, **+16.1%**, and **1,171.1 TF/s** on `4096³`, **+25.8%**), and unlocks CDNA3's 2:4 weight-sparse `v_smfmac_f32_16x16x64_fp8_fp8` engine (**1,648.8 eff TF/s** on `8192³`, **1,347.4 eff TF/s** on `4096³`, **+16%–45%** vs `hipBLASLt` FP8 and **2.06×–2.23×** vs BF16 `rocBLAS`) while keeping activations 100% dense.
 3. **End-to-End `PM4_IB` Llama-3 8B Decode (`538.6 tok/s` Q4, `293.9 tok/s` FP16 cold-8L):** Combining 4-wave cooperative Split-K=64 GQA FlashDecoding (4 Q heads sharing K/V in 2 KiB LDS for 4× less KV traffic), single-pass register-resident dynamic quantizers (`4096` & `14336`), double-buffered Q4 FFN Gate+Up+SwiGLU (`11.05 µs`, **5,315 GB/s**), 7-wave single-shot `DownProj` (`block=448`, zero K-loop), and hybrid `barrier=3`/`barrier=1` `PM4_IB` replay achieves **`106.34 µs/layer`** in FP16 (**2.33×** vs `torch.compile`, **2.90×** vs eager at the exact same FP16 precision) and **`58.02 µs/layer`** in Q4 (**4.27×** vs `torch.compile`, **5.31×** vs eager) on cold multi-layer HBM3E weights (`872 MB`–`3.49 GB`).
-4. **VRAM Kernarg Ring, Zero-LDS DPP Reductions & Single-Pass Training Fusions:** Placing `gpu->kernarg_ring`, `graph->ka_bo`, and `graph->ib_bo` in CPU-visible HBM3E (`AMDOSS_GPU_HEAP_VRAM` with automatic `GTT` fallback) eliminated 8-XCC PCIe kernarg fan-out reads. Single-pass BF16 CrossEntropy Fwd+Bwd hits **`12.68 µs`** (**5,293 GB/s**, **7.32×** vs BF16 `torch.compile`, **8.38×** vs eager), zero-LDS 128-bit 8-bit blockwise AdamW hits **`40.24 µs`** (`16M`) / **`149.99 µs`** (`64M`, **4.59×–5.49×** vs FP32 `fused=True`), and 256-wave Stage-2 RMSNorm Backward (`dx+dw`) reaches **`62.75 µs`** / **`114.85 µs`** (**1.76×–2.12×** vs PyTorch autograd).
+4. **VRAM Kernarg Ring, Zero-LDS DPP Reductions & Single-Pass Training Fusions:** Placing `gpu->kernarg_ring`, `graph->ka_bo`, and `graph->ib_bo` in CPU-visible HBM3E (`KILN_GPU_HEAP_VRAM` with automatic `GTT` fallback) eliminated 8-XCC PCIe kernarg fan-out reads. Single-pass BF16 CrossEntropy Fwd+Bwd hits **`12.68 µs`** (**5,293 GB/s**, **7.32×** vs BF16 `torch.compile`, **8.38×** vs eager), zero-LDS 128-bit 8-bit blockwise AdamW hits **`40.24 µs`** (`16M`) / **`149.99 µs`** (`64M`, **4.59×–5.49×** vs FP32 `fused=True`), and 256-wave Stage-2 RMSNorm Backward (`dx+dw`) reaches **`62.75 µs`** / **`114.85 µs`** (**1.76×–2.12×** vs PyTorch autograd).
 
-## 3. Frontier Training, QAT & RLVR Primitives (`libamdoss_coll` & `libamdoss_ops`)
+## 3. Frontier Training, QAT & RLVR Primitives (`libkiln_coll` & `libkiln_ops`)
 
 Measured live on **2× AMD Instinct MI325X** (`gfx942`, `64,000 MB/s` direct XGMI mesh, `hive=0x9e850546694c991b`, `KFD_IOC_QUEUE_TYPE_SDMA_XGMI` + CDNA3 128-bit peer-load GPU reduction active). All 70 embedded CDNA3 kernels (`3` collective + `67` training/QAT/RLVR) assemble cleanly with `0` static hazards and pass the full CTest suite (including `512/512` bit-exact `SplitMix64` `BF16+SR` parity against the inline CPU reference math and `ops-train-e2e`).
 
 ### End-to-End 2× MI325X Training, QAT & RLVR Validation (`ops-train-e2e`)
 
-Validates a complete GPU-resident Transformer-MoE+LoRA LM (`V=64, D=128, Hq=4, Hkv=2, Dh=32, E=4, top_k=2, LoRA r=8, S=32` packed 2-doc sequences, zero CPU syncs inside Fwd+Bwd) trained end-to-end across 2× MI325X GPUs using pure C11 `libamdoss_ops` + `libamdoss_coll` (`tests/ops_train_e2e.c`):
+Validates a complete GPU-resident Transformer-MoE+LoRA LM (`V=64, D=128, Hq=4, Hkv=2, Dh=32, E=4, top_k=2, LoRA r=8, S=32` packed 2-doc sequences, zero CPU syncs inside Fwd+Bwd) trained end-to-end across 2× MI325X GPUs using pure C11 `libkiln_ops` + `libkiln_coll` (`tests/ops_train_e2e.c`):
 
 | Phase (`2× MI325X`, Pure C11) | Configuration | Measured Result |
 | --- | --- | --- |
@@ -127,46 +127,46 @@ Validates a complete GPU-resident Transformer-MoE+LoRA LM (`V=64, D=128, Hq=4, H
 | **Phase 2: QuEST + GSQ QAT (10 steps)** | Hadamard FHT-64 + QuEST INT4 & GSQ SmoothSign STE on `W_o` | Loss **`0.1027 → 0.0605`**, **`18/18` params bit-identical** across both GPUs |
 | **Phase 3: In-VRAM RLVR (8 steps)** | In-VRAM `BF16→Q4` repack + `PM4_IB` Q4/GQA decode rollout + tiled CISPO + Schulman K3-KL policy-gradient updates | Rewarded `mean_logp` **`-0.0752 → -0.0608`**, **`18/18` params bit-identical** across both GPUs |
 
-### 2× MI325X Direct XGMI P2P Collectives (`libamdoss_coll`)
+### 2× MI325X Direct XGMI P2P Collectives (`libkiln_coll`)
 
 | Collective (`2× MI325X`, XGMI P2P) | Payload | Measured Latency (Median) | Bandwidth |
 | --- | ---: | ---: | ---: |
-| `amdoss_coll_allreduce_f32_p2p` (128-bit `dwordx4` + 5 TB/s writeback) | `16 MiB` | **`391.8 µs`** | **`42.82 GB/s`** busbw |
-| `amdoss_coll_allreduce_f32_p2p` (128-bit `dwordx4` + 5 TB/s writeback) | `64 MiB` | **`1,407.2 µs`** | **`47.69 GB/s`** busbw (~97% of 48.9 GB/s link) |
-| `amdoss_coll_allreduce_f32` (standard VRAM + 5 TB/s compute staging) | `64 MiB` | **`1,408.9 µs`** | **`47.63 GB/s`** busbw |
-| `amdoss_coll_allgather` (parallel `SDMA_XGMI`) | `64 MiB / rank` | **`3,709.5 µs`** | **`18.09 GB/s`** peer bw |
-| `amdoss_coll_ep_alltoall_v` (32 MiB local + 32 MiB remote/rank) | `64 MiB / rank` | **`1,842.6 µs`** | **`36.42 GB/s`** algbw |
-| `amdoss_coll_ipc_allgather` (cross-process KFD dma-buf) | `64 MiB` / `128 MiB` | **`700 µs`** / **`1,410 µs`** | **`95.64 GB/s`** / **`95.18 GB/s`** |
-| `amdoss_coll_ipc_reduce_scatter_f32` (cross-process KFD dma-buf) | `16 MiB` | **`200 µs`** | **`82.48 GB/s`** |
-| `amdoss_coll_ipc_allreduce_f32` (cross-process KFD dma-buf) | `64 MiB` / `128 MiB` | **`1,430 µs`** / **`2,860 µs`** | **`47.00 GB/s`** algbw |
-| `amdoss_coll_ipc_broadcast` (cross-process KFD dma-buf) | `64 MiB` | **`1,580 µs`** | **`42.45 GB/s`** |
+| `kiln_coll_allreduce_f32_p2p` (128-bit `dwordx4` + 5 TB/s writeback) | `16 MiB` | **`391.8 µs`** | **`42.82 GB/s`** busbw |
+| `kiln_coll_allreduce_f32_p2p` (128-bit `dwordx4` + 5 TB/s writeback) | `64 MiB` | **`1,407.2 µs`** | **`47.69 GB/s`** busbw (~97% of 48.9 GB/s link) |
+| `kiln_coll_allreduce_f32` (standard VRAM + 5 TB/s compute staging) | `64 MiB` | **`1,408.9 µs`** | **`47.63 GB/s`** busbw |
+| `kiln_coll_allgather` (parallel `SDMA_XGMI`) | `64 MiB / rank` | **`3,709.5 µs`** | **`18.09 GB/s`** peer bw |
+| `kiln_coll_ep_alltoall_v` (32 MiB local + 32 MiB remote/rank) | `64 MiB / rank` | **`1,842.6 µs`** | **`36.42 GB/s`** algbw |
+| `kiln_coll_ipc_allgather` (cross-process KFD dma-buf) | `64 MiB` / `128 MiB` | **`700 µs`** / **`1,410 µs`** | **`95.64 GB/s`** / **`95.18 GB/s`** |
+| `kiln_coll_ipc_reduce_scatter_f32` (cross-process KFD dma-buf) | `16 MiB` | **`200 µs`** | **`82.48 GB/s`** |
+| `kiln_coll_ipc_allreduce_f32` (cross-process KFD dma-buf) | `64 MiB` / `128 MiB` | **`1,430 µs`** / **`2,860 µs`** | **`47.00 GB/s`** algbw |
+| `kiln_coll_ipc_broadcast` (cross-process KFD dma-buf) | `64 MiB` | **`1,580 µs`** | **`42.45 GB/s`** |
 
-### CDNA3 Training, Optimizer, QAT & RLVR Primitives (`libamdoss_ops`)
+### CDNA3 Training, Optimizer, QAT & RLVR Primitives (`libkiln_ops`)
 
 | Primitive (`gfx942`, MI325X) | Problem Shape | Measured Latency (Median) | Throughput / Notes |
 | --- | --- | ---: | --- |
-| `amdoss_ops_gemm_fp8` (8-wave MFMA → F32 / BF16) | `4096 × 4096 × 4096` | **`124.5 µs`** / **`145.8 µs`** | **`1,103.7 TF/s`** (F32) / **`942.4 TF/s`** (BF16) |
-| `amdoss_ops_gemm_fp8` (fused `+Bias+SiLU` → BF16) | `4096 × 4096 × 4096` | **`123.1 µs`** | **`1,116.7 TFLOP/s`** |
-| `amdoss_ops_gemm_sparse_fp8` (2:4 `v_smfmac` → F32 / BF16) | `4096 × 4096 × 4096` | **`110.1 µs`** / **`110.5 µs`** | **`1,248.6 eff TF/s`** (F32) / **`1,243.8 eff TF/s`** (BF16) |
-| `amdoss_ops_gemm_sparse_fp8` (2:4 `+Bias+SiLU` → BF16) | `4096 × 4096 × 4096` | **`109.8 µs`** | **`1,251.2 eff TFLOP/s`** |
-| `amdoss_ops_gemm_bf16` (4-wave MFMA `NT` / `NN` dX / `TN` dW) | `4096 × 4096 × 4096` | **`907.5`** / **`1,425.7`** / **`2,257.6 µs`** | **`151.4`** / **`96.4`** / **`60.9 TFLOP/s`** |
-| `amdoss_ops_prune_2to4_fp8` (GPU 2:4 magnitude pruner) | `4096 × 4096` FP8 | **`29.3 µs`** | **`931.7 GB/s`** |
-| `amdoss_ops_moe_plan` (3-stage GPU planner) | `T=4096, k=8, E=128` (`32,768` slots) | **`83.2 µs`** | **Zero CPU sync**, zero scratch |
-| `amdoss_ops_hadamard_fht` (FHT-128, `ds_bpermute_b32`) | `4096 × 4096` BF16 (`16.8M`) | **`77.1 µs`** | **`870.0 GB/s`** (zero LDS, self-inverse) |
-| `amdoss_ops_repack_bf16_to_q4` (in-VRAM RLVR repack) | `4096 × 4096` (`16.8M` weights) | **`140.3 µs`** | **`313.9 GB/s`** (`~66.9 ms` extrap. for 8B) |
-| `amdoss_ops_opt_step_ex` (`ADAMW` F32 state + BF16+SR + CWD) | `16.8M` params | **`146.0 µs`** | **`2,528.5 GB/s`** eff (bit-exact `SplitMix64`) |
-| `amdoss_ops_opt_step_ex` (`ADAMW8BIT` + BF16+SR + CWD) | `16.8M` params | **`97.1 µs`** | **`1,728.1 GB/s`** eff |
-| `amdoss_ops_opt_step_ex` (`ADAMW4BIT` NF4 + ZIP-SR) | `16.8M` params | **`137.9 µs`** | **`973.3 GB/s`** eff |
-| `amdoss_ops_opt_step_ex` (`LION4BIT` NF4 + BF16+SR) | `16.8M` params | **`94.8 µs`** | **`1,238.9 GB/s`** eff |
-| `amdoss_ops_opt_step_ex` (`DION3` 7-step FP32-MFMA Polar Express) | `512 × 512` / `1024 × 1024` | **`2,811.8 µs`** / **`10.71 ms`** | On-GPU `v_mfma_f32_16x16x4_f32` Gram NS (`||UU^T-I||_∞=0.045`) |
-| `amdoss_ops_decode_q4_gemv` (`PM4_IB` graph replay) | `4096 × 4096` Q4 | **`25.5 µs`** | **`411.5 GB/s`** |
-| `amdoss_ops_decode_ffn_q4_swiglu` (`PM4_IB` graph replay) | `14336 × 4096` Q4 Gate+Up+SwiGLU | **`75.4 µs`** | **`973.1 GB/s`** |
+| `kiln_ops_gemm_fp8` (8-wave MFMA → F32 / BF16) | `4096 × 4096 × 4096` | **`124.5 µs`** / **`145.8 µs`** | **`1,103.7 TF/s`** (F32) / **`942.4 TF/s`** (BF16) |
+| `kiln_ops_gemm_fp8` (fused `+Bias+SiLU` → BF16) | `4096 × 4096 × 4096` | **`123.1 µs`** | **`1,116.7 TFLOP/s`** |
+| `kiln_ops_gemm_sparse_fp8` (2:4 `v_smfmac` → F32 / BF16) | `4096 × 4096 × 4096` | **`110.1 µs`** / **`110.5 µs`** | **`1,248.6 eff TF/s`** (F32) / **`1,243.8 eff TF/s`** (BF16) |
+| `kiln_ops_gemm_sparse_fp8` (2:4 `+Bias+SiLU` → BF16) | `4096 × 4096 × 4096` | **`109.8 µs`** | **`1,251.2 eff TFLOP/s`** |
+| `kiln_ops_gemm_bf16` (4-wave MFMA `NT` / `NN` dX / `TN` dW) | `4096 × 4096 × 4096` | **`907.5`** / **`1,425.7`** / **`2,257.6 µs`** | **`151.4`** / **`96.4`** / **`60.9 TFLOP/s`** |
+| `kiln_ops_prune_2to4_fp8` (GPU 2:4 magnitude pruner) | `4096 × 4096` FP8 | **`29.3 µs`** | **`931.7 GB/s`** |
+| `kiln_ops_moe_plan` (3-stage GPU planner) | `T=4096, k=8, E=128` (`32,768` slots) | **`83.2 µs`** | **Zero CPU sync**, zero scratch |
+| `kiln_ops_hadamard_fht` (FHT-128, `ds_bpermute_b32`) | `4096 × 4096` BF16 (`16.8M`) | **`77.1 µs`** | **`870.0 GB/s`** (zero LDS, self-inverse) |
+| `kiln_ops_repack_bf16_to_q4` (in-VRAM RLVR repack) | `4096 × 4096` (`16.8M` weights) | **`140.3 µs`** | **`313.9 GB/s`** (`~66.9 ms` extrap. for 8B) |
+| `kiln_ops_opt_step_ex` (`ADAMW` F32 state + BF16+SR + CWD) | `16.8M` params | **`146.0 µs`** | **`2,528.5 GB/s`** eff (bit-exact `SplitMix64`) |
+| `kiln_ops_opt_step_ex` (`ADAMW8BIT` + BF16+SR + CWD) | `16.8M` params | **`97.1 µs`** | **`1,728.1 GB/s`** eff |
+| `kiln_ops_opt_step_ex` (`ADAMW4BIT` NF4 + ZIP-SR) | `16.8M` params | **`137.9 µs`** | **`973.3 GB/s`** eff |
+| `kiln_ops_opt_step_ex` (`LION4BIT` NF4 + BF16+SR) | `16.8M` params | **`94.8 µs`** | **`1,238.9 GB/s`** eff |
+| `kiln_ops_opt_step_ex` (`DION3` 7-step FP32-MFMA Polar Express) | `512 × 512` / `1024 × 1024` | **`2,811.8 µs`** / **`10.71 ms`** | On-GPU `v_mfma_f32_16x16x4_f32` Gram NS (`||UU^T-I||_∞=0.045`) |
+| `kiln_ops_decode_q4_gemv` (`PM4_IB` graph replay) | `4096 × 4096` Q4 | **`25.5 µs`** | **`411.5 GB/s`** |
+| `kiln_ops_decode_ffn_q4_swiglu` (`PM4_IB` graph replay) | `14336 × 4096` Q4 Gate+Up+SwiGLU | **`75.4 µs`** | **`973.1 GB/s`** |
 
 See [Training Primitives](training-primitives.md) for the full API reference and pipeline integration mapping.
 
-## 4. End-to-End LLM Inference (`AMDOSS0` Backend in `llama.cpp`)
+## 4. End-to-End LLM Inference (`KILN0` Backend in `llama.cpp`)
 
-To validate `amdoss` on real production workloads, the `AMDOSS0` ggml backend builds its GFX11 kernels entirely through `libamdoss_asm`, stores weights and KV cache zero-copy in `AMDOSS_GPU_HEAP_GTT`, and replays decode graphs through `amdoss_gpu_graph`.
+To validate `kiln` on real production workloads, the `KILN0` ggml backend builds its GFX11 kernels entirely through `libkiln_asm`, stores weights and KV cache zero-copy in `KILN_GPU_HEAP_GTT`, and replays decode graphs through `kiln_gpu_graph`.
 
 Measured on Strix Halo (Radeon 8060S, 128 GB unified LPDDR5X-8000) with `llama-bench -fa 1 -ngl 99 -p 512 -n 32 -r 5` (standalone cold-KV `-p 0 -n 32` peak `tg32` in parentheses):
 
@@ -176,13 +176,13 @@ Measured on Strix Halo (Radeon 8060S, 128 GB unified LPDDR5X-8000) with `llama-b
 
 ### What Drove the Gains
 
-1. **AQL Graph Capture & Replay (`amdoss_gpu_graph`):** Capturing decode graphs (1,342 launches/token on Qwen3.5-35B-A3B) into a persistent GPU kernarg pool with immediate first-packet doorbell kick cut CPU enqueue overhead to `~120–330 µs/token`.
+1. **AQL Graph Capture & Replay (`kiln_gpu_graph`):** Capturing decode graphs (1,342 launches/token on Qwen3.5-35B-A3B) into a persistent GPU kernarg pool with immediate first-packet doorbell kick cut CPU enqueue overhead to `~120–330 µs/token`.
 2. **GFX11 FP16 WMMA MoE Prefill (`t32`):** Parallel 256-thread hardware-LDS-atomic MoE planning paired with `64×32×64` FP16 WMMA kernels delivered a **2.16×** prompt-processing speedup on `Q8_0` MoE prefill.
 3. **Zero-LDS Wave32 Decode Kernels & Fusions:** Replacing LDS LUTs with bank-conflict-free `ds_bpermute_b32` and fusing attention/norm epilogues drove `Q8_0` decode to **~182 GB/s** end-to-end effective LPDDR5X bandwidth.
 
 ### Unified Memory Findings on Strix Halo
 
-- **Where zero-copy unified GTT wins:** Holding weights, KV cache, and activations directly in `AMDOSS_GPU_HEAP_GTT` eliminates all host-device staging copies, PCIe transfers, and VRAM capacity walls (allowing 34+ GiB models to run natively on a single iGPU).
+- **Where zero-copy unified GTT wins:** Holding weights, KV cache, and activations directly in `KILN_GPU_HEAP_GTT` eliminates all host-device staging copies, PCIe transfers, and VRAM capacity walls (allowing 34+ GiB models to run natively on a single iGPU).
 - **Where mid-graph CPU+GPU splitting loses:** We explicitly benchmarked splitting prefill tokens concurrently across the 16 Zen 5 AVX-512 CPU cores and GFX1151 GPU WMMA over coherent GTT. On Qwen3.5-35B-A3B `Q8_0` (`1,216 → 786 t/s`), mid-graph splitting regressed significantly because draining the async GPU queue per layer introduces idle bubbles and both engines contend for the same 256 GB/s LPDDR5X bus while GPU WMMA delivers ~25× higher compute throughput per layer. Keeping compute graphs purely on GPU over zero-copy GTT is strictly faster.
 
 See [Hardware Validation](hardware-validation.md) for the complete device bring-up and test matrix across CTest targets.

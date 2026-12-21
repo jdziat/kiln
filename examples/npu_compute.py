@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Run a generic MLIR-AIE compute design on the NPU through the amdoss library.
+"""Run a generic MLIR-AIE compute design on the NPU through the kiln library.
 
 Unlike npu_vector_add.py, this script is not tied to one artifact. It reads the
 number of external buffer references from the instruction stream's own DDR
@@ -9,7 +9,7 @@ and submits a register map built from those addresses. The caller supplies the
 sizes of the external buffers and, optionally, a checker for the output.
 
 Usage:
-    npu_compute.py libamdoss_npu.so main.pdi insts.bin --buffers 8192,4,8192
+    npu_compute.py libkiln_npu.so main.pdi insts.bin --buffers 8192,4,8192
 
 The buffer sizes are byte lengths in the order the design references them. Each
 buffer is a SHMEM object addressed by its CPU mapping, which is how shared
@@ -121,7 +121,7 @@ def main():
     ptr, u32, u64, size = C.c_void_p, C.c_uint32, C.c_uint64, C.c_size_t
 
     def bind(name, types, result=C.c_int):
-        fn = getattr(lib, "amdoss_npu_" + name)
+        fn = getattr(lib, "kiln_npu_" + name)
         fn.argtypes, fn.restype = types, result
         return fn
 

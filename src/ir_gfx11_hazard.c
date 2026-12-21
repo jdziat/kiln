@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Static GFX11 hazard checker for .amdoss.s assembly.
+/* Static GFX11 hazard checker for .kiln.s assembly.
  * Verifies:
  *  - vmcnt hazards (reading VGPR loaded by global_load/scratch_load before waitcnt)
  *  - lgkmcnt hazards (reading SGPR/VGPR loaded by s_load/ds_load/ds_bpermute before waitcnt)
@@ -18,12 +18,12 @@ struct reg_range {
     unsigned hi; /* inclusive */
 };
 
-static void record_hazard(struct amdoss_gfx11_hazard *out, size_t max, size_t *count,
-                          enum amdoss_gfx11_hazard_kind kind, unsigned line,
+static void record_hazard(struct kiln_gfx11_hazard *out, size_t max, size_t *count,
+                          enum kiln_gfx11_hazard_kind kind, unsigned line,
                           const char *reg, const char *fmt, ...) {
     size_t idx = (*count)++;
     if (!out || idx >= max) return;
-    struct amdoss_gfx11_hazard *h = &out[idx];
+    struct kiln_gfx11_hazard *h = &out[idx];
     memset(h, 0, sizeof(*h));
     h->kind = kind;
     h->line = line;
@@ -105,8 +105,8 @@ static void vmcnt_fifo_trim(struct vmcnt_entry *q, size_t *qlen, unsigned keep) 
     }
 }
 
-int amdoss_gfx11_check_hazards(const char *asm_source,
-                               struct amdoss_gfx11_hazard *out_hazards,
+int kiln_gfx11_check_hazards(const char *asm_source,
+                               struct kiln_gfx11_hazard *out_hazards,
                                size_t max_hazards, size_t *out_count) {
     if (!asm_source || !out_count) return -EINVAL;
     *out_count = 0u;
@@ -236,7 +236,7 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
         if (strcmp(mnem, "s_barrier") == 0) {
             if (vscnt_pending) {
                 record_hazard(out_hazards, max_hazards, out_count,
-                              AMDOSS_GFX11_HAZARD_VSCNT, line_no, "vscnt",
+                              KILN_GFX11_HAZARD_VSCNT, line_no, "vscnt",
                               "s_barrier executed with outstanding global/scratch stores (missing s_waitcnt_vscnt null, 0)");
             }
             continue;
@@ -281,14 +281,14 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
                 char rname[24];
                 snprintf(rname, sizeof(rname), "v%u", r[i].hi);
                 record_hazard(out_hazards, max_hazards, out_count,
-                              AMDOSS_GFX11_HAZARD_REG_BOUNDS, line_no, rname,
+                              KILN_GFX11_HAZARD_REG_BOUNDS, line_no, rname,
                               "%s uses v%u >= declared .vgprs %u", mnem, r[i].hi, max_vgprs);
             }
             if (r[i].bank == 's' && r[i].hi >= max_sgprs) {
                 char rname[24];
                 snprintf(rname, sizeof(rname), "s%u", r[i].hi);
                 record_hazard(out_hazards, max_hazards, out_count,
-                              AMDOSS_GFX11_HAZARD_REG_BOUNDS, line_no, rname,
+                              KILN_GFX11_HAZARD_REG_BOUNDS, line_no, rname,
                               "%s uses s%u >= declared .sgprs %u", mnem, r[i].hi, max_sgprs);
             }
         }
@@ -299,12 +299,12 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
             has_r[0] && has_r[1] && has_r[2] && has_r[3]) {
             if (ranges_overlap(&r[0], &r[1]) || ranges_overlap(&r[0], &r[2])) {
                 record_hazard(out_hazards, max_hazards, out_count,
-                              AMDOSS_GFX11_HAZARD_WMMA_OVERLAP, line_no, ops[0],
+                              KILN_GFX11_HAZARD_WMMA_OVERLAP, line_no, ops[0],
                               "%s destination %s overlaps A/B matrix operand", mnem, ops[0]);
             }
             if (ranges_overlap(&r[0], &r[3]) && !ranges_equal(&r[0], &r[3])) {
                 record_hazard(out_hazards, max_hazards, out_count,
-                              AMDOSS_GFX11_HAZARD_WMMA_OVERLAP, line_no, ops[0],
+                              KILN_GFX11_HAZARD_WMMA_OVERLAP, line_no, ops[0],
                               "%s destination %s partially overlaps accumulator %s",
                               mnem, ops[0], ops[3]);
             }
@@ -349,7 +349,7 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
                             char rname[24];
                             snprintf(rname, sizeof(rname), "v%u", reg);
                             record_hazard(out_hazards, max_hazards, out_count,
-                                          AMDOSS_GFX11_HAZARD_VMCNT, line_no, rname,
+                                          KILN_GFX11_HAZARD_VMCNT, line_no, rname,
                                           "%s reads v%u with pending VMEM load (missing s_waitcnt vmcnt(%zu))",
                                           mnem, reg, vmcnt_q_len - 1u - (size_t)hit);
                         }
@@ -358,7 +358,7 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
                         char rname[24];
                         snprintf(rname, sizeof(rname), "v%u", reg);
                         record_hazard(out_hazards, max_hazards, out_count,
-                                      AMDOSS_GFX11_HAZARD_LGKMCNT, line_no, rname,
+                                      KILN_GFX11_HAZARD_LGKMCNT, line_no, rname,
                                       "%s reads v%u with pending LDS/bpermute op (missing s_waitcnt lgkmcnt(0))",
                                       mnem, reg);
                         lgkm_v_pending[reg] = 0;
@@ -370,7 +370,7 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
                         char rname[24];
                         snprintf(rname, sizeof(rname), "s%u", reg);
                         record_hazard(out_hazards, max_hazards, out_count,
-                                      AMDOSS_GFX11_HAZARD_LGKMCNT, line_no, rname,
+                                      KILN_GFX11_HAZARD_LGKMCNT, line_no, rname,
                                       "%s reads s%u with pending SMEM load (missing s_waitcnt lgkmcnt(0))",
                                       mnem, reg);
                         lgkm_s_pending[reg] = 0;
@@ -380,7 +380,7 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
                         char rname[24];
                         snprintf(rname, sizeof(rname), "s%u", reg);
                         record_hazard(out_hazards, max_hazards, out_count,
-                                      AMDOSS_GFX11_HAZARD_DEPCTR, line_no, rname,
+                                      KILN_GFX11_HAZARD_DEPCTR, line_no, rname,
                                       "%s uses s%u written by VALU without s_waitcnt_depctr depctr_va_sdst(0)",
                                       mnem, reg);
                         valu_s_pending[reg] = 0;
@@ -411,7 +411,7 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
                                 char rname[24];
                                 snprintf(rname, sizeof(rname), "v%u", reg);
                                 record_hazard(out_hazards, max_hazards, out_count,
-                                              AMDOSS_GFX11_HAZARD_VMCNT, line_no, rname,
+                                              KILN_GFX11_HAZARD_VMCNT, line_no, rname,
                                               "%s writes v%u with pending VMEM load (WAW hazard)",
                                               mnem, reg);
                             }
@@ -420,7 +420,7 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
                             char rname[24];
                             snprintf(rname, sizeof(rname), "v%u", reg);
                             record_hazard(out_hazards, max_hazards, out_count,
-                                          AMDOSS_GFX11_HAZARD_LGKMCNT, line_no, rname,
+                                          KILN_GFX11_HAZARD_LGKMCNT, line_no, rname,
                                           "%s writes v%u with pending LDS/bpermute op (WAW hazard)",
                                           mnem, reg);
                         }
@@ -431,7 +431,7 @@ int amdoss_gfx11_check_hazards(const char *asm_source,
                         char rname[24];
                         snprintf(rname, sizeof(rname), "v%u", r[0].lo);
                         record_hazard(out_hazards, max_hazards, out_count,
-                                      AMDOSS_GFX11_HAZARD_VMCNT, line_no, rname,
+                                      KILN_GFX11_HAZARD_VMCNT, line_no, rname,
                                       "%s exceeds 64-entry VMEM FIFO without s_waitcnt",
                                       mnem);
                         memmove(vmcnt_q, vmcnt_q + 1, 63u * sizeof(*vmcnt_q));

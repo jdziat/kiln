@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* End-to-end live AMD Instinct CDNA3 (gfx942: MI300X / MI325X) validation for
- * the cleanroom libamdoss_ir wave64 compiler:
+ * the cleanroom libkiln_ir wave64 compiler:
  *   1. vadd (f32 + wave64 exec-mask bounds check)
  *   2. matvec_f32 (wave64 6-stage ds_bpermute_b32 reduction)
  *   3. q8_matvec (u8/i8 + 128-bit load4 + unroll(4) + v_dot4_i32_i8)
@@ -13,10 +13,10 @@
  *  10. Multi-GPU XGMI cross-GPU compute kernel (GPU0 kernel reads GPU1 HBM directly via XGMI!)
  *
  * Exits 77 (CTest SKIP) on non-GFX9 GPUs (e.g. Strix Halo gfx1151). */
-#include <amdoss/gpu.h>
-#include <amdoss/ir.h>
-#include <amdoss/kfd.h>
-#include <amdoss/uapi/amdgpu_drm.h>
+#include <kiln/gpu.h>
+#include <kiln/ir.h>
+#include <kiln/kfd.h>
+#include <kiln/uapi/amdgpu_drm.h>
 
 #include <errno.h>
 #include <math.h>
@@ -45,52 +45,52 @@ static uint16_t f32_to_bf16(float x) {
     return (uint16_t)((u + r) >> 16);
 }
 
-static int compile_and_load(amdoss_gpu *gpu, const char *src, amdoss_gpu_code_object **out_co) {
+static int compile_and_load(kiln_gpu *gpu, const char *src, kiln_gpu_code_object **out_co) {
     unsigned char *co_bytes = NULL;
     size_t co_sz = 0;
-    struct amdoss_ir_diag diag = {0};
-    int rc = amdoss_ir_compile_source_gpu(src, "gfx942", &co_bytes, &co_sz, NULL, &diag);
+    struct kiln_ir_diag diag = {0};
+    int rc = kiln_ir_compile_source_gpu(src, "gfx942", &co_bytes, &co_sz, NULL, &diag);
     if (rc) {
         fprintf(stderr, "compile gfx942 failed (rc=%d at %u:%u): %s\n", rc, diag.line, diag.col, diag.message);
         return rc;
     }
-    rc = amdoss_gpu_code_object_load(gpu, co_bytes, co_sz, out_co);
-    amdoss_ir_free(co_bytes);
+    rc = kiln_gpu_code_object_load(gpu, co_bytes, co_sz, out_co);
+    kiln_ir_free(co_bytes);
     if (rc) fprintf(stderr, "code_object_load failed: %d\n", rc);
     return rc;
 }
 
-static int test_vadd(amdoss_gpu *gpu) {
+static int test_vadd(kiln_gpu *gpu) {
     const char *src =
         "kernel vadd(global const f32* a, global const f32* b, global f32* c, uniform u32 n) workgroup(64) {\n"
         "  lane u32 i = workgroup_id.x * 64u + lane_id.x;\n"
         "  if (i < n) { c[i] = a[i] + b[i]; }\n"
         "}\n";
-    amdoss_gpu_code_object *co = NULL;
+    kiln_gpu_code_object *co = NULL;
     CHECK(compile_and_load(gpu, src, &co) == 0);
     const uint32_t n = 1000u; /* non-multiple of 64 to test wave64 EXEC mask tail! */
-    amdoss_gpu_buffer *ba = NULL, *bb = NULL, *bc = NULL;
-    CHECK(amdoss_gpu_buffer_alloc(gpu, n * 4u, AMDOSS_GPU_HEAP_VRAM, &ba) == 0);
-    CHECK(amdoss_gpu_buffer_alloc(gpu, n * 4u, AMDOSS_GPU_HEAP_VRAM, &bb) == 0);
-    CHECK(amdoss_gpu_buffer_alloc(gpu, n * 4u, AMDOSS_GPU_HEAP_VRAM, &bc) == 0);
+    kiln_gpu_buffer *ba = NULL, *bb = NULL, *bc = NULL;
+    CHECK(kiln_gpu_buffer_alloc(gpu, n * 4u, KILN_GPU_HEAP_VRAM, &ba) == 0);
+    CHECK(kiln_gpu_buffer_alloc(gpu, n * 4u, KILN_GPU_HEAP_VRAM, &bb) == 0);
+    CHECK(kiln_gpu_buffer_alloc(gpu, n * 4u, KILN_GPU_HEAP_VRAM, &bc) == 0);
     float *pa = NULL, *pb = NULL, *pc = NULL;
-    CHECK(amdoss_gpu_buffer_map(ba, (void **)&pa) == 0);
-    CHECK(amdoss_gpu_buffer_map(bb, (void **)&pb) == 0);
-    CHECK(amdoss_gpu_buffer_map(bc, (void **)&pc) == 0);
+    CHECK(kiln_gpu_buffer_map(ba, (void **)&pa) == 0);
+    CHECK(kiln_gpu_buffer_map(bb, (void **)&pb) == 0);
+    CHECK(kiln_gpu_buffer_map(bc, (void **)&pc) == 0);
     for (uint32_t i = 0; i < n; ++i) { pa[i] = (float)i * 0.5f; pb[i] = (float)(n - i); pc[i] = -1.0f; }
 
-    struct amdoss_gpu_kernel_arg_value vals[4] = {
+    struct kiln_gpu_kernel_arg_value vals[4] = {
         { .buffer = ba }, { .buffer = bb }, { .buffer = bc }, { .data = &n }
     };
     unsigned char ka[64];
-    CHECK(amdoss_gpu_kernel_pack_kernarg(co, 0, vals, 4, ka, sizeof(ka)) == 0);
-    amdoss_gpu_buffer *bufs[3] = { ba, bb, bc };
-    struct amdoss_gpu_kernel k = {
+    CHECK(kiln_gpu_kernel_pack_kernarg(co, 0, vals, 4, ka, sizeof(ka)) == 0);
+    kiln_gpu_buffer *bufs[3] = { ba, bb, bc };
+    struct kiln_gpu_kernel k = {
         .kernel_index = 0, .workgroup_size = { 64, 1, 1 },
         .grid_workgroups = { (n + 63u) / 64u, 1, 1 },
         .kernarg = ka, .buffers = bufs, .buffer_count = 3
     };
-    CHECK(amdoss_gpu_launch_kernel(gpu, co, &k) == 0);
+    CHECK(kiln_gpu_launch_kernel(gpu, co, &k) == 0);
     for (uint32_t i = 0; i < n; ++i) {
         float want = pa[i] + pb[i];
         if (fabsf(pc[i] - want) > 1e-4f) {
@@ -98,13 +98,13 @@ static int test_vadd(amdoss_gpu *gpu) {
             return 1;
         }
     }
-    amdoss_gpu_buffer_free(bc); amdoss_gpu_buffer_free(bb); amdoss_gpu_buffer_free(ba);
-    amdoss_gpu_code_object_free(co);
+    kiln_gpu_buffer_free(bc); kiln_gpu_buffer_free(bb); kiln_gpu_buffer_free(ba);
+    kiln_gpu_code_object_free(co);
     printf("  [PASS] vadd (wave64 + tail EXEC mask, HBM3E VRAM)\n");
     return 0;
 }
 
-static int test_q8_matvec_dot4_vec4(amdoss_gpu *gpu) {
+static int test_q8_matvec_dot4_vec4(kiln_gpu *gpu) {
     /* Q8 matvec: 128-bit load4 + unroll(4) + v_dot4_i32_i8 + wave64 6-stage reduction! */
     const char *src =
         "kernel q8_mv(global const u32* W, global const u32* X, global f32* Y, uniform u32 K4) workgroup(64) {\n"
@@ -123,34 +123,34 @@ static int test_q8_matvec_dot4_vec4(amdoss_gpu *gpu) {
         "  lane f32 sum = wave_reduce_sum(f32(acc));\n"
         "  if (lane == 0u) { Y[row] = sum; }\n"
         "}\n";
-    amdoss_gpu_code_object *co = NULL;
+    kiln_gpu_code_object *co = NULL;
     CHECK(compile_and_load(gpu, src, &co) == 0);
     const uint32_t M = 32u, K = 1024u, K4 = K / 4u;
-    amdoss_gpu_buffer *bw = NULL, *bx = NULL, *by = NULL;
-    CHECK(amdoss_gpu_buffer_alloc(gpu, (uint64_t)M * K, AMDOSS_GPU_HEAP_VRAM, &bw) == 0);
-    CHECK(amdoss_gpu_buffer_alloc(gpu, K, AMDOSS_GPU_HEAP_VRAM, &bx) == 0);
-    CHECK(amdoss_gpu_buffer_alloc(gpu, M * 4u, AMDOSS_GPU_HEAP_VRAM, &by) == 0);
+    kiln_gpu_buffer *bw = NULL, *bx = NULL, *by = NULL;
+    CHECK(kiln_gpu_buffer_alloc(gpu, (uint64_t)M * K, KILN_GPU_HEAP_VRAM, &bw) == 0);
+    CHECK(kiln_gpu_buffer_alloc(gpu, K, KILN_GPU_HEAP_VRAM, &bx) == 0);
+    CHECK(kiln_gpu_buffer_alloc(gpu, M * 4u, KILN_GPU_HEAP_VRAM, &by) == 0);
     int8_t *pw = NULL, *px = NULL; float *py = NULL;
-    CHECK(amdoss_gpu_buffer_map(bw, (void **)&pw) == 0);
-    CHECK(amdoss_gpu_buffer_map(bx, (void **)&px) == 0);
-    CHECK(amdoss_gpu_buffer_map(by, (void **)&py) == 0);
+    CHECK(kiln_gpu_buffer_map(bw, (void **)&pw) == 0);
+    CHECK(kiln_gpu_buffer_map(bx, (void **)&px) == 0);
+    CHECK(kiln_gpu_buffer_map(by, (void **)&py) == 0);
     for (uint32_t k = 0; k < K; ++k) px[k] = (int8_t)((int)(k % 11u) - 5);
     for (uint32_t r = 0; r < M; ++r) {
         py[r] = 0.0f;
         for (uint32_t k = 0; k < K; ++k)
             pw[r * K + k] = (int8_t)((int)((r * 7u + k * 3u) % 13u) - 6);
     }
-    struct amdoss_gpu_kernel_arg_value vals[4] = {
+    struct kiln_gpu_kernel_arg_value vals[4] = {
         { .buffer = bw }, { .buffer = bx }, { .buffer = by }, { .data = &K4 }
     };
     unsigned char ka[64];
-    CHECK(amdoss_gpu_kernel_pack_kernarg(co, 0, vals, 4, ka, sizeof(ka)) == 0);
-    amdoss_gpu_buffer *bufs[3] = { bw, bx, by };
-    struct amdoss_gpu_kernel k = {
+    CHECK(kiln_gpu_kernel_pack_kernarg(co, 0, vals, 4, ka, sizeof(ka)) == 0);
+    kiln_gpu_buffer *bufs[3] = { bw, bx, by };
+    struct kiln_gpu_kernel k = {
         .kernel_index = 0, .workgroup_size = { 64, 1, 1 },
         .grid_workgroups = { M, 1, 1 }, .kernarg = ka, .buffers = bufs, .buffer_count = 3
     };
-    CHECK(amdoss_gpu_launch_kernel(gpu, co, &k) == 0);
+    CHECK(kiln_gpu_launch_kernel(gpu, co, &k) == 0);
     for (uint32_t r = 0; r < M; ++r) {
         int32_t want = 0;
         for (uint32_t j = 0; j < K; ++j) want += (int32_t)pw[r * K + j] * (int32_t)px[j];
@@ -159,13 +159,13 @@ static int test_q8_matvec_dot4_vec4(amdoss_gpu *gpu) {
             return 1;
         }
     }
-    amdoss_gpu_buffer_free(by); amdoss_gpu_buffer_free(bx); amdoss_gpu_buffer_free(bw);
-    amdoss_gpu_code_object_free(co);
+    kiln_gpu_buffer_free(by); kiln_gpu_buffer_free(bx); kiln_gpu_buffer_free(bw);
+    kiln_gpu_code_object_free(co);
     printf("  [PASS] q8_matvec (128-bit load4 + v_dot4_i32_i8 + 6-stage wave64 reduce)\n");
     return 0;
 }
 
-static int test_rmsnorm_softmax_u64_2d(amdoss_gpu *gpu) {
+static int test_rmsnorm_softmax_u64_2d(kiln_gpu *gpu) {
     /* Softmax + RMSNorm + u64 VADDR + 2D (8x8) wave64 reduction! */
     const char *src =
         "kernel softmax64(global const f32* x, global f32* y) workgroup(8, 8, 1) {\n"
@@ -177,26 +177,26 @@ static int test_rmsnorm_softmax_u64_2d(amdoss_gpu *gpu) {
         "  lane f32 s = wave_reduce_sum(e);\n"
         "  y[idx] = e * rcp(s);\n"
         "}\n";
-    amdoss_gpu_code_object *co = NULL;
+    kiln_gpu_code_object *co = NULL;
     CHECK(compile_and_load(gpu, src, &co) == 0);
     const uint32_t rows = 8u, n = rows * 64u;
-    amdoss_gpu_buffer *bx = NULL, *by = NULL;
-    CHECK(amdoss_gpu_buffer_alloc(gpu, n * 4u, AMDOSS_GPU_HEAP_VRAM, &bx) == 0);
-    CHECK(amdoss_gpu_buffer_alloc(gpu, n * 4u, AMDOSS_GPU_HEAP_VRAM, &by) == 0);
+    kiln_gpu_buffer *bx = NULL, *by = NULL;
+    CHECK(kiln_gpu_buffer_alloc(gpu, n * 4u, KILN_GPU_HEAP_VRAM, &bx) == 0);
+    CHECK(kiln_gpu_buffer_alloc(gpu, n * 4u, KILN_GPU_HEAP_VRAM, &by) == 0);
     float *px = NULL, *py = NULL;
-    CHECK(amdoss_gpu_buffer_map(bx, (void **)&px) == 0);
-    CHECK(amdoss_gpu_buffer_map(by, (void **)&py) == 0);
+    CHECK(kiln_gpu_buffer_map(bx, (void **)&px) == 0);
+    CHECK(kiln_gpu_buffer_map(by, (void **)&py) == 0);
     for (uint32_t i = 0; i < n; ++i) px[i] = sinf((float)i * 0.17f) * 2.0f;
 
-    struct amdoss_gpu_kernel_arg_value vals[2] = { { .buffer = bx }, { .buffer = by } };
+    struct kiln_gpu_kernel_arg_value vals[2] = { { .buffer = bx }, { .buffer = by } };
     unsigned char ka[32];
-    CHECK(amdoss_gpu_kernel_pack_kernarg(co, 0, vals, 2, ka, sizeof(ka)) == 0);
-    amdoss_gpu_buffer *bufs[2] = { bx, by };
-    struct amdoss_gpu_kernel k = {
+    CHECK(kiln_gpu_kernel_pack_kernarg(co, 0, vals, 2, ka, sizeof(ka)) == 0);
+    kiln_gpu_buffer *bufs[2] = { bx, by };
+    struct kiln_gpu_kernel k = {
         .kernel_index = 0, .workgroup_size = { 8, 8, 1 },
         .grid_workgroups = { rows, 1, 1 }, .kernarg = ka, .buffers = bufs, .buffer_count = 2
     };
-    CHECK(amdoss_gpu_launch_kernel(gpu, co, &k) == 0);
+    CHECK(kiln_gpu_launch_kernel(gpu, co, &k) == 0);
     for (uint32_t r = 0; r < rows; ++r) {
         float mx = -1e30f;
         for (uint32_t j = 0; j < 64u; ++j) if (px[r * 64u + j] > mx) mx = px[r * 64u + j];
@@ -210,13 +210,13 @@ static int test_rmsnorm_softmax_u64_2d(amdoss_gpu *gpu) {
             }
         }
     }
-    amdoss_gpu_buffer_free(by); amdoss_gpu_buffer_free(bx);
-    amdoss_gpu_code_object_free(co);
+    kiln_gpu_buffer_free(by); kiln_gpu_buffer_free(bx);
+    kiln_gpu_code_object_free(co);
     printf("  [PASS] softmax64 (2D 8x8 workgroup + u64 VADDR + wave64 max/sum)\n");
     return 0;
 }
 
-static int test_mfma_f16_bf16(amdoss_gpu *gpu) {
+static int test_mfma_f16_bf16(kiln_gpu *gpu) {
     /* Asymmetric 16x16x16 CDNA3 Matrix Core MFMA for f16 and bf16 (with LDS staging). */
     const char *src_f16 =
         "kernel mfma_f16(global const f16* A, global const f16* BT, global f32* C, uniform u32 stride) workgroup(64) {\n"
@@ -258,16 +258,16 @@ static int test_mfma_f16_bf16(amdoss_gpu *gpu) {
         }
 
     for (int mode = 0; mode < 2; ++mode) {
-        amdoss_gpu_code_object *co = NULL;
+        kiln_gpu_code_object *co = NULL;
         CHECK(compile_and_load(gpu, mode == 0 ? src_f16 : src_bf16, &co) == 0);
-        amdoss_gpu_buffer *ba = NULL, *bb = NULL, *bc = NULL;
-        CHECK(amdoss_gpu_buffer_alloc(gpu, 256 * 2, AMDOSS_GPU_HEAP_VRAM, &ba) == 0);
-        CHECK(amdoss_gpu_buffer_alloc(gpu, 256 * 2, AMDOSS_GPU_HEAP_VRAM, &bb) == 0);
-        CHECK(amdoss_gpu_buffer_alloc(gpu, 256 * 4, AMDOSS_GPU_HEAP_VRAM, &bc) == 0);
+        kiln_gpu_buffer *ba = NULL, *bb = NULL, *bc = NULL;
+        CHECK(kiln_gpu_buffer_alloc(gpu, 256 * 2, KILN_GPU_HEAP_VRAM, &ba) == 0);
+        CHECK(kiln_gpu_buffer_alloc(gpu, 256 * 2, KILN_GPU_HEAP_VRAM, &bb) == 0);
+        CHECK(kiln_gpu_buffer_alloc(gpu, 256 * 4, KILN_GPU_HEAP_VRAM, &bc) == 0);
         uint16_t *pa = NULL, *pb = NULL; float *pc = NULL;
-        CHECK(amdoss_gpu_buffer_map(ba, (void **)&pa) == 0);
-        CHECK(amdoss_gpu_buffer_map(bb, (void **)&pb) == 0);
-        CHECK(amdoss_gpu_buffer_map(bc, (void **)&pc) == 0);
+        CHECK(kiln_gpu_buffer_map(ba, (void **)&pa) == 0);
+        CHECK(kiln_gpu_buffer_map(bb, (void **)&pb) == 0);
+        CHECK(kiln_gpu_buffer_map(bc, (void **)&pc) == 0);
         for (int m = 0; m < 16; ++m)
             for (int k = 0; k < 16; ++k) {
                 pa[m * 16 + k] = (mode == 0) ? f32_to_f16(A[m][k]) : f32_to_bf16(A[m][k]);
@@ -275,17 +275,17 @@ static int test_mfma_f16_bf16(amdoss_gpu *gpu) {
                 pc[m * 16 + k] = -999.0f;
             }
         uint32_t stride = 16u;
-        struct amdoss_gpu_kernel_arg_value vals[4] = {
+        struct kiln_gpu_kernel_arg_value vals[4] = {
             { .buffer = ba }, { .buffer = bb }, { .buffer = bc }, { .data = &stride }
         };
         unsigned char ka[64];
-        CHECK(amdoss_gpu_kernel_pack_kernarg(co, 0, vals, 4, ka, sizeof(ka)) == 0);
-        amdoss_gpu_buffer *bufs[3] = { ba, bb, bc };
-        struct amdoss_gpu_kernel k = {
+        CHECK(kiln_gpu_kernel_pack_kernarg(co, 0, vals, 4, ka, sizeof(ka)) == 0);
+        kiln_gpu_buffer *bufs[3] = { ba, bb, bc };
+        struct kiln_gpu_kernel k = {
             .kernel_index = 0, .workgroup_size = { 64, 1, 1 },
             .grid_workgroups = { 1, 1, 1 }, .kernarg = ka, .buffers = bufs, .buffer_count = 3
         };
-        CHECK(amdoss_gpu_launch_kernel(gpu, co, &k) == 0);
+        CHECK(kiln_gpu_launch_kernel(gpu, co, &k) == 0);
         for (int m = 0; m < 16; ++m) {
             for (int n = 0; n < 16; ++n) {
                 float got = pc[m * 16 + n];
@@ -296,29 +296,29 @@ static int test_mfma_f16_bf16(amdoss_gpu *gpu) {
                 }
             }
         }
-        amdoss_gpu_buffer_free(bc); amdoss_gpu_buffer_free(bb); amdoss_gpu_buffer_free(ba);
-        amdoss_gpu_code_object_free(co);
+        kiln_gpu_buffer_free(bc); kiln_gpu_buffer_free(bb); kiln_gpu_buffer_free(ba);
+        kiln_gpu_code_object_free(co);
         printf("  [PASS] CDNA3 MFMA 16x16x16 %s (asymmetric A!=B, AccVGPRs%s)\n",
                mode == 0 ? "f16" : "bf16", mode == 1 ? " + LDS staging" : "");
     }
     return 0;
 }
 
-static int test_xgmi_cross_gpu_kernel(amdoss_gpu *g0) {
+static int test_xgmi_cross_gpu_kernel(kiln_gpu *g0) {
     char nodes[16][64];
     uint32_t ngpu = 0;
-    if (amdoss_gpu_enumerate(nodes, 16, &ngpu) != 0 || ngpu < 2u) return 0;
+    if (kiln_gpu_enumerate(nodes, 16, &ngpu) != 0 || ngpu < 2u) return 0;
 
-    amdoss_gpu *g1 = NULL;
-    amdoss_kfd *k0 = NULL, *k1 = NULL;
-    if (amdoss_gpu_open(nodes[1], &g1) != 0) return 0;
-    if (amdoss_kfd_open(NULL, amdoss_gpu_fd(g0), &k0) != 0 ||
-        amdoss_kfd_open(NULL, amdoss_gpu_fd(g1), &k1) != 0) {
-        amdoss_kfd_close(k0); amdoss_gpu_close(g1);
+    kiln_gpu *g1 = NULL;
+    kiln_kfd *k0 = NULL, *k1 = NULL;
+    if (kiln_gpu_open(nodes[1], &g1) != 0) return 0;
+    if (kiln_kfd_open(NULL, kiln_gpu_fd(g0), &k0) != 0 ||
+        kiln_kfd_open(NULL, kiln_gpu_fd(g1), &k1) != 0) {
+        kiln_kfd_close(k0); kiln_gpu_close(g1);
         return 0;
     }
-    if (amdoss_kfd_has_xgmi_peer(k0, k1, NULL) <= 0) {
-        amdoss_kfd_close(k1); amdoss_kfd_close(k0); amdoss_gpu_close(g1);
+    if (kiln_kfd_has_xgmi_peer(k0, k1, NULL) <= 0) {
+        kiln_kfd_close(k1); kiln_kfd_close(k0); kiln_gpu_close(g1);
         return 0;
     }
 
@@ -328,32 +328,32 @@ static int test_xgmi_cross_gpu_kernel(amdoss_gpu *g0) {
         "  lane u32 i = workgroup_id.x * 64u + lane_id.x;\n"
         "  if (i < n) { local_out[i] = remote_in[i] * 3.0f + 1.0f; }\n"
         "}\n";
-    amdoss_gpu_code_object *co = NULL;
+    kiln_gpu_code_object *co = NULL;
     CHECK(compile_and_load(g0, src, &co) == 0);
 
     const uint32_t n = 4096u;
-    amdoss_kfd_buffer *remote_in = NULL, *local_out = NULL, *ka_bo = NULL;
-    amdoss_kfd_queue *q0 = NULL;
-    CHECK(amdoss_kfd_buffer_alloc_vram(k1, n * 4u, &remote_in) == 0);
-    CHECK(amdoss_kfd_buffer_map_peer(remote_in, k0) == 0);
-    CHECK(amdoss_kfd_buffer_alloc_vram(k0, n * 4u, &local_out) == 0);
-    CHECK(amdoss_kfd_buffer_alloc(k0, 4096u, &ka_bo) == 0);
-    CHECK(amdoss_kfd_queue_create(k0, 64u, &q0) == 0);
+    kiln_kfd_buffer *remote_in = NULL, *local_out = NULL, *ka_bo = NULL;
+    kiln_kfd_queue *q0 = NULL;
+    CHECK(kiln_kfd_buffer_alloc_vram(k1, n * 4u, &remote_in) == 0);
+    CHECK(kiln_kfd_buffer_map_peer(remote_in, k0) == 0);
+    CHECK(kiln_kfd_buffer_alloc_vram(k0, n * 4u, &local_out) == 0);
+    CHECK(kiln_kfd_buffer_alloc(k0, 4096u, &ka_bo) == 0);
+    CHECK(kiln_kfd_queue_create(k0, 64u, &q0) == 0);
 
-    float *pin = amdoss_kfd_buffer_map(remote_in);
-    float *pout = amdoss_kfd_buffer_map(local_out);
+    float *pin = kiln_kfd_buffer_map(remote_in);
+    float *pout = kiln_kfd_buffer_map(local_out);
     for (uint32_t i = 0; i < n; ++i) { pin[i] = (float)i * 0.25f; pout[i] = 0.0f; }
 
     struct { uint64_t a; uint64_t b; uint32_t n; uint32_t pad; } ka = {
-        amdoss_kfd_buffer_address(remote_in), amdoss_kfd_buffer_address(local_out), n, 0u
+        kiln_kfd_buffer_address(remote_in), kiln_kfd_buffer_address(local_out), n, 0u
     };
-    memcpy(amdoss_kfd_buffer_map(ka_bo), &ka, sizeof(ka));
-    struct amdoss_kfd_dispatch d = {
-        .kernel_object = amdoss_gpu_code_object_kernel_descriptor(co, 0),
-        .kernarg_address = amdoss_kfd_buffer_address(ka_bo),
+    memcpy(kiln_kfd_buffer_map(ka_bo), &ka, sizeof(ka));
+    struct kiln_kfd_dispatch d = {
+        .kernel_object = kiln_gpu_code_object_kernel_descriptor(co, 0),
+        .kernarg_address = kiln_kfd_buffer_address(ka_bo),
         .grid = { n, 1, 1 }, .block = { 64, 1, 1 },
     };
-    CHECK(amdoss_kfd_dispatch(q0, &d) == 0);
+    CHECK(kiln_kfd_dispatch(q0, &d) == 0);
     for (uint32_t i = 0; i < n; ++i) {
         float want = pin[i] * 3.0f + 1.0f;
         if (fabsf(pout[i] - want) > 1e-4f) {
@@ -361,29 +361,29 @@ static int test_xgmi_cross_gpu_kernel(amdoss_gpu *g0) {
             return 1;
         }
     }
-    amdoss_kfd_queue_destroy(q0);
-    amdoss_kfd_buffer_free(ka_bo);
-    amdoss_kfd_buffer_free(local_out);
-    amdoss_kfd_buffer_free(remote_in);
-    amdoss_gpu_code_object_free(co);
-    amdoss_kfd_close(k1); amdoss_kfd_close(k0);
-    amdoss_gpu_close(g1);
+    kiln_kfd_queue_destroy(q0);
+    kiln_kfd_buffer_free(ka_bo);
+    kiln_kfd_buffer_free(local_out);
+    kiln_kfd_buffer_free(remote_in);
+    kiln_gpu_code_object_free(co);
+    kiln_kfd_close(k1); kiln_kfd_close(k0);
+    kiln_gpu_close(g1);
     printf("  [PASS] 2x GPU XGMI cross-GPU compute kernel (GPU0 wave64 directly reads GPU1 HBM3E!)\n");
     return 0;
 }
 
 int main(void) {
-    amdoss_gpu *gpu = NULL;
-    int r = amdoss_gpu_open(NULL, &gpu);
+    kiln_gpu *gpu = NULL;
+    int r = kiln_gpu_open(NULL, &gpu);
     if (r == -ENOENT || r == -EACCES || r == -ENODEV) return 77;
     if (r != 0) {
-        fprintf(stderr, "FAIL: amdoss_gpu_open: %d\n", r);
+        fprintf(stderr, "FAIL: kiln_gpu_open: %d\n", r);
         return 1;
     }
-    struct amdoss_gpu_ip_info comp = {0};
-    if (amdoss_gpu_ip_info(gpu, AMDGPU_HW_IP_COMPUTE, 0, &comp) != 0 ||
+    struct kiln_gpu_ip_info comp = {0};
+    if (kiln_gpu_ip_info(gpu, AMDGPU_HW_IP_COMPUTE, 0, &comp) != 0 ||
         comp.major != 9 || comp.minor != 4) {
-        amdoss_gpu_close(gpu);
+        kiln_gpu_close(gpu);
         return 77;
     }
     printf("Running live GFX942 CDNA3 cleanroom IR compiler suite...\n");
@@ -392,7 +392,7 @@ int main(void) {
     if (test_rmsnorm_softmax_u64_2d(gpu)) return 1;
     if (test_mfma_f16_bf16(gpu)) return 1;
     if (test_xgmi_cross_gpu_kernel(gpu)) return 1;
-    amdoss_gpu_close(gpu);
+    kiln_gpu_close(gpu);
     printf("PASS: ALL live GFX942 CDNA3 IR compiler + Matrix Core MFMA + 2x XGMI compute tests passed!\n");
     return 0;
 }

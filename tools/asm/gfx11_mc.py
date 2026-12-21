@@ -5,7 +5,7 @@
 These scripts are developer tools only: the assembler in src/asm.c and its
 tests never invoke llvm-mc. They regenerate src/asm_tables.h and the test
 corpora from an LLVM install so the encodings stay checkable against an
-independent reference. Set AMDOSS_LLVM_MC to choose the binary.
+independent reference. Set KILN_LLVM_MC to choose the binary.
 """
 import os
 import re
@@ -16,7 +16,7 @@ MCPU = "gfx1151"
 
 
 def llvm_mc():
-    path = os.environ.get("AMDOSS_LLVM_MC")
+    path = os.environ.get("KILN_LLVM_MC")
     if path:
         return path
     for name in ("llvm-mc-18", "llvm-mc-17", "llvm-mc"):
@@ -27,7 +27,7 @@ def llvm_mc():
         cand = "/usr/lib/llvm-%s/bin/llvm-mc" % ver
         if os.path.exists(cand):
             return cand
-    raise SystemExit("llvm-mc not found; set AMDOSS_LLVM_MC")
+    raise SystemExit("llvm-mc not found; set KILN_LLVM_MC")
 
 
 def _words(text):

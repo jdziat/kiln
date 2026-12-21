@@ -1,6 +1,6 @@
 # Driver Provenance (`driver/amdxdna`)
 
-`driver/amdxdna/` builds the out-of-tree `amdoss.ko` NPU replacement module derived from upstream XRT 2.23.0 `amdxdna` (`GPL-2.0`).
+`driver/amdxdna/` builds the out-of-tree `kiln.ko` NPU replacement module derived from upstream XRT 2.23.0 `amdxdna` (`GPL-2.0`).
 
 ## Upstream Source of Record
 
@@ -25,7 +25,7 @@ Every file in `driver/amdxdna/` is byte-identical to `driver/vendor/amdxdna/` ex
 | --- | --- |
 | `aie2_ctx_runqueue.c` | Honors `ctx->qos.user_start_col` in `rq_part_select()` when a matching AIE2 partition with capacity exists (upstream AIE2 ignores user column hints). |
 | `aie2_pci.c` | Adds `allow_unpriv_telemetry` module parameter (default `true`, mode `0644`) allowing `render`-group users to read `DRM_AMDXDNA_QUERY_TELEMETRY` without `CAP_SYS_ADMIN`. |
-| `amdoss_identity.c`, `amdoss_identity.h` | New files exposing a read-only module identity node using `THIS_MODULE->srcversion` directly in memory (no VFS reads inside sysfs callbacks). |
-| `Kbuild` | Renames the built module from `amdxdna.ko` to `amdoss.ko` and compiles `amdoss_identity.o`. |
-| `amdxdna_pci_drv.c` | Hooks `amdoss_identity_init()` / `amdoss_identity_exit()` and updates `MODULE_VERSION` / `MODULE_DESCRIPTION` to `amdoss`. |
-| `amdxdna_of_drv.c` | Updates `MODULE_VERSION` / `MODULE_DESCRIPTION` to `amdoss`. |
+| `kiln_identity.c`, `kiln_identity.h` | New files exposing a read-only module identity node using `THIS_MODULE->srcversion` directly in memory (no VFS reads inside sysfs callbacks). |
+| `Kbuild` | Renames the built module from `amdxdna.ko` to `kiln.ko` and compiles `kiln_identity.o`. |
+| `amdxdna_pci_drv.c` | Hooks `kiln_identity_init()` / `kiln_identity_exit()` and updates `MODULE_VERSION` / `MODULE_DESCRIPTION` to `kiln`. |
+| `amdxdna_of_drv.c` | Updates `MODULE_VERSION` / `MODULE_DESCRIPTION` to `kiln`. |

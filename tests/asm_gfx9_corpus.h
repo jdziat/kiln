@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Generated from llvm-mc for gfx942 by tools/asm/gen_gfx9_corpus.py. */
-#ifndef AMDOSS_ASM_GFX9_CORPUS_H
-#define AMDOSS_ASM_GFX9_CORPUS_H
+#ifndef KILN_ASM_GFX9_CORPUS_H
+#define KILN_ASM_GFX9_CORPUS_H
 struct asm_gfx9_case { const char *text; uint32_t words[3]; int nwords; };
 static const struct asm_gfx9_case asm_gfx9_corpus[] = {
     { "s_nop 0", { 0xBF800000u, 0x00000000u, 0x00000000u }, 1 },

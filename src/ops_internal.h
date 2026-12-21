@@ -1,18 +1,18 @@
 /* SPDX-License-Identifier: MIT */
-/* Internal shared definitions for libamdoss_ops modules. */
-#ifndef AMDOSS_OPS_INTERNAL_H
-#define AMDOSS_OPS_INTERNAL_H
+/* Internal shared definitions for libkiln_ops modules. */
+#ifndef KILN_OPS_INTERNAL_H
+#define KILN_OPS_INTERNAL_H
 
-#include <amdoss/codeobj.h>
-#include <amdoss/gpu.h>
-#include <amdoss/ir.h>
-#include <amdoss/ops.h>
+#include <kiln/codeobj.h>
+#include <kiln/gpu.h>
+#include <kiln/ir.h>
+#include <kiln/ops.h>
 
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 
-enum amdoss_ops_kid {
+enum kiln_ops_kid {
     /* Module 1: GEMM, 2:4 Sparse FP8, Grouped MoE + LoRA (src/ops_gemm.c) */
     OPS_KID_GEMM_BF16_GEN = 0,
     OPS_KID_GEMM_BF16_MFMA,
@@ -93,9 +93,9 @@ enum amdoss_ops_kid {
     OPS_KID_COUNT
 };
 
-struct amdoss_ops_ctx {
-    amdoss_gpu *gpu;
-    amdoss_gpu_code_object *cache[OPS_KID_COUNT];
+struct kiln_ops_ctx {
+    kiln_gpu *gpu;
+    kiln_gpu_code_object *cache[OPS_KID_COUNT];
 };
 
 /* Dynamic assembly string builder with clean OOM tracking. */
@@ -112,18 +112,18 @@ void ops_sb_free(struct ops_sb *s);
 /* Per-module kernel source generators. Return either a static string literal
  * (*owned_out = NULL) or a malloc'd string (*owned_out = ptr). Return NULL
  * if kid does not belong to that module. */
-const char *ops_gemm_kernel_src(enum amdoss_ops_kid kid, char **owned_out);
-const char *ops_loss_kernel_src(enum amdoss_ops_kid kid, char **owned_out);
-const char *ops_attn_norm_kernel_src(enum amdoss_ops_kid kid, char **owned_out);
-const char *ops_opt_kernel_src(enum amdoss_ops_kid kid, char **owned_out);
-const char *ops_qat_rlvr_kernel_src(enum amdoss_ops_kid kid, char **owned_out);
+const char *ops_gemm_kernel_src(enum kiln_ops_kid kid, char **owned_out);
+const char *ops_loss_kernel_src(enum kiln_ops_kid kid, char **owned_out);
+const char *ops_attn_norm_kernel_src(enum kiln_ops_kid kid, char **owned_out);
+const char *ops_opt_kernel_src(enum kiln_ops_kid kid, char **owned_out);
+const char *ops_qat_rlvr_kernel_src(enum kiln_ops_kid kid, char **owned_out);
 
 /* Resolve, lazily compile + hazard-check + cache a kernel code object. */
-int ops_get_co(amdoss_ops_ctx *ctx, enum amdoss_ops_kid kid,
-               amdoss_gpu_code_object **out_co);
+int ops_get_co(kiln_ops_ctx *ctx, enum kiln_ops_kid kid,
+               kiln_gpu_code_object **out_co);
 
-/* Launch helper through amdoss_gpu_launch_kernel_async (PM4_IB graph-safe!). */
-int ops_launch(amdoss_ops_ctx *ctx, enum amdoss_ops_kid kid,
+/* Launch helper through kiln_gpu_launch_kernel_async (PM4_IB graph-safe!). */
+int ops_launch(kiln_ops_ctx *ctx, enum kiln_ops_kid kid,
                uint32_t wg_x, uint32_t wg_y, uint32_t wg_z,
                uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
                const void *kernarg, int barrier);
@@ -136,7 +136,7 @@ void ops_emit_wave64_sum_f32(struct ops_sb *s, int vreg, int s_tmp);
 void ops_emit_wave64_max_f32(struct ops_sb *s, int vreg, int s_tmp);
 
 /* Common assembly helper: emit exact 64-bit SplitMix64 counter RNG
- * matching amdoss_opt_sr_rand(seed, salt, step, stream, idx) bit-for-bit!
+ * matching kiln_opt_sr_rand(seed, salt, step, stream, idx) bit-for-bit!
  * Inputs:
  *   s_klo, s_khi : precomputed 64-bit mix64(k) in scalar pair (computed on host!)
  *   v_idx_lo, v_idx_hi : 64-bit global element index (elem_offset + i)

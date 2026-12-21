@@ -47,7 +47,7 @@ static int rejects(const char *text, const char *needle) {
 }
 
 int main(void) {
-    const char *root = getenv("AMDOSS_TEST_FIXTURES_DIR");
+    const char *root = getenv("KILN_TEST_FIXTURES_DIR");
     if (!root) root = "tests/fixtures";
     const char *cases[] = {"big", "ctl", "depth3", "direct", "linked", "lk_eq",
                            "lk_out_big", "lk_out_small", "lk_up", "mt", "twocol", "vadd"};

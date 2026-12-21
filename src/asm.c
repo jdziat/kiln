@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 /* A self-contained assembler for the GFX11 subset of AMDHSA kernels that
- * amdoss emits. Encodings follow the GFX11 ISA and were checked byte-for-byte
+ * kiln emits. Encodings follow the GFX11 ISA and were checked byte-for-byte
  * against llvm-mc for gfx1151 (tests/asm_encode.c). No clang, ld.lld, or other
  * external tool is required. */
-#include <amdoss/asm.h>
+#include <kiln/asm.h>
 
 #include <errno.h>
 #include <stdint.h>
@@ -39,7 +39,7 @@ struct mods {
     int dpp_set, dpp_rm_set, dpp_bm_set;
 };
 
-/* Why the last encode on this thread failed, for amdoss_asm_diag.message.
+/* Why the last encode on this thread failed, for kiln_asm_diag.message.
  * Encoders call reject() at the point they know the reason. */
 static _Thread_local const char *last_reason;
 
@@ -1419,14 +1419,14 @@ static const char *canonical_mnemonic(const char *m) {
     return m;
 }
 
-extern int amdoss_asm_encode_gfx9(const char *text, uint32_t words[3]);
-extern const char *amdoss_asm_gfx9_last_error(void);
+extern int kiln_asm_encode_gfx9(const char *text, uint32_t words[3]);
+extern const char *kiln_asm_gfx9_last_error(void);
 
-static _Thread_local enum amdoss_isa g_last_isa = AMDOSS_ISA_GFX11;
+static _Thread_local enum kiln_isa g_last_isa = KILN_ISA_GFX11;
 
-const char *amdoss_asm_last_error(void) {
-    if (g_last_isa == AMDOSS_ISA_GFX942) {
-        const char *e = amdoss_asm_gfx9_last_error();
+const char *kiln_asm_last_error(void) {
+    if (g_last_isa == KILN_ISA_GFX942) {
+        const char *e = kiln_asm_gfx9_last_error();
         return e ? e : "invalid GFX942 instruction";
     }
     return last_reason ? last_reason : "invalid instruction";
@@ -1531,18 +1531,18 @@ static int bare_valu_mnemonic(const char *m, size_t n) {
     return 1;
 }
 
-int amdoss_asm_encode_isa(enum amdoss_isa isa, const char *text, uint32_t words[3]) {
+int kiln_asm_encode_isa(enum kiln_isa isa, const char *text, uint32_t words[3]) {
     g_last_isa = isa;
-    if (isa == AMDOSS_ISA_GFX942)
-        return amdoss_asm_encode_gfx9(text, words);
-    return amdoss_asm_encode(text, words);
+    if (isa == KILN_ISA_GFX942)
+        return kiln_asm_encode_gfx9(text, words);
+    return kiln_asm_encode(text, words);
 }
 
 /* Encode one instruction. A bare VALU mnemonic that is not itself a table
  * entry picks its encoding the way llvm-mc does: the 32-bit form when the
  * operands fit it, otherwise VOP3. */
-int amdoss_asm_encode(const char *text, uint32_t words[3]) {
-    g_last_isa = AMDOSS_ISA_GFX11;
+int kiln_asm_encode(const char *text, uint32_t words[3]) {
+    g_last_isa = KILN_ISA_GFX11;
     int r = encode_line(text, words);
     if (r > 0) return r;
     const char *m = text;
@@ -1646,7 +1646,7 @@ static int label_operand(const char *line, char *name, size_t name_size) {
     }
 }
 
-static int diag_fail(struct amdoss_asm_diag *diag, unsigned line, const char *text, int err,
+static int diag_fail(struct kiln_asm_diag *diag, unsigned line, const char *text, int err,
                      const char *why) {
     if (diag) {
         diag->line = line;
@@ -1659,9 +1659,9 @@ static int diag_fail(struct amdoss_asm_diag *diag, unsigned line, const char *te
 /* Walk the source once. Label offsets are recorded into labels (sized pass)
  * or used to patch branch displacements (resolve pass). When out is NULL the
  * pass only counts words; otherwise it writes little-endian machine code. */
-static int assemble_pass(enum amdoss_isa isa, char *buf, struct asm_label *labels, int *nlabels,
+static int assemble_pass(enum kiln_isa isa, char *buf, struct asm_label *labels, int *nlabels,
                          unsigned char *out, size_t out_size, size_t *nwords,
-                         int resolve, struct amdoss_asm_diag *diag) {
+                         int resolve, struct kiln_asm_diag *diag) {
     char *line = buf;
     unsigned lineno = 0;
     for (;;) {
@@ -1708,8 +1708,8 @@ static int assemble_pass(enum amdoss_isa isa, char *buf, struct asm_label *label
             }
 
             uint32_t w[3] = { 0, 0, 0 };
-            int n = amdoss_asm_encode_isa(isa, p, w);
-            if (n < 0) return diag_fail(diag, lineno, p, n, amdoss_asm_last_error());
+            int n = kiln_asm_encode_isa(isa, p, w);
+            if (n < 0) return diag_fail(diag, lineno, p, n, kiln_asm_last_error());
 
             if (resolve && is_branch_mnemonic(p)) {
                 char name[LABEL_NAME];
@@ -1761,9 +1761,9 @@ static int assemble_pass(enum amdoss_isa isa, char *buf, struct asm_label *label
     return 0;
 }
 
-int amdoss_asm_assemble_diag_isa(enum amdoss_isa isa, const char *text,
+int kiln_asm_assemble_diag_isa(enum kiln_isa isa, const char *text,
                                  unsigned char *out, size_t out_size,
-                                 struct amdoss_asm_diag *diag) {
+                                 struct kiln_asm_diag *diag) {
     if (diag) { diag->line = 0; diag->text[0] = 0; diag->message[0] = 0; }
     if (!text || !out) return -EINVAL;
     size_t len = strlen(text);
@@ -1790,16 +1790,16 @@ done:
     return r;
 }
 
-int amdoss_asm_assemble_isa(enum amdoss_isa isa, const char *text,
+int kiln_asm_assemble_isa(enum kiln_isa isa, const char *text,
                             unsigned char *out, size_t out_size) {
-    return amdoss_asm_assemble_diag_isa(isa, text, out, out_size, NULL);
+    return kiln_asm_assemble_diag_isa(isa, text, out, out_size, NULL);
 }
 
-int amdoss_asm_assemble_diag(const char *text, unsigned char *out, size_t out_size,
-                             struct amdoss_asm_diag *diag) {
-    return amdoss_asm_assemble_diag_isa(AMDOSS_ISA_GFX11, text, out, out_size, diag);
+int kiln_asm_assemble_diag(const char *text, unsigned char *out, size_t out_size,
+                             struct kiln_asm_diag *diag) {
+    return kiln_asm_assemble_diag_isa(KILN_ISA_GFX11, text, out, out_size, diag);
 }
 
-int amdoss_asm_assemble(const char *text, unsigned char *out, size_t out_size) {
-    return amdoss_asm_assemble_diag_isa(AMDOSS_ISA_GFX11, text, out, out_size, NULL);
+int kiln_asm_assemble(const char *text, unsigned char *out, size_t out_size) {
+    return kiln_asm_assemble_diag_isa(KILN_ISA_GFX11, text, out, out_size, NULL);
 }

@@ -1,5 +1,5 @@
-// Core program from aie_amdoss_256_bf16.mlir.prj, listed by amdoss-aie2p-objdump.
-// amdoss-aie2p-as reassembles it to the vendor bytes.
+// Core program from aie_kiln_256_bf16.mlir.prj, listed by kiln-aie2p-objdump.
+// kiln-aie2p-as reassembles it to the vendor bytes.
 .return_align 0
 	jl #0xab0	// 0000: 04 01 00 58 05 00
 	movxm sp, #0x70000	// 0006: 44 00 e0 09 07 00

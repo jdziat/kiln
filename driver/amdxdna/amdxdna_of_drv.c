@@ -118,5 +118,5 @@ module_platform_driver(amdxdna_of_plat_driver);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("XRT Team <runtimeca39d@amd.com>");
-MODULE_VERSION("amdoss-0.1");
-MODULE_DESCRIPTION("amdoss replacement driver for the AMD NPU (OF/platform bus), built from the amdxdna source of record");
+MODULE_VERSION("kiln-0.1");
+MODULE_DESCRIPTION("kiln replacement driver for the AMD NPU (OF/platform bus), built from the amdxdna source of record");

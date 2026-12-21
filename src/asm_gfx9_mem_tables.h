@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Generated from llvm-mc for gfx942 by tools/asm/gen_gfx9_mem_tables.py. */
-#ifndef AMDOSS_ASM_GFX9_MEM_TABLES_H
-#define AMDOSS_ASM_GFX9_MEM_TABLES_H
+#ifndef KILN_ASM_GFX9_MEM_TABLES_H
+#define KILN_ASM_GFX9_MEM_TABLES_H
 static const struct ds_def gfx9_ds_defs[] = {
     { "ds_add_u32", 0x00, 2, { 2, 3, 0, 0 }, 0 },
     { "ds_sub_u32", 0x01, 2, { 2, 3, 0, 0 }, 0 },

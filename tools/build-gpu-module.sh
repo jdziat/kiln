@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# tools/build-gpu-module.sh -- build driver/amdoss_gpu out-of-tree via Kbuild
+# tools/build-gpu-module.sh -- build driver/kiln_gpu out-of-tree via Kbuild
 # against the running kernel's headers.  Never installs and never loads.
 #
 # Usage: tools/build-gpu-module.sh
-# Exit:  0 = module source compiled, amdoss_gpu.ko produced, no warnings from
+# Exit:  0 = module source compiled, kiln_gpu.ko produced, no warnings from
 #            our own source, module not loaded.
 #        non-zero = a step failed (its output is printed).
 set -uo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-src="$root/driver/amdoss_gpu"
+src="$root/driver/kiln_gpu"
 kdir="/lib/modules/$(uname -r)/build"
-ko="$src/amdoss_gpu.ko"
+ko="$src/kiln_gpu.ko"
 
 if [ ! -d "$kdir" ]; then
 	echo "build-gpu-module: kernel build dir missing: $kdir" >&2
@@ -46,13 +46,13 @@ fi
 # the kernel's own compiler-version note and modpost notes do not.
 # gcc reports our source either as an absolute path or relative to the module
 # directory; match both, and never count the kernel's own compiler-version note.
-if grep -E "(warning|error):" "$log" | grep -E "(amdoss_gpu|$src)"; then
+if grep -E "(warning|error):" "$log" | grep -E "(kiln_gpu|$src)"; then
 	echo "build-gpu-module: warnings or errors in module source (see above)" >&2
 	exit 4
 fi
 
-if lsmod | grep -qE '^amdoss_gpu[[:space:]]'; then
-	echo "build-gpu-module: amdoss_gpu is loaded; this gate never loads it" >&2
+if lsmod | grep -qE '^kiln_gpu[[:space:]]'; then
+	echo "build-gpu-module: kiln_gpu is loaded; this gate never loads it" >&2
 	exit 5
 fi
 

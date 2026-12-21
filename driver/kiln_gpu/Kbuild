@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT
+# Out-of-tree Kbuild for the kiln GPU module (PLAN-driver.md Phase 3a/3b).
+#
+# Build with:  tools/build-gpu-module.sh
+# or:          make -C /lib/modules/$(uname -r)/build M=$PWD modules
+#
+# The same source files are compiled a second time by CMakeLists.txt into the
+# host library kiln_gpu_logic (against driver/kiln_gpu/shim) so their
+# hardware-independent logic can be unit-tested.  A file therefore keeps
+# kernel-only code - locking, DRM device registration, file_operations - inside
+# `#ifdef KILN_GPU_KERNEL_BUILD`, which is defined HERE and nowhere else.
+# Everything outside that guard must compile against the shim.
+
+obj-m := kiln_gpu.o
+kiln_gpu-y := \
+	kiln_gpu_drv.o \
+	kiln_gpu_discovery.o \
+	kiln_gpu_gmc.o \
+	kiln_gpu_mem.o \
+	kiln_gpu_gfx.o \
+	kiln_gpu_drm.o \
+	kiln_gpu_kfd.o \
+	kiln_gpu_nodes.o \
+	kiln_gpu_kfd_chrdev.o
+
+ccflags-y += -I$(src) -DKILN_GPU_KERNEL_BUILD

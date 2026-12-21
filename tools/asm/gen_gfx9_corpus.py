@@ -180,8 +180,8 @@ def main():
     encs = gfx9_mc.enc_many(CORPUS)
     print("/* SPDX-License-Identifier: MIT */")
     print("/* Generated from llvm-mc for gfx942 by tools/asm/gen_gfx9_corpus.py. */")
-    print("#ifndef AMDOSS_ASM_GFX9_CORPUS_H")
-    print("#define AMDOSS_ASM_GFX9_CORPUS_H")
+    print("#ifndef KILN_ASM_GFX9_CORPUS_H")
+    print("#define KILN_ASM_GFX9_CORPUS_H")
     print("struct asm_gfx9_case { const char *text; uint32_t words[3]; int nwords; };")
     print("static const struct asm_gfx9_case asm_gfx9_corpus[] = {")
     for text, ws in zip(CORPUS, encs):

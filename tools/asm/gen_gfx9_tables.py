@@ -102,8 +102,8 @@ EXTRA = {
 def main():
     print("/* SPDX-License-Identifier: MIT */")
     print("/* Generated from llvm-mc for gfx942 by tools/asm/gen_gfx9_tables.py. */")
-    print("#ifndef AMDOSS_ASM_GFX9_TABLES_H")
-    print("#define AMDOSS_ASM_GFX9_TABLES_H")
+    print("#ifndef KILN_ASM_GFX9_TABLES_H")
+    print("#define KILN_ASM_GFX9_TABLES_H")
     swept = {}
     for family, mnem, op, _text, _words in sweep_gfx9.sweep():
         if family in ("sopk", "sopp"):

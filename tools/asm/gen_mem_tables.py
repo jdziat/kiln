@@ -196,8 +196,8 @@ def corpus_lines():
 def main():
     print("/* SPDX-License-Identifier: MIT */")
     print("/* Generated from llvm-mc for gfx1151 by tools/asm/gen_mem_tables.py. */")
-    print("#ifndef AMDOSS_ASM_MEM_TABLES_H")
-    print("#define AMDOSS_ASM_MEM_TABLES_H")
+    print("#ifndef KILN_ASM_MEM_TABLES_H")
+    print("#define KILN_ASM_MEM_TABLES_H")
     print("/* Role ids: 1 = VDST, 2 = VADDR, 3 = DATA0, 4 = DATA1. roles[] lists them")
     print(" * in assembly operand order. */")
     print("struct ds_def { const char *name; uint8_t op, nroles, roles[4], two_offsets; };")

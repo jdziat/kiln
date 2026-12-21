@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MIT */
-/* Runs a kernel written in the amdoss assembler (tests/kernels/matvec.amdoss.s),
+/* Runs a kernel written in the kiln assembler (tests/kernels/matvec.kiln.s),
  * not compiled from C: y = A x for a 997 x 96 matrix. Inputs are small
  * integers so the fused multiply-adds are exact and the result is compared
  * bit for bit. A row count that is not a multiple of the workgroup size
  * checks the exec-mask guard, and a canary word after y checks its bounds. */
-#include <amdoss/gpu.h>
+#include <kiln/gpu.h>
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,46 +29,46 @@ int main(int argc, char **argv) {
     }
     fclose(f);
 
-    amdoss_gpu *gpu = NULL;
-    amdoss_gpu_code_object *object = NULL;
-    amdoss_gpu_buffer *a = NULL, *x = NULL, *y = NULL;
+    kiln_gpu *gpu = NULL;
+    kiln_gpu_code_object *object = NULL;
+    kiln_gpu_buffer *a = NULL, *x = NULL, *y = NULL;
     void *map = NULL;
-    int r = amdoss_gpu_open(NULL, &gpu);
+    int r = kiln_gpu_open(NULL, &gpu);
     if (r) {
         free(image);
         return r == -ENOENT || r == -EACCES || r == -ENODEV ? 77 : 1;
     }
-    if ((r = amdoss_gpu_code_object_load(gpu, image, (uint64_t)size, &object))) goto fail;
+    if ((r = kiln_gpu_code_object_load(gpu, image, (uint64_t)size, &object))) goto fail;
     free(image); image = NULL;
-    int index = amdoss_gpu_code_object_find_kernel(object, "matvec");
+    int index = kiln_gpu_code_object_find_kernel(object, "matvec");
     if (index < 0) { r = index; goto fail; }
 
-    if ((r = amdoss_gpu_buffer_alloc(gpu, ROWS * COLS * 4, AMDOSS_GPU_HEAP_GTT, &a)) ||
-        (r = amdoss_gpu_buffer_alloc(gpu, COLS * 4, AMDOSS_GPU_HEAP_GTT, &x)) ||
-        (r = amdoss_gpu_buffer_alloc(gpu, (ROWS + 1) * 4, AMDOSS_GPU_HEAP_VRAM, &y))) goto fail;
-    if ((r = amdoss_gpu_buffer_map(a, &map))) goto fail;
+    if ((r = kiln_gpu_buffer_alloc(gpu, ROWS * COLS * 4, KILN_GPU_HEAP_GTT, &a)) ||
+        (r = kiln_gpu_buffer_alloc(gpu, COLS * 4, KILN_GPU_HEAP_GTT, &x)) ||
+        (r = kiln_gpu_buffer_alloc(gpu, (ROWS + 1) * 4, KILN_GPU_HEAP_VRAM, &y))) goto fail;
+    if ((r = kiln_gpu_buffer_map(a, &map))) goto fail;
     for (uint32_t i = 0; i < ROWS; ++i)
         for (uint32_t k = 0; k < COLS; ++k) ((float *)map)[i * COLS + k] = (float)((int)((i * 5u + k * 3u) % 11u) - 5);
-    if ((r = amdoss_gpu_buffer_unmap(a)) || (r = amdoss_gpu_buffer_map(x, &map))) goto fail;
+    if ((r = kiln_gpu_buffer_unmap(a)) || (r = kiln_gpu_buffer_map(x, &map))) goto fail;
     for (uint32_t k = 0; k < COLS; ++k) ((float *)map)[k] = (float)((int)((k * 7u) % 13u) - 6);
-    if ((r = amdoss_gpu_buffer_unmap(x)) || (r = amdoss_gpu_buffer_map(y, &map))) goto fail;
+    if ((r = kiln_gpu_buffer_unmap(x)) || (r = kiln_gpu_buffer_map(y, &map))) goto fail;
     memset(map, 0xcd, (ROWS + 1) * 4);
-    if ((r = amdoss_gpu_buffer_unmap(y))) goto fail;
+    if ((r = kiln_gpu_buffer_unmap(y))) goto fail;
 
     unsigned char kernarg[32];
     uint32_t k_value = COLS, n_value = ROWS;
-    struct amdoss_gpu_kernel_arg_value values[] = {
+    struct kiln_gpu_kernel_arg_value values[] = {
         { .buffer = a }, { .buffer = x }, { .buffer = y }, { .data = &k_value }, { .data = &n_value },
     };
-    if ((r = amdoss_gpu_kernel_pack_kernarg(object, index, values, 5, kernarg, sizeof(kernarg)))) goto fail;
-    amdoss_gpu_buffer *buffers[] = { a, x, y };
-    struct amdoss_gpu_kernel kernel = {
+    if ((r = kiln_gpu_kernel_pack_kernarg(object, index, values, 5, kernarg, sizeof(kernarg)))) goto fail;
+    kiln_gpu_buffer *buffers[] = { a, x, y };
+    struct kiln_gpu_kernel kernel = {
         .kernel_index = index, .workgroup_size = { 64, 1, 1 },
         .grid_workgroups = { (ROWS + 63) / 64, 1, 1 }, .kernarg = &kernarg,
         .buffers = buffers, .buffer_count = 3 };
-    if ((r = amdoss_gpu_launch_kernel(gpu, object, &kernel))) goto fail;
+    if ((r = kiln_gpu_launch_kernel(gpu, object, &kernel))) goto fail;
 
-    if ((r = amdoss_gpu_buffer_map(y, &map))) goto fail;
+    if ((r = kiln_gpu_buffer_map(y, &map))) goto fail;
     for (uint32_t i = 0; i < ROWS; ++i) {
         int want = 0;
         for (uint32_t k = 0; k < COLS; ++k)
@@ -82,14 +82,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "kernel wrote past the last row\n");
         r = -EIO; goto fail;
     }
-    if ((r = amdoss_gpu_buffer_unmap(y))) goto fail;
+    if ((r = kiln_gpu_buffer_unmap(y))) goto fail;
     printf("PASS: hand-written matvec kernel computed %d x %d\n", ROWS, COLS);
-    amdoss_gpu_code_object_free(object); amdoss_gpu_buffer_free(y);
-    amdoss_gpu_buffer_free(x); amdoss_gpu_buffer_free(a); amdoss_gpu_close(gpu);
+    kiln_gpu_code_object_free(object); kiln_gpu_buffer_free(y);
+    kiln_gpu_buffer_free(x); kiln_gpu_buffer_free(a); kiln_gpu_close(gpu);
     return 0;
 fail:
     if (r != -ENOTSUP) fprintf(stderr, "gpu matvec failed: %d\n", r);
-    free(image); amdoss_gpu_code_object_free(object); amdoss_gpu_buffer_free(y);
-    amdoss_gpu_buffer_free(x); amdoss_gpu_buffer_free(a); amdoss_gpu_close(gpu);
+    free(image); kiln_gpu_code_object_free(object); kiln_gpu_buffer_free(y);
+    kiln_gpu_buffer_free(x); kiln_gpu_buffer_free(a); kiln_gpu_close(gpu);
     return r == -ENOTSUP ? 77 : 1;
 }

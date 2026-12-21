@@ -15,7 +15,7 @@ Hardware-dependent tests return CTest's skip code (`77`) when no matching AMD GP
 
 ## 1. In-Tree NPU Design Matrix
 
-Every NPU hardware test runs an image built from source in this repository under `tests/npu_designs/<design>` (`amdoss-aie2p-as` → `amdoss-npu-cdo` → `amdoss-npu-pdi` + `amdoss-npu-runtime` → `amdoss-npu-insts`). The `npu-design-*` CTests require all 15 PDIs and 11 instruction streams to match the reference fixtures byte for byte, and live tests run with `AMDOSS_TEST_REQUIRE_GENERATED=1` so builds never silently fall back to prebuilt fixtures.
+Every NPU hardware test runs an image built from source in this repository under `tests/npu_designs/<design>` (`kiln-aie2p-as` → `kiln-npu-cdo` → `kiln-npu-pdi` + `kiln-npu-runtime` → `kiln-npu-insts`). The `npu-design-*` CTests require all 15 PDIs and 11 instruction streams to match the reference fixtures byte for byte, and live tests run with `KILN_TEST_REQUIRE_GENERATED=1` so builds never silently fall back to prebuilt fixtures.
 
 | Design | Cores | Coverage |
 | --- | ---: | --- |
@@ -45,8 +45,8 @@ From-scratch AIE2P assembly kernels under `tests/aie2p/` (`vector_scalar_add3.s`
 | **Zero-Copy DMA-BUF** | `gpu-npu-dmabuf`, `gpu-npu-pipeline`, `hetero-pipeline` | Bidirectional GPU↔NPU DMA-BUF export/import (`AMDGPU` + `AMDXDNA` PASID), zero-copy GPU→NPU→GPU compute, concurrent async overlap |
 | **NPU Execution & Chaining** | `npu-smoke`, `npu-passthrough`, `npu-gemm`, `npu-rmsnorm`, `npu-softmax`, `npu-rope`, `npu-swiglu`, `npu-whole-array*`, `npu-gemm-4096`, `npu-llm-matmul-bf16` | Single- and 8-column execution, DDR patch resolution, ERT state 4 completion, host reference verification |
 | **NPU Pipelining & Fusion** | `npu-pipeline`, `npu-cmd-chain`, `npu-layer-chain`, `npu-attention-chain`, `npu-attention-full`, `npu-parallel`, `npu-debug-buffer` | Multi-command queueing, multi-CU `ERT_CMD_CHAIN` fusion (RMSNorm→Softmax, QK→Softmax→PV), concurrent hardware contexts, debug BO attach/detach |
-| **NPU Hang Recovery (opt-in)** | `npu-recovery` (`-DAMDOSS_ENABLE_HANG_RECOVERY_TEST=ON`) | Deliberate ERT state 8 firmware timeout followed by context teardown and clean recovery on a fresh context |
-| **CLIs & Driver Logic** | `smi-cli`, `npu-run-cli`, `drv-gpu-*` | Live `amdoss-smi` / `amdoss-npu-run` execution; host-shimmed unit tests for `driver/amdoss_gpu/` |
+| **NPU Hang Recovery (opt-in)** | `npu-recovery` (`-DKILN_ENABLE_HANG_RECOVERY_TEST=ON`) | Deliberate ERT state 8 firmware timeout followed by context teardown and clean recovery on a fresh context |
+| **CLIs & Driver Logic** | `smi-cli`, `npu-run-cli`, `drv-gpu-*` | Live `kiln-smi` / `kiln-npu-run` execution; host-shimmed unit tests for `driver/kiln_gpu/` |
 
 ## 3. Silicon & Kernel ABI Invariants
 
@@ -57,9 +57,9 @@ Findings verified directly against live Strix Halo hardware and Linux kernel sou
   - **DLOP (`v_dot*`) RAW hazard:** `v_dot4_i32_i8`, `v_dot4_u32_u8`, and `v_dot2_f32_f16` require **3 wait states (`s_nop 2`)** before a subsequent VALU instruction reads `vdst` (`s_nop 0` and `s_nop 1` read stale VGPR values on MI325X silicon).
   - **`VALUTransUseHazard`:** Transcendental VALU ops (`v_rcp_f32`, `v_rsq_f32`, `v_exp_f32`, `v_log_f32`, `v_sqrt_f32`) require **1 wait state (`s_nop 0`)** before a subsequent non-trans VALU reads `vdst` (without it, 16/64 lanes read stale values).
   - **Packed `v0` workitem IDs:** Like GFX11, CDNA3 `gfx942` packs 2D/3D workitem IDs into `v0` (`[9:0]=x`, `[19:10]=y`, `[29:20]=z`); `v1` is not initialized to `lane_id.y`.
-  - **Per-process KFD VM binding & VA partitioning:** Linux `amdkfd` permits one `/dev/kfd` fd per process and binds `AMDKFD_IOC_ACQUIRE_VM` once per `mm`; `libamdoss_kfd` shares `/dev/kfd`, tracks per-GPU VM bindings, and partitions GPUVM VA into 16 GiB slots per `(gpu, handle)` so multi-GPU XGMI peer maps never collide.
+  - **Per-process KFD VM binding & VA partitioning:** Linux `amdkfd` permits one `/dev/kfd` fd per process and binds `AMDKFD_IOC_ACQUIRE_VM` once per `mm`; `libkiln_kfd` shares `/dev/kfd`, tracks per-GPU VM bindings, and partitions GPUVM VA into 16 GiB slots per `(gpu, handle)` so multi-GPU XGMI peer maps never collide.
 - **SDMA 6.0 `CONSTANT_FILL`:** `fillsize` must be `2` (32-bit dword fill) and the count field is `byte_count - 1`, capped at 4 MiB per packet.
-- **AMDXDNA SHMEM alignment & PASID addresses:** Host heap VMAs must be aligned to a 64 MiB boundary (otherwise `aie2_hwctx_start` fails with `-EINVAL`/`-EIO`). Fresh SHMEM and imported DMA-BUF BOs return `UINT64_MAX` for `xdna_addr` until `mmap()` establishes a process virtual address under PASID, so `libamdoss_npu` re-queries `AMDXDNA_GET_BO_INFO` after mapping.
+- **AMDXDNA SHMEM alignment & PASID addresses:** Host heap VMAs must be aligned to a 64 MiB boundary (otherwise `aie2_hwctx_start` fails with `-EINVAL`/`-EIO`). Fresh SHMEM and imported DMA-BUF BOs return `UINT64_MAX` for `xdna_addr` until `mmap()` establishes a process virtual address under PASID, so `libkiln_npu` re-queries `AMDXDNA_GET_BO_INFO` after mapping.
 - **Stock `amdxdna` 2.23.0 driver quirks:**
   - `user_start_col` is ignored on AIE2 runqueues in stock 2.23.0 (all single-column contexts share one partition); `driver/amdxdna/` fixes this in `aie2_ctx_runqueue.c`.
   - `DRM_AMDXDNA_QUERY_TELEMETRY` requires `CAP_SYS_ADMIN` in stock 2.23.0; `driver/amdxdna/` makes read-only telemetry configurable via `allow_unpriv_telemetry=1`.

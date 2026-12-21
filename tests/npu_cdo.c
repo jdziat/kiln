@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "amdoss/npu_cdo.h"
+#include "kiln/npu_cdo.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -22,7 +22,7 @@ static unsigned char *read_file(const char *dir, const char *name, size_t *size)
     return p;
 }
 
-static int check(const char *dir, const char *design, enum amdoss_npu_cdo_kind kind,
+static int check(const char *dir, const char *design, enum kiln_npu_cdo_kind kind,
                  const char *want_name) {
     char name[256];
     size_t mlir_size, want_size, got_size = 0;
@@ -31,11 +31,11 @@ static int check(const char *dir, const char *design, enum amdoss_npu_cdo_kind k
     snprintf(name, sizeof name, "%s/%s", design, want_name);
     unsigned char *want = read_file(dir, name, &want_size);
     void *got = NULL;
-    int rc = mlir && want ? amdoss_npu_cdo_generate(kind, (const char *)mlir, mlir_size, &got, &got_size) : -EIO;
+    int rc = mlir && want ? kiln_npu_cdo_generate(kind, (const char *)mlir, mlir_size, &got, &got_size) : -EIO;
     int ok = rc == 0 && got_size == want_size && !memcmp(got, want, want_size);
     if (!ok)
         fprintf(stderr, "FAIL %s/%s: rc=%d (%s), %zu bytes, expected %zu\n", design, want_name, rc,
-                amdoss_npu_cdo_last_error(), got_size, want_size);
+                kiln_npu_cdo_last_error(), got_size, want_size);
     free(mlir);
     free(want);
     free(got);
@@ -45,9 +45,9 @@ static int check(const char *dir, const char *design, enum amdoss_npu_cdo_kind k
 static int rejects(const char *mlir, const char *needle) {
     void *got = (void *)1;
     size_t size = 1;
-    int rc = amdoss_npu_cdo_generate(AMDOSS_NPU_CDO_INIT, mlir, strlen(mlir), &got, &size);
-    int ok = rc < 0 && got == NULL && size == 0 && strstr(amdoss_npu_cdo_last_error(), needle);
-    if (!ok) fprintf(stderr, "FAIL reject %s: rc=%d error=%s\n", needle, rc, amdoss_npu_cdo_last_error());
+    int rc = kiln_npu_cdo_generate(KILN_NPU_CDO_INIT, mlir, strlen(mlir), &got, &size);
+    int ok = rc < 0 && got == NULL && size == 0 && strstr(kiln_npu_cdo_last_error(), needle);
+    if (!ok) fprintf(stderr, "FAIL reject %s: rc=%d error=%s\n", needle, rc, kiln_npu_cdo_last_error());
     return ok;
 }
 
@@ -67,8 +67,8 @@ static int dims_whitespace_agnostic(const char *dir) {
             if (mlir[i] == '[' && i + 1 < size && mlir[i + 1] == '<') { spaced[n++] = ' '; changed = 1; }
         }
         ok = changed &&
-             amdoss_npu_cdo_generate(AMDOSS_NPU_CDO_INIT, (const char *)mlir, size, &a, &a_size) == 0 &&
-             amdoss_npu_cdo_generate(AMDOSS_NPU_CDO_INIT, spaced, n, &b, &b_size) == 0 &&
+             kiln_npu_cdo_generate(KILN_NPU_CDO_INIT, (const char *)mlir, size, &a, &a_size) == 0 &&
+             kiln_npu_cdo_generate(KILN_NPU_CDO_INIT, spaced, n, &b, &b_size) == 0 &&
              a_size == b_size && !memcmp(a, b, a_size);
     }
     if (!ok) fprintf(stderr, "FAIL dimension list whitespace variants differ\n");
@@ -80,13 +80,13 @@ static int dims_whitespace_agnostic(const char *dir) {
 }
 
 int main(void) {
-    const char *dir = getenv("AMDOSS_TEST_FIXTURES_DIR");
+    const char *dir = getenv("KILN_TEST_FIXTURES_DIR");
     if (!dir) dir = "tests/fixtures";
     static const char *designs[] = {"npu_vector_add_cdo", "npu_passthrough_cdo"};
     int failures = 0;
     for (size_t i = 0; i < sizeof designs / sizeof *designs; ++i) {
-        failures += !check(dir, designs[i], AMDOSS_NPU_CDO_INIT, "init.bin");
-        failures += !check(dir, designs[i], AMDOSS_NPU_CDO_ENABLE, "enable.bin");
+        failures += !check(dir, designs[i], KILN_NPU_CDO_INIT, "init.bin");
+        failures += !check(dir, designs[i], KILN_NPU_CDO_ENABLE, "enable.bin");
     }
     failures += !dims_whitespace_agnostic(dir);
     failures += !rejects(

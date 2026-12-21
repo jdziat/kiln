@@ -55,14 +55,14 @@ jobs:
       - name: Verify Python bindings import and in-memory GFX11 assembly
         if: matrix.preset == 'shared'
         run: |
-          PYTHONPATH=python AMDOSS_LIB_DIR=$PWD/build-shared python3 -c "
-          import amdoss
+          PYTHONPATH=python KILN_LIB_DIR=$PWD/build-shared python3 -c "
+          import kiln
           src = (
               '.target gfx1151\n.kernel k\n'
               '  .vgprs 8\n  .sgprs 8\n  .kernarg_size 8\n'
               '  s_endpgm\n.end_kernel\n'
           )
-          co = amdoss.assemble_gpu(src)
+          co = kiln.assemble_gpu(src)
           assert co[:4] == b'\x7fELF' and len(co) > 256
           print('Python in-memory GFX11 assemble OK:', len(co), 'bytes')
           "

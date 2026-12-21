@@ -11,7 +11,7 @@
 #include "amdxdna_pci_drv.h"
 #include "amdxdna_sysfs.h"
 #include "amdxdna_pm.h"
-#include "amdoss_identity.h"
+#include "kiln_identity.h"
 #ifdef AMDXDNA_DEVEL
 #include "amdxdna_devel.h"
 #include "amdxdna_carvedout_buf.h"
@@ -308,9 +308,9 @@ static int __init amdxdna_mod_init(void)
 	int ret;
 
 	/* Identity node first: it must exist even with no device bound. */
-	ret = amdoss_identity_init();
+	ret = kiln_identity_init();
 	if (ret) {
-		pr_err("amdoss: identity init failed: %d\n", ret);
+		pr_err("kiln: identity init failed: %d\n", ret);
 		return ret;
 	}
 
@@ -318,7 +318,7 @@ static int __init amdxdna_mod_init(void)
 	ret = pci_register_driver(&amdxdna_pci_driver);
 	if (ret) {
 		amdxdna_carvedout_fini();
-		amdoss_identity_exit();
+		kiln_identity_exit();
 	}
 
 	return ret;
@@ -328,7 +328,7 @@ static void __exit amdxdna_mod_exit(void)
 {
 	pci_unregister_driver(&amdxdna_pci_driver);
 	amdxdna_carvedout_fini();
-	amdoss_identity_exit();
+	kiln_identity_exit();
 }
 
 module_init(amdxdna_mod_init);
@@ -336,5 +336,5 @@ module_exit(amdxdna_mod_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("XRT Team <runtimeca39d@amd.com>");
-MODULE_VERSION("amdoss-0.1");
-MODULE_DESCRIPTION("amdoss replacement driver for the AMD NPU, built from the amdxdna source of record");
+MODULE_VERSION("kiln-0.1");
+MODULE_DESCRIPTION("kiln replacement driver for the AMD NPU, built from the amdxdna source of record");

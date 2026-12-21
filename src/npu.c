@@ -2,8 +2,8 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include "amdoss/npu.h"
-#include "amdoss/uapi/amdxdna_accel.h"
+#include "kiln/npu.h"
+#include "kiln/uapi/amdxdna_accel.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -20,24 +20,24 @@
 
 /* The firmware log/trace reader is handed a whole buffer and keeps its own
  * 4 KiB footer at the end of it; the payload lives in the space before that. */
-#define AMDOSS_NPU_DPT_FOOTER_SIZE 4096u
+#define KILN_NPU_DPT_FOOTER_SIZE 4096u
 
 struct npu_context {
   uint32_t handle, syncobj;
   int configured;
   struct npu_context *next;
 };
-struct amdoss_npu {
+struct kiln_npu {
   int fd;
   char node[128];
-  struct amdoss_npu_buffer *buffers, *heap;
+  struct kiln_npu_buffer *buffers, *heap;
   struct npu_context *contexts;
 };
-struct amdoss_npu_buffer {
-  amdoss_npu *npu;
-  struct amdoss_npu_buffer *next;
+struct kiln_npu_buffer {
+  kiln_npu *npu;
+  struct kiln_npu_buffer *next;
   uint32_t handle;
-  enum amdoss_npu_buffer_type type;
+  enum kiln_npu_buffer_type type;
   size_t size;
   uint64_t address;
   void *map;
@@ -80,7 +80,7 @@ static int state_set(int fd, uint32_t param, void *buffer, uint32_t size)
   return call_ioctl(fd, DRM_IOCTL_AMDXDNA_SET_STATE, &set);
 }
 
-static int open_node(amdoss_npu **out, const char *path)
+static int open_node(kiln_npu **out, const char *path)
 {
   if (strlen(path) >= sizeof((*out)->node))
     return -ENAMETOOLONG;
@@ -97,7 +97,7 @@ static int open_node(amdoss_npu **out, const char *path)
     close(fd);
     return rc;
   }
-  amdoss_npu *npu = calloc(1, sizeof(*npu));
+  kiln_npu *npu = calloc(1, sizeof(*npu));
   if (!npu) {
     close(fd);
     return -ENOMEM;
@@ -108,7 +108,7 @@ static int open_node(amdoss_npu **out, const char *path)
   return 0;
 }
 
-int amdoss_npu_open(amdoss_npu **out, const char *node)
+int kiln_npu_open(kiln_npu **out, const char *node)
 {
   if (!out)
     return -EINVAL;
@@ -139,7 +139,7 @@ int amdoss_npu_open(amdoss_npu **out, const char *node)
   return result;
 }
 
-static void pci_info(const amdoss_npu *npu, struct amdoss_npu_info *out)
+static void pci_info(const kiln_npu *npu, struct kiln_npu_info *out)
 {
   struct stat st;
   char path[PATH_MAX], resolved[PATH_MAX];
@@ -162,7 +162,7 @@ static void pci_info(const amdoss_npu *npu, struct amdoss_npu_info *out)
   }
 }
 
-int amdoss_npu_info(const amdoss_npu *npu, struct amdoss_npu_info *out)
+int kiln_npu_info(const kiln_npu *npu, struct kiln_npu_info *out)
 {
   if (!npu || !out)
     return -EINVAL;
@@ -198,9 +198,9 @@ int amdoss_npu_info(const amdoss_npu *npu, struct amdoss_npu_info *out)
   return 0;
 }
 
-int amdoss_npu_set_power_mode(amdoss_npu *npu, enum amdoss_npu_power_mode mode)
+int kiln_npu_set_power_mode(kiln_npu *npu, enum kiln_npu_power_mode mode)
 {
-  if (!npu || mode < AMDOSS_NPU_POWER_DEFAULT || mode > AMDOSS_NPU_POWER_TURBO)
+  if (!npu || mode < KILN_NPU_POWER_DEFAULT || mode > KILN_NPU_POWER_TURBO)
     return -EINVAL;
   struct amdxdna_drm_set_power_mode power = {.power_mode = mode};
   struct amdxdna_drm_set_state state = {
@@ -210,8 +210,8 @@ int amdoss_npu_set_power_mode(amdoss_npu *npu, enum amdoss_npu_power_mode mode)
   return call_ioctl(npu->fd, DRM_IOCTL_AMDXDNA_SET_STATE, &state);
 }
 
-int amdoss_npu_last_async_error(amdoss_npu *npu,
-                                struct amdoss_npu_async_error *out)
+int kiln_npu_last_async_error(kiln_npu *npu,
+                                struct kiln_npu_async_error *out)
 {
   if (!npu || !out)
     return -EINVAL;
@@ -232,32 +232,32 @@ int amdoss_npu_last_async_error(amdoss_npu *npu,
 }
 
 /* Bit layout of an XRT error code; see xrt_error_code.h. */
-unsigned amdoss_npu_error_number(uint64_t err_code)
+unsigned kiln_npu_error_number(uint64_t err_code)
 {
   return (unsigned)(err_code & 0xffff);
 }
 
-unsigned amdoss_npu_error_driver(uint64_t err_code)
+unsigned kiln_npu_error_driver(uint64_t err_code)
 {
   return (unsigned)((err_code >> 16) & 0xf);
 }
 
-unsigned amdoss_npu_error_severity(uint64_t err_code)
+unsigned kiln_npu_error_severity(uint64_t err_code)
 {
   return (unsigned)((err_code >> 24) & 0xf);
 }
 
-unsigned amdoss_npu_error_module(uint64_t err_code)
+unsigned kiln_npu_error_module(uint64_t err_code)
 {
   return (unsigned)((err_code >> 32) & 0xf);
 }
 
-unsigned amdoss_npu_error_class(uint64_t err_code)
+unsigned kiln_npu_error_class(uint64_t err_code)
 {
   return (unsigned)((err_code >> 40) & 0xf);
 }
 
-int amdoss_npu_query_contexts(amdoss_npu *npu, struct amdoss_npu_hwctx *out,
+int kiln_npu_query_contexts(kiln_npu *npu, struct kiln_npu_hwctx *out,
                               size_t *count)
 {
   if (!npu || !count)
@@ -270,7 +270,7 @@ int amdoss_npu_query_contexts(amdoss_npu *npu, struct amdoss_npu_hwctx *out,
   /* The kernel only copies records while they fit in buffer_size and reports
    * the total needed through buffer_size, so a bump buffer keeps access_ok
    * happy for the size-discovery (count == 0) call. */
-  struct amdoss_npu_hwctx bump = {0};
+  struct kiln_npu_hwctx bump = {0};
   struct amdxdna_drm_get_info query = {
     .param = DRM_AMDXDNA_QUERY_HW_CONTEXTS,
     .buffer_size = (uint32_t)(*count * sizeof(*out)),
@@ -289,7 +289,7 @@ int amdoss_npu_query_contexts(amdoss_npu *npu, struct amdoss_npu_hwctx *out,
   return 0;
 }
 
-int amdoss_npu_clocks(amdoss_npu *npu, struct amdoss_npu_clocks *out)
+int kiln_npu_clocks(kiln_npu *npu, struct kiln_npu_clocks *out)
 {
   if (!npu || !out)
     return -EINVAL;
@@ -307,7 +307,7 @@ int amdoss_npu_clocks(amdoss_npu *npu, struct amdoss_npu_clocks *out)
   return 0;
 }
 
-int amdoss_npu_sensor(amdoss_npu *npu, struct amdoss_npu_sensor *out)
+int kiln_npu_sensor(kiln_npu *npu, struct kiln_npu_sensor *out)
 {
   if (!npu || !out)
     return -EINVAL;
@@ -349,8 +349,8 @@ static int attribute_state_set(int fd, uint32_t param, int enabled)
   return call_ioctl(fd, DRM_IOCTL_AMDXDNA_SET_STATE, &set);
 }
 
-#define AMDOSS_NPU_AIE_STATUS_MIN 4096u
-#define AMDOSS_NPU_AIE_STATUS_MAX (1u << 24)
+#define KILN_NPU_AIE_STATUS_MIN 4096u
+#define KILN_NPU_AIE_STATUS_MAX (1u << 24)
 
 /* A too-small AIE status buffer makes the driver and firmware both reject the
  * request with -EINVAL (driver: smaller than cols*col_size; firmware: smaller
@@ -371,21 +371,21 @@ static int aie_status_probe(int fd, size_t size)
   return rc;
 }
 
-int amdoss_npu_force_preempt_get(amdoss_npu *npu, int *enabled)
+int kiln_npu_force_preempt_get(kiln_npu *npu, int *enabled)
 {
   if (!npu || !enabled)
     return -EINVAL;
   return attribute_state_get(npu->fd, DRM_AMDXDNA_GET_FORCE_PREEMPT_STATE, enabled);
 }
 
-int amdoss_npu_force_preempt_set(amdoss_npu *npu, int enabled)
+int kiln_npu_force_preempt_set(kiln_npu *npu, int enabled)
 {
   if (!npu)
     return -EINVAL;
   return attribute_state_set(npu->fd, DRM_AMDXDNA_SET_FORCE_PREEMPT, enabled);
 }
 
-int amdoss_npu_frame_boundary_preempt_get(amdoss_npu *npu, int *enabled)
+int kiln_npu_frame_boundary_preempt_get(kiln_npu *npu, int *enabled)
 {
   if (!npu || !enabled)
     return -EINVAL;
@@ -393,7 +393,7 @@ int amdoss_npu_frame_boundary_preempt_get(amdoss_npu *npu, int *enabled)
                              enabled);
 }
 
-int amdoss_npu_frame_boundary_preempt_set(amdoss_npu *npu, int enabled)
+int kiln_npu_frame_boundary_preempt_set(kiln_npu *npu, int enabled)
 {
   if (!npu)
     return -EINVAL;
@@ -401,7 +401,7 @@ int amdoss_npu_frame_boundary_preempt_set(amdoss_npu *npu, int enabled)
                              enabled);
 }
 
-int amdoss_npu_aie_version(amdoss_npu *npu, struct amdoss_npu_aie_version *out)
+int kiln_npu_aie_version(kiln_npu *npu, struct kiln_npu_aie_version *out)
 {
   if (!npu || !out)
     return -EINVAL;
@@ -415,7 +415,7 @@ int amdoss_npu_aie_version(amdoss_npu *npu, struct amdoss_npu_aie_version *out)
   return 0;
 }
 
-int amdoss_npu_aie_status(amdoss_npu *npu, void *out, size_t *size,
+int kiln_npu_aie_status(kiln_npu *npu, void *out, size_t *size,
                           uint32_t *cols_filled)
 {
   if (!npu || !size || (!out && *size))
@@ -427,12 +427,12 @@ int amdoss_npu_aie_status(amdoss_npu *npu, void *out, size_t *size,
    * size that works with no connected context even though cols * column_size
    * is only 4032, and a connected context needs more. */
   size_t capacity = *size;
-  if (!out || capacity < AMDOSS_NPU_AIE_STATUS_MIN) {
-    size_t probe = AMDOSS_NPU_AIE_STATUS_MIN;
-    for (; probe <= AMDOSS_NPU_AIE_STATUS_MAX; probe *= 2)
+  if (!out || capacity < KILN_NPU_AIE_STATUS_MIN) {
+    size_t probe = KILN_NPU_AIE_STATUS_MIN;
+    for (; probe <= KILN_NPU_AIE_STATUS_MAX; probe *= 2)
       if (!aie_status_probe(npu->fd, probe))
         break;
-    if (probe > AMDOSS_NPU_AIE_STATUS_MAX)
+    if (probe > KILN_NPU_AIE_STATUS_MAX)
       return -EIO;
     *size = probe;
     return out ? -ENOSPC : 0;
@@ -445,11 +445,11 @@ int amdoss_npu_aie_status(amdoss_npu *npu, void *out, size_t *size,
   int rc = info_query(npu->fd, DRM_AMDXDNA_QUERY_AIE_STATUS, &status, sizeof(status));
   if (rc == -EINVAL) {
     /* The supplied buffer was too small; report the working size. */
-    size_t probe = AMDOSS_NPU_AIE_STATUS_MIN;
-    for (; probe <= AMDOSS_NPU_AIE_STATUS_MAX; probe *= 2)
+    size_t probe = KILN_NPU_AIE_STATUS_MIN;
+    for (; probe <= KILN_NPU_AIE_STATUS_MAX; probe *= 2)
       if (!aie_status_probe(npu->fd, probe))
         break;
-    if (probe > AMDOSS_NPU_AIE_STATUS_MAX)
+    if (probe > KILN_NPU_AIE_STATUS_MAX)
       return -EIO;
     *size = probe;
     return -ENOSPC;
@@ -501,8 +501,8 @@ static int telemetry_probe(int fd, uint32_t type, uint32_t *map_num_elements,
   return -EIO;
 }
 
-int amdoss_npu_telemetry(amdoss_npu *npu, uint32_t type, void *out, size_t *size,
-                         struct amdoss_npu_telemetry_info *info)
+int kiln_npu_telemetry(kiln_npu *npu, uint32_t type, void *out, size_t *size,
+                         struct kiln_npu_telemetry_info *info)
 {
   if (!npu || !size || (!out && *size))
     return -EINVAL;
@@ -552,28 +552,28 @@ static void close_bo(int fd, uint32_t handle)
   (void)call_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &close_arg);
 }
 
-static int ensure_heap(amdoss_npu *npu)
+static int ensure_heap(kiln_npu *npu)
 {
   if (npu->heap)
     return 0;
-  return amdoss_npu_buffer_create(npu, 64U << 20, AMDOSS_NPU_BUFFER_DEVICE_HEAP, &npu->heap);
+  return kiln_npu_buffer_create(npu, 64U << 20, KILN_NPU_BUFFER_DEVICE_HEAP, &npu->heap);
 }
 
-int amdoss_npu_buffer_create(amdoss_npu *npu, size_t size,
-                            enum amdoss_npu_buffer_type type, amdoss_npu_buffer **out)
+int kiln_npu_buffer_create(kiln_npu *npu, size_t size,
+                            enum kiln_npu_buffer_type type, kiln_npu_buffer **out)
 {
   if (!out)
     return -EINVAL;
   *out = NULL;
-  if (!npu || !size || type < AMDOSS_NPU_BUFFER_SHMEM || type > AMDOSS_NPU_BUFFER_COMMAND)
+  if (!npu || !size || type < KILN_NPU_BUFFER_SHMEM || type > KILN_NPU_BUFFER_COMMAND)
     return -EINVAL;
-  if (type == AMDOSS_NPU_BUFFER_DEVICE_HEAP && npu->heap)
+  if (type == KILN_NPU_BUFFER_DEVICE_HEAP && npu->heap)
     return -EEXIST;
-  if (type == AMDOSS_NPU_BUFFER_DEVICE) {
+  if (type == KILN_NPU_BUFFER_DEVICE) {
     int rc = ensure_heap(npu);
     if (rc) return rc;
   }
-  amdoss_npu_buffer *bo = calloc(1, sizeof(*bo));
+  kiln_npu_buffer *bo = calloc(1, sizeof(*bo));
   if (!bo)
     return -ENOMEM;
   struct amdxdna_drm_create_bo create = {.size = size, .type = type};
@@ -585,7 +585,7 @@ int amdoss_npu_buffer_create(amdoss_npu *npu, size_t size,
   if (info.vaddr && info.vaddr != UINT64_MAX) {
     bo->map = (void *)(uintptr_t)info.vaddr;
   } else {
-    if (type == AMDOSS_NPU_BUFFER_DEVICE_HEAP) {
+    if (type == KILN_NPU_BUFFER_DEVICE_HEAP) {
       /* AIE2 MAP_HOST_BUFFER requires a 64 MiB aligned host heap address.
        * Reserve address space first: MAP_FIXED must replace only our VMA. */
       const size_t alignment = 64u << 20;
@@ -632,7 +632,7 @@ int amdoss_npu_buffer_create(amdoss_npu *npu, size_t size,
   bo->address = info.xdna_addr;
   bo->next = npu->buffers;
   npu->buffers = bo;
-  if (type == AMDOSS_NPU_BUFFER_DEVICE_HEAP)
+  if (type == KILN_NPU_BUFFER_DEVICE_HEAP)
     npu->heap = bo;
   *out = bo;
   return 0;
@@ -642,15 +642,15 @@ fail:
   return rc;
 }
 
-void amdoss_npu_buffer_destroy(amdoss_npu_buffer *bo)
+void kiln_npu_buffer_destroy(kiln_npu_buffer *bo)
 {
   if (!bo)
     return;
-  amdoss_npu *npu = bo->npu;
+  kiln_npu *npu = bo->npu;
   /* The KMQ heap backs every device BO and context; retain it until close. */
   if (bo == npu->heap)
     return;
-  amdoss_npu_buffer **link = &npu->buffers;
+  kiln_npu_buffer **link = &npu->buffers;
   while (*link != bo)
     link = &(*link)->next;
   *link = bo->next;
@@ -660,12 +660,12 @@ void amdoss_npu_buffer_destroy(amdoss_npu_buffer *bo)
   free(bo);
 }
 
-void *amdoss_npu_buffer_map(amdoss_npu_buffer *bo) { return bo ? bo->map : NULL; }
-size_t amdoss_npu_buffer_size(const amdoss_npu_buffer *bo) { return bo ? bo->size : 0; }
-uint64_t amdoss_npu_buffer_device_address(const amdoss_npu_buffer *bo) { return bo ? bo->address : 0; }
-uint32_t amdoss_npu_buffer_handle(const amdoss_npu_buffer *bo) { return bo ? bo->handle : 0; }
+void *kiln_npu_buffer_map(kiln_npu_buffer *bo) { return bo ? bo->map : NULL; }
+size_t kiln_npu_buffer_size(const kiln_npu_buffer *bo) { return bo ? bo->size : 0; }
+uint64_t kiln_npu_buffer_device_address(const kiln_npu_buffer *bo) { return bo ? bo->address : 0; }
+uint32_t kiln_npu_buffer_handle(const kiln_npu_buffer *bo) { return bo ? bo->handle : 0; }
 
-int amdoss_npu_buffer_sync(amdoss_npu_buffer *bo, int from_device, size_t offset, size_t size)
+int kiln_npu_buffer_sync(kiln_npu_buffer *bo, int from_device, size_t offset, size_t size)
 {
   if (!bo || (from_device != 0 && from_device != 1) || offset > bo->size || size > bo->size - offset)
     return -EINVAL;
@@ -676,7 +676,7 @@ int amdoss_npu_buffer_sync(amdoss_npu_buffer *bo, int from_device, size_t offset
   return call_ioctl(bo->npu->fd, DRM_IOCTL_AMDXDNA_SYNC_BO, &sync);
 }
 
-int amdoss_npu_buffer_export_fd(amdoss_npu_buffer *bo, int *out_fd)
+int kiln_npu_buffer_export_fd(kiln_npu_buffer *bo, int *out_fd)
 {
   if (!bo || !out_fd)
     return -EINVAL;
@@ -688,7 +688,7 @@ int amdoss_npu_buffer_export_fd(amdoss_npu_buffer *bo, int *out_fd)
   return 0;
 }
 
-int amdoss_npu_buffer_import_fd(amdoss_npu *npu, int fd, amdoss_npu_buffer **out)
+int kiln_npu_buffer_import_fd(kiln_npu *npu, int fd, kiln_npu_buffer **out)
 {
   if (!npu || fd < 0 || !out)
     return -EINVAL;
@@ -715,7 +715,7 @@ int amdoss_npu_buffer_import_fd(amdoss_npu *npu, int fd, amdoss_npu_buffer **out
     goto fail;
   }
 
-  amdoss_npu_buffer *bo = calloc(1, sizeof(*bo));
+  kiln_npu_buffer *bo = calloc(1, sizeof(*bo));
   if (!bo) {
     rc = -ENOMEM;
     goto fail;
@@ -738,7 +738,7 @@ int amdoss_npu_buffer_import_fd(amdoss_npu *npu, int fd, amdoss_npu_buffer **out
 
   bo->npu = npu;
   bo->handle = prime.handle;
-  bo->type = AMDOSS_NPU_BUFFER_SHMEM;
+  bo->type = KILN_NPU_BUFFER_SHMEM;
   bo->size = (size_t)size;
   bo->address = info.xdna_addr;
   bo->map = map;
@@ -753,7 +753,7 @@ fail:
   return rc;
 }
 
-static struct npu_context **find_context(amdoss_npu *npu, uint32_t handle)
+static struct npu_context **find_context(kiln_npu *npu, uint32_t handle)
 {
   struct npu_context **link = &npu->contexts;
   while (*link && (*link)->handle != handle)
@@ -764,9 +764,9 @@ static struct npu_context **find_context(amdoss_npu *npu, uint32_t handle)
 /* A requested start column must be aligned to four columns; the 2.23.0 aie2
  * scheduler ignores it, but the value is still validated here and on the aie4
  * path that does honor it. */
-#define AMDOSS_NPU_MIN_COL_ALIGN 4u
+#define KILN_NPU_MIN_COL_ALIGN 4u
 
-static int context_create(amdoss_npu *npu, uint32_t columns, uint32_t start_column,
+static int context_create(kiln_npu *npu, uint32_t columns, uint32_t start_column,
                           uint32_t ops, uint32_t *out)
 {
   if (!out)
@@ -780,7 +780,7 @@ static int context_create(amdoss_npu *npu, uint32_t columns, uint32_t start_colu
   if (columns > meta.cols || !meta.core.row_count)
     return -EINVAL;
   if (start_column != USER_START_COL_NOT_REQUESTED) {
-    if (start_column % AMDOSS_NPU_MIN_COL_ALIGN ||
+    if (start_column % KILN_NPU_MIN_COL_ALIGN ||
         start_column + columns > meta.cols)
       return -EINVAL;
   }
@@ -806,20 +806,20 @@ static int context_create(amdoss_npu *npu, uint32_t columns, uint32_t start_colu
   return 0;
 }
 
-int amdoss_npu_context_create(amdoss_npu *npu, uint32_t columns, uint32_t ops,
+int kiln_npu_context_create(kiln_npu *npu, uint32_t columns, uint32_t ops,
                               uint32_t *out)
 {
   return context_create(npu, columns, USER_START_COL_NOT_REQUESTED, ops, out);
 }
 
-int amdoss_npu_context_create_at(amdoss_npu *npu, uint32_t columns,
+int kiln_npu_context_create_at(kiln_npu *npu, uint32_t columns,
                                  uint32_t start_column, uint32_t ops,
                                  uint32_t *out)
 {
   return context_create(npu, columns, start_column, ops, out);
 }
 
-int amdoss_npu_context_destroy(amdoss_npu *npu, uint32_t handle)
+int kiln_npu_context_destroy(kiln_npu *npu, uint32_t handle)
 {
   if (!npu || !handle)
     return -EINVAL;
@@ -837,8 +837,8 @@ int amdoss_npu_context_destroy(amdoss_npu *npu, uint32_t handle)
   return rc;
 }
 
-int amdoss_npu_context_configure(amdoss_npu *npu, uint32_t handle,
-                                 const struct amdoss_npu_cu *cus, size_t count)
+int kiln_npu_context_configure(kiln_npu *npu, uint32_t handle,
+                                 const struct kiln_npu_cu *cus, size_t count)
 {
   if (!npu || !handle || !cus || !count)
     return -EINVAL;
@@ -852,7 +852,7 @@ int amdoss_npu_context_configure(amdoss_npu *npu, uint32_t handle,
   if (context->configured) return -EALREADY;
   for (size_t i = 0; i < count; ++i) {
     if (!cus[i].pdi || cus[i].pdi->npu != npu ||
-        cus[i].pdi->type != AMDOSS_NPU_BUFFER_DEVICE)
+        cus[i].pdi->type != KILN_NPU_BUFFER_DEVICE)
       return -EINVAL;
   }
   size_t size = header + count * entry;
@@ -861,7 +861,7 @@ int amdoss_npu_context_configure(amdoss_npu *npu, uint32_t handle,
   config->num_cus = count;
   int rc = 0;
   for (size_t i = 0; i < count; ++i) {
-    rc = amdoss_npu_buffer_sync(cus[i].pdi, 0, 0, cus[i].pdi->size);
+    rc = kiln_npu_buffer_sync(cus[i].pdi, 0, 0, cus[i].pdi->size);
     if (rc) goto done;
     config->cu_configs[i].cu_bo = cus[i].pdi->handle;
     config->cu_configs[i].cu_func = cus[i].function;
@@ -881,8 +881,8 @@ done:
  * by sending an MSG_OP_CONFIG_DEBUG_BO firmware request that registers a
  * device BO as the context's debug buffer (coredump/log region). The kernel
  * passes the BO handle by value in param_val and ignores param_val_size. */
-static int context_debug_buffer(amdoss_npu *npu, uint32_t handle,
-                                amdoss_npu_buffer *buffer, uint32_t param_type)
+static int context_debug_buffer(kiln_npu *npu, uint32_t handle,
+                                kiln_npu_buffer *buffer, uint32_t param_type)
 {
   if (!npu || !handle || !buffer || buffer->npu != npu)
     return -EINVAL;
@@ -895,26 +895,26 @@ static int context_debug_buffer(amdoss_npu *npu, uint32_t handle,
   return call_ioctl(npu->fd, DRM_IOCTL_AMDXDNA_CONFIG_HWCTX, &request);
 }
 
-int amdoss_npu_context_attach_debug_buffer(amdoss_npu *npu, uint32_t handle,
-                                           amdoss_npu_buffer *buffer)
+int kiln_npu_context_attach_debug_buffer(kiln_npu *npu, uint32_t handle,
+                                           kiln_npu_buffer *buffer)
 {
   return context_debug_buffer(npu, handle, buffer, DRM_AMDXDNA_HWCTX_ASSIGN_DBG_BUF);
 }
 
-int amdoss_npu_context_detach_debug_buffer(amdoss_npu *npu, uint32_t handle,
-                                           amdoss_npu_buffer *buffer)
+int kiln_npu_context_detach_debug_buffer(kiln_npu *npu, uint32_t handle,
+                                           kiln_npu_buffer *buffer)
 {
   return context_debug_buffer(npu, handle, buffer, DRM_AMDXDNA_HWCTX_REMOVE_DBG_BUF);
 }
 
-int amdoss_npu_command_build_npu(amdoss_npu_buffer *command,
-                                 amdoss_npu_buffer *instruction,
+int kiln_npu_command_build_npu(kiln_npu_buffer *command,
+                                 kiln_npu_buffer *instruction,
                                  uint32_t cu_index,
                                  const uint32_t *args, size_t arg_words)
 {
   if (!command || !instruction || command->npu != instruction->npu ||
-      command->type != AMDOSS_NPU_BUFFER_COMMAND ||
-      instruction->type != AMDOSS_NPU_BUFFER_DEVICE || !instruction->address || instruction->address == UINT64_MAX ||
+      command->type != KILN_NPU_BUFFER_COMMAND ||
+      instruction->type != KILN_NPU_BUFFER_DEVICE || !instruction->address || instruction->address == UINT64_MAX ||
       !instruction->size || instruction->size % 4 ||
       cu_index >= 32 || (arg_words && !args) || instruction->size > UINT32_MAX)
     return -EINVAL;
@@ -935,11 +935,11 @@ int amdoss_npu_command_build_npu(amdoss_npu_buffer *command,
   return 0;
 }
 
-int amdoss_npu_command_chain_build(amdoss_npu_buffer *chain,
-                                   amdoss_npu_buffer *const *commands,
+int kiln_npu_command_chain_build(kiln_npu_buffer *chain,
+                                   kiln_npu_buffer *const *commands,
                                    size_t command_count)
 {
-  if (!chain || chain->type != AMDOSS_NPU_BUFFER_COMMAND ||
+  if (!chain || chain->type != KILN_NPU_BUFFER_COMMAND ||
       !commands || command_count < 2)
     return -EINVAL;
   /* ERT_CMD_CHAIN header + ert_cmd_chain_data (6 words) + 2 words per
@@ -949,7 +949,7 @@ int amdoss_npu_command_chain_build(amdoss_npu_buffer *chain,
     return -E2BIG;
   for (size_t i = 0; i < command_count; ++i) {
     if (!commands[i] || commands[i]->npu != chain->npu ||
-        commands[i]->type != AMDOSS_NPU_BUFFER_COMMAND)
+        commands[i]->type != KILN_NPU_BUFFER_COMMAND)
       return -EINVAL;
   }
   size_t payload_words = 6u + 2u * command_count;
@@ -964,16 +964,16 @@ int amdoss_npu_command_chain_build(amdoss_npu_buffer *chain,
   packet[3] = 0;                       /* error_index */
   /* packet[4..6] are reserved[3] and stay zero. */
   for (size_t i = 0; i < command_count; ++i) {
-    uint64_t handle = amdoss_npu_buffer_handle(commands[i]);
+    uint64_t handle = kiln_npu_buffer_handle(commands[i]);
     packet[7u + 2u * i] = (uint32_t)handle;
     packet[8u + 2u * i] = (uint32_t)(handle >> 32);
   }
   return 0;
 }
 
-int amdoss_npu_command_state(amdoss_npu_buffer *command, uint32_t *out_state)
+int kiln_npu_command_state(kiln_npu_buffer *command, uint32_t *out_state)
 {
-  if (!command || !out_state || command->type != AMDOSS_NPU_BUFFER_COMMAND ||
+  if (!command || !out_state || command->type != KILN_NPU_BUFFER_COMMAND ||
       !command->map || command->size < 2 * sizeof(uint32_t))
     return -EINVAL;
   /* The low nibble of the header's first word is the ERT_CMD_STATE. */
@@ -1042,7 +1042,7 @@ static int transaction_patch_target(uint32_t *words, size_t end, uint32_t reg,
   return 0;
 }
 
-int amdoss_npu_transaction_resolve_ddr_patches(uint32_t *words,
+int kiln_npu_transaction_resolve_ddr_patches(uint32_t *words,
                                                size_t *count,
                                                const uint64_t *addresses,
                                                size_t address_count,
@@ -1113,7 +1113,7 @@ done:
   return rc;
 }
 
-int amdoss_npu_bo_usage(amdoss_npu *npu, int64_t pid, struct amdoss_npu_bo_usage *out)
+int kiln_npu_bo_usage(kiln_npu *npu, int64_t pid, struct kiln_npu_bo_usage *out)
 {
   if (!npu || !out || pid <= 0)
     return -EINVAL;
@@ -1127,16 +1127,16 @@ int amdoss_npu_bo_usage(amdoss_npu *npu, int64_t pid, struct amdoss_npu_bo_usage
   return 0;
 }
 
-static uint32_t fw_channel_get_param(enum amdoss_npu_fw_channel channel,
+static uint32_t fw_channel_get_param(enum kiln_npu_fw_channel channel,
                                      uint32_t log_param, uint32_t trace_param)
 {
-  return channel == AMDOSS_NPU_FW_LOG ? log_param : trace_param;
+  return channel == KILN_NPU_FW_LOG ? log_param : trace_param;
 }
 
-int amdoss_npu_fw_channel_state(amdoss_npu *npu, enum amdoss_npu_fw_channel channel,
-                                struct amdoss_npu_fw_channel_state *out)
+int kiln_npu_fw_channel_state(kiln_npu *npu, enum kiln_npu_fw_channel channel,
+                                struct kiln_npu_fw_channel_state *out)
 {
-  if (!npu || !out || (channel != AMDOSS_NPU_FW_LOG && channel != AMDOSS_NPU_FW_TRACE))
+  if (!npu || !out || (channel != KILN_NPU_FW_LOG && channel != KILN_NPU_FW_TRACE))
     return -EINVAL;
   struct amdxdna_drm_get_dpt_state state;
   uint32_t param = fw_channel_get_param(channel, DRM_AMDXDNA_FW_LOG_CONFIG,
@@ -1150,10 +1150,10 @@ int amdoss_npu_fw_channel_state(amdoss_npu *npu, enum amdoss_npu_fw_channel chan
   return 0;
 }
 
-int amdoss_npu_fw_channel_set(amdoss_npu *npu, enum amdoss_npu_fw_channel channel,
+int kiln_npu_fw_channel_set(kiln_npu *npu, enum kiln_npu_fw_channel channel,
                               int enable, uint32_t config)
 {
-  if (!npu || (channel != AMDOSS_NPU_FW_LOG && channel != AMDOSS_NPU_FW_TRACE))
+  if (!npu || (channel != KILN_NPU_FW_LOG && channel != KILN_NPU_FW_TRACE))
     return -EINVAL;
   struct amdxdna_drm_set_dpt_state state = {.action = enable ? 1u : 0u, .config = config};
   uint32_t param = fw_channel_get_param(channel, DRM_AMDXDNA_SET_FW_LOG_STATE,
@@ -1161,13 +1161,13 @@ int amdoss_npu_fw_channel_set(amdoss_npu *npu, enum amdoss_npu_fw_channel channe
   return state_set(npu->fd, param, &state, sizeof(state));
 }
 
-int amdoss_npu_fw_channel_read(amdoss_npu *npu, enum amdoss_npu_fw_channel channel,
+int kiln_npu_fw_channel_read(kiln_npu *npu, enum kiln_npu_fw_channel channel,
                                void *out, size_t *size, uint64_t *offset, int wait)
 {
   if (!npu || !out || !size || !offset ||
-      (channel != AMDOSS_NPU_FW_LOG && channel != AMDOSS_NPU_FW_TRACE))
+      (channel != KILN_NPU_FW_LOG && channel != KILN_NPU_FW_TRACE))
     return -EINVAL;
-  if (*size == 0 || *size > UINT32_MAX || *size < AMDOSS_NPU_DPT_FOOTER_SIZE)
+  if (*size == 0 || *size > UINT32_MAX || *size < KILN_NPU_DPT_FOOTER_SIZE)
     return -EINVAL;
   /* The driver keeps its own copy of the footer in the last 4 KiB of the
    * buffer and reads the caller's request from there before overwriting it
@@ -1188,7 +1188,7 @@ int amdoss_npu_fw_channel_read(amdoss_npu *npu, enum amdoss_npu_fw_channel chann
   return 0;
 }
 
-int amdoss_npu_submit(amdoss_npu *npu, uint32_t context, uint32_t command,
+int kiln_npu_submit(kiln_npu *npu, uint32_t context, uint32_t command,
                      const uint32_t *args, size_t count, uint64_t *seq)
 {
   if (!npu || !context || !command || count > UINT32_MAX || (count && !args) || !seq)
@@ -1204,7 +1204,7 @@ int amdoss_npu_submit(amdoss_npu *npu, uint32_t context, uint32_t command,
   return rc;
 }
 
-int amdoss_npu_wait(amdoss_npu *npu, uint32_t context, uint64_t sequence, uint32_t timeout_ms)
+int kiln_npu_wait(kiln_npu *npu, uint32_t context, uint64_t sequence, uint32_t timeout_ms)
 {
   if (!npu || !context)
     return -EINVAL;
@@ -1222,23 +1222,23 @@ int amdoss_npu_wait(amdoss_npu *npu, uint32_t context, uint64_t sequence, uint32
   return call_ioctl(npu->fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &wait);
 }
 
-void amdoss_npu_close(amdoss_npu *npu)
+void kiln_npu_close(kiln_npu *npu)
 {
   if (!npu) return;
   while (npu->contexts) {
     struct npu_context *context = npu->contexts;
-    if (amdoss_npu_context_destroy(npu, context->handle) && npu->contexts == context) {
+    if (kiln_npu_context_destroy(npu, context->handle) && npu->contexts == context) {
       npu->contexts = context->next;
       free(context);
     }
   }
-  amdoss_npu_buffer *heap = npu->heap;
-  for (amdoss_npu_buffer *bo = npu->buffers, *next; bo; bo = next) {
+  kiln_npu_buffer *heap = npu->heap;
+  for (kiln_npu_buffer *bo = npu->buffers, *next; bo; bo = next) {
     next = bo->next;
-    if (bo != heap) amdoss_npu_buffer_destroy(bo);
+    if (bo != heap) kiln_npu_buffer_destroy(bo);
   }
   npu->heap = NULL;
-  amdoss_npu_buffer_destroy(heap);
+  kiln_npu_buffer_destroy(heap);
   close(npu->fd);
   free(npu);
 }

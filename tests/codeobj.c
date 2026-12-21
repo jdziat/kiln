@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 /* Host-only checks for the in-repo kernel toolchain. Each tests/kernels
- * *.amdoss.s source is assembled with amdoss_co_assemble_source and its
+ * *.kiln.s source is assembled with kiln_co_assemble_source and its
  * kernels' machine code is compared byte for byte with the object clang
  * produced from the matching OpenCL C (tests/fixtures). Error paths must
  * report the source line instead of emitting a broken object.
- *   amdoss-codeobj-test <kernels-dir> <fixtures-dir> */
-#include <amdoss/codeobj.h>
+ *   kiln-codeobj-test <kernels-dir> <fixtures-dir> */
+#include <kiln/codeobj.h>
 #include <errno.h>
 
 #include <stdint.h>
@@ -60,7 +60,7 @@ static int check_kernel_file(const char *kernels_dir, const char *fixtures_dir, 
                              const char *const *names) {
     char path[512];
     size_t src_size, ref_size;
-    snprintf(path, sizeof(path), "%s/%s.amdoss.s", kernels_dir, base);
+    snprintf(path, sizeof(path), "%s/%s.kiln.s", kernels_dir, base);
     unsigned char *src = slurp(path, &src_size);
     CHECK(src);
     snprintf(path, sizeof(path), "%s/%s.co", fixtures_dir, base);
@@ -69,8 +69,8 @@ static int check_kernel_file(const char *kernels_dir, const char *fixtures_dir, 
 
     unsigned char *img = NULL;
     size_t img_size = 0;
-    struct amdoss_co_diag diag;
-    int r = amdoss_co_assemble_source((const char *)src, &img, &img_size, &diag);
+    struct kiln_co_diag diag;
+    int r = kiln_co_assemble_source((const char *)src, &img, &img_size, &diag);
     if (r < 0) fprintf(stderr, "%s: line %u: %s\n", base, diag.line, diag.message);
     CHECK(r == 0);
     CHECK(img_size > 0x100 && !memcmp(img, "\x7f" "ELF", 4));
@@ -113,50 +113,50 @@ static int check_kernel_file(const char *kernels_dir, const char *fixtures_dir, 
 static int check_errors(void) {
     unsigned char *img = NULL;
     size_t size = 0;
-    struct amdoss_co_diag diag;
+    struct kiln_co_diag diag;
 
     /* The bad instruction is on source line 7. */
     const char *bad_insn =
         ".target gfx1151\n.kernel k\n  .vgprs 4\n  .sgprs 4\n\n  v_mov_b32_e32 v0, 0\n"
         "  v_bogus_op v0, v1\n  s_endpgm\n.end_kernel\n";
-    CHECK(amdoss_co_assemble_source(bad_insn, &img, &size, &diag) < 0);
+    CHECK(kiln_co_assemble_source(bad_insn, &img, &size, &diag) < 0);
     CHECK(img == NULL && diag.line == 7 && strstr(diag.text, "v_bogus_op"));
 
     const char *bad_dir = ".target gfx1151\n.kernel k\n  .vgprs 4\n  .frobnicate 3\n  s_endpgm\n.end_kernel\n";
-    CHECK(amdoss_co_assemble_source(bad_dir, &img, &size, &diag) < 0 && diag.line == 4);
+    CHECK(kiln_co_assemble_source(bad_dir, &img, &size, &diag) < 0 && diag.line == 4);
 
     const char *no_target = ".kernel k\n  .vgprs 4\n  s_endpgm\n.end_kernel\n";
-    CHECK(amdoss_co_assemble_source(no_target, &img, &size, &diag) < 0);
+    CHECK(kiln_co_assemble_source(no_target, &img, &size, &diag) < 0);
     const char *bad_target = ".target gfx900\n.kernel k\n  .vgprs 4\n  s_endpgm\n.end_kernel\n";
-    CHECK(amdoss_co_assemble_source(bad_target, &img, &size, &diag) < 0);
+    CHECK(kiln_co_assemble_source(bad_target, &img, &size, &diag) < 0);
     const char *unterminated = ".target gfx1151\n.kernel k\n  .vgprs 4\n  s_endpgm\n";
-    CHECK(amdoss_co_assemble_source(unterminated, &img, &size, &diag) < 0);
+    CHECK(kiln_co_assemble_source(unterminated, &img, &size, &diag) < 0);
     const char *no_vgprs = ".target gfx1151\n.kernel k\n  s_endpgm\n.end_kernel\n";
-    CHECK(amdoss_co_assemble_source(no_vgprs, &img, &size, &diag) < 0);
+    CHECK(kiln_co_assemble_source(no_vgprs, &img, &size, &diag) < 0);
     const char *dup = ".target gfx1151\n.kernel k\n  .vgprs 4\n  s_endpgm\n.end_kernel\n"
                       ".kernel k\n  .vgprs 4\n  s_endpgm\n.end_kernel\n";
-    CHECK(amdoss_co_assemble_source(dup, &img, &size, &diag) < 0);
+    CHECK(kiln_co_assemble_source(dup, &img, &size, &diag) < 0);
     const char *undefined_label = ".target gfx1151\n.kernel k\n  .vgprs 4\n  s_branch nowhere\n  s_endpgm\n.end_kernel\n";
-    CHECK(amdoss_co_assemble_source(undefined_label, &img, &size, &diag) < 0 && diag.line == 4);
+    CHECK(kiln_co_assemble_source(undefined_label, &img, &size, &diag) < 0 && diag.line == 4);
     const char *empty = ".target gfx1151\n.kernel k\n  .vgprs 4\n.end_kernel\n";
-    CHECK(amdoss_co_assemble_source(empty, &img, &size, &diag) < 0);
+    CHECK(kiln_co_assemble_source(empty, &img, &size, &diag) < 0);
 
     /* Registers past the declared allocation belong to another wave. */
     const char *vgpr_over = ".target gfx1151\n.kernel k\n  .vgprs 4\n  v_mov_b32 v1, 0\n"
                             "  global_load_b64 v[3:4], v1, s[0:1]\n  s_endpgm\n.end_kernel\n";
-    CHECK(amdoss_co_assemble_source(vgpr_over, &img, &size, &diag) == -ERANGE);
+    CHECK(kiln_co_assemble_source(vgpr_over, &img, &size, &diag) == -ERANGE);
     CHECK(img == NULL && size == 0);
     CHECK(diag.line == 5 && strstr(diag.message, "v4"));
     const char *sgpr_over = ".target gfx1151\n.kernel k\n  .vgprs 4\n  .sgprs 8\n"
                             "  s_mov_b32 s8, 0\n  s_endpgm\n.end_kernel\n";
-    CHECK(amdoss_co_assemble_source(sgpr_over, &img, &size, &diag) == -ERANGE);
+    CHECK(kiln_co_assemble_source(sgpr_over, &img, &size, &diag) == -ERANGE);
     CHECK(img == NULL && size == 0);
     const char *lds_over = ".target gfx1151\n.kernel k\n  .vgprs 4\n  .lds 65540\n  s_endpgm\n.end_kernel\n";
-    CHECK(amdoss_co_assemble_source(lds_over, &img, &size, &diag) == -ERANGE);
+    CHECK(kiln_co_assemble_source(lds_over, &img, &size, &diag) == -ERANGE);
     CHECK(img == NULL && size == 0);
     const char *wg_over = ".target gfx1151\n.kernel k\n  .vgprs 4\n  .max_workgroup_size 2048\n"
                           "  s_endpgm\n.end_kernel\n";
-    CHECK(amdoss_co_assemble_source(wg_over, &img, &size, &diag) == -ERANGE);
+    CHECK(kiln_co_assemble_source(wg_over, &img, &size, &diag) == -ERANGE);
     CHECK(img == NULL && size == 0);
     /* Special registers, labels and named fields are not numbered GPRs, and
      * the top register of an allocation is in range. */
@@ -164,11 +164,11 @@ static int check_errors(void) {
                            "  v_cmp_eq_u32 vcc_lo, s7, v3\n  s_cbranch_vccz .Ls9\n"
                            "  s_getreg_b32 s6, hwreg(HW_REG_HW_ID1)\n  v_mov_b32 v3, 0\n"
                            ".Ls9:\n  s_sendmsg sendmsg(MSG_DEALLOC_VGPRS)\n  s_endpgm\n.end_kernel\n";
-    CHECK(amdoss_co_assemble_source(in_range, &img, &size, &diag) == 0);
+    CHECK(kiln_co_assemble_source(in_range, &img, &size, &diag) == 0);
     free(img);
     img = NULL;
-    CHECK(amdoss_co_target_mach("gfx1151") == 0x4a && amdoss_co_target_mach("nope") < 0);
-    CHECK(!strcmp(amdoss_co_target_name(0x41), "gfx1100") && !amdoss_co_target_name(0x99));
+    CHECK(kiln_co_target_mach("gfx1151") == 0x4a && kiln_co_target_mach("nope") < 0);
+    CHECK(!strcmp(kiln_co_target_name(0x41), "gfx1100") && !kiln_co_target_name(0x99));
 
     /* A kernel whose body uses DPP instructions assembles and lands the
      * same words the assembler produced on their own. */
@@ -176,7 +176,7 @@ static int check_errors(void) {
                       "  v_mov_b32_dpp v0, v1 quad_perm:[1,0,0,0] row_mask:0xf bank_mask:0xf\n"
                       "  v_add_f32_dpp v2, v2, v3 quad_perm:[0,1,2,3] row_mask:0xa bank_mask:0x5\n"
                       "  s_endpgm\n.end_kernel\n";
-    CHECK(amdoss_co_assemble_source(dpp, &img, &size, &diag) == 0);
+    CHECK(kiln_co_assemble_source(dpp, &img, &size, &diag) == 0);
     uint64_t klen;
     const unsigned char *code = symbol_bytes(img, size, "k", &klen);
     CHECK(code && klen == 20);   /* two DPP instructions plus s_endpgm */
@@ -194,8 +194,8 @@ static int check_layout(void) {
                       ".kernel b\n  .vgprs 4\n  s_nop 0\n  s_endpgm\n.end_kernel\n";
     unsigned char *img = NULL;
     size_t size = 0;
-    struct amdoss_co_diag diag;
-    CHECK(amdoss_co_assemble_source(src, &img, &size, &diag) == 0);
+    struct kiln_co_diag diag;
+    CHECK(kiln_co_assemble_source(src, &img, &size, &diag) == 0);
     uint64_t la, lb;
     const unsigned char *a = symbol_bytes(img, size, "a", &la);
     const unsigned char *b = symbol_bytes(img, size, "b", &lb);
@@ -220,8 +220,8 @@ static int check_gfx9_sgpr_granule(void) {
         snprintf(src, sizeof(src),
                  ".target gfx942\n.kernel k\n  .vgprs 14\n  .sgprs %u\n  .wave64\n  s_endpgm\n.end_kernel\n",
                  cases[i].sgprs);
-        unsigned char *img = NULL; size_t size = 0; struct amdoss_co_diag d = { 0 };
-        CHECK(amdoss_co_assemble_source(src, &img, &size, &d) == 0);
+        unsigned char *img = NULL; size_t size = 0; struct kiln_co_diag d = { 0 };
+        CHECK(kiln_co_assemble_source(src, &img, &size, &d) == 0);
         size_t kd_len = 0;
         const unsigned char *kd = symbol_bytes(img, size, "k.kd", &kd_len);
         CHECK(kd && kd_len >= 64);

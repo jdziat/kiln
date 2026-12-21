@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Static GFX942 (CDNA3) hazard checker for .amdoss.s assembly.
+/* Static GFX942 (CDNA3) hazard checker for .kiln.s assembly.
  * Verifies:
  *  - vmcnt FIFO RAW/WAW hazards (global_load/scratch_load on VGPRs & AccVGPRs)
  *  - lgkmcnt RAW/WAW hazards (s_load/ds_read/ds_bpermute)
@@ -24,12 +24,12 @@ struct g9_vmcnt_entry {
     unsigned hi;
 };
 
-static void g9_record(struct amdoss_gfx9_hazard *out, size_t max, size_t *count,
-                      enum amdoss_gfx9_hazard_kind kind, unsigned line,
+static void g9_record(struct kiln_gfx9_hazard *out, size_t max, size_t *count,
+                      enum kiln_gfx9_hazard_kind kind, unsigned line,
                       const char *reg, const char *fmt, ...) {
     size_t idx = (*count)++;
     if (!out || idx >= max) return;
-    struct amdoss_gfx9_hazard *h = &out[idx];
+    struct kiln_gfx9_hazard *h = &out[idx];
     memset(h, 0, sizeof(*h));
     h->kind = kind;
     h->line = line;
@@ -77,8 +77,8 @@ static void g9_vmcnt_trim(struct g9_vmcnt_entry *q, size_t *qlen, unsigned keep)
     }
 }
 
-int amdoss_gfx9_check_hazards(const char *asm_source,
-                              struct amdoss_gfx9_hazard *out_hazards,
+int kiln_gfx9_check_hazards(const char *asm_source,
+                              struct kiln_gfx9_hazard *out_hazards,
                               size_t max_hazards, size_t *out_count) {
     if (!asm_source || !out_count) return -EINVAL;
     *out_count = 0u;
@@ -204,7 +204,7 @@ int amdoss_gfx9_check_hazards(const char *asm_source,
         if (strcmp(mnem, "s_barrier") == 0) {
             if (vmem_store_pending) {
                 g9_record(out_hazards, max_hazards, out_count,
-                          AMDOSS_GFX9_HAZARD_STORE_BARRIER, line_no, "vmcnt",
+                          KILN_GFX9_HAZARD_STORE_BARRIER, line_no, "vmcnt",
                           "s_barrier with outstanding global/scratch stores (missing s_waitcnt vmcnt(0))");
             }
             continue;
@@ -250,17 +250,17 @@ int amdoss_gfx9_check_hazards(const char *asm_source,
             if (regs[i].bank == 'v' && regs[i].hi >= max_vgprs) {
                 char rname[24]; snprintf(rname, sizeof(rname), "v%u", regs[i].hi);
                 g9_record(out_hazards, max_hazards, out_count,
-                          AMDOSS_GFX9_HAZARD_REG_BOUNDS, line_no, rname,
+                          KILN_GFX9_HAZARD_REG_BOUNDS, line_no, rname,
                           "VGPR v%u exceeds declared .vgprs %u", regs[i].hi, max_vgprs);
             } else if (regs[i].bank == 'a' && regs[i].hi >= max_agprs) {
                 char rname[24]; snprintf(rname, sizeof(rname), "a%u", regs[i].hi);
                 g9_record(out_hazards, max_hazards, out_count,
-                          AMDOSS_GFX9_HAZARD_REG_BOUNDS, line_no, rname,
+                          KILN_GFX9_HAZARD_REG_BOUNDS, line_no, rname,
                           "AccVGPR a%u exceeds declared .accvgprs %u", regs[i].hi, max_agprs);
             } else if (regs[i].bank == 's' && (regs[i].hi >= max_sgprs || regs[i].hi >= 102u)) {
                 char rname[24]; snprintf(rname, sizeof(rname), "s%u", regs[i].hi);
                 g9_record(out_hazards, max_hazards, out_count,
-                          AMDOSS_GFX9_HAZARD_REG_BOUNDS, line_no, rname,
+                          KILN_GFX9_HAZARD_REG_BOUNDS, line_no, rname,
                           "SGPR s%u exceeds declared .sgprs %u (max 102)", regs[i].hi, max_sgprs);
             }
         }
@@ -294,7 +294,7 @@ int amdoss_gfx9_check_hazards(const char *asm_source,
                         if (vmcnt_q[q].bank == regs[i].bank && r >= vmcnt_q[q].lo && r <= vmcnt_q[q].hi) {
                             char rname[24]; snprintf(rname, sizeof(rname), "%c%u", regs[i].bank, r);
                             g9_record(out_hazards, max_hazards, out_count,
-                                      AMDOSS_GFX9_HAZARD_VMCNT, line_no, rname,
+                                      KILN_GFX9_HAZARD_VMCNT, line_no, rname,
                                       "read of %s before s_waitcnt vmcnt after global/scratch load", rname);
                             break;
                         }
@@ -302,7 +302,7 @@ int amdoss_gfx9_check_hazards(const char *asm_source,
                     if (regs[i].bank == 'v' && lgkm_v_pending[r]) {
                         char rname[24]; snprintf(rname, sizeof(rname), "v%u", r);
                         g9_record(out_hazards, max_hazards, out_count,
-                                  AMDOSS_GFX9_HAZARD_LGKMCNT, line_no, rname,
+                                  KILN_GFX9_HAZARD_LGKMCNT, line_no, rname,
                                   "read of v%u before s_waitcnt lgkmcnt(0) after LDS load", r);
                     }
                     /* MFMA, DLOP (v_dot*), and VALUTransUseHazard wait-state checks. */
@@ -311,20 +311,20 @@ int amdoss_gfx9_check_hazards(const char *asm_source,
                         if (w > 0u) {
                             char rname[24]; snprintf(rname, sizeof(rname), "%c%u", regs[i].bank, r);
                             g9_record(out_hazards, max_hazards, out_count,
-                                      AMDOSS_GFX9_HAZARD_MFMA_WAIT, line_no, rname,
+                                      KILN_GFX9_HAZARD_MFMA_WAIT, line_no, rname,
                                       "read of %s within %u wait states of MFMA (insert s_nop)", rname, w);
                         }
                     }
                     if (regs[i].bank == 'v' && is_valu && !is_dot && dlop_v_wait[r] > 0u) {
                         char rname[24]; snprintf(rname, sizeof(rname), "v%u", r);
                         g9_record(out_hazards, max_hazards, out_count,
-                                  AMDOSS_GFX9_HAZARD_DLOP_WAIT, line_no, rname,
+                                  KILN_GFX9_HAZARD_DLOP_WAIT, line_no, rname,
                                   "read of v%u within %u wait states of v_dot* DLOP (insert s_nop)", r, dlop_v_wait[r]);
                     }
                     if (regs[i].bank == 'v' && is_valu && !is_trans && trans_v_wait[r] > 0u) {
                         char rname[24]; snprintf(rname, sizeof(rname), "v%u", r);
                         g9_record(out_hazards, max_hazards, out_count,
-                                  AMDOSS_GFX9_HAZARD_TRANS_WAIT, line_no, rname,
+                                  KILN_GFX9_HAZARD_TRANS_WAIT, line_no, rname,
                                   "VALU read of v%u within %u wait state of transcendental op (insert s_nop 0)",
                                   r, trans_v_wait[r]);
                     }
@@ -332,13 +332,13 @@ int amdoss_gfx9_check_hazards(const char *asm_source,
                     if (lgkm_s_pending[r]) {
                         char rname[24]; snprintf(rname, sizeof(rname), "s%u", r);
                         g9_record(out_hazards, max_hazards, out_count,
-                                  AMDOSS_GFX9_HAZARD_LGKMCNT, line_no, rname,
+                                  KILN_GFX9_HAZARD_LGKMCNT, line_no, rname,
                                   "read of s%u before s_waitcnt lgkmcnt(0) after SMEM load", r);
                     }
                     if ((is_smem || is_vmem_load || is_vmem_store || is_atomic) && valu_s_wait[r] > 0u) {
                         char rname[24]; snprintf(rname, sizeof(rname), "s%u", r);
                         g9_record(out_hazards, max_hazards, out_count,
-                                  AMDOSS_GFX9_HAZARD_VALU_SGPR_WAIT, line_no, rname,
+                                  KILN_GFX9_HAZARD_VALU_SGPR_WAIT, line_no, rname,
                                   "SMEM/VMEM reads s%u written by VALU without s_nop wait states", r);
                     }
                 }

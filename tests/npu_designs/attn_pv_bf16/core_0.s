@@ -1,5 +1,5 @@
-// Core program from aie_64x1024x1024_16x64x64_8c.mlir.prj, listed by amdoss-aie2p-objdump.
-// amdoss-aie2p-as reassembles it to the vendor bytes.
+// Core program from aie_64x1024x1024_16x64x64_8c.mlir.prj, listed by kiln-aie2p-objdump.
+// kiln-aie2p-as reassembles it to the vendor bytes.
 .return_align 0
 	jl #0x1da0	// 0000: 04 01 00 d0 0e 00
 	movxm sp, #0x70000	// 0006: 44 00 e0 09 07 00

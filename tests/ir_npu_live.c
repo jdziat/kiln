@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: MIT */
-/* Live AIE2P NPU hardware verification for Layer 3 cleanroom compiler (libamdoss_ir).
- * Compiles .amdoss.k kernels directly to AIE2P PDI + insts.bin in memory and runs
+/* Live AIE2P NPU hardware verification for Layer 3 cleanroom compiler (libkiln_ir).
+ * Compiles .kiln.k kernels directly to AIE2P PDI + insts.bin in memory and runs
  * them on /dev/accel/accel0. Exits 77 (CTest SKIP) when no XDNA NPU is present. */
-#include "amdoss/ir.h"
-#include "amdoss/npu.h"
+#include "kiln/ir.h"
+#include "kiln/npu.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -33,41 +33,41 @@ static uint16_t float_to_bf16(float f) {
     return (uint16_t)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
 
-static int run_npu_compiled(amdoss_npu *npu, const struct amdoss_ir_aie2p_output *img,
-                            amdoss_npu_buffer **bos, const size_t *sizes, uint32_t nbo) {
-    amdoss_npu_buffer *pdi = NULL, *inst = NULL, *cmd = NULL;
+static int run_npu_compiled(kiln_npu *npu, const struct kiln_ir_aie2p_output *img,
+                            kiln_npu_buffer **bos, const size_t *sizes, uint32_t nbo) {
+    kiln_npu_buffer *pdi = NULL, *inst = NULL, *cmd = NULL;
     uint32_t ctx = 0u, state = 0u;
     uint64_t seq = 0u;
     int rc = 1;
 
-    if (amdoss_npu_buffer_create(npu, img->pdi_size, AMDOSS_NPU_BUFFER_DEVICE, &pdi) ||
-        amdoss_npu_buffer_create(npu, img->insts_size, AMDOSS_NPU_BUFFER_DEVICE, &inst) ||
-        amdoss_npu_buffer_create(npu, 4096u, AMDOSS_NPU_BUFFER_COMMAND, &cmd)) goto done;
+    if (kiln_npu_buffer_create(npu, img->pdi_size, KILN_NPU_BUFFER_DEVICE, &pdi) ||
+        kiln_npu_buffer_create(npu, img->insts_size, KILN_NPU_BUFFER_DEVICE, &inst) ||
+        kiln_npu_buffer_create(npu, 4096u, KILN_NPU_BUFFER_COMMAND, &cmd)) goto done;
 
-    memcpy(amdoss_npu_buffer_map(pdi), img->pdi, img->pdi_size);
-    uint32_t *stream = amdoss_npu_buffer_map(inst);
+    memcpy(kiln_npu_buffer_map(pdi), img->pdi, img->pdi_size);
+    uint32_t *stream = kiln_npu_buffer_map(inst);
     memcpy(stream, img->insts, img->insts_size);
     size_t words = img->insts_size / sizeof(uint32_t);
 
     uint32_t cols = img->columns ? img->columns : 1u;
-    if (amdoss_npu_context_create(npu, cols, 0u, &ctx)) goto done;
-    struct amdoss_npu_cu cu = { .pdi = pdi, .function = 0u };
-    if (amdoss_npu_context_configure(npu, ctx, &cu, 1u)) goto done;
+    if (kiln_npu_context_create(npu, cols, 0u, &ctx)) goto done;
+    struct kiln_npu_cu cu = { .pdi = pdi, .function = 0u };
+    if (kiln_npu_context_configure(npu, ctx, &cu, 1u)) goto done;
 
     uint64_t addrs[4] = { 0, 0, 0, 0 };
     for (uint32_t i = 0; i < nbo; ++i) {
-        uint64_t dev_addr = amdoss_npu_buffer_device_address(bos[i]);
-        addrs[i] = dev_addr ? dev_addr : (uint64_t)(uintptr_t)amdoss_npu_buffer_map(bos[i]);
+        uint64_t dev_addr = kiln_npu_buffer_device_address(bos[i]);
+        addrs[i] = dev_addr ? dev_addr : (uint64_t)(uintptr_t)kiln_npu_buffer_map(bos[i]);
     }
-    if (amdoss_npu_transaction_resolve_ddr_patches(stream, &words, addrs, nbo, UINT64_C(0x80000000)))
+    if (kiln_npu_transaction_resolve_ddr_patches(stream, &words, addrs, nbo, UINT64_C(0x80000000)))
         goto done;
 
     for (uint32_t i = 0; i < nbo; ++i) {
-        if (amdoss_npu_buffer_sync(bos[i], 0, 0, sizes[i])) goto done;
+        if (kiln_npu_buffer_sync(bos[i], 0, 0, sizes[i])) goto done;
     }
-    if (amdoss_npu_buffer_sync(inst, 0, 0, words * sizeof(uint32_t))) goto done;
+    if (kiln_npu_buffer_sync(inst, 0, 0, words * sizeof(uint32_t))) goto done;
 
-    uint64_t inst_addr = amdoss_npu_buffer_device_address(inst);
+    uint64_t inst_addr = kiln_npu_buffer_device_address(inst);
     uint32_t regs[13];
     memset(regs, 0, sizeof(regs));
     regs[0] = 3u;
@@ -79,32 +79,32 @@ static int run_npu_compiled(amdoss_npu *npu, const struct amdoss_ir_aie2p_output
         regs[5u + i * 2u] = (uint32_t)addrs[i];
         regs[6u + i * 2u] = (uint32_t)(addrs[i] >> 32);
     }
-    if (amdoss_npu_command_build_npu(cmd, inst, 0u, regs, 5u + nbo * 2u)) goto done;
+    if (kiln_npu_command_build_npu(cmd, inst, 0u, regs, 5u + nbo * 2u)) goto done;
 
     uint32_t handles[5];
-    handles[0] = amdoss_npu_buffer_handle(inst);
-    for (uint32_t i = 0; i < nbo; ++i) handles[i + 1u] = amdoss_npu_buffer_handle(bos[i]);
+    handles[0] = kiln_npu_buffer_handle(inst);
+    for (uint32_t i = 0; i < nbo; ++i) handles[i + 1u] = kiln_npu_buffer_handle(bos[i]);
 
-    if (amdoss_npu_submit(npu, ctx, amdoss_npu_buffer_handle(cmd), handles, nbo + 1u, &seq) ||
-        amdoss_npu_wait(npu, ctx, seq, NPU_TIMEOUT_MS) ||
-        amdoss_npu_command_state(cmd, &state) || state != 4u) {
+    if (kiln_npu_submit(npu, ctx, kiln_npu_buffer_handle(cmd), handles, nbo + 1u, &seq) ||
+        kiln_npu_wait(npu, ctx, seq, NPU_TIMEOUT_MS) ||
+        kiln_npu_command_state(cmd, &state) || state != 4u) {
         fprintf(stderr, "NPU execution failed (state=%u)\n", state);
         goto done;
     }
     for (uint32_t i = 0; i < nbo; ++i) {
-        if (amdoss_npu_buffer_sync(bos[i], 1, 0, sizes[i])) goto done;
+        if (kiln_npu_buffer_sync(bos[i], 1, 0, sizes[i])) goto done;
     }
     rc = 0;
 
 done:
-    if (ctx) amdoss_npu_context_destroy(npu, ctx);
-    amdoss_npu_buffer_destroy(cmd);
-    amdoss_npu_buffer_destroy(inst);
-    amdoss_npu_buffer_destroy(pdi);
+    if (ctx) kiln_npu_context_destroy(npu, ctx);
+    kiln_npu_buffer_destroy(cmd);
+    kiln_npu_buffer_destroy(inst);
+    kiln_npu_buffer_destroy(pdi);
     return rc;
 }
 
-static int test_npu_scalar_sq7(amdoss_npu *npu) {
+static int test_npu_scalar_sq7(kiln_npu *npu) {
     const uint32_t N = 1024u;
     const char *src =
         "kernel npu_sq7(global const i32* in_buf[1024 : tile 32 : depth 2],\n"
@@ -113,25 +113,25 @@ static int test_npu_scalar_sq7(amdoss_npu *npu) {
         "  lane i32 x = in_buf[i];\n"
         "  out_buf[i] = x * x + 7;\n"
         "}\n";
-    struct amdoss_ir_aie2p_output img;
-    struct amdoss_ir_diag diag;
+    struct kiln_ir_aie2p_output img;
+    struct kiln_ir_diag diag;
     memset(&diag, 0, sizeof(diag));
-    if (amdoss_ir_compile_source_aie2p(src, &img, &diag)) {
+    if (kiln_ir_compile_source_aie2p(src, &img, &diag)) {
         fprintf(stderr, "FAIL [npu_sq7] compile: %s\n", diag.message);
         return 1;
     }
 
-    amdoss_npu_buffer *in_bo = NULL, *out_bo = NULL;
+    kiln_npu_buffer *in_bo = NULL, *out_bo = NULL;
     int rc = 1;
-    if (amdoss_npu_buffer_create(npu, N * 4u, AMDOSS_NPU_BUFFER_SHMEM, &in_bo) ||
-        amdoss_npu_buffer_create(npu, N * 4u, AMDOSS_NPU_BUFFER_SHMEM, &out_bo)) goto done;
+    if (kiln_npu_buffer_create(npu, N * 4u, KILN_NPU_BUFFER_SHMEM, &in_bo) ||
+        kiln_npu_buffer_create(npu, N * 4u, KILN_NPU_BUFFER_SHMEM, &out_bo)) goto done;
 
-    int32_t *in = amdoss_npu_buffer_map(in_bo);
-    int32_t *out = amdoss_npu_buffer_map(out_bo);
+    int32_t *in = kiln_npu_buffer_map(in_bo);
+    int32_t *out = kiln_npu_buffer_map(out_bo);
     for (uint32_t i = 0; i < N; ++i) in[i] = (int32_t)(i % 41u) - 20;
     memset(out, 0xcd, N * 4u);
 
-    amdoss_npu_buffer *bos[2] = { in_bo, out_bo };
+    kiln_npu_buffer *bos[2] = { in_bo, out_bo };
     size_t szs[2] = { N * 4u, N * 4u };
     if (run_npu_compiled(npu, &img, bos, szs, 2u)) goto done;
 
@@ -146,13 +146,13 @@ static int test_npu_scalar_sq7(amdoss_npu *npu) {
            N, img.bundle_count, img.packed_bundles);
     rc = 0;
 done:
-    amdoss_npu_buffer_destroy(out_bo);
-    amdoss_npu_buffer_destroy(in_bo);
-    amdoss_ir_aie2p_output_free(&img);
+    kiln_npu_buffer_destroy(out_bo);
+    kiln_npu_buffer_destroy(in_bo);
+    kiln_ir_aie2p_output_free(&img);
     return rc;
 }
 
-static int test_npu_bf16_sq_add(amdoss_npu *npu) {
+static int test_npu_bf16_sq_add(kiln_npu *npu) {
     const uint32_t N = 2048u;
     const char *src =
         "kernel npu_bf16(global const bf16* in_buf[2048 : tile 64 : depth 2],\n"
@@ -161,25 +161,25 @@ static int test_npu_bf16_sq_add(amdoss_npu *npu) {
         "  lane f32 x = f32(in_buf[i]);\n"
         "  out_buf[i] = bf16(x * x + x);\n"
         "}\n";
-    struct amdoss_ir_aie2p_output img;
-    struct amdoss_ir_diag diag;
+    struct kiln_ir_aie2p_output img;
+    struct kiln_ir_diag diag;
     memset(&diag, 0, sizeof(diag));
-    if (amdoss_ir_compile_source_aie2p(src, &img, &diag)) {
+    if (kiln_ir_compile_source_aie2p(src, &img, &diag)) {
         fprintf(stderr, "FAIL [npu_bf16] compile: %s\n", diag.message);
         return 1;
     }
 
-    amdoss_npu_buffer *in_bo = NULL, *out_bo = NULL;
+    kiln_npu_buffer *in_bo = NULL, *out_bo = NULL;
     int rc = 1;
-    if (amdoss_npu_buffer_create(npu, N * 2u, AMDOSS_NPU_BUFFER_SHMEM, &in_bo) ||
-        amdoss_npu_buffer_create(npu, N * 2u, AMDOSS_NPU_BUFFER_SHMEM, &out_bo)) goto done;
+    if (kiln_npu_buffer_create(npu, N * 2u, KILN_NPU_BUFFER_SHMEM, &in_bo) ||
+        kiln_npu_buffer_create(npu, N * 2u, KILN_NPU_BUFFER_SHMEM, &out_bo)) goto done;
 
-    uint16_t *in = amdoss_npu_buffer_map(in_bo);
-    uint16_t *out = amdoss_npu_buffer_map(out_bo);
+    uint16_t *in = kiln_npu_buffer_map(in_bo);
+    uint16_t *out = kiln_npu_buffer_map(out_bo);
     for (uint32_t i = 0; i < N; ++i) in[i] = float_to_bf16(((float)((int)(i % 33u) - 16)) * 0.25f);
     memset(out, 0xcd, N * 2u);
 
-    amdoss_npu_buffer *bos[2] = { in_bo, out_bo };
+    kiln_npu_buffer *bos[2] = { in_bo, out_bo };
     size_t szs[2] = { N * 2u, N * 2u };
     if (run_npu_compiled(npu, &img, bos, szs, 2u)) goto done;
 
@@ -195,13 +195,13 @@ static int test_npu_bf16_sq_add(amdoss_npu *npu) {
            N, img.bundle_count, img.packed_bundles);
     rc = 0;
 done:
-    amdoss_npu_buffer_destroy(out_bo);
-    amdoss_npu_buffer_destroy(in_bo);
-    amdoss_ir_aie2p_output_free(&img);
+    kiln_npu_buffer_destroy(out_bo);
+    kiln_npu_buffer_destroy(in_bo);
+    kiln_ir_aie2p_output_free(&img);
     return rc;
 }
 
-static int test_npu_matvec_bf16(amdoss_npu *npu) {
+static int test_npu_matvec_bf16(kiln_npu *npu) {
     const uint32_t ROWS = 256u, COLS = 64u, CHUNK = 32u;
     const char *src =
         "kernel npu_mv(global const bf16* x[64 : tile 64 : depth 1],\n"
@@ -209,10 +209,10 @@ static int test_npu_matvec_bf16(amdoss_npu *npu) {
         "              global bf16* y[256 : tile 32 : depth 2]) {\n"
         "  npu_matvec_bf16(w, x, y, 256, 64);\n"
         "}\n";
-    struct amdoss_ir_aie2p_output img;
-    struct amdoss_ir_diag diag;
+    struct kiln_ir_aie2p_output img;
+    struct kiln_ir_diag diag;
     memset(&diag, 0, sizeof(diag));
-    if (amdoss_ir_compile_source_aie2p(src, &img, &diag)) {
+    if (kiln_ir_compile_source_aie2p(src, &img, &diag)) {
         fprintf(stderr, "FAIL [npu_matvec] compile: %s\n", diag.message);
         return 1;
     }
@@ -230,22 +230,22 @@ static int test_npu_matvec_bf16(amdoss_npu *npu) {
         ref[r] = float_to_bf16(sum);
     }
 
-    amdoss_npu_buffer *x_bo = NULL, *w_bo = NULL, *y_bo = NULL;
+    kiln_npu_buffer *x_bo = NULL, *w_bo = NULL, *y_bo = NULL;
     int rc = 1;
-    if (amdoss_npu_buffer_create(npu, sizeof(x), AMDOSS_NPU_BUFFER_SHMEM, &x_bo) ||
-        amdoss_npu_buffer_create(npu, sizeof(w), AMDOSS_NPU_BUFFER_SHMEM, &w_bo) ||
-        amdoss_npu_buffer_create(npu, sizeof(ref), AMDOSS_NPU_BUFFER_SHMEM, &y_bo)) goto done;
+    if (kiln_npu_buffer_create(npu, sizeof(x), KILN_NPU_BUFFER_SHMEM, &x_bo) ||
+        kiln_npu_buffer_create(npu, sizeof(w), KILN_NPU_BUFFER_SHMEM, &w_bo) ||
+        kiln_npu_buffer_create(npu, sizeof(ref), KILN_NPU_BUFFER_SHMEM, &y_bo)) goto done;
 
-    memcpy(amdoss_npu_buffer_map(x_bo), x, sizeof(x));
-    uint16_t *packed = amdoss_npu_buffer_map(w_bo);
+    memcpy(kiln_npu_buffer_map(x_bo), x, sizeof(x));
+    uint16_t *packed = kiln_npu_buffer_map(w_bo);
     for (uint32_t c = 0; c < ROWS / CHUNK; ++c)
         for (uint32_t k = 0; k < COLS; ++k)
             for (uint32_t j = 0; j < CHUNK; ++j)
                 packed[(c * COLS + k) * CHUNK + j] = w[c * CHUNK + j][k];
-    uint16_t *y = amdoss_npu_buffer_map(y_bo);
+    uint16_t *y = kiln_npu_buffer_map(y_bo);
     memset(y, 0xcd, sizeof(ref));
 
-    amdoss_npu_buffer *bos[3] = { x_bo, w_bo, y_bo };
+    kiln_npu_buffer *bos[3] = { x_bo, w_bo, y_bo };
     size_t szs[3] = { sizeof(x), sizeof(w), sizeof(ref) };
     if (run_npu_compiled(npu, &img, bos, szs, 3u)) goto done;
 
@@ -259,14 +259,14 @@ static int test_npu_matvec_bf16(amdoss_npu *npu) {
            ROWS, COLS, img.bundle_count, img.packed_bundles);
     rc = 0;
 done:
-    amdoss_npu_buffer_destroy(y_bo);
-    amdoss_npu_buffer_destroy(w_bo);
-    amdoss_npu_buffer_destroy(x_bo);
-    amdoss_ir_aie2p_output_free(&img);
+    kiln_npu_buffer_destroy(y_bo);
+    kiln_npu_buffer_destroy(w_bo);
+    kiln_npu_buffer_destroy(x_bo);
+    kiln_ir_aie2p_output_free(&img);
     return rc;
 }
 
-static int test_npu_8col_scalar_and_bf16(amdoss_npu *npu) {
+static int test_npu_8col_scalar_and_bf16(kiln_npu *npu) {
     /* 1. 8-column scalar i32 x*x+7 (8,192 elems = 1,024 per column) */
     const uint32_t N_I32 = 8192u;
     const char *src_i32 =
@@ -276,22 +276,22 @@ static int test_npu_8col_scalar_and_bf16(amdoss_npu *npu) {
         "  lane i32 x = in_buf[i];\n"
         "  out_buf[i] = x * x + 7;\n"
         "}\n";
-    struct amdoss_ir_aie2p_output img;
-    struct amdoss_ir_diag diag;
+    struct kiln_ir_aie2p_output img;
+    struct kiln_ir_diag diag;
     memset(&diag, 0, sizeof(diag));
-    if (amdoss_ir_compile_source_aie2p(src_i32, &img, &diag)) {
+    if (kiln_ir_compile_source_aie2p(src_i32, &img, &diag)) {
         fprintf(stderr, "FAIL [npu_sq7_8c] compile: %s\n", diag.message);
         return 1;
     }
-    amdoss_npu_buffer *in_bo = NULL, *out_bo = NULL;
+    kiln_npu_buffer *in_bo = NULL, *out_bo = NULL;
     int rc = 1;
-    if (amdoss_npu_buffer_create(npu, N_I32 * 4u, AMDOSS_NPU_BUFFER_SHMEM, &in_bo) ||
-        amdoss_npu_buffer_create(npu, N_I32 * 4u, AMDOSS_NPU_BUFFER_SHMEM, &out_bo)) goto done_i32;
-    int32_t *in = amdoss_npu_buffer_map(in_bo);
-    int32_t *out = amdoss_npu_buffer_map(out_bo);
+    if (kiln_npu_buffer_create(npu, N_I32 * 4u, KILN_NPU_BUFFER_SHMEM, &in_bo) ||
+        kiln_npu_buffer_create(npu, N_I32 * 4u, KILN_NPU_BUFFER_SHMEM, &out_bo)) goto done_i32;
+    int32_t *in = kiln_npu_buffer_map(in_bo);
+    int32_t *out = kiln_npu_buffer_map(out_bo);
     for (uint32_t i = 0; i < N_I32; ++i) in[i] = (int32_t)((i * 7u) % 61u) - 30;
     memset(out, 0xcd, N_I32 * 4u);
-    amdoss_npu_buffer *bos[2] = { in_bo, out_bo };
+    kiln_npu_buffer *bos[2] = { in_bo, out_bo };
     size_t szs[2] = { N_I32 * 4u, N_I32 * 4u };
     if (run_npu_compiled(npu, &img, bos, szs, 2u)) goto done_i32;
     for (uint32_t i = 0; i < N_I32; ++i) {
@@ -304,9 +304,9 @@ static int test_npu_8col_scalar_and_bf16(amdoss_npu *npu) {
     printf("PASS [npu] 8-col scalar i32 x*x+7 (%u elems bit-exact across 8 columns)\n", N_I32);
     rc = 0;
 done_i32:
-    amdoss_npu_buffer_destroy(out_bo);
-    amdoss_npu_buffer_destroy(in_bo);
-    amdoss_ir_aie2p_output_free(&img);
+    kiln_npu_buffer_destroy(out_bo);
+    kiln_npu_buffer_destroy(in_bo);
+    kiln_ir_aie2p_output_free(&img);
     if (rc) return rc;
 
     /* 2. 8-column 32-lane bf16 x*x+x (16,384 lanes = 2,048 per column) */
@@ -320,16 +320,16 @@ done_i32:
         "}\n";
     memset(&diag, 0, sizeof(diag));
     memset(&img, 0, sizeof(img));
-    if (amdoss_ir_compile_source_aie2p(src_bf16, &img, &diag)) {
+    if (kiln_ir_compile_source_aie2p(src_bf16, &img, &diag)) {
         fprintf(stderr, "FAIL [npu_bf16_8c] compile: %s\n", diag.message);
         return 1;
     }
     in_bo = NULL; out_bo = NULL;
     rc = 1;
-    if (amdoss_npu_buffer_create(npu, N_BF16 * 2u, AMDOSS_NPU_BUFFER_SHMEM, &in_bo) ||
-        amdoss_npu_buffer_create(npu, N_BF16 * 2u, AMDOSS_NPU_BUFFER_SHMEM, &out_bo)) goto done_bf;
-    uint16_t *bin = amdoss_npu_buffer_map(in_bo);
-    uint16_t *bout = amdoss_npu_buffer_map(out_bo);
+    if (kiln_npu_buffer_create(npu, N_BF16 * 2u, KILN_NPU_BUFFER_SHMEM, &in_bo) ||
+        kiln_npu_buffer_create(npu, N_BF16 * 2u, KILN_NPU_BUFFER_SHMEM, &out_bo)) goto done_bf;
+    uint16_t *bin = kiln_npu_buffer_map(in_bo);
+    uint16_t *bout = kiln_npu_buffer_map(out_bo);
     for (uint32_t i = 0; i < N_BF16; ++i)
         bin[i] = float_to_bf16(((float)((int)(i % 33u) - 16)) * 0.25f);
     memset(bout, 0xcd, N_BF16 * 2u);
@@ -347,47 +347,47 @@ done_i32:
     printf("PASS [npu] 8-col 32-lane bf16 x*x+x (%u lanes bit-exact across 8 columns)\n", N_BF16);
     rc = 0;
 done_bf:
-    amdoss_npu_buffer_destroy(out_bo);
-    amdoss_npu_buffer_destroy(in_bo);
-    amdoss_ir_aie2p_output_free(&img);
+    kiln_npu_buffer_destroy(out_bo);
+    kiln_npu_buffer_destroy(in_bo);
+    kiln_ir_aie2p_output_free(&img);
     return rc;
 }
 
-static int bench_npu_compiled(amdoss_npu *npu, const struct amdoss_ir_aie2p_output *img,
-                              amdoss_npu_buffer **bos, const size_t *sizes, uint32_t nbo,
+static int bench_npu_compiled(kiln_npu *npu, const struct kiln_ir_aie2p_output *img,
+                              kiln_npu_buffer **bos, const size_t *sizes, uint32_t nbo,
                               int iters, double *out_ms) {
-    amdoss_npu_buffer *pdi = NULL, *inst = NULL, *cmd = NULL;
+    kiln_npu_buffer *pdi = NULL, *inst = NULL, *cmd = NULL;
     uint32_t ctx = 0u, state = 0u;
     uint64_t seq = 0u;
     int rc = 1;
 
-    if (amdoss_npu_buffer_create(npu, img->pdi_size, AMDOSS_NPU_BUFFER_DEVICE, &pdi) ||
-        amdoss_npu_buffer_create(npu, img->insts_size, AMDOSS_NPU_BUFFER_DEVICE, &inst) ||
-        amdoss_npu_buffer_create(npu, 4096u, AMDOSS_NPU_BUFFER_COMMAND, &cmd)) goto done;
+    if (kiln_npu_buffer_create(npu, img->pdi_size, KILN_NPU_BUFFER_DEVICE, &pdi) ||
+        kiln_npu_buffer_create(npu, img->insts_size, KILN_NPU_BUFFER_DEVICE, &inst) ||
+        kiln_npu_buffer_create(npu, 4096u, KILN_NPU_BUFFER_COMMAND, &cmd)) goto done;
 
-    memcpy(amdoss_npu_buffer_map(pdi), img->pdi, img->pdi_size);
-    uint32_t *stream = amdoss_npu_buffer_map(inst);
+    memcpy(kiln_npu_buffer_map(pdi), img->pdi, img->pdi_size);
+    uint32_t *stream = kiln_npu_buffer_map(inst);
     memcpy(stream, img->insts, img->insts_size);
     size_t words = img->insts_size / sizeof(uint32_t);
 
     uint32_t cols = img->columns ? img->columns : 1u;
-    if (amdoss_npu_context_create(npu, cols, 0u, &ctx)) goto done;
-    struct amdoss_npu_cu cu = { .pdi = pdi, .function = 0u };
-    if (amdoss_npu_context_configure(npu, ctx, &cu, 1u)) goto done;
+    if (kiln_npu_context_create(npu, cols, 0u, &ctx)) goto done;
+    struct kiln_npu_cu cu = { .pdi = pdi, .function = 0u };
+    if (kiln_npu_context_configure(npu, ctx, &cu, 1u)) goto done;
 
     uint64_t addrs[4] = { 0, 0, 0, 0 };
     for (uint32_t i = 0; i < nbo; ++i) {
-        uint64_t dev_addr = amdoss_npu_buffer_device_address(bos[i]);
-        addrs[i] = dev_addr ? dev_addr : (uint64_t)(uintptr_t)amdoss_npu_buffer_map(bos[i]);
+        uint64_t dev_addr = kiln_npu_buffer_device_address(bos[i]);
+        addrs[i] = dev_addr ? dev_addr : (uint64_t)(uintptr_t)kiln_npu_buffer_map(bos[i]);
     }
-    if (amdoss_npu_transaction_resolve_ddr_patches(stream, &words, addrs, nbo, UINT64_C(0x80000000)))
+    if (kiln_npu_transaction_resolve_ddr_patches(stream, &words, addrs, nbo, UINT64_C(0x80000000)))
         goto done;
     for (uint32_t i = 0; i < nbo; ++i) {
-        if (amdoss_npu_buffer_sync(bos[i], 0, 0, sizes[i])) goto done;
+        if (kiln_npu_buffer_sync(bos[i], 0, 0, sizes[i])) goto done;
     }
-    if (amdoss_npu_buffer_sync(inst, 0, 0, words * sizeof(uint32_t))) goto done;
+    if (kiln_npu_buffer_sync(inst, 0, 0, words * sizeof(uint32_t))) goto done;
 
-    uint64_t inst_addr = amdoss_npu_buffer_device_address(inst);
+    uint64_t inst_addr = kiln_npu_buffer_device_address(inst);
     uint32_t regs[13];
     memset(regs, 0, sizeof(regs));
     regs[0] = 3u;
@@ -399,33 +399,33 @@ static int bench_npu_compiled(amdoss_npu *npu, const struct amdoss_ir_aie2p_outp
         regs[6u + i * 2u] = (uint32_t)(addrs[i] >> 32);
     }
     uint32_t handles[5];
-    handles[0] = amdoss_npu_buffer_handle(inst);
-    for (uint32_t i = 0; i < nbo; ++i) handles[i + 1u] = amdoss_npu_buffer_handle(bos[i]);
+    handles[0] = kiln_npu_buffer_handle(inst);
+    for (uint32_t i = 0; i < nbo; ++i) handles[i + 1u] = kiln_npu_buffer_handle(bos[i]);
 
     /* Warmup 1 run, then time steady-state submits on the already-configured PDI context. */
-    if (amdoss_npu_command_build_npu(cmd, inst, 0u, regs, 5u + nbo * 2u) ||
-        amdoss_npu_submit(npu, ctx, amdoss_npu_buffer_handle(cmd), handles, nbo + 1u, &seq) ||
-        amdoss_npu_wait(npu, ctx, seq, NPU_TIMEOUT_MS) ||
-        amdoss_npu_command_state(cmd, &state) || state != 4u) goto done;
+    if (kiln_npu_command_build_npu(cmd, inst, 0u, regs, 5u + nbo * 2u) ||
+        kiln_npu_submit(npu, ctx, kiln_npu_buffer_handle(cmd), handles, nbo + 1u, &seq) ||
+        kiln_npu_wait(npu, ctx, seq, NPU_TIMEOUT_MS) ||
+        kiln_npu_command_state(cmd, &state) || state != 4u) goto done;
 
     double t0 = now_ms();
     for (int it = 0; it < iters; ++it) {
-        if (amdoss_npu_command_build_npu(cmd, inst, 0u, regs, 5u + nbo * 2u) ||
-            amdoss_npu_submit(npu, ctx, amdoss_npu_buffer_handle(cmd), handles, nbo + 1u, &seq) ||
-            amdoss_npu_wait(npu, ctx, seq, NPU_TIMEOUT_MS) ||
-            amdoss_npu_command_state(cmd, &state) || state != 4u) goto done;
+        if (kiln_npu_command_build_npu(cmd, inst, 0u, regs, 5u + nbo * 2u) ||
+            kiln_npu_submit(npu, ctx, kiln_npu_buffer_handle(cmd), handles, nbo + 1u, &seq) ||
+            kiln_npu_wait(npu, ctx, seq, NPU_TIMEOUT_MS) ||
+            kiln_npu_command_state(cmd, &state) || state != 4u) goto done;
     }
     *out_ms = (now_ms() - t0) / (double)iters;
     rc = 0;
 done:
-    if (ctx) amdoss_npu_context_destroy(npu, ctx);
-    amdoss_npu_buffer_destroy(cmd);
-    amdoss_npu_buffer_destroy(inst);
-    amdoss_npu_buffer_destroy(pdi);
+    if (ctx) kiln_npu_context_destroy(npu, ctx);
+    kiln_npu_buffer_destroy(cmd);
+    kiln_npu_buffer_destroy(inst);
+    kiln_npu_buffer_destroy(pdi);
     return rc;
 }
 
-static int test_npu_8col_matvec_bench(amdoss_npu *npu) {
+static int test_npu_8col_matvec_bench(kiln_npu *npu) {
     /* 8-column bf16 matvec (2048x64 = 256 rows/col) vs 1-column (256x64) throughput comparison. */
     const uint32_t ROWS8 = 2048u, ROWS1 = 256u, COLS = 64u, CHUNK = 32u;
     const char *src8 =
@@ -440,25 +440,25 @@ static int test_npu_8col_matvec_bench(amdoss_npu *npu) {
         "                 global bf16* y[256 : tile 32 : depth 2]) columns(1) {\n"
         "  npu_matvec_bf16(w, x, y, 256, 64);\n"
         "}\n";
-    struct amdoss_ir_aie2p_output img8, img1;
-    struct amdoss_ir_diag diag;
+    struct kiln_ir_aie2p_output img8, img1;
+    struct kiln_ir_diag diag;
     memset(&img8, 0, sizeof(img8));
     memset(&img1, 0, sizeof(img1));
     memset(&diag, 0, sizeof(diag));
-    if (amdoss_ir_compile_source_aie2p(src8, &img8, &diag)) {
+    if (kiln_ir_compile_source_aie2p(src8, &img8, &diag)) {
         fprintf(stderr, "FAIL [npu_mv_8c] compile: %s\n", diag.message);
         return 1;
     }
-    if (amdoss_ir_compile_source_aie2p(src1, &img1, &diag)) {
+    if (kiln_ir_compile_source_aie2p(src1, &img1, &diag)) {
         fprintf(stderr, "FAIL [npu_mv_1c] compile: %s\n", diag.message);
-        amdoss_ir_aie2p_output_free(&img8);
+        kiln_ir_aie2p_output_free(&img8);
         return 1;
     }
 
     uint16_t *w_raw = malloc((size_t)ROWS8 * COLS * sizeof(uint16_t));
     uint16_t *ref = malloc((size_t)ROWS8 * sizeof(uint16_t));
     uint16_t x[64];
-    amdoss_npu_buffer *x_bo = NULL, *w8_bo = NULL, *y8_bo = NULL, *w1_bo = NULL, *y1_bo = NULL;
+    kiln_npu_buffer *x_bo = NULL, *w8_bo = NULL, *y8_bo = NULL, *w1_bo = NULL, *y1_bo = NULL;
     int rc = 1;
     if (!w_raw || !ref) goto done;
 
@@ -474,23 +474,23 @@ static int test_npu_8col_matvec_bench(amdoss_npu *npu) {
         ref[r] = float_to_bf16(sum);
     }
 
-    if (amdoss_npu_buffer_create(npu, sizeof(x), AMDOSS_NPU_BUFFER_SHMEM, &x_bo) ||
-        amdoss_npu_buffer_create(npu, (size_t)ROWS8 * COLS * 2u, AMDOSS_NPU_BUFFER_SHMEM, &w8_bo) ||
-        amdoss_npu_buffer_create(npu, (size_t)ROWS8 * 2u, AMDOSS_NPU_BUFFER_SHMEM, &y8_bo) ||
-        amdoss_npu_buffer_create(npu, (size_t)ROWS1 * COLS * 2u, AMDOSS_NPU_BUFFER_SHMEM, &w1_bo) ||
-        amdoss_npu_buffer_create(npu, (size_t)ROWS1 * 2u, AMDOSS_NPU_BUFFER_SHMEM, &y1_bo)) goto done;
+    if (kiln_npu_buffer_create(npu, sizeof(x), KILN_NPU_BUFFER_SHMEM, &x_bo) ||
+        kiln_npu_buffer_create(npu, (size_t)ROWS8 * COLS * 2u, KILN_NPU_BUFFER_SHMEM, &w8_bo) ||
+        kiln_npu_buffer_create(npu, (size_t)ROWS8 * 2u, KILN_NPU_BUFFER_SHMEM, &y8_bo) ||
+        kiln_npu_buffer_create(npu, (size_t)ROWS1 * COLS * 2u, KILN_NPU_BUFFER_SHMEM, &w1_bo) ||
+        kiln_npu_buffer_create(npu, (size_t)ROWS1 * 2u, KILN_NPU_BUFFER_SHMEM, &y1_bo)) goto done;
 
-    memcpy(amdoss_npu_buffer_map(x_bo), x, sizeof(x));
-    uint16_t *p8 = amdoss_npu_buffer_map(w8_bo);
+    memcpy(kiln_npu_buffer_map(x_bo), x, sizeof(x));
+    uint16_t *p8 = kiln_npu_buffer_map(w8_bo);
     for (uint32_t c = 0; c < ROWS8 / CHUNK; ++c)
         for (uint32_t k = 0; k < COLS; ++k)
             for (uint32_t j = 0; j < CHUNK; ++j)
                 p8[(c * COLS + k) * CHUNK + j] = w_raw[(size_t)(c * CHUNK + j) * COLS + k];
-    memcpy(amdoss_npu_buffer_map(w1_bo), p8, (size_t)ROWS1 * COLS * 2u);
+    memcpy(kiln_npu_buffer_map(w1_bo), p8, (size_t)ROWS1 * COLS * 2u);
 
-    uint16_t *y8 = amdoss_npu_buffer_map(y8_bo);
+    uint16_t *y8 = kiln_npu_buffer_map(y8_bo);
     memset(y8, 0xcd, (size_t)ROWS8 * 2u);
-    amdoss_npu_buffer *bos8[3] = { x_bo, w8_bo, y8_bo };
+    kiln_npu_buffer *bos8[3] = { x_bo, w8_bo, y8_bo };
     size_t szs8[3] = { sizeof(x), (size_t)ROWS8 * COLS * 2u, (size_t)ROWS8 * 2u };
     if (run_npu_compiled(npu, &img8, bos8, szs8, 3u)) goto done;
 
@@ -505,7 +505,7 @@ static int test_npu_8col_matvec_bench(amdoss_npu *npu) {
     double ms8 = 0.0, ms1 = 0.0;
     if (bench_npu_compiled(npu, &img8, bos8, szs8, 3u, 20, &ms8)) goto done;
 
-    amdoss_npu_buffer *bos1[3] = { x_bo, w1_bo, y1_bo };
+    kiln_npu_buffer *bos1[3] = { x_bo, w1_bo, y1_bo };
     size_t szs1[3] = { sizeof(x), (size_t)ROWS1 * COLS * 2u, (size_t)ROWS1 * 2u };
     if (bench_npu_compiled(npu, &img1, bos1, szs1, 3u, 20, &ms1)) goto done;
 
@@ -516,25 +516,25 @@ static int test_npu_8col_matvec_bench(amdoss_npu *npu) {
     rc = 0;
 done:
     free(w_raw); free(ref);
-    amdoss_npu_buffer_destroy(y1_bo);
-    amdoss_npu_buffer_destroy(w1_bo);
-    amdoss_npu_buffer_destroy(y8_bo);
-    amdoss_npu_buffer_destroy(w8_bo);
-    amdoss_npu_buffer_destroy(x_bo);
-    amdoss_ir_aie2p_output_free(&img1);
-    amdoss_ir_aie2p_output_free(&img8);
+    kiln_npu_buffer_destroy(y1_bo);
+    kiln_npu_buffer_destroy(w1_bo);
+    kiln_npu_buffer_destroy(y8_bo);
+    kiln_npu_buffer_destroy(w8_bo);
+    kiln_npu_buffer_destroy(x_bo);
+    kiln_ir_aie2p_output_free(&img1);
+    kiln_ir_aie2p_output_free(&img8);
     return rc;
 }
 
 int main(void) {
-    amdoss_npu *npu = NULL;
-    int rc = amdoss_npu_open(&npu, NULL);
+    kiln_npu *npu = NULL;
+    int rc = kiln_npu_open(&npu, NULL);
     if (rc == -ENODEV || rc == -ENOENT || rc == -EACCES) {
         fprintf(stderr, "SKIP: no usable AMDXDNA NPU (%s)\n", strerror(-rc));
         return 77;
     }
     if (rc != 0) {
-        fprintf(stderr, "amdoss_npu_open failed: %d\n", rc);
+        fprintf(stderr, "kiln_npu_open failed: %d\n", rc);
         return 1;
     }
 
@@ -545,6 +545,6 @@ int main(void) {
     if (!err) err = test_npu_8col_scalar_and_bf16(npu);
     if (!err) err = test_npu_8col_matvec_bench(npu);
 
-    amdoss_npu_close(npu);
+    kiln_npu_close(npu);
     return err;
 }

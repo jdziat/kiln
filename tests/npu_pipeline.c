@@ -3,7 +3,7 @@
  * either fence. This exercises command pipelining: the driver must hand out
  * distinct sequence numbers, both commands must reach ERT state 4, and each
  * output must reflect only its own input buffers. */
-#include "amdoss/npu.h"
+#include "kiln/npu.h"
 #include "npu_fixture_file.h"
 
 #include <errno.h>
@@ -26,7 +26,7 @@
 } while (0)
 
 struct slot {
-  amdoss_npu_buffer *x, *lut, *y, *instruction, *command;
+  kiln_npu_buffer *x, *lut, *y, *instruction, *command;
   uint64_t sequence;
   uint16_t input[ROWS * COLS];
   uint16_t expected[ROWS * COLS];
@@ -68,15 +68,15 @@ static uint16_t to_bf16_bits(float value)
 int main(void)
 {
   size_t pdi_size = 0, insts_size = 0;
-  uint8_t *pdi_data = amdoss_test_read_named_fixture("npu_rope_bf16.pdi", &pdi_size);
-  uint8_t *insts = amdoss_test_read_named_fixture("npu_rope_bf16.insts.bin", &insts_size);
-  amdoss_npu *npu = NULL;
-  amdoss_npu_buffer *pdi = NULL;
+  uint8_t *pdi_data = kiln_test_read_named_fixture("npu_rope_bf16.pdi", &pdi_size);
+  uint8_t *insts = kiln_test_read_named_fixture("npu_rope_bf16.insts.bin", &insts_size);
+  kiln_npu *npu = NULL;
+  kiln_npu_buffer *pdi = NULL;
   struct slot slots[COMMANDS];
   uint32_t context = 0;
   int result = 1;
 
-  int rc = amdoss_npu_open(&npu, NULL);
+  int rc = kiln_npu_open(&npu, NULL);
   if (rc == -ENODEV || rc == -ENOENT || rc == -EACCES) {
     fprintf(stderr, "SKIP: no usable AMDXDNA accelerator (%s)\n", strerror(-rc));
     result = 77;
@@ -86,42 +86,42 @@ int main(void)
     goto out;
 
   if (!pdi_data || !insts || !pdi_size || !insts_size || insts_size % 4) {
-    fprintf(stderr, "FAIL: fixture files not found (set AMDOSS_TEST_FIXTURES_DIR)\n");
+    fprintf(stderr, "FAIL: fixture files not found (set KILN_TEST_FIXTURES_DIR)\n");
     free(pdi_data);
     free(insts);
-    amdoss_npu_close(npu);
+    kiln_npu_close(npu);
     return 1;
   }
 
-  if (check_rc(amdoss_npu_buffer_create(npu, pdi_size, AMDOSS_NPU_BUFFER_DEVICE, &pdi),
+  if (check_rc(kiln_npu_buffer_create(npu, pdi_size, KILN_NPU_BUFFER_DEVICE, &pdi),
                "pdi buffer"))
     goto out;
-  memcpy(amdoss_npu_buffer_map(pdi), pdi_data, pdi_size);
-  if (check_rc(amdoss_npu_context_create(npu, COLUMNS, 0, &context), "context create"))
+  memcpy(kiln_npu_buffer_map(pdi), pdi_data, pdi_size);
+  if (check_rc(kiln_npu_context_create(npu, COLUMNS, 0, &context), "context create"))
     goto out;
-  struct amdoss_npu_cu cu = {.pdi = pdi, .function = 0};
-  if (check_rc(amdoss_npu_context_configure(npu, context, &cu, 1), "configure CU"))
+  struct kiln_npu_cu cu = {.pdi = pdi, .function = 0};
+  if (check_rc(kiln_npu_context_configure(npu, context, &cu, 1), "configure CU"))
     goto out;
 
   for (unsigned s = 0; s < COMMANDS; ++s) {
     struct slot *slot = &slots[s];
     memset(slot, 0, sizeof(*slot));
-    if (check_rc(amdoss_npu_buffer_create(npu, insts_size, AMDOSS_NPU_BUFFER_DEVICE,
+    if (check_rc(kiln_npu_buffer_create(npu, insts_size, KILN_NPU_BUFFER_DEVICE,
                                           &slot->instruction), "instruction buffer") ||
-        check_rc(amdoss_npu_buffer_create(npu, ROWS * COLS * 2, AMDOSS_NPU_BUFFER_SHMEM,
+        check_rc(kiln_npu_buffer_create(npu, ROWS * COLS * 2, KILN_NPU_BUFFER_SHMEM,
                                           &slot->x), "input buffer") ||
-        check_rc(amdoss_npu_buffer_create(npu, ROWS * COLS * 2, AMDOSS_NPU_BUFFER_SHMEM,
+        check_rc(kiln_npu_buffer_create(npu, ROWS * COLS * 2, KILN_NPU_BUFFER_SHMEM,
                                           &slot->lut), "lut buffer") ||
-        check_rc(amdoss_npu_buffer_create(npu, ROWS * COLS * 2, AMDOSS_NPU_BUFFER_SHMEM,
+        check_rc(kiln_npu_buffer_create(npu, ROWS * COLS * 2, KILN_NPU_BUFFER_SHMEM,
                                           &slot->y), "output buffer") ||
-        check_rc(amdoss_npu_buffer_create(npu, 4096, AMDOSS_NPU_BUFFER_COMMAND,
+        check_rc(kiln_npu_buffer_create(npu, 4096, KILN_NPU_BUFFER_COMMAND,
                                           &slot->command), "command buffer"))
       goto out;
   }
 
   for (unsigned s = 0; s < COMMANDS; ++s) {
     struct slot *slot = &slots[s];
-    memcpy(amdoss_npu_buffer_map(slot->instruction), insts, insts_size);
+    memcpy(kiln_npu_buffer_map(slot->instruction), insts, insts_size);
   }
 
   for (unsigned s = 0; s < COMMANDS; ++s) {
@@ -155,9 +155,9 @@ int main(void)
       }
     }
     /* Stage the packed inputs plus LUT built from the exact cos/sin tables. */
-    uint16_t *x_map = amdoss_npu_buffer_map(slot->x);
-    uint16_t *lut_map = amdoss_npu_buffer_map(slot->lut);
-    uint16_t *y_map = amdoss_npu_buffer_map(slot->y);
+    uint16_t *x_map = kiln_npu_buffer_map(slot->x);
+    uint16_t *lut_map = kiln_npu_buffer_map(slot->lut);
+    uint16_t *y_map = kiln_npu_buffer_map(slot->y);
     memcpy(x_map, slot->input, sizeof(slot->input));
     for (unsigned i = 0; i < ROWS; ++i) {
       for (unsigned j = 0; j < cols; j += 2) {
@@ -171,26 +171,26 @@ int main(void)
 
   for (unsigned s = 0; s < COMMANDS; ++s) {
     struct slot *slot = &slots[s];
-    uint32_t *words = amdoss_npu_buffer_map(slot->instruction);
+    uint32_t *words = kiln_npu_buffer_map(slot->instruction);
     size_t word_count = insts_size / 4;
     uint64_t addresses[3] = {
-      (uint64_t)(uintptr_t)amdoss_npu_buffer_map(slot->x),
-      (uint64_t)(uintptr_t)amdoss_npu_buffer_map(slot->lut),
-      (uint64_t)(uintptr_t)amdoss_npu_buffer_map(slot->y),
+      (uint64_t)(uintptr_t)kiln_npu_buffer_map(slot->x),
+      (uint64_t)(uintptr_t)kiln_npu_buffer_map(slot->lut),
+      (uint64_t)(uintptr_t)kiln_npu_buffer_map(slot->y),
     };
-    if (check_rc(amdoss_npu_transaction_resolve_ddr_patches(
+    if (check_rc(kiln_npu_transaction_resolve_ddr_patches(
                    words, &word_count, addresses, 3, UINT64_C(0x80000000)),
                  "resolve DDR patches"))
       goto out;
-    if (check_rc(amdoss_npu_buffer_sync(slot->x, 0, 0, ROWS * COLS * 2), "sync input") ||
-        check_rc(amdoss_npu_buffer_sync(slot->lut, 0, 0, ROWS * COLS * 2), "sync lut") ||
-        check_rc(amdoss_npu_buffer_sync(slot->y, 0, 0, ROWS * COLS * 2), "sync output"))
+    if (check_rc(kiln_npu_buffer_sync(slot->x, 0, 0, ROWS * COLS * 2), "sync input") ||
+        check_rc(kiln_npu_buffer_sync(slot->lut, 0, 0, ROWS * COLS * 2), "sync lut") ||
+        check_rc(kiln_npu_buffer_sync(slot->y, 0, 0, ROWS * COLS * 2), "sync output"))
       goto out;
-    if (check_rc(amdoss_npu_buffer_sync(slot->instruction, 0, 0,
+    if (check_rc(kiln_npu_buffer_sync(slot->instruction, 0, 0,
                                         word_count * sizeof(uint32_t)),
                  "sync instruction"))
       goto out;
-    uint64_t instruction_address = amdoss_npu_buffer_device_address(slot->instruction);
+    uint64_t instruction_address = kiln_npu_buffer_device_address(slot->instruction);
     uint32_t registers[5 + 6];
     registers[0] = 3;
     registers[1] = 0;
@@ -201,7 +201,7 @@ int main(void)
       registers[5 + i * 2] = (uint32_t)addresses[i];
       registers[6 + i * 2] = (uint32_t)(addresses[i] >> 32);
     }
-    if (check_rc(amdoss_npu_command_build_npu(slot->command, slot->instruction, 0,
+    if (check_rc(kiln_npu_command_build_npu(slot->command, slot->instruction, 0,
                                               registers, 11), "encode command"))
       goto out;
   }
@@ -209,12 +209,12 @@ int main(void)
   for (unsigned s = 0; s < COMMANDS; ++s) {
     struct slot *slot = &slots[s];
     uint32_t argument_bos[4] = {
-      amdoss_npu_buffer_handle(slot->instruction),
-      amdoss_npu_buffer_handle(slot->x),
-      amdoss_npu_buffer_handle(slot->lut),
-      amdoss_npu_buffer_handle(slot->y),
+      kiln_npu_buffer_handle(slot->instruction),
+      kiln_npu_buffer_handle(slot->x),
+      kiln_npu_buffer_handle(slot->lut),
+      kiln_npu_buffer_handle(slot->y),
     };
-    if (check_rc(amdoss_npu_submit(npu, context, amdoss_npu_buffer_handle(slot->command),
+    if (check_rc(kiln_npu_submit(npu, context, kiln_npu_buffer_handle(slot->command),
                                    argument_bos, 4, &slot->sequence), "submit"))
       goto out;
   }
@@ -226,18 +226,18 @@ int main(void)
 
   for (unsigned s = 0; s < COMMANDS; ++s) {
     struct slot *slot = &slots[s];
-    if (check_rc(amdoss_npu_wait(npu, context, slot->sequence, 60000), "wait"))
+    if (check_rc(kiln_npu_wait(npu, context, slot->sequence, 60000), "wait"))
       goto out;
     uint32_t state = 0;
-    if (check_rc(amdoss_npu_command_state(slot->command, &state), "command state"))
+    if (check_rc(kiln_npu_command_state(slot->command, &state), "command state"))
       goto out;
     if (state != 4) {
       fprintf(stderr, "command %u failed with ERT state %u\n", s, state);
       goto out;
     }
-    if (check_rc(amdoss_npu_buffer_sync(slot->y, 1, 0, ROWS * COLS * 2), "sync output"))
+    if (check_rc(kiln_npu_buffer_sync(slot->y, 1, 0, ROWS * COLS * 2), "sync output"))
       goto out;
-    const uint16_t *output = amdoss_npu_buffer_map(slot->y);
+    const uint16_t *output = kiln_npu_buffer_map(slot->y);
     for (size_t i = 0; i < ROWS * COLS; ++i) {
       float got = from_bf16(output[i]);
       float want = from_bf16(slot->expected[i]);
@@ -255,16 +255,16 @@ int main(void)
 out:
   if (npu) {
     if (context)
-      amdoss_npu_context_destroy(npu, context);
+      kiln_npu_context_destroy(npu, context);
     for (unsigned s = 0; s < COMMANDS; ++s) {
-      amdoss_npu_buffer_destroy(slots[s].command);
-      amdoss_npu_buffer_destroy(slots[s].y);
-      amdoss_npu_buffer_destroy(slots[s].lut);
-      amdoss_npu_buffer_destroy(slots[s].x);
-      amdoss_npu_buffer_destroy(slots[s].instruction);
+      kiln_npu_buffer_destroy(slots[s].command);
+      kiln_npu_buffer_destroy(slots[s].y);
+      kiln_npu_buffer_destroy(slots[s].lut);
+      kiln_npu_buffer_destroy(slots[s].x);
+      kiln_npu_buffer_destroy(slots[s].instruction);
     }
-    amdoss_npu_buffer_destroy(pdi);
-    amdoss_npu_close(npu);
+    kiln_npu_buffer_destroy(pdi);
+    kiln_npu_close(npu);
   }
   free(insts);
   free(pdi_data);

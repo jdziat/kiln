@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Runtime-sequence IR -> NPU instruction stream. The word layout is a direct
  * port of MLIR-AIE's lib/Targets/AIETargetNPU.cpp. */
-#include "amdoss/npu_insts.h"
+#include "kiln/npu_insts.h"
 
 #include <errno.h>
 #include <stdarg.h>
@@ -27,7 +27,7 @@ enum {
 #define ADDR_MASK 0xfffffu
 
 static _Thread_local char last_error[256];
-const char *amdoss_npu_insts_last_error(void) { return last_error; }
+const char *kiln_npu_insts_last_error(void) { return last_error; }
 
 static int fail(const char *fmt, ...) {
     va_list ap;
@@ -419,7 +419,7 @@ static int generate_terminated(const char *mlir, size_t size, const char *sequen
 
 /* The scanners use strstr, so the text must end in a NUL whatever the caller
  * passes. */
-int amdoss_npu_insts_generate(const char *input, size_t size, const char *sequence,
+int kiln_npu_insts_generate(const char *input, size_t size, const char *sequence,
                               void **out, size_t *out_size) {
     if (out) *out = NULL;
     if (out_size) *out_size = 0;

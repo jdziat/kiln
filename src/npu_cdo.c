@@ -6,7 +6,7 @@
  * register/BD field tables in XAie's xaie2pgbl_reginit.c. Keeping the two in
  * step is what lets the output compare byte for byte with the vendor
  * main_aie_cdo_init.bin / main_aie_cdo_enable.bin. */
-#include "amdoss/npu_cdo.h"
+#include "kiln/npu_cdo.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,7 +20,7 @@
 /* Diagnostics. */
 
 static _Thread_local char last_error[256];
-const char *amdoss_npu_cdo_last_error(void) { return last_error; }
+const char *kiln_npu_cdo_last_error(void) { return last_error; }
 
 static int fail(const char *fmt, ...) {
     va_list ap;
@@ -1440,13 +1440,13 @@ static int emit_enable(struct buf *b, struct model *m) {
     return 0;
 }
 
-int amdoss_npu_cdo_generate(enum amdoss_npu_cdo_kind kind, const char *mlir,
+int kiln_npu_cdo_generate(enum kiln_npu_cdo_kind kind, const char *mlir,
                             size_t size, void **out, size_t *out_size) {
     if (out) *out = NULL;
     if (out_size) *out_size = 0;
     last_error[0] = 0;
     if (!out || !out_size || !mlir) return -EINVAL;
-    if (kind != AMDOSS_NPU_CDO_INIT && kind != AMDOSS_NPU_CDO_ENABLE)
+    if (kind != KILN_NPU_CDO_INIT && kind != KILN_NPU_CDO_ENABLE)
         return fail("unknown CDO kind %d", (int)kind);
     if (size == SIZE_MAX) return -ENOMEM;
     char *copy = malloc(size + 1);
@@ -1458,7 +1458,7 @@ int amdoss_npu_cdo_generate(enum amdoss_npu_cdo_kind kind, const char *mlir,
     int rc = parse_ir(m, copy, size);
     if (!rc) {
         struct buf b = {0};
-        rc = (kind == AMDOSS_NPU_CDO_INIT) ? emit_init(&b, m) : emit_enable(&b, m);
+        rc = (kind == KILN_NPU_CDO_INIT) ? emit_init(&b, m) : emit_enable(&b, m);
         if (!rc) rc = finish(&b, out, out_size);
         free(b.v);
     }

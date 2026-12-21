@@ -12,8 +12,8 @@ def opof(form, w):
 def main():
     print("/* SPDX-License-Identifier: MIT */")
     print("/* Generated from llvm-mc for gfx1151 by tools/asm/gen_asm_tables.py. */")
-    print("#ifndef AMDOSS_ASM_TABLES_H")
-    print("#define AMDOSS_ASM_TABLES_H")
+    print("#ifndef KILN_ASM_TABLES_H")
+    print("#define KILN_ASM_TABLES_H")
     # Every opcode llvm-mc decodes, from a sweep of each opcode field, plus
     # the hand-listed probes (which also cover the VOP3 compare aliases).
     swept = {}
