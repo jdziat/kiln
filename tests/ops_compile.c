@@ -2,7 +2,7 @@
 /* Offline verification for libamdoss_ops and libamdoss_coll:
  *   1. Assembles & static-hazard-checks EVERY CDNA3 kernel in libamdoss_coll
  *      and libamdoss_ops with ZERO GPU required.
- *   2. Verifies bit-exact Salamander optimizer reference math (SplitMix64 RNG,
+ *   2. Verifies bit-exact optimizer reference math (SplitMix64 RNG,
  *      BF16+SR, 8-bit sqrt-companded SR, 4-bit ZIP-SR, NF4, Polar Express
  *      coefficients, Cautious Weight Decay). */
 #include <amdoss/coll.h>
@@ -13,7 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static int check_salamander_parity(void) {
+static int check_optimizer_math_parity(void) {
     /* Verify FNV-1a parameter salt and SplitMix64 counter RNG determinism. */
     uint32_t salt = amdoss_opt_name_salt("blk.0.ffn_gate.weight");
     uint32_t h = 2166136261u;
@@ -120,9 +120,9 @@ int main(void) {
         return 1;
     }
 
-    if (check_salamander_parity() != 0) return 1;
+    if (check_optimizer_math_parity() != 0) return 1;
 
-    printf("PASS: offline verification succeeded (coll=%u kernels, ops=%u/%u kernels assembled & 0 hazards, Salamander parity bit-exact)\n",
+    printf("PASS: offline verification succeeded (coll=%u kernels, ops=%u/%u kernels assembled & 0 hazards, optimizer math parity bit-exact)\n",
            coll_k, rep.assembled_ok, rep.total_kernels);
     return 0;
 }

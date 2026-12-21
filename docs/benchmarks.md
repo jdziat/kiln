@@ -115,7 +115,7 @@ Measured back-to-back on the exact same **AMD Instinct MI325X** (`gfx942`, 304 C
 
 ## 3. Frontier Training, QAT & RLVR Primitives (`libamdoss_coll` & `libamdoss_ops`)
 
-Measured live on **2× AMD Instinct MI325X** (`gfx942`, `64,000 MB/s` direct XGMI mesh, `hive=0x9e850546694c991b`, `KFD_IOC_QUEUE_TYPE_SDMA_XGMI` + CDNA3 128-bit peer-load GPU reduction active). All 70 embedded CDNA3 kernels (`3` collective + `67` training/QAT/RLVR) assemble cleanly with `0` static hazards and pass `118/118` CTests (including `512/512` bit-exact `SplitMix64` `BF16+SR` parity against Salamander's `ggml-opt-step.h` reference and `ops-train-e2e`).
+Measured live on **2× AMD Instinct MI325X** (`gfx942`, `64,000 MB/s` direct XGMI mesh, `hive=0x9e850546694c991b`, `KFD_IOC_QUEUE_TYPE_SDMA_XGMI` + CDNA3 128-bit peer-load GPU reduction active). All 70 embedded CDNA3 kernels (`3` collective + `67` training/QAT/RLVR) assemble cleanly with `0` static hazards and pass the full CTest suite (including `512/512` bit-exact `SplitMix64` `BF16+SR` parity against the inline CPU reference math and `ops-train-e2e`).
 
 ### End-to-End 2× MI325X Training, QAT & RLVR Validation (`ops-train-e2e`)
 
@@ -136,6 +136,10 @@ Validates a complete GPU-resident Transformer-MoE+LoRA LM (`V=64, D=128, Hq=4, H
 | `amdoss_coll_allreduce_f32` (standard VRAM + 5 TB/s compute staging) | `64 MiB` | **`1,408.9 µs`** | **`47.63 GB/s`** busbw |
 | `amdoss_coll_allgather` (parallel `SDMA_XGMI`) | `64 MiB / rank` | **`3,709.5 µs`** | **`18.09 GB/s`** peer bw |
 | `amdoss_coll_ep_alltoall_v` (32 MiB local + 32 MiB remote/rank) | `64 MiB / rank` | **`1,842.6 µs`** | **`36.42 GB/s`** algbw |
+| `amdoss_coll_ipc_allgather` (cross-process KFD dma-buf) | `64 MiB` / `128 MiB` | **`700 µs`** / **`1,410 µs`** | **`95.64 GB/s`** / **`95.18 GB/s`** |
+| `amdoss_coll_ipc_reduce_scatter_f32` (cross-process KFD dma-buf) | `16 MiB` | **`200 µs`** | **`82.48 GB/s`** |
+| `amdoss_coll_ipc_allreduce_f32` (cross-process KFD dma-buf) | `64 MiB` / `128 MiB` | **`1,430 µs`** / **`2,860 µs`** | **`47.00 GB/s`** algbw |
+| `amdoss_coll_ipc_broadcast` (cross-process KFD dma-buf) | `64 MiB` | **`1,580 µs`** | **`42.45 GB/s`** |
 
 ### CDNA3 Training, Optimizer, QAT & RLVR Primitives (`libamdoss_ops`)
 
@@ -158,7 +162,7 @@ Validates a complete GPU-resident Transformer-MoE+LoRA LM (`V=64, D=128, Hq=4, H
 | `amdoss_ops_decode_q4_gemv` (`PM4_IB` graph replay) | `4096 × 4096` Q4 | **`25.5 µs`** | **`411.5 GB/s`** |
 | `amdoss_ops_decode_ffn_q4_swiglu` (`PM4_IB` graph replay) | `14336 × 4096` Q4 Gate+Up+SwiGLU | **`75.4 µs`** | **`973.1 GB/s`** |
 
-See [Training Primitives](training-primitives.md) for the full API reference and Salamander / Zephra integration mapping.
+See [Training Primitives](training-primitives.md) for the full API reference and pipeline integration mapping.
 
 ## 4. End-to-End LLM Inference (`AMDOSS0` Backend in `llama.cpp`)
 

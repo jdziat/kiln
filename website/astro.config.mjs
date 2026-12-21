@@ -81,6 +81,7 @@ export default defineConfig({
           label: 'Runtime & APIs',
           items: [
             { label: 'Runtime & Graph API (C11)', slug: 'docs/runtime-api' },
+            { label: 'CDNA3 Training & Collectives', slug: 'docs/training-primitives' },
             { label: 'CLI reference', slug: 'docs/cli-reference' },
             { label: 'Python bindings', slug: 'docs/python-bindings' },
           ],
@@ -88,7 +89,7 @@ export default defineConfig({
         {
           label: 'Toolchains & Drivers',
           items: [
-            { label: 'Kernel toolchain (GFX11 & AIE2P)', slug: 'docs/kernel-toolchain' },
+            { label: 'Kernel toolchain (GFX11, CDNA3 & AIE2P)', slug: 'docs/kernel-toolchain' },
             { label: 'Kernel drivers', slug: 'docs/drivers' },
             { label: 'Vendored UAPI headers', slug: 'docs/vendored-uapi' },
           ],

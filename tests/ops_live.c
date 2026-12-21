@@ -552,7 +552,7 @@ static int test_attn_norm_mod(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     return fail;
 }
 
-/* 4. Bit-Exact Salamander Optimizers (AdamW BF16+SR, 8-bit, 4-bit ZIP-SR, Polar Express Dion3) */
+/* 4. Bit-Exact Quantized & Polar Express Optimizers (AdamW BF16+SR, 8-bit, 4-bit ZIP-SR, Dion3) */
 static int test_optimizers(amdoss_gpu *gpu, amdoss_ops_ctx *ctx) {
     /* 4a. Bit-exact AdamW BF16+SR parity against CPU amdoss_opt_sr_rand()! */
     const uint32_t N = 512;
