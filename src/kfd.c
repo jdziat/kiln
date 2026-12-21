@@ -34,9 +34,25 @@
 
 #define KFD_VA_ALIGN 0x10000ULL /* 64 KiB VA allocation alignment */
 #define KFD_DOORBELL_PAGE_BYTES 8192u
-#define KFD_DISPATCH_TIMEOUT_SEC 10u
+#define KFD_DEFAULT_TIMEOUT_MS 120000u
+#define KFD_MIN_TIMEOUT_MS 1000u
+#define KFD_MAX_TIMEOUT_MS 3600000u
 #define KFD_SDMA_MAX_COPY_BYTES 0x400000u /* 4 MiB per SDMA 6.0 COPY_LINEAR */
 #define KFD_SDMA_FENCE_OFFSET 64u         /* separate cache line from wptr/rptr */
+
+uint32_t kiln_kfd_default_timeout_ms(void) {
+  const char *env = getenv("KILN_WAIT_TIMEOUT_MS");
+  if (env && env[0] >= '0' && env[0] <= '9') {
+    char *end = NULL;
+    errno = 0;
+    unsigned long v = strtoul(env, &end, 10);
+    if (errno == 0 && end && *end == '\0' &&
+        v >= KFD_MIN_TIMEOUT_MS && v <= KFD_MAX_TIMEOUT_MS) {
+      return (uint32_t)v;
+    }
+  }
+  return KFD_DEFAULT_TIMEOUT_MS;
+}
 
 /* Free-list range for coalescing GPUVM virtual address reclamation. */
 struct kfd_va_range {
@@ -1224,7 +1240,7 @@ static int kfd_prepare_scratch(kiln_kfd_queue *queue, uint32_t per_thread) {
   if (queue->scratch) {
     /* Wait for any in-flight dispatches before replacing the scratch buffer. */
     if (queue->retired_dispatches != queue->amd_queue->write_dispatch_id) {
-      int wrc = kiln_kfd_queue_wait_idle(queue, KFD_DISPATCH_TIMEOUT_SEC * 1000u);
+      int wrc = kiln_kfd_queue_wait_idle(queue, kiln_kfd_default_timeout_ms());
       if (wrc) return wrc;
     }
     kiln_kfd_buffer_free(queue->scratch);
@@ -1469,7 +1485,7 @@ int kiln_kfd_dispatch_batch(kiln_kfd_queue *queue,
     uint64_t dispatch_id = queue->amd_queue->write_dispatch_id;
     if (dispatch_id < queue->retired_dispatches ||
         dispatch_id - queue->retired_dispatches >= queue->ring_entries - 1u) {
-      int wrc = kiln_kfd_queue_wait_idle(queue, 10000u);
+      int wrc = kiln_kfd_queue_wait_idle(queue, kiln_kfd_default_timeout_ms());
       if (wrc) return wrc;
       dispatch_id = queue->amd_queue->write_dispatch_id;
     }
@@ -1533,7 +1549,7 @@ int kiln_kfd_submit_pm4_ib(kiln_kfd_queue *queue,
   uint64_t dispatch_id = queue->amd_queue->write_dispatch_id;
   if (dispatch_id < queue->retired_dispatches ||
       dispatch_id - queue->retired_dispatches >= queue->ring_entries - 1u) {
-    int wrc = kiln_kfd_queue_wait_idle(queue, 10000u);
+    int wrc = kiln_kfd_queue_wait_idle(queue, kiln_kfd_default_timeout_ms());
     if (wrc) return wrc;
     dispatch_id = queue->amd_queue->write_dispatch_id;
   }
@@ -1593,7 +1609,7 @@ int kiln_kfd_dispatch(kiln_kfd_queue *queue, const struct kiln_kfd_dispatch *d) 
   int rc = kfd_enqueue_dispatch(queue, d, queue->signal->address, 0, &dispatch_id);
   if (rc) return rc;
 
-  rc = wait_signal_value(queue->signal_ptr, 0, KFD_DISPATCH_TIMEOUT_SEC * 1000u);
+  rc = wait_signal_value(queue->signal_ptr, 0, kiln_kfd_default_timeout_ms());
   if (rc == -ETIMEDOUT) {
     queue->timed_out = 1;
     return rc;
@@ -1798,7 +1814,7 @@ static int sdma_submit_batch(kiln_kfd_queue *queue, uint64_t src, uint64_t dst,
      * batch, drain first so the ring never overwrites unconsumed packets. */
     if ((uint32_t)__atomic_load_n(queue->fence_mem, __ATOMIC_ACQUIRE) !=
         (uint32_t)queue->sdma_seq) {
-      int wrc = kiln_kfd_sdma_wait_idle(queue, KFD_DISPATCH_TIMEOUT_SEC * 1000u);
+      int wrc = kiln_kfd_sdma_wait_idle(queue, kiln_kfd_default_timeout_ms());
       if (wrc) return wrc;
     }
 
@@ -1840,7 +1856,7 @@ static int sdma_submit_batch(kiln_kfd_queue *queue, uint64_t src, uint64_t dst,
     __atomic_store_n(queue->doorbell, wptr_bytes, __ATOMIC_RELEASE);
 
     if (remaining > 0 || wait_after_last) {
-      int wrc = kiln_kfd_sdma_wait_idle(queue, KFD_DISPATCH_TIMEOUT_SEC * 1000u);
+      int wrc = kiln_kfd_sdma_wait_idle(queue, kiln_kfd_default_timeout_ms());
       if (wrc) return wrc;
     }
   }
