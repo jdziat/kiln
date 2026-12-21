@@ -60,7 +60,7 @@ static int write_all(const char *path, const void *data, size_t size) {
 static void usage(const char *argv0, FILE *stream) {
     fprintf(stream,
             "usage: %s [options] <input.k>\n"
-            "  --target <tgt>     Target: gfx1151 (default), gfx1100..gfx1150, gfx908/gfx90a/gfx942/gfx950, or aie2p\n"
+            "  --target <tgt>     Target: gfx1151 (default), gfx1100..gfx1150, gfx1200/gfx1201, gfx908/gfx90a/gfx942/gfx950, or aie2p\n"
             "  -o <file>          Output code object (.co) or text output for --emit-*\n"
             "  --pdi <file>       Output PDI file (for --target aie2p)\n"
             "  --insts <file>     Output insts.bin file (for --target aie2p)\n"

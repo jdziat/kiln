@@ -2,6 +2,15 @@
 
 All notable changes to `kiln` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **AMD RDNA4 (`gfx1200` / `gfx1201`, GFX12) full-stack cleanroom support:**
+  - **Cleanroom GFX12 AMDGCN assembler & AMDHSA ELF64 writer (`include/kiln/asm.h`, `src/asm_gfx12.c`, `src/asm_gfx12_*_tables.h`, `src/asm.c`, `src/codeobj.c`, `tests/asm_gfx12_encode.c`):** Added `KILN_ISA_GFX12`, full RDNA4 instruction encoder (SOPP split waits `s_wait_{loadcnt,storecnt,samplecnt,bvhcnt,expcnt,dscnt,kmcnt,loadcnt_dscnt,storecnt_dscnt,alu,idle}`, split barriers `s_barrier_{signal,wait,leave}`, `ttmp0..ttmp15` SGPRs, VOP1/VOP2/VOPC/VOP3/VOP3P including RDNA4 4-VGPR `v_wmma_f32_16x16x16_{f16,bf16,fp8,bf8,iu8,iu4}`, DPP, 64-bit SMEM with 7-bit opcodes and `th:`/`scope:`, 96-bit 3-dword VFLAT/VSCRATCH/VGLOBAL with 24-bit signed offsets, `th:`/`scope:`, returning/non-returning atomics, and zero-operand `global_{inv,wb,wbinv}`, DS), and `gfx1200` (`0x48`) / `gfx1201` (`0x4e`) ELF64 kernel descriptors (`compute_pgm_rsrc1 = 0xe00c0000 | (vgpr_blocks & 0xFF)`). Verified `307/307` encodings byte-for-byte against ROCm LLVM 22 `llvm-mc -mcpu=gfx1201`.
+  - **Cleanroom GFX12 IR compiler & static hazard checker (`src/ir_gfx11.c`, `src/ir_gfx11_hazard.c`, `tools/kiln_cc.c`, `tests/ir_compile.c`, `tests/ir_gfx12_live.c`):** Added `gfx1200`/`gfx1201` lowering in `libkiln_ir`, `kiln-cc`, and Python `@kiln.kernel(target="gfx1201")` with architected `ttmp9`/`ttmp7` workgroup-ID prologue, split waits/barriers, `TH_ATOMIC_RETURN` atomics, native 4-VGPR RDNA4 WMMA `f16`/`bf16` fragments + contiguous-half output layout, and static hazard checking for all GFX12 wait/barrier ops.
+  - **SDMA 7.0 & `kiln-bench` GFX12 support (`src/gpu.c`, `tools/kiln_bench.c`, `tests/gpu_smoke.c`):** Enabled SDMA 7.0 (`hw_ip_version == 7.0`) linear copy & fill, added `NOOP_GFX12_SRC` auto-detection in `kiln-bench`, and relaxed idle SCLK check for low-power RDNA4 clocks.
+  - **Live Radeon AI PRO R9700 (`gfx1201`, 64 CUs, 32 GiB VRAM, SDMA 7.0) validation:** `121/121` Release CTests and `7/7` ASan+UBSan suites passed (`vadd`, `q8_matvec`, LDS+`s_barrier_signal/wait`+atomic, global f16 WMMA, LDS bf16 WMMA, `kiln_gpu_graph` replay, Python `@kiln.kernel(target="gfx1201")`, and `kiln-bench`: `479 µs` in-memory assemble, `5.37 µs/kernel` chained async AQL, `53.01 GB/s` SDMA 7.0 copy).
+
 ## [1.0.0] - 2026-12-21
 
 ### Changed

@@ -53,6 +53,17 @@ static const char NOOP_GFX942_SRC[] =
     "  s_endpgm\n"
     ".end_kernel\n";
 
+static const char NOOP_GFX12_SRC[] =
+    ".target gfx1201\n"
+    ".kernel noop\n"
+    "  .vgprs 8\n"
+    "  .sgprs 8\n"
+    "  .kernarg_size 8\n"
+    "  .max_workgroup_size 64\n"
+    "  .arg global_buffer 0 8\n"
+    "  s_endpgm\n"
+    ".end_kernel\n";
+
 static void bench_gpu(int iters) {
     kiln_gpu *gpu = NULL;
     if (kiln_gpu_open(NULL, &gpu) != 0) {
@@ -67,8 +78,9 @@ static void bench_gpu(int iters) {
     struct kiln_gpu_ip_info comp_ip = {0};
     (void)kiln_gpu_ip_info(gpu, AMDGPU_HW_IP_COMPUTE, 0, &comp_ip);
     int is_gfx9 = (comp_ip.major == 9);
-    const char *isa_label = is_gfx9 ? "GFX942" : "GFX11";
-    const char *noop_src = is_gfx9 ? NOOP_GFX942_SRC : NOOP_GFX11_SRC;
+    int is_gfx12 = (comp_ip.major == 12);
+    const char *isa_label = is_gfx9 ? "GFX942" : is_gfx12 ? "GFX12" : "GFX11";
+    const char *noop_src = is_gfx9 ? NOOP_GFX942_SRC : is_gfx12 ? NOOP_GFX12_SRC : NOOP_GFX11_SRC;
     uint32_t wave = is_gfx9 ? 64u : 32u;
 
     printf("\n--- GPU Benchmarks (PCI %04x:%04x, %s, %u CUs, %.0f MHz) ---\n",

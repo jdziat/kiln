@@ -227,18 +227,62 @@ int kiln_gfx11_check_hazards(const char *asm_source,
             }
             continue;
         }
-        if (strcmp(mnem, "s_waitcnt_depctr") == 0) {
+        if (strcmp(mnem, "s_waitcnt_depctr") == 0 || strcmp(mnem, "s_wait_alu") == 0) {
             if (strstr(rest, "depctr_va_sdst(0)") || strstr(rest, "0x0")) {
                 memset(valu_s_pending, 0, sizeof(valu_s_pending));
             }
             continue;
         }
-        if (strcmp(mnem, "s_barrier") == 0) {
+        /* GFX12 split wait counters & s_wait_idle. */
+        if (strcmp(mnem, "s_wait_loadcnt") == 0) {
+            unsigned keep = (unsigned)strtoul(rest, NULL, 0);
+            vmcnt_fifo_trim(vmcnt_q, &vmcnt_q_len, keep);
+            continue;
+        }
+        if (strcmp(mnem, "s_wait_storecnt") == 0) {
+            if (strtoul(rest, NULL, 0) == 0ul) vscnt_pending = 0;
+            continue;
+        }
+        if (strcmp(mnem, "s_wait_dscnt") == 0) {
+            if (strtoul(rest, NULL, 0) == 0ul)
+                memset(lgkm_v_pending, 0, sizeof(lgkm_v_pending));
+            continue;
+        }
+        if (strcmp(mnem, "s_wait_kmcnt") == 0) {
+            if (strtoul(rest, NULL, 0) == 0ul)
+                memset(lgkm_s_pending, 0, sizeof(lgkm_s_pending));
+            continue;
+        }
+        if (strcmp(mnem, "s_wait_loadcnt_dscnt") == 0) {
+            unsigned v = (unsigned)strtoul(rest, NULL, 0);
+            vmcnt_fifo_trim(vmcnt_q, &vmcnt_q_len, (v >> 4) & 0x3Fu);
+            if ((v & 0xFu) == 0u) memset(lgkm_v_pending, 0, sizeof(lgkm_v_pending));
+            continue;
+        }
+        if (strcmp(mnem, "s_wait_storecnt_dscnt") == 0) {
+            unsigned v = (unsigned)strtoul(rest, NULL, 0);
+            if (((v >> 4) & 0x3Fu) == 0u) vscnt_pending = 0;
+            if ((v & 0xFu) == 0u) memset(lgkm_v_pending, 0, sizeof(lgkm_v_pending));
+            continue;
+        }
+        if (strcmp(mnem, "s_wait_idle") == 0) {
+            vmcnt_q_len = 0u;
+            vscnt_pending = 0;
+            memset(lgkm_v_pending, 0, sizeof(lgkm_v_pending));
+            memset(lgkm_s_pending, 0, sizeof(lgkm_s_pending));
+            memset(valu_s_pending, 0, sizeof(valu_s_pending));
+            continue;
+        }
+        if (strcmp(mnem, "s_barrier") == 0 || strcmp(mnem, "s_barrier_signal") == 0) {
             if (vscnt_pending) {
                 record_hazard(out_hazards, max_hazards, out_count,
                               KILN_GFX11_HAZARD_VSCNT, line_no, "vscnt",
-                              "s_barrier executed with outstanding global/scratch stores (missing s_waitcnt_vscnt null, 0)");
+                              "%s executed with outstanding global/scratch stores (missing storecnt/vscnt wait)",
+                              mnem);
             }
+            continue;
+        }
+        if (strcmp(mnem, "s_barrier_wait") == 0 || strcmp(mnem, "s_barrier_leave") == 0) {
             continue;
         }
 

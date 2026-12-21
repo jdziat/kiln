@@ -506,6 +506,48 @@ int main(void) {
     CHECK(kiln_ir_compile_source_gfx11(src_bar_before_cont, "gfx1151", &uco, &uco_sz, NULL, &bad_diag) != 0,
           "barrier before divergent continue in same loop must be rejected");
 
-    printf("ir-compile: all offline GFX11 & AIE2P compiler checks passed\n");
+    /* GFX12 (RDNA4, gfx1200 / gfx1201) offline compiler + hazard checks:
+     * ttmp9 workgroup_id.x, split wait counters, s_barrier_signal/wait,
+     * TH_ATOMIC_RETURN, and 4-VGPR RDNA4 WMMA operands. */
+    const char *src_gfx12_wmma =
+        "kernel g12_wmma(global const f16* a, global const f16* bt, global f32* c, global u32* cnt) workgroup(32) {\n"
+        "  shared f16 sa[256];\n"
+        "  lane u32 tid = lane_id.x;\n"
+        "  uniform u32 wg = workgroup_id.x;\n"
+        "  for (uniform u32 k = 0u; k < 256u; k += 32u) { sa[k + tid] = a[k + tid]; }\n"
+        "  c[tid] = 0.0f;\n"
+        "  barrier();\n"
+        "  lane f16x16 fa = frag_load_shared_f16x16(sa, 0u, 16u);\n"
+        "  lane f16x16 fb = frag_load_f16x16(bt, 0u, 16u);\n"
+        "  lane f32x8 acc = frag_zero_f32x8();\n"
+        "  acc = wmma_f32_16x16x16(fa, fb, acc);\n"
+        "  frag_store_f32x8(c, wg * 256u, 16u, acc);\n"
+        "  lane u32 prev = atomic_add(cnt, 0u, 1u);\n"
+        "  if (prev == 999999u) { c[0u] = 0.0f; }\n"
+        "}\n";
+    const char *g12_tgts[2] = { "gfx1200", "gfx1201" };
+    for (int gi = 0; gi < 2; ++gi) {
+        uco = NULL; uco_sz = 0u; uasm = NULL;
+        memset(&bad_diag, 0, sizeof(bad_diag));
+        CHECK(kiln_ir_compile_source_gpu(src_gfx12_wmma, g12_tgts[gi], &uco, &uco_sz, &uasm, &bad_diag) == 0,
+              "GFX12 WMMA+LDS+barrier+atomic kernel must compile with 0 hazards");
+        CHECK(uco != NULL && uco_sz > 256u && uco[0] == 0x7fu && uco[1] == 'E',
+              "GFX12 output must be a valid ELF64 code object");
+        CHECK(uasm != NULL &&
+              strstr(uasm, "ttmp9") != NULL &&
+              strstr(uasm, "s_wait_kmcnt 0") != NULL &&
+              strstr(uasm, "s_wait_dscnt 0") != NULL &&
+              strstr(uasm, "s_wait_loadcnt") != NULL &&
+              strstr(uasm, "s_wait_storecnt 0") != NULL &&
+              strstr(uasm, "s_barrier_signal -1") != NULL &&
+              strstr(uasm, "s_barrier_wait -1") != NULL &&
+              strstr(uasm, "th:TH_ATOMIC_RETURN") != NULL &&
+              strstr(uasm, "v_wmma_f32_16x16x16_f16") != NULL,
+              "GFX12 emitted assembly must use native RDNA4 instructions");
+        kiln_ir_free(uco);
+        kiln_ir_free(uasm);
+    }
+
+    printf("ir-compile: all offline GFX11, GFX12 & AIE2P compiler checks passed\n");
     return 0;
 }
