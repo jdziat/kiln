@@ -816,6 +816,85 @@ int amdoss_kfd_buffer_map_peer(amdoss_kfd_buffer *buffer, amdoss_kfd *peer) {
   return 0;
 }
 
+int amdoss_kfd_buffer_export_dmabuf(amdoss_kfd_buffer *buffer, int *out_fd) {
+  if (!buffer || !buffer->kfd || check_kfd(buffer->kfd) || !out_fd) return -EINVAL;
+  *out_fd = -1;
+  struct kfd_ioctl_export_dmabuf_args exp;
+  memset(&exp, 0, sizeof(exp));
+  exp.handle = buffer->handle;
+  exp.flags = (uint32_t)(O_RDWR | O_CLOEXEC);
+  int rc = call_ioctl(buffer->kfd->fd, AMDKFD_IOC_EXPORT_DMABUF, &exp);
+  if (rc) return rc;
+  *out_fd = (int)exp.dmabuf_fd;
+  return 0;
+}
+
+int amdoss_kfd_buffer_import_dmabuf(amdoss_kfd *kfd, int dmabuf_fd,
+                                    amdoss_kfd_buffer **out) {
+  if (!out) return -EINVAL;
+  *out = NULL;
+  if (check_kfd(kfd) || dmabuf_fd < 0) return -EINVAL;
+
+  struct kfd_ioctl_get_dmabuf_info_args info;
+  memset(&info, 0, sizeof(info));
+  info.dmabuf_fd = (uint32_t)dmabuf_fd;
+  int rc = call_ioctl(kfd->fd, AMDKFD_IOC_GET_DMABUF_INFO, &info);
+  if (rc) return rc;
+  if (!info.size) return -EINVAL;
+
+  uint64_t size = align_up_u64(info.size, 4096ULL);
+  uint64_t va = 0, va_size = 0;
+  rc = kfd_va_alloc(kfd, size, &va, &va_size);
+  if (rc) return rc;
+
+  struct kfd_ioctl_import_dmabuf_args imp;
+  memset(&imp, 0, sizeof(imp));
+  imp.va_addr = va;
+  imp.gpu_id = kfd->gpu_id;
+  imp.dmabuf_fd = (uint32_t)dmabuf_fd;
+  rc = call_ioctl(kfd->fd, AMDKFD_IOC_IMPORT_DMABUF, &imp);
+  if (rc) {
+    kfd_va_free(kfd, va, va_size);
+    return rc;
+  }
+
+  uint32_t device = kfd->gpu_id;
+  struct kfd_ioctl_map_memory_to_gpu_args map;
+  memset(&map, 0, sizeof(map));
+  map.handle = imp.handle;
+  map.device_ids_array_ptr = (uint64_t)(uintptr_t)&device;
+  map.n_devices = 1;
+  rc = call_ioctl(kfd->fd, AMDKFD_IOC_MAP_MEMORY_TO_GPU, &map);
+  if (rc || map.n_success != 1 || map.n_devices != 1) {
+    struct kfd_ioctl_free_memory_of_gpu_args free_args = {.handle = imp.handle};
+    (void)call_ioctl(kfd->fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &free_args);
+    kfd_va_free(kfd, va, va_size);
+    return rc ? rc : -EIO;
+  }
+
+  amdoss_kfd_buffer *buffer = calloc(1, sizeof(*buffer));
+  if (!buffer) {
+    struct kfd_ioctl_unmap_memory_from_gpu_args umap = {
+        .handle = imp.handle,
+        .device_ids_array_ptr = (uint64_t)(uintptr_t)&device,
+        .n_devices = 1};
+    (void)call_ioctl(kfd->fd, AMDKFD_IOC_UNMAP_MEMORY_FROM_GPU, &umap);
+    struct kfd_ioctl_free_memory_of_gpu_args free_args = {.handle = imp.handle};
+    (void)call_ioctl(kfd->fd, AMDKFD_IOC_FREE_MEMORY_OF_GPU, &free_args);
+    kfd_va_free(kfd, va, va_size);
+    return -ENOMEM;
+  }
+  buffer->kfd = kfd;
+  buffer->handle = imp.handle;
+  buffer->size = size;
+  buffer->va_alloc_size = va_size;
+  buffer->address = va;
+  buffer->next = kfd->buffers;
+  kfd->buffers = buffer;
+  *out = buffer;
+  return 0;
+}
+
 void *amdoss_kfd_buffer_map(amdoss_kfd_buffer *buffer) {
   return buffer ? buffer->mapping : NULL;
 }
