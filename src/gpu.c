@@ -60,6 +60,11 @@ struct kiln_gpu {
     uint32_t xcc_barrier_xccs;
     /* Active AQL graph capture (if non-NULL, async KFD launches are recorded). */
     struct kiln_gpu_graph *capturing_graph;
+    /* Newly-mapped BOs whose PTEs must be flushed via DRM CS before KFD touches them
+     * (required by ROCm amdgpu-dkms where AMDGPU_VA_OP_MAP defers PTE writes). */
+    kiln_gpu_buffer *vm_dirty[64];
+    uint32_t vm_dirty_count;
+    int vm_flushing;
 };
 
 struct gpu_graph_pm4_node {
@@ -711,6 +716,29 @@ static uint32_t gpu_default_vm_mtype(void) {
     return AMDGPU_VM_MTYPE_RW;
 }
 
+static int gpu_flush_vm(kiln_gpu *gpu);
+
+static int gpu_mark_vm_dirty(kiln_gpu *gpu, kiln_gpu_buffer *buffer) {
+    if (!gpu || !buffer || gpu->vm_flushing) return 0;
+    if (gpu->vm_dirty_count >= 64u) {
+        int r = gpu_flush_vm(gpu);
+        if (r) return r;
+    }
+    if (gpu->vm_dirty_count >= 64u) return -ENOSPC;
+    gpu->vm_dirty[gpu->vm_dirty_count++] = buffer;
+    return 0;
+}
+
+static void gpu_unmark_vm_dirty(kiln_gpu *gpu, kiln_gpu_buffer *buffer) {
+    if (!gpu || !buffer) return;
+    for (uint32_t i = 0; i < gpu->vm_dirty_count; ++i) {
+        if (gpu->vm_dirty[i] == buffer) {
+            gpu->vm_dirty[i] = gpu->vm_dirty[--gpu->vm_dirty_count];
+            return;
+        }
+    }
+}
+
 static int gpu_buffer_alloc_mtype(kiln_gpu *gpu, uint64_t size, enum kiln_gpu_heap heap,
                                   uint32_t mtype_flags, kiln_gpu_buffer **out) {
     if (!out || !size || check_gpu(gpu)) return -EINVAL;
@@ -722,6 +750,12 @@ static int gpu_buffer_alloc_mtype(kiln_gpu *gpu, uint64_t size, enum kiln_gpu_he
     if (heap == KILN_GPU_HEAP_GTT) {
         request.in.domains = AMDGPU_GEM_DOMAIN_GTT;
         request.in.domain_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
+    } else if (heap == KILN_GPU_HEAP_GTT_COHERENT) {
+        request.in.domains = AMDGPU_GEM_DOMAIN_GTT;
+        request.in.domain_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED |
+                                  AMDGPU_GEM_CREATE_COHERENT |
+                                  AMDGPU_GEM_CREATE_UNCACHED;
+        mtype_flags = AMDGPU_VM_MTYPE_UC;
     } else if (heap == KILN_GPU_HEAP_VRAM) {
         request.in.domains = AMDGPU_GEM_DOMAIN_VRAM;
         request.in.domain_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
@@ -742,7 +776,7 @@ static int gpu_buffer_alloc_mtype(kiln_gpu *gpu, uint64_t size, enum kiln_gpu_he
                           AMDGPU_VM_PAGE_WRITEABLE |
                           AMDGPU_VM_PAGE_EXECUTABLE;
     r = map_gpu_va(gpu, buffer->handle, size, base_flags | mtype_flags, &buffer->va);
-    if (r && mtype_flags != AMDGPU_VM_MTYPE_DEFAULT) {
+    if (r && heap != KILN_GPU_HEAP_GTT_COHERENT && mtype_flags != AMDGPU_VM_MTYPE_DEFAULT) {
         r = map_gpu_va(gpu, buffer->handle, size, base_flags, &buffer->va);
     }
     if (r) {
@@ -751,7 +785,10 @@ static int gpu_buffer_alloc_mtype(kiln_gpu *gpu, uint64_t size, enum kiln_gpu_he
         free(buffer);
         return r;
     }
-    buffer->gpu = gpu; buffer->size = size; *out = buffer;
+    buffer->gpu = gpu; buffer->size = size;
+    r = gpu_mark_vm_dirty(gpu, buffer);
+    if (r) { kiln_gpu_buffer_free(buffer); return r; }
+    *out = buffer;
     return 0;
 }
 
@@ -790,7 +827,10 @@ int kiln_gpu_buffer_import_dmabuf(kiln_gpu *gpu, int fd, kiln_gpu_buffer **out) 
         free(buffer);
         return r;
     }
-    buffer->gpu = gpu; *out = buffer;
+    buffer->gpu = gpu;
+    r = gpu_mark_vm_dirty(gpu, buffer);
+    if (r) { kiln_gpu_buffer_free(buffer); return r; }
+    *out = buffer;
     return 0;
 }
 
@@ -832,6 +872,7 @@ int kiln_gpu_buffer_unmap(kiln_gpu_buffer *buffer) {
 
 void kiln_gpu_buffer_free(kiln_gpu_buffer *buffer) {
     if (!buffer) return;
+    gpu_unmark_vm_dirty(buffer->gpu, buffer);
     if (buffer->mapping) (void)munmap(buffer->mapping, buffer->size);
     unmap_gpu_va(buffer->gpu, &buffer->va);
     if (buffer->handle) {
@@ -2022,6 +2063,38 @@ static int gpu_graph_record(struct kiln_gpu_graph *g,
     return 0;
 }
 
+static int gpu_flush_vm(kiln_gpu *gpu) {
+    if (!gpu || gpu->vm_dirty_count == 0u || gpu->vm_flushing) return 0;
+    kiln_gpu_buffer *batch[64];
+    uint32_t count = gpu->vm_dirty_count;
+    memcpy(batch, gpu->vm_dirty, (size_t)count * sizeof(batch[0]));
+    gpu->vm_dirty_count = 0u;
+    gpu->vm_flushing = 1;
+    struct drm_amdgpu_info_hw_ip ip;
+    int r = gpu_get_cached_ip(gpu, AMDGPU_HW_IP_DMA, &ip);
+    if (r == 0) {
+        uint32_t nop = 0u;
+        r = submit_ib(gpu, AMDGPU_HW_IP_DMA, &ip, 0u, &nop, 1u, 0u, batch, count);
+    } else {
+        r = gpu_get_cached_ip(gpu, AMDGPU_HW_IP_COMPUTE, &ip);
+        if (r == 0) {
+            uint32_t nop = PM4_TYPE3(PM4_NOP, 0x4000);
+            r = submit_ib(gpu, AMDGPU_HW_IP_COMPUTE, &ip, nop, &nop, 1u, 0u, batch, count);
+        }
+    }
+    gpu->vm_flushing = 0;
+    if (r != 0) {
+        for (uint32_t i = 0; i < count && gpu->vm_dirty_count < 64u; ++i) {
+            int seen = 0;
+            for (uint32_t j = 0; j < gpu->vm_dirty_count; ++j) {
+                if (gpu->vm_dirty[j] == batch[i]) { seen = 1; break; }
+            }
+            if (!seen) gpu->vm_dirty[gpu->vm_dirty_count++] = batch[i];
+        }
+    }
+    return r;
+}
+
 static int launch_kernel_kfd(kiln_gpu *gpu, const kiln_gpu_code_object *object,
                              const struct kiln_gpu_kernel *kernel,
                              const struct kiln_gpu_kernel_impl *k,
@@ -2030,6 +2103,10 @@ static int launch_kernel_kfd(kiln_gpu *gpu, const kiln_gpu_code_object *object,
     kiln_kfd_queue *queue = NULL;
     int r = gpu_kfd_queue_get(gpu, &queue);
     if (r) return r;
+    if (gpu->vm_dirty_count) {
+        r = gpu_flush_vm(gpu);
+        if (r) return r;
+    }
     uint32_t grid[3];
     for (int i = 0; i < 3; ++i) {
         uint64_t items = (uint64_t)kernel->grid_workgroups[i] * kernel->workgroup_size[i];
@@ -2554,6 +2631,10 @@ int kiln_gpu_graph_replay(kiln_gpu *gpu, const kiln_gpu_graph *graph) {
     kiln_kfd_queue *kfd_q = NULL;
     int r = gpu_kfd_queue_get(gpu, &kfd_q);
     if (r) return r;
+    if (gpu->vm_dirty_count) {
+        r = gpu_flush_vm(gpu);
+        if (r) return r;
+    }
     if (graph->ib_bo && graph->ib_dwords) {
         return kiln_kfd_submit_pm4_ib(kfd_q, kiln_gpu_buffer_address(graph->ib_bo),
                                         graph->ib_dwords);

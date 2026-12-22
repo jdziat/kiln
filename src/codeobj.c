@@ -17,7 +17,7 @@
 enum {
     ELF_HEADER_SIZE = 64, ELF_SECTION_SIZE = 64, ELF_SYMBOL_SIZE = 24,
     KD_SIZE = 64, KD_ALIGN = 64, TEXT_ALIGN = 256, CODE_TAIL = 64,
-    MAX_KERNEL_NAME = 63, MAX_KERNELS = 256, MAX_ARGS = 32,
+    MAX_KERNEL_NAME = 63, MAX_KERNELS = 512, MAX_ARGS = 32,
     SHF_ALLOC = 2, SHF_EXEC = 4, SHT_PROGBITS = 1, SHT_SYMTAB = 2, SHT_STRTAB = 3,
     SHT_NOTE = 7, NT_AMDGPU_METADATA = 0x20, EM_AMDGPU = 0xe0, ET_DYN = 3,
     ELFOSABI_AMDGPU_HSA = 0x40, ELFABIVERSION_AMDGPU_HSA_V4 = 2
@@ -94,7 +94,10 @@ static void pad_code_word(struct bytes *b, size_t align, uint32_t word) {
 /* ---- MessagePack writer (the subset the metadata note uses) ---- */
 
 static void mp_map(struct bytes *b, unsigned n) { put_le(b, 0x80u | n, 1); }
-static void mp_array(struct bytes *b, unsigned n) { put_le(b, 0x90u | n, 1); }
+static void mp_array(struct bytes *b, unsigned n) {
+    if (n < 16) put_le(b, 0x90u | n, 1);
+    else put(b, (unsigned char[]){ 0xdc, (unsigned char)(n >> 8), (unsigned char)n }, 3);
+}
 static void mp_str(struct bytes *b, const char *s) {
     size_t n = strlen(s);
     if (n < 32) put_le(b, 0xa0u | n, 1); else { put_le(b, 0xd9, 1); put_le(b, n, 1); }

@@ -13,9 +13,10 @@ typedef struct kiln_gpu kiln_gpu;
 typedef struct kiln_gpu_buffer kiln_gpu_buffer;
 
 enum kiln_gpu_heap {
-    KILN_GPU_HEAP_GTT = 1,         /* CPU-visible, GPU-accessible system memory */
-    KILN_GPU_HEAP_VRAM = 2,        /* CPU-visible local/APU VRAM */
-    KILN_GPU_HEAP_VRAM_DEVICE = 3  /* Device-local VRAM (no BAR/CPU-access requirement) */
+    KILN_GPU_HEAP_GTT = 1,          /* CPU-visible, GPU-accessible system memory */
+    KILN_GPU_HEAP_VRAM = 2,         /* CPU-visible local/APU VRAM */
+    KILN_GPU_HEAP_VRAM_DEVICE = 3,  /* Device-local VRAM (no BAR/CPU-access requirement) */
+    KILN_GPU_HEAP_GTT_COHERENT = 4  /* CPU-visible, device-coherent, GPU-uncached GTT */
 };
 
 struct kiln_gpu_identity {
