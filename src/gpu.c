@@ -767,13 +767,6 @@ static int gpu_buffer_alloc_mtype(kiln_gpu *gpu, uint64_t size, enum kiln_gpu_he
     }
     request.in.bo_size = size;
     int r = drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_GEM_CREATE, &request);
-    if (r && heap == KILN_GPU_HEAP_GTT_COHERENT) {
-        memset(&request, 0, sizeof(request));
-        request.in.domains = AMDGPU_GEM_DOMAIN_GTT;
-        request.in.domain_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
-        request.in.bo_size = size;
-        r = drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_GEM_CREATE, &request);
-    }
     if (r) { free(buffer); return r; }
     buffer->handle = request.out.handle;
     /* Every buffer has one stable GPU address for its whole lifetime. Shader
@@ -782,7 +775,7 @@ static int gpu_buffer_alloc_mtype(kiln_gpu *gpu, uint64_t size, enum kiln_gpu_he
                           AMDGPU_VM_PAGE_WRITEABLE |
                           AMDGPU_VM_PAGE_EXECUTABLE;
     r = map_gpu_va(gpu, buffer->handle, size, base_flags | mtype_flags, &buffer->va);
-    if (r && mtype_flags != AMDGPU_VM_MTYPE_DEFAULT) {
+    if (r && heap != KILN_GPU_HEAP_GTT_COHERENT && mtype_flags != AMDGPU_VM_MTYPE_DEFAULT) {
         r = map_gpu_va(gpu, buffer->handle, size, base_flags, &buffer->va);
     }
     if (r) {
@@ -2085,6 +2078,15 @@ static int gpu_flush_vm(kiln_gpu *gpu) {
         }
     }
     gpu->vm_flushing = 0;
+    if (r != 0) {
+        for (uint32_t i = 0; i < count && gpu->vm_dirty_count < 64u; ++i) {
+            int seen = 0;
+            for (uint32_t j = 0; j < gpu->vm_dirty_count; ++j) {
+                if (gpu->vm_dirty[j] == batch[i]) { seen = 1; break; }
+            }
+            if (!seen) gpu->vm_dirty[gpu->vm_dirty_count++] = batch[i];
+        }
+    }
     return r;
 }
 
