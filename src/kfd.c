@@ -488,12 +488,29 @@ int kiln_kfd_open(const char *node, int drm_fd, kiln_kfd **out) {
   rc = call_ioctl(kfd->fd, AMDKFD_IOC_GET_VERSION, &version);
   if (rc) goto fail;
 
-  struct kfd_ioctl_get_process_apertures_args apertures;
-  memset(&apertures, 0, sizeof(apertures));
-  apertures.num_of_nodes = NUM_OF_SUPPORTED_GPUS;
-  rc = call_ioctl(kfd->fd, AMDKFD_IOC_GET_PROCESS_APERTURES, &apertures);
-  if (rc) goto fail;
-  if (apertures.num_of_nodes == 0) {
+  struct kfd_process_device_apertures aperture_list[64];
+  memset(aperture_list, 0, sizeof(aperture_list));
+  uint32_t num_apertures = 0;
+  struct kfd_ioctl_get_process_apertures_new_args apertures_new;
+  memset(&apertures_new, 0, sizeof(apertures_new));
+  apertures_new.kfd_process_device_apertures_ptr = (uint64_t)(uintptr_t)aperture_list;
+  apertures_new.num_of_nodes = 64u;
+  rc = call_ioctl(kfd->fd, AMDKFD_IOC_GET_PROCESS_APERTURES_NEW, &apertures_new);
+  if (rc == 0) {
+    num_apertures = apertures_new.num_of_nodes;
+    if (num_apertures > 64u) num_apertures = 64u;
+  } else {
+    struct kfd_ioctl_get_process_apertures_args apertures;
+    memset(&apertures, 0, sizeof(apertures));
+    apertures.num_of_nodes = NUM_OF_SUPPORTED_GPUS;
+    rc = call_ioctl(kfd->fd, AMDKFD_IOC_GET_PROCESS_APERTURES, &apertures);
+    if (rc) goto fail;
+    num_apertures = apertures.num_of_nodes;
+    if (num_apertures > NUM_OF_SUPPORTED_GPUS) num_apertures = NUM_OF_SUPPORTED_GPUS;
+    memcpy(aperture_list, apertures.process_apertures,
+           num_apertures * sizeof(aperture_list[0]));
+  }
+  if (num_apertures == 0) {
     rc = -ENODEV;
     goto fail;
   }
@@ -502,8 +519,8 @@ int kiln_kfd_open(const char *node, int drm_fd, kiln_kfd **out) {
   if (rc) goto fail;
   const struct kfd_process_device_apertures *selected = NULL;
   uint32_t selected_idx = 0;
-  for (uint32_t i = 0; i < apertures.num_of_nodes && i < NUM_OF_SUPPORTED_GPUS; ++i) {
-    const struct kfd_process_device_apertures *candidate = &apertures.process_apertures[i];
+  for (uint32_t i = 0; i < num_apertures; ++i) {
+    const struct kfd_process_device_apertures *candidate = &aperture_list[i];
     uint32_t node_minor = kfd_topology_read_u32(candidate->gpu_id, "drm_render_minor", UINT32_MAX);
     if (node_minor != UINT32_MAX && node_minor == render_minor) {
       selected = candidate;

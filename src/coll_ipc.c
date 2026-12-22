@@ -30,18 +30,21 @@
 
 #define COLL_IPC_MAGIC            0x414D4349u /* "AMCI" */
 #define COLL_IPC_VERSION          1u
-#define COLL_IPC_DEFAULT_STAGING  (16ULL << 20)
-#define COLL_IPC_MAX_STAGING      (64ULL << 20)
+#define COLL_IPC_DEFAULT_STAGING  (128ULL << 20)
+#define COLL_IPC_MAX_STAGING      (256ULL << 20)
 #define COLL_IPC_FALLBACK_MAX     (4ULL << 20)
 #define COLL_IPC_SHM_HEADER_BYTES 65536ULL
 
 struct coll_ipc_reduce_ka {
-    uint64_t src_vas[KILN_COLL_MAX_RANKS];
-    uint64_t dst_va;
-    uint32_t count;
-    uint32_t world_size;
-    float scale;
-    uint32_t pad[3];
+    uint64_t src_vas[KILN_COLL_MAX_RANKS];   /* 0x00..0x3F */
+    uint64_t dst_va;                         /* 0x40..0x47 */
+    uint32_t count;                          /* 0x48..0x4B */
+    uint32_t world_size;                     /* 0x4C..0x4F */
+    float    scale;                          /* 0x50..0x53 */
+    uint32_t n_bcast;                        /* 0x54..0x57: 0=dst_va(+dst2_va), 7=fused 7-peer XGMI push! */
+    uint64_t dst2_va;                        /* 0x58..0x5F */
+    uint64_t bcast_vas[KILN_COLL_MAX_RANKS]; /* 0x60..0x9F (up to 8 peer push targets) */
+    uint64_t pad1[2];                        /* 0xA0..0xAF (176 bytes) */
 };
 
 struct coll_ipc_copy_u8_ka {
@@ -51,17 +54,91 @@ struct coll_ipc_copy_u8_ka {
     uint32_t pad[3];
 };
 
+/* Simultaneous multi-peer 128-bit XGMI gather/scatter kernel:
+ * grid = { n_peers, ceil(max_vec4 / 1024), 1 }, wg = { 256, 1, 1 }.
+ * wgid_x = peer index (0..n_peers-1) -> ALL 7 peers execute CONCURRENTLY across
+ * different CUs from cycle 0, saturating all 7 XGMI links at once!
+ * Each thread transfers 4x dwordx4 (64 bytes) with non-temporal nt loads/stores. */
+struct coll_ipc_gather_ka {
+    uint64_t src_vas[KILN_COLL_MAX_RANKS]; /* 0x00..0x3F */
+    uint64_t dst_vas[KILN_COLL_MAX_RANKS]; /* 0x40..0x7F */
+    uint32_t vec4_cnt[KILN_COLL_MAX_RANKS];/* 0x80..0x9F */
+    uint32_t n_peers;                      /* 0xA0 */
+    uint32_t pad[3];                       /* 0xA4..0xAF */
+};
+
+static const char k_ipc_gather_multi_vec4_src[] =
+    ".target gfx942\n"
+    ".kernel coll_ipc_gather_multi_vec4\n"
+    "  .wave64\n"
+    "  .workgroup_id x y\n"
+    "  .vgprs 24\n"
+    "  .sgprs 28\n"
+    "  .kernarg_size 176\n"
+    "  .max_workgroup_size 256\n"
+    "  ; s2 = peer_idx (0..n_peers-1), s3 = chunk_idx (each chunk = 1024 vec4s = 16 KiB)\n"
+    "  s_lshl_b32 s4, s2, 3\n"
+    "  s_load_dwordx2 s[8:9], s[0:1], s4\n"       /* src_va */
+    "  s_add_u32 s5, s4, 64\n"
+    "  s_load_dwordx2 s[10:11], s[0:1], s5\n"     /* dst_va */
+    "  s_lshl_b32 s6, s2, 2\n"
+    "  s_add_u32 s6, s6, 128\n"
+    "  s_load_dword s12, s[0:1], s6\n"            /* vec4_cnt */
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  ; Base vec4 index = s3 * 1024 + v0 (4x strided by 256)\n"
+    "  s_lshl_b32 s13, s3, 10\n"
+    "  v_add_u32_e32 v1, s13, v0\n"
+    "  ; Fast path if (s3*1024 + 1024) <= vec4_cnt -> all 4 loads unmasked!\n"
+    "  s_add_u32 s14, s13, 1024\n"
+    "  s_cmp_le_u32 s14, s12\n"
+    "  s_cbranch_scc0 .Ltail\n"
+    "  v_lshlrev_b32_e32 v2, 4, v1\n"
+    "  v_add_u32_e32 v3,  4096,  v2\n"
+    "  v_add_u32_e32 v20, 8192,  v2\n"
+    "  v_add_u32_e32 v21, 12288, v2\n"
+    "  global_load_dwordx4 v[4:7],   v2,  s[8:9] nt\n"
+    "  global_load_dwordx4 v[8:11],  v3,  s[8:9] nt\n"
+    "  global_load_dwordx4 v[12:15], v20, s[8:9] nt\n"
+    "  global_load_dwordx4 v[16:19], v21, s[8:9] nt\n"
+    "  s_waitcnt vmcnt(0)\n"
+    "  global_store_dwordx4 v2,  v[4:7],   s[10:11] nt\n"
+    "  global_store_dwordx4 v3,  v[8:11],  s[10:11] nt\n"
+    "  global_store_dwordx4 v20, v[12:15], s[10:11] nt\n"
+    "  global_store_dwordx4 v21, v[16:19], s[10:11] nt\n"
+    "  s_waitcnt vmcnt(0)\n"
+    "  s_endpgm\n"
+    ".Ltail:\n"
+    "  s_mov_b32 s15, 0\n"
+    ".Ltlp:\n"
+    "  v_cmp_gt_u32_e32 vcc, s12, v1\n"
+    "  s_and_saveexec_b64 s[16:17], vcc\n"
+    "  s_cbranch_execz .Ltnxt\n"
+    "  v_lshlrev_b32_e32 v2, 4, v1\n"
+    "  global_load_dwordx4 v[4:7], v2, s[8:9] nt\n"
+    "  s_waitcnt vmcnt(0)\n"
+    "  global_store_dwordx4 v2, v[4:7], s[10:11] nt\n"
+    "  s_waitcnt vmcnt(0)\n"
+    ".Ltnxt:\n"
+    "  s_mov_b64 exec, s[16:17]\n"
+    "  v_add_u32_e32 v1, 256, v1\n"
+    "  s_add_u32 s15, s15, 1\n"
+    "  s_cmp_lt_u32 s15, 4\n"
+    "  s_cbranch_scc1 .Ltlp\n"
+    "  s_endpgm\n"
+    ".end_kernel\n";
+
 static const char k_ipc_reduce_f32_src[] =
     ".target gfx942\n"
     ".kernel coll_ipc_reduce_f32\n"
     "  .wave64\n"
     "  .workgroup_id x\n"
     "  .vgprs 12\n"
-    "  .sgprs 36\n"
-    "  .kernarg_size 96\n"
+    "  .sgprs 40\n"
+    "  .kernarg_size 176\n"
     "  .max_workgroup_size 256\n"
     "  s_load_dwordx4 s[4:7], s[0:1], 0x40\n"
     "  s_load_dword s8, s[0:1], 0x50\n"
+    "  s_load_dwordx2 s[16:17], s[0:1], 0x58\n"
     "  s_waitcnt lgkmcnt(0)\n"
     "  s_lshl_b32 s9, s2, 8\n"
     "  v_add_u32_e32 v1, s9, v0\n"
@@ -77,37 +154,54 @@ static const char k_ipc_reduce_f32_src[] =
     "  s_lshl_b32 s13, s12, 3\n"
     "  s_load_dwordx2 s[14:15], s[0:1], s13\n"
     "  s_waitcnt lgkmcnt(0)\n"
-    "  global_load_dword v4, v2, s[14:15]\n"
+    "  global_load_dword v4, v2, s[14:15] nt\n"
     "  s_waitcnt vmcnt(0)\n"
     "  v_add_f32_e32 v3, v3, v4\n"
     "  s_add_u32 s12, s12, 1\n"
     "  s_branch .Lrank_loop\n"
     ".Lrank_done:\n"
     "  v_mul_f32_e32 v3, s8, v3\n"
-    "  global_store_dword v2, v3, s[4:5]\n"
+    "  global_store_dword v2, v3, s[4:5] nt\n"
+    "  s_or_b32 s18, s16, s17\n"
+    "  s_cmp_eq_u32 s18, 0\n"
+    "  s_cbranch_scc1 .Lwait\n"
+    "  global_store_dword v2, v3, s[16:17] nt\n"
+    ".Lwait:\n"
     "  s_waitcnt vmcnt(0)\n"
     ".Ldone:\n"
     "  s_endpgm\n"
     ".end_kernel\n";
 
-static const char k_ipc_reduce_f32_vec4_src[] =
+/* Full-mesh parallel multi-peer 128-bit F32 reduction (4 floats/lane) with
+ * simultaneous 8/4/2-peer XGMI loads and optional dual output / 7-peer push. */
+static const char *const k_ipc_reduce_f32_vec4_parts[] = {
     ".target gfx942\n"
     ".kernel coll_ipc_reduce_f32_vec4\n"
     "  .wave64\n"
     "  .workgroup_id x\n"
-    "  .vgprs 16\n"
-    "  .sgprs 36\n"
-    "  .kernarg_size 96\n"
+    "  .vgprs 40\n"
+    "  .sgprs 52\n"
+    "  .kernarg_size 176\n"
     "  .max_workgroup_size 256\n"
     "  s_load_dwordx4 s[4:7], s[0:1], 0x40\n"
-    "  s_load_dword s8, s[0:1], 0x50\n"
+    "  s_load_dwordx2 s[8:9], s[0:1], 0x50\n"   /* s8=scale, s9=n_bcast (saved to s39!) */
+    "  s_load_dwordx2 s[36:37], s[0:1], 0x58\n"
     "  s_waitcnt lgkmcnt(0)\n"
+    "  s_mov_b32 s39, s9\n"
     "  s_lshl_b32 s9, s2, 8\n"
     "  v_add_u32_e32 v1, s9, v0\n"
     "  v_cmp_gt_u32_e32 vcc, s6, v1\n"
     "  s_and_saveexec_b64 s[10:11], vcc\n"
     "  s_cbranch_execz .Ldone\n"
     "  v_lshlrev_b32_e32 v2, 4, v1\n"
+    "  s_cmp_eq_u32 s7, 1\n"
+    "  s_cbranch_scc1 .Lw1\n"
+    "  s_cmp_eq_u32 s7, 8\n"
+    "  s_cbranch_scc1 .Lw8\n"
+    "  s_cmp_eq_u32 s7, 4\n"
+    "  s_cbranch_scc1 .Lw4\n"
+    "  s_cmp_eq_u32 s7, 2\n"
+    "  s_cbranch_scc1 .Lw2\n"
     "  v_mov_b32_e32 v4, 0\n"
     "  v_mov_b32_e32 v5, 0\n"
     "  v_mov_b32_e32 v6, 0\n"
@@ -115,11 +209,11 @@ static const char k_ipc_reduce_f32_vec4_src[] =
     "  s_mov_b32 s12, 0\n"
     ".Lrank_loop:\n"
     "  s_cmp_lt_u32 s12, s7\n"
-    "  s_cbranch_scc0 .Lrank_done\n"
+    "  s_cbranch_scc0 .Lscale\n"
     "  s_lshl_b32 s13, s12, 3\n"
     "  s_load_dwordx2 s[14:15], s[0:1], s13\n"
     "  s_waitcnt lgkmcnt(0)\n"
-    "  global_load_dwordx4 v[8:11], v2, s[14:15]\n"
+    "  global_load_dwordx4 v[8:11], v2, s[14:15] nt\n"
     "  s_waitcnt vmcnt(0)\n"
     "  v_add_f32_e32 v4, v4, v8\n"
     "  v_add_f32_e32 v5, v5, v9\n"
@@ -127,16 +221,276 @@ static const char k_ipc_reduce_f32_vec4_src[] =
     "  v_add_f32_e32 v7, v7, v11\n"
     "  s_add_u32 s12, s12, 1\n"
     "  s_branch .Lrank_loop\n"
-    ".Lrank_done:\n"
+    ".Lw1:\n"
+    "  s_load_dwordx2 s[16:17], s[0:1], 0x0\n"
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  global_load_dwordx4 v[4:7], v2, s[16:17] nt\n"
+    "  s_waitcnt vmcnt(0)\n"
+    "  s_branch .Lstore\n"
+    ".Lw2:\n"
+    "  s_load_dwordx4 s[16:19], s[0:1], 0x0\n"
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  global_load_dwordx4 v[4:7],  v2, s[16:17] nt\n"
+    "  global_load_dwordx4 v[8:11], v2, s[18:19] nt\n"
+    "  s_waitcnt vmcnt(0)\n"
+    "  v_add_f32_e32 v4, v4, v8\n"
+    "  v_add_f32_e32 v5, v5, v9\n"
+    "  v_add_f32_e32 v6, v6, v10\n"
+    "  v_add_f32_e32 v7, v7, v11\n"
+    "  s_branch .Lscale\n"
+    ".Lw4:\n"
+    "  s_load_dwordx4 s[16:19], s[0:1], 0x0\n"
+    "  s_load_dwordx4 s[20:23], s[0:1], 0x10\n"
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  global_load_dwordx4 v[4:7],   v2, s[16:17] nt\n"
+    "  global_load_dwordx4 v[8:11],  v2, s[18:19] nt\n"
+    "  global_load_dwordx4 v[12:15], v2, s[20:21] nt\n"
+    "  global_load_dwordx4 v[16:19], v2, s[22:23] nt\n"
+    "  s_waitcnt vmcnt(0)\n"
+    "  v_add_f32_e32 v4, v4, v8\n   v_add_f32_e32 v5, v5, v9\n"
+    "  v_add_f32_e32 v6, v6, v10\n  v_add_f32_e32 v7, v7, v11\n"
+    "  v_add_f32_e32 v4, v4, v12\n  v_add_f32_e32 v5, v5, v13\n"
+    "  v_add_f32_e32 v6, v6, v14\n  v_add_f32_e32 v7, v7, v15\n"
+    "  v_add_f32_e32 v4, v4, v16\n  v_add_f32_e32 v5, v5, v17\n"
+    "  v_add_f32_e32 v6, v6, v18\n  v_add_f32_e32 v7, v7, v19\n"
+    "  s_branch .Lscale\n",
+    ".Lw8:\n"
+    "  s_load_dwordx4 s[16:19], s[0:1], 0x0\n"
+    "  s_load_dwordx4 s[20:23], s[0:1], 0x10\n"
+    "  s_load_dwordx4 s[24:27], s[0:1], 0x20\n"
+    "  s_load_dwordx4 s[28:31], s[0:1], 0x30\n"
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  global_load_dwordx4 v[4:7],   v2, s[16:17] nt\n"
+    "  global_load_dwordx4 v[8:11],  v2, s[18:19] nt\n"
+    "  global_load_dwordx4 v[12:15], v2, s[20:21] nt\n"
+    "  global_load_dwordx4 v[16:19], v2, s[22:23] nt\n"
+    "  global_load_dwordx4 v[20:23], v2, s[24:25] nt\n"
+    "  global_load_dwordx4 v[24:27], v2, s[26:27] nt\n"
+    "  global_load_dwordx4 v[28:31], v2, s[28:29] nt\n"
+    "  global_load_dwordx4 v[32:35], v2, s[30:31] nt\n"
+    "  s_waitcnt vmcnt(0)\n"
+    "  v_add_f32_e32 v4, v4, v8\n   v_add_f32_e32 v5, v5, v9\n"
+    "  v_add_f32_e32 v6, v6, v10\n  v_add_f32_e32 v7, v7, v11\n"
+    "  v_add_f32_e32 v4, v4, v12\n  v_add_f32_e32 v5, v5, v13\n"
+    "  v_add_f32_e32 v6, v6, v14\n  v_add_f32_e32 v7, v7, v15\n"
+    "  v_add_f32_e32 v4, v4, v16\n  v_add_f32_e32 v5, v5, v17\n"
+    "  v_add_f32_e32 v6, v6, v18\n  v_add_f32_e32 v7, v7, v19\n"
+    "  v_add_f32_e32 v4, v4, v20\n  v_add_f32_e32 v5, v5, v21\n"
+    "  v_add_f32_e32 v6, v6, v22\n  v_add_f32_e32 v7, v7, v23\n"
+    "  v_add_f32_e32 v4, v4, v24\n  v_add_f32_e32 v5, v5, v25\n"
+    "  v_add_f32_e32 v6, v6, v26\n  v_add_f32_e32 v7, v7, v27\n"
+    "  v_add_f32_e32 v4, v4, v28\n  v_add_f32_e32 v5, v5, v29\n"
+    "  v_add_f32_e32 v6, v6, v30\n  v_add_f32_e32 v7, v7, v31\n"
+    "  v_add_f32_e32 v4, v4, v32\n  v_add_f32_e32 v5, v5, v33\n"
+    "  v_add_f32_e32 v6, v6, v34\n  v_add_f32_e32 v7, v7, v35\n"
+    ".Lscale:\n"
     "  v_mul_f32_e32 v4, s8, v4\n"
     "  v_mul_f32_e32 v5, s8, v5\n"
     "  v_mul_f32_e32 v6, s8, v6\n"
     "  v_mul_f32_e32 v7, s8, v7\n"
+    ".Lstore:\n"
     "  global_store_dwordx4 v2, v[4:7], s[4:5] nt\n"
+    "  s_cmp_eq_u32 s39, 7\n"
+    "  s_cbranch_scc1 .Lbcast7\n"
+    "  s_cmp_gt_u32 s39, 0\n"
+    "  s_cbranch_scc1 .Lbcast_lp\n"
+    "  s_or_b32 s38, s36, s37\n"
+    "  s_cmp_eq_u32 s38, 0\n"
+    "  s_cbranch_scc1 .Lwait\n"
+    "  global_store_dwordx4 v2, v[4:7], s[36:37] nt\n"
+    "  s_branch .Lwait\n"
+    ".Lbcast7:\n"
+    "  s_load_dwordx4 s[16:19], s[0:1], 0x60\n"
+    "  s_load_dwordx4 s[20:23], s[0:1], 0x70\n"
+    "  s_load_dwordx4 s[24:27], s[0:1], 0x80\n"
+    "  s_load_dwordx2 s[28:29], s[0:1], 0x90\n"
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  global_store_dwordx4 v2, v[4:7], s[16:17] nt\n"
+    "  global_store_dwordx4 v2, v[4:7], s[18:19] nt\n"
+    "  global_store_dwordx4 v2, v[4:7], s[20:21] nt\n"
+    "  global_store_dwordx4 v2, v[4:7], s[22:23] nt\n"
+    "  global_store_dwordx4 v2, v[4:7], s[24:25] nt\n"
+    "  global_store_dwordx4 v2, v[4:7], s[26:27] nt\n"
+    "  global_store_dwordx4 v2, v[4:7], s[28:29] nt\n"
+    "  s_branch .Lwait\n"
+    ".Lbcast_lp:\n"
+    "  s_mov_b32 s12, 0\n"
+    ".Lbcast_it:\n"
+    "  s_cmp_lt_u32 s12, s39\n"
+    "  s_cbranch_scc0 .Lwait\n"
+    "  s_lshl_b32 s13, s12, 3\n"
+    "  s_add_u32 s13, s13, 96\n"
+    "  s_load_dwordx2 s[14:15], s[0:1], s13\n"
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  global_store_dwordx4 v2, v[4:7], s[14:15] nt\n"
+    "  s_add_u32 s12, s12, 1\n"
+    "  s_branch .Lbcast_it\n"
+    ".Lwait:\n"
     "  s_waitcnt vmcnt(0)\n"
     ".Ldone:\n"
     "  s_endpgm\n"
-    ".end_kernel\n";
+    ".end_kernel\n",
+    NULL
+};
+
+/* Full-mesh parallel multi-peer 128-bit BF16 reduction (8 BF16s / lane) with
+ * simultaneous 8/4/2-peer XGMI loads, F32 accumulation, RNE pack, optional fused 7-peer push. */
+static const char *const k_ipc_reduce_bf16_vec8_parts[] = {
+    ".target gfx942\n"
+    ".kernel coll_ipc_reduce_bf16_vec8\n"
+    "  .wave64\n"
+    "  .workgroup_id x\n"
+    "  .vgprs 48\n"
+    "  .sgprs 52\n"
+    "  .kernarg_size 176\n"
+    "  .max_workgroup_size 256\n"
+    "  s_load_dwordx4 s[4:7], s[0:1], 0x40\n"
+    "  s_load_dwordx2 s[8:9], s[0:1], 0x50\n"
+    "  s_load_dwordx2 s[36:37], s[0:1], 0x58\n"
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  s_mov_b32 s39, s9\n"
+    "  s_lshl_b32 s9, s2, 8\n"
+    "  v_add_u32_e32 v1, s9, v0\n"
+    "  v_cmp_gt_u32_e32 vcc, s6, v1\n"
+    "  s_and_saveexec_b64 s[10:11], vcc\n"
+    "  s_cbranch_execz .Ldone\n"
+    "  v_lshlrev_b32_e32 v2, 4, v1\n"
+    "  s_mov_b32 s40, 0xffff0000\n"
+    "  s_mov_b32 s41, 0x7fff\n"
+    "  s_mov_b32 s42, 0x07060302\n"
+    "  v_mov_b32_e32 v4, 0\n   v_mov_b32_e32 v5, 0\n"
+    "  v_mov_b32_e32 v6, 0\n   v_mov_b32_e32 v7, 0\n"
+    "  v_mov_b32_e32 v8, 0\n   v_mov_b32_e32 v9, 0\n"
+    "  v_mov_b32_e32 v10, 0\n  v_mov_b32_e32 v11, 0\n"
+    "  s_cmp_eq_u32 s7, 8\n"
+    "  s_cbranch_scc1 .Lw8\n"
+    "  s_mov_b32 s12, 0\n"
+    ".Lrank_loop:\n"
+    "  s_cmp_lt_u32 s12, s7\n"
+    "  s_cbranch_scc0 .Lpack\n"
+    "  s_lshl_b32 s13, s12, 3\n"
+    "  s_load_dwordx2 s[14:15], s[0:1], s13\n"
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  global_load_dwordx4 v[12:15], v2, s[14:15] nt\n"
+    "  s_waitcnt vmcnt(0)\n"
+    "  v_lshlrev_b32_e32 v44, 16, v12\n  v_and_b32_e32 v45, s40, v12\n"
+    "  v_add_f32_e32 v4, v4, v44\n       v_add_f32_e32 v5, v5, v45\n"
+    "  v_lshlrev_b32_e32 v44, 16, v13\n  v_and_b32_e32 v45, s40, v13\n"
+    "  v_add_f32_e32 v6, v6, v44\n       v_add_f32_e32 v7, v7, v45\n"
+    "  v_lshlrev_b32_e32 v44, 16, v14\n  v_and_b32_e32 v45, s40, v14\n"
+    "  v_add_f32_e32 v8, v8, v44\n       v_add_f32_e32 v9, v9, v45\n"
+    "  v_lshlrev_b32_e32 v44, 16, v15\n  v_and_b32_e32 v45, s40, v15\n"
+    "  v_add_f32_e32 v10, v10, v44\n     v_add_f32_e32 v11, v11, v45\n"
+    "  s_add_u32 s12, s12, 1\n"
+    "  s_branch .Lrank_loop\n"
+    ".Lw8:\n"
+    "  s_load_dwordx4 s[16:19], s[0:1], 0x0\n"
+    "  s_load_dwordx4 s[20:23], s[0:1], 0x10\n"
+    "  s_load_dwordx4 s[24:27], s[0:1], 0x20\n"
+    "  s_load_dwordx4 s[28:31], s[0:1], 0x30\n"
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  global_load_dwordx4 v[12:15], v2, s[16:17] nt\n"
+    "  global_load_dwordx4 v[16:19], v2, s[18:19] nt\n"
+    "  global_load_dwordx4 v[20:23], v2, s[20:21] nt\n"
+    "  global_load_dwordx4 v[24:27], v2, s[22:23] nt\n"
+    "  global_load_dwordx4 v[28:31], v2, s[24:25] nt\n"
+    "  global_load_dwordx4 v[32:35], v2, s[26:27] nt\n"
+    "  global_load_dwordx4 v[36:39], v2, s[28:29] nt\n"
+    "  global_load_dwordx4 v[40:43], v2, s[30:31] nt\n"
+    "  s_waitcnt vmcnt(0)\n",
+    /* Unpack + accumulate ranks 0..7 in deterministic rank order */
+#define BF16_ACC_RANK(r0, r1, r2, r3) \
+    "  v_lshlrev_b32_e32 v44, 16, v" #r0 "\n  v_and_b32_e32 v45, s40, v" #r0 "\n" \
+    "  v_add_f32_e32 v4, v4, v44\n            v_add_f32_e32 v5, v5, v45\n" \
+    "  v_lshlrev_b32_e32 v44, 16, v" #r1 "\n  v_and_b32_e32 v45, s40, v" #r1 "\n" \
+    "  v_add_f32_e32 v6, v6, v44\n            v_add_f32_e32 v7, v7, v45\n" \
+    "  v_lshlrev_b32_e32 v44, 16, v" #r2 "\n  v_and_b32_e32 v45, s40, v" #r2 "\n" \
+    "  v_add_f32_e32 v8, v8, v44\n            v_add_f32_e32 v9, v9, v45\n" \
+    "  v_lshlrev_b32_e32 v44, 16, v" #r3 "\n  v_and_b32_e32 v45, s40, v" #r3 "\n" \
+    "  v_add_f32_e32 v10, v10, v44\n          v_add_f32_e32 v11, v11, v45\n"
+    BF16_ACC_RANK(12, 13, 14, 15)
+    BF16_ACC_RANK(16, 17, 18, 19)
+    BF16_ACC_RANK(20, 21, 22, 23)
+    BF16_ACC_RANK(24, 25, 26, 27),
+    BF16_ACC_RANK(28, 29, 30, 31)
+    BF16_ACC_RANK(32, 33, 34, 35)
+    BF16_ACC_RANK(36, 37, 38, 39)
+    BF16_ACC_RANK(40, 41, 42, 43),
+#undef BF16_ACC_RANK
+    ".Lpack:\n"
+    "  v_mul_f32_e32 v4, s8, v4\n   v_mul_f32_e32 v5, s8, v5\n"
+    "  v_mul_f32_e32 v6, s8, v6\n   v_mul_f32_e32 v7, s8, v7\n"
+    "  v_mul_f32_e32 v8, s8, v8\n   v_mul_f32_e32 v9, s8, v9\n"
+    "  v_mul_f32_e32 v10, s8, v10\n v_mul_f32_e32 v11, s8, v11\n"
+#define BF16_PACK_PAIR(dst, lo, hi) \
+    "  v_lshrrev_b32_e32 v44, 16, v" #lo "\n  v_and_b32_e32 v44, 1, v44\n" \
+    "  v_add_u32_e32 v44, s41, v44\n          v_add_u32_e32 v44, v" #lo ", v44\n" \
+    "  v_lshrrev_b32_e32 v45, 16, v" #hi "\n  v_and_b32_e32 v45, 1, v45\n" \
+    "  v_add_u32_e32 v45, s41, v45\n          v_add_u32_e32 v45, v" #hi ", v45\n" \
+    "  v_perm_b32 v" #dst ", v45, v44, s42\n"
+    BF16_PACK_PAIR(12, 4, 5)
+    BF16_PACK_PAIR(13, 6, 7)
+    BF16_PACK_PAIR(14, 8, 9)
+    BF16_PACK_PAIR(15, 10, 11)
+#undef BF16_PACK_PAIR
+    "  global_store_dwordx4 v2, v[12:15], s[4:5] nt\n"
+    "  s_cmp_eq_u32 s39, 7\n"
+    "  s_cbranch_scc1 .Lbcast7\n"
+    "  s_cmp_gt_u32 s39, 0\n"
+    "  s_cbranch_scc1 .Lbcast_lp\n"
+    "  s_or_b32 s38, s36, s37\n"
+    "  s_cmp_eq_u32 s38, 0\n"
+    "  s_cbranch_scc1 .Lwait\n"
+    "  global_store_dwordx4 v2, v[12:15], s[36:37] nt\n"
+    "  s_branch .Lwait\n"
+    ".Lbcast7:\n"
+    "  s_load_dwordx4 s[16:19], s[0:1], 0x60\n"
+    "  s_load_dwordx4 s[20:23], s[0:1], 0x70\n"
+    "  s_load_dwordx4 s[24:27], s[0:1], 0x80\n"
+    "  s_load_dwordx2 s[28:29], s[0:1], 0x90\n"
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  global_store_dwordx4 v2, v[12:15], s[16:17] nt\n"
+    "  global_store_dwordx4 v2, v[12:15], s[18:19] nt\n"
+    "  global_store_dwordx4 v2, v[12:15], s[20:21] nt\n"
+    "  global_store_dwordx4 v2, v[12:15], s[22:23] nt\n"
+    "  global_store_dwordx4 v2, v[12:15], s[24:25] nt\n"
+    "  global_store_dwordx4 v2, v[12:15], s[26:27] nt\n"
+    "  global_store_dwordx4 v2, v[12:15], s[28:29] nt\n"
+    "  s_branch .Lwait\n"
+    ".Lbcast_lp:\n"
+    "  s_mov_b32 s12, 0\n"
+    ".Lbcast_it:\n"
+    "  s_cmp_lt_u32 s12, s39\n"
+    "  s_cbranch_scc0 .Lwait\n"
+    "  s_lshl_b32 s13, s12, 3\n"
+    "  s_add_u32 s13, s13, 96\n"
+    "  s_load_dwordx2 s[14:15], s[0:1], s13\n"
+    "  s_waitcnt lgkmcnt(0)\n"
+    "  global_store_dwordx4 v2, v[12:15], s[14:15] nt\n"
+    "  s_add_u32 s12, s12, 1\n"
+    "  s_branch .Lbcast_it\n"
+    ".Lwait:\n"
+    "  s_waitcnt vmcnt(0)\n"
+    ".Ldone:\n"
+    "  s_endpgm\n"
+    ".end_kernel\n",
+    NULL
+};
+
+static char *ipc_join_parts(const char *const *parts) {
+    size_t len = 0;
+    for (size_t i = 0; parts[i]; ++i) len += strlen(parts[i]);
+    char *buf = malloc(len + 1u);
+    if (!buf) return NULL;
+    char *p = buf;
+    for (size_t i = 0; parts[i]; ++i) {
+        size_t n = strlen(parts[i]);
+        memcpy(p, parts[i], n);
+        p += n;
+    }
+    *p = '\0';
+    return buf;
+}
 
 static const char k_ipc_reduce_bf16_src[] =
     ".target gfx942\n"
@@ -144,11 +498,12 @@ static const char k_ipc_reduce_bf16_src[] =
     "  .wave64\n"
     "  .workgroup_id x\n"
     "  .vgprs 12\n"
-    "  .sgprs 36\n"
-    "  .kernarg_size 96\n"
+    "  .sgprs 40\n"
+    "  .kernarg_size 176\n"
     "  .max_workgroup_size 256\n"
     "  s_load_dwordx4 s[4:7], s[0:1], 0x40\n"
     "  s_load_dword s8, s[0:1], 0x50\n"
+    "  s_load_dwordx2 s[16:17], s[0:1], 0x58\n"
     "  s_waitcnt lgkmcnt(0)\n"
     "  s_lshl_b32 s9, s2, 8\n"
     "  v_add_u32_e32 v1, s9, v0\n"
@@ -164,7 +519,7 @@ static const char k_ipc_reduce_bf16_src[] =
     "  s_lshl_b32 s13, s12, 3\n"
     "  s_load_dwordx2 s[14:15], s[0:1], s13\n"
     "  s_waitcnt lgkmcnt(0)\n"
-    "  global_load_ushort v4, v2, s[14:15]\n"
+    "  global_load_ushort v4, v2, s[14:15] nt\n"
     "  s_waitcnt vmcnt(0)\n"
     "  v_lshlrev_b32_e32 v4, 16, v4\n"
     "  v_add_f32_e32 v3, v3, v4\n"
@@ -177,7 +532,12 @@ static const char k_ipc_reduce_bf16_src[] =
     "  v_add_u32_e32 v6, 0x7fff, v5\n"
     "  v_add_u32_e32 v3, v3, v6\n"
     "  v_lshrrev_b32_e32 v3, 16, v3\n"
-    "  global_store_short v2, v3, s[4:5]\n"
+    "  global_store_short v2, v3, s[4:5] nt\n"
+    "  s_or_b32 s18, s16, s17\n"
+    "  s_cmp_eq_u32 s18, 0\n"
+    "  s_cbranch_scc1 .Lwait\n"
+    "  global_store_short v2, v3, s[16:17] nt\n"
+    ".Lwait:\n"
     "  s_waitcnt vmcnt(0)\n"
     ".Ldone:\n"
     "  s_endpgm\n"
@@ -227,16 +587,24 @@ static int ipc_verify_one(const char *src, uint32_t *hazards_out) {
 int kiln_coll_ipc_verify_kernels_internal(uint32_t *out_count, uint32_t *out_hazards);
 int kiln_coll_ipc_verify_kernels_internal(uint32_t *out_count, uint32_t *out_hazards) {
     uint32_t hz = 0;
-    if (out_count) *out_count = 4u;
+    if (out_count) *out_count = 6u;
+    char *f32_v4_src = ipc_join_parts(k_ipc_reduce_f32_vec4_parts);
+    char *bf16_v8_src = ipc_join_parts(k_ipc_reduce_bf16_vec8_parts);
     int r0 = ipc_verify_one(k_ipc_reduce_f32_src, &hz);
-    int r1 = ipc_verify_one(k_ipc_reduce_f32_vec4_src, &hz);
+    int r1 = f32_v4_src ? ipc_verify_one(f32_v4_src, &hz) : -ENOMEM;
     int r2 = ipc_verify_one(k_ipc_reduce_bf16_src, &hz);
-    int r3 = ipc_verify_one(k_ipc_copy_u8_src, &hz);
+    int r3 = bf16_v8_src ? ipc_verify_one(bf16_v8_src, &hz) : -ENOMEM;
+    int r4 = ipc_verify_one(k_ipc_copy_u8_src, &hz);
+    int r5 = ipc_verify_one(k_ipc_gather_multi_vec4_src, &hz);
+    free(f32_v4_src);
+    free(bf16_v8_src);
     if (out_hazards) *out_hazards = hz;
     if (r0 != 0) return r0;
     if (r1 != 0) return r1;
     if (r2 != 0) return r2;
     if (r3 != 0) return r3;
+    if (r4 != 0) return r4;
+    if (r5 != 0) return r5;
     return hz == 0 ? 0 : -EINVAL;
 }
 
@@ -282,7 +650,9 @@ struct kiln_coll_ipc {
     kiln_gpu_code_object *co_f32;
     kiln_gpu_code_object *co_f32_vec4;
     kiln_gpu_code_object *co_bf16;
+    kiln_gpu_code_object *co_bf16_vec8;
     kiln_gpu_code_object *co_copy_u8;
+    kiln_gpu_code_object *co_gather_multi;
 };
 
 static uint64_t ipc_monotonic_ms(void) {
@@ -517,7 +887,9 @@ void kiln_coll_ipc_destroy(kiln_coll_ipc *ipc) {
     if (ipc->co_f32) kiln_gpu_code_object_free(ipc->co_f32);
     if (ipc->co_f32_vec4) kiln_gpu_code_object_free(ipc->co_f32_vec4);
     if (ipc->co_bf16) kiln_gpu_code_object_free(ipc->co_bf16);
+    if (ipc->co_bf16_vec8) kiln_gpu_code_object_free(ipc->co_bf16_vec8);
     if (ipc->co_copy_u8) kiln_gpu_code_object_free(ipc->co_copy_u8);
+    if (ipc->co_gather_multi) kiln_gpu_code_object_free(ipc->co_gather_multi);
     if (ipc->sdma_q) kiln_kfd_queue_destroy(ipc->sdma_q);
     for (uint32_t i = 0; i < KILN_COLL_MAX_RANKS; ++i) {
         if (ipc->peer_staging[i]) kiln_kfd_buffer_free(ipc->peer_staging[i]);
@@ -784,12 +1156,19 @@ int kiln_coll_ipc_init(kiln_gpu *gpu, uint32_t world_size, uint32_t rank,
 
     uint32_t my_gpu_reduce = 0u;
     if (my_p2p && c->gpu && kiln_kfd_gfx_version(c->kfd) == 90402u) {
-        if (ipc_compile_and_load(c->gpu, k_ipc_reduce_f32_src, &c->co_f32) == 0 &&
-            ipc_compile_and_load(c->gpu, k_ipc_reduce_f32_vec4_src, &c->co_f32_vec4) == 0 &&
+        char *f32_v4_src = ipc_join_parts(k_ipc_reduce_f32_vec4_parts);
+        char *bf16_v8_src = ipc_join_parts(k_ipc_reduce_bf16_vec8_parts);
+        if (f32_v4_src && bf16_v8_src &&
+            ipc_compile_and_load(c->gpu, k_ipc_reduce_f32_src, &c->co_f32) == 0 &&
+            ipc_compile_and_load(c->gpu, f32_v4_src, &c->co_f32_vec4) == 0 &&
             ipc_compile_and_load(c->gpu, k_ipc_reduce_bf16_src, &c->co_bf16) == 0 &&
-            ipc_compile_and_load(c->gpu, k_ipc_copy_u8_src, &c->co_copy_u8) == 0) {
+            ipc_compile_and_load(c->gpu, bf16_v8_src, &c->co_bf16_vec8) == 0 &&
+            ipc_compile_and_load(c->gpu, k_ipc_copy_u8_src, &c->co_copy_u8) == 0 &&
+            ipc_compile_and_load(c->gpu, k_ipc_gather_multi_vec4_src, &c->co_gather_multi) == 0) {
             my_gpu_reduce = 1u;
         }
+        free(f32_v4_src);
+        free(bf16_v8_src);
     }
 
     c->shm->p2p_ok[rank] = my_p2p;
@@ -838,23 +1217,29 @@ int kiln_coll_ipc_info(const kiln_coll_ipc *ipc,
 
 /* ---- GPU kernel helpers for direct XGMI P2P path ----------------------- */
 
-static int ipc_launch_reduce_n(kiln_coll_ipc *c, int is_bf16,
-                               const uint64_t *src_vas, uint32_t src_count,
-                               uint64_t dst_va, uint32_t count, float scale) {
+static int ipc_launch_reduce_bcast(kiln_coll_ipc *c, int is_bf16,
+                                   const uint64_t *src_vas, uint32_t src_count,
+                                   uint64_t dst_va,
+                                   const uint64_t *bcast_vas, uint32_t n_bcast,
+                                   uint32_t count, float scale, int barrier) {
     struct coll_ipc_reduce_ka ka;
     memset(&ka, 0, sizeof(ka));
     for (uint32_t i = 0; i < src_count; ++i) ka.src_vas[i] = src_vas[i];
     ka.dst_va = dst_va;
     ka.world_size = src_count;
     ka.scale = scale;
+    ka.n_bcast = n_bcast;
+    for (uint32_t i = 0; i < n_bcast; ++i) ka.bcast_vas[i] = bcast_vas[i];
 
-    int use_vec4 = (!is_bf16 && ((count & 3u) == 0u) && ((dst_va & 15ULL) == 0ULL));
-    if (use_vec4) {
-        for (uint32_t i = 0; i < src_count; ++i) {
-            if ((src_vas[i] & 15ULL) != 0ULL) { use_vec4 = 0; break; }
-        }
+    int aligned16 = ((dst_va & 15ULL) == 0ULL);
+    if (aligned16) {
+        for (uint32_t i = 0; i < src_count; ++i) if ((src_vas[i] & 15ULL) != 0ULL) { aligned16 = 0; break; }
+        for (uint32_t i = 0; i < n_bcast; ++i)   if ((bcast_vas[i] & 15ULL) != 0ULL) { aligned16 = 0; break; }
     }
-    uint32_t items = use_vec4 ? (count >> 2) : count;
+    int use_vec4 = (!is_bf16 && aligned16 && ((count & 3u) == 0u));
+    int use_vec8 = ( is_bf16 && aligned16 && ((count & 7u) == 0u) && c->co_bf16_vec8 != NULL);
+    if (!use_vec4 && !use_vec8) return -EINVAL;
+    uint32_t items = use_vec4 ? (count >> 2) : (count >> 3);
     ka.count = items;
     uint32_t wg = (items + 255u) / 256u;
     struct kiln_gpu_kernel k = {
@@ -865,13 +1250,54 @@ static int ipc_launch_reduce_n(kiln_coll_ipc *c, int is_bf16,
         .buffers = NULL,
         .buffer_count = 0,
     };
-    kiln_gpu_code_object *co = is_bf16 ? c->co_bf16
-                                         : (use_vec4 ? c->co_f32_vec4 : c->co_f32);
-    return kiln_gpu_launch_kernel_async(c->gpu, co, &k, 1);
+    kiln_gpu_code_object *co = is_bf16 ? c->co_bf16_vec8 : c->co_f32_vec4;
+    return kiln_gpu_launch_kernel_async(c->gpu, co, &k, barrier);
 }
 
-static int ipc_gpu_copy_bytes_async(kiln_coll_ipc *c, uint64_t src_va,
-                                    uint64_t dst_va, uint64_t bytes) {
+static int ipc_launch_reduce_ex(kiln_coll_ipc *c, int is_bf16,
+                                const uint64_t *src_vas, uint32_t src_count,
+                                uint64_t dst_va, uint64_t dst2_va,
+                                uint32_t count, float scale, int barrier) {
+    struct coll_ipc_reduce_ka ka;
+    memset(&ka, 0, sizeof(ka));
+    for (uint32_t i = 0; i < src_count; ++i) ka.src_vas[i] = src_vas[i];
+    ka.dst_va = dst_va;
+    ka.dst2_va = dst2_va;
+    ka.world_size = src_count;
+    ka.scale = scale;
+
+    int aligned16 = ((dst_va & 15ULL) == 0ULL) && ((dst2_va & 15ULL) == 0ULL);
+    if (aligned16) {
+        for (uint32_t i = 0; i < src_count; ++i) {
+            if ((src_vas[i] & 15ULL) != 0ULL) { aligned16 = 0; break; }
+        }
+    }
+    int use_vec4 = (!is_bf16 && aligned16 && ((count & 3u) == 0u));
+    int use_vec8 = ( is_bf16 && aligned16 && ((count & 7u) == 0u) && c->co_bf16_vec8 != NULL);
+    uint32_t items = use_vec4 ? (count >> 2) : (use_vec8 ? (count >> 3) : count);
+    ka.count = items;
+    uint32_t wg = (items + 255u) / 256u;
+    struct kiln_gpu_kernel k = {
+        .kernel_index = 0,
+        .workgroup_size = { 256u, 1u, 1u },
+        .grid_workgroups = { wg, 1u, 1u },
+        .kernarg = &ka,
+        .buffers = NULL,
+        .buffer_count = 0,
+    };
+    kiln_gpu_code_object *co = is_bf16 ? (use_vec8 ? c->co_bf16_vec8 : c->co_bf16)
+                                       : (use_vec4 ? c->co_f32_vec4 : c->co_f32);
+    return kiln_gpu_launch_kernel_async(c->gpu, co, &k, barrier);
+}
+
+static int ipc_launch_reduce_n(kiln_coll_ipc *c, int is_bf16,
+                               const uint64_t *src_vas, uint32_t src_count,
+                               uint64_t dst_va, uint32_t count, float scale) {
+    return ipc_launch_reduce_ex(c, is_bf16, src_vas, src_count, dst_va, 0ULL, count, scale, 1);
+}
+
+static int ipc_gpu_copy_bytes_ex(kiln_coll_ipc *c, uint64_t src_va,
+                                 uint64_t dst_va, uint64_t bytes, int barrier) {
     if (bytes == 0ULL) return 0;
     const uint64_t max_chunk = 1ULL << 30;
     while (bytes > 0ULL) {
@@ -879,7 +1305,7 @@ static int ipc_gpu_copy_bytes_async(kiln_coll_ipc *c, uint64_t src_va,
         int rc;
         if (c->use_gpu_reduce) {
             if ((step & 3ULL) == 0ULL && (src_va & 3ULL) == 0ULL && (dst_va & 3ULL) == 0ULL) {
-                rc = ipc_launch_reduce_n(c, 0, &src_va, 1u, dst_va, (uint32_t)(step >> 2), 1.0f);
+                rc = ipc_launch_reduce_ex(c, 0, &src_va, 1u, dst_va, 0ULL, (uint32_t)(step >> 2), 1.0f, barrier);
             } else {
                 struct coll_ipc_copy_u8_ka ka;
                 memset(&ka, 0, sizeof(ka));
@@ -895,7 +1321,7 @@ static int ipc_gpu_copy_bytes_async(kiln_coll_ipc *c, uint64_t src_va,
                     .buffers = NULL,
                     .buffer_count = 0,
                 };
-                rc = kiln_gpu_launch_kernel_async(c->gpu, c->co_copy_u8, &k, 1);
+                rc = kiln_gpu_launch_kernel_async(c->gpu, c->co_copy_u8, &k, barrier);
             }
         } else if (c->sdma_q && (step & 3ULL) == 0ULL && (src_va & 3ULL) == 0ULL && (dst_va & 3ULL) == 0ULL) {
             rc = kiln_kfd_sdma_copy_async(c->sdma_q, src_va, dst_va, (uint32_t)step);
@@ -906,6 +1332,54 @@ static int ipc_gpu_copy_bytes_async(kiln_coll_ipc *c, uint64_t src_va,
         src_va += step;
         dst_va += step;
         bytes -= step;
+    }
+    return 0;
+}
+
+static int ipc_gpu_copy_bytes_async(kiln_coll_ipc *c, uint64_t src_va,
+                                    uint64_t dst_va, uint64_t bytes) {
+    return ipc_gpu_copy_bytes_ex(c, src_va, dst_va, bytes, 1);
+}
+
+/* Simultaneous multi-peer XGMI gather/scatter: launches 1 single kernel with
+ * grid={n_peers, ceil(max_vec4/1024), 1} so ALL peers saturate all 7 XGMI links concurrently! */
+static int ipc_gpu_gather_multi_async(kiln_coll_ipc *c, uint32_t n_peers,
+                                      const uint64_t *src_vas, const uint64_t *dst_vas,
+                                      const uint64_t *bytes_arr) {
+    if (n_peers == 0u) return 0;
+    int can_vec4 = (c->use_gpu_reduce && c->co_gather_multi != NULL && n_peers <= KILN_COLL_MAX_RANKS);
+    uint32_t max_v4 = 0u;
+    struct coll_ipc_gather_ka ka;
+    memset(&ka, 0, sizeof(ka));
+    ka.n_peers = n_peers;
+    for (uint32_t i = 0; i < n_peers; ++i) {
+        if ((src_vas[i] & 15ULL) || (dst_vas[i] & 15ULL) || (bytes_arr[i] & 15ULL) ||
+            bytes_arr[i] > (1ULL << 31)) {
+            can_vec4 = 0;
+            break;
+        }
+        uint32_t v4 = (uint32_t)(bytes_arr[i] >> 4);
+        ka.src_vas[i]  = src_vas[i];
+        ka.dst_vas[i]  = dst_vas[i];
+        ka.vec4_cnt[i] = v4;
+        if (v4 > max_v4) max_v4 = v4;
+    }
+    if (can_vec4 && max_v4 > 0u) {
+        uint32_t gy = (max_v4 + 1023u) >> 10;
+        struct kiln_gpu_kernel k = {
+            .kernel_index = 0,
+            .workgroup_size = { 256u, 1u, 1u },
+            .grid_workgroups = { n_peers, gy, 1u },
+            .kernarg = &ka,
+            .buffers = NULL,
+            .buffer_count = 0,
+        };
+        return kiln_gpu_launch_kernel_async(c->gpu, c->co_gather_multi, &k, 1);
+    }
+    for (uint32_t i = 0; i < n_peers; ++i) {
+        if (bytes_arr[i] == 0ULL) continue;
+        int rc = ipc_gpu_copy_bytes_ex(c, src_vas[i], dst_vas[i], bytes_arr[i], i == 0u ? 1 : 0);
+        if (rc != 0) return rc;
     }
     return 0;
 }
@@ -934,6 +1408,100 @@ int kiln_coll_ipc_allreduce_f32(kiln_coll_ipc *ipc,
     if (ipc->use_p2p && ipc->use_gpu_reduce && gpu_va != 0ULL) {
         int r = kiln_gpu_wait_idle(ipc->gpu, timeout_ms ? timeout_ms : 10000u);
         if (r != 0) return r;
+        const uint32_t W = ipc->world_size;
+        /* Fused 3-Step 100% POSTED-WRITE (PUSH) Full-Mesh XGMI AllReduce (W >= 4, >= 256 KiB):
+         *   Staging split into Half A (RS incoming) + Half B (AG incoming):
+         *   Step 1: POSTED XGMI PUSH of W-1 shards into peers' Half A -> Barrier #1
+         *   Step 2: FUSED Local 5 TB/s Reduce + POSTED XGMI PUSH to all W-1 peers' Half B! -> Barrier #2
+         *   Step 3: Local 5 TB/s HBM3E unpack of Half B -> Barrier #3 (only 3 kernels & 3 barriers!) */
+        if (W >= 4u && count * sizeof(float) >= (256ULL << 10) && ((gpu_va & 15ULL) == 0ULL) && ((count & 3ULL) == 0ULL)) {
+            uint64_t half_bytes = (ipc->staging_bytes >> 1) & ~((uint64_t)W * 16ULL - 1ULL);
+            uint64_t slot_bytes = (half_bytes / W) & ~15ULL;
+            uint64_t chunk_elems = (slot_bytes / sizeof(float)) * W;
+            for (uint64_t off = 0; off < count; off += chunk_elems) {
+                uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
+                uint64_t boff = off * sizeof(float);
+                uint64_t sb[KILN_COLL_MAX_RANKS + 1u];
+                uint64_t n_v4 = n >> 2;
+                for (uint32_t k = 0; k <= W; ++k) sb[k] = ((n_v4 * k) / W) << 2;
+                sb[W] = n;
+                uint64_t max_sh_bytes = 0ULL;
+                for (uint32_t k = 0; k < W; ++k) {
+                    uint64_t b = (sb[k + 1u] - sb[k]) * sizeof(float);
+                    if (b > max_sh_bytes) max_sh_bytes = b;
+                }
+                max_sh_bytes = (max_sh_bytes + 15ULL) & ~15ULL;
+
+                /* Step 1: POSTED XGMI PUSH of W-1 shards into peers' Half A */
+                uint64_t p_src[KILN_COLL_MAX_RANKS], p_dst[KILN_COLL_MAX_RANKS], p_len[KILN_COLL_MAX_RANKS];
+                uint32_t np = 0u;
+                for (uint32_t step = 1u; step < W; ++step) {
+                    uint32_t p = (ipc->rank + step) % W;
+                    uint64_t pcnt = sb[p + 1u] - sb[p];
+                    if (pcnt == 0ULL) continue;
+                    p_src[np] = gpu_va + boff + sb[p] * sizeof(float);
+                    p_dst[np] = ipc->peer_vas[p] + (uint64_t)ipc->rank * max_sh_bytes;
+                    p_len[np] = pcnt * sizeof(float);
+                    ++np;
+                }
+                if (np > 0u) {
+                    r = ipc_gpu_gather_multi_async(ipc, np, p_src, p_dst, p_len);
+                    if (r != 0) return r;
+                    r = ipc_gpu_sync(ipc, timeout_ms);
+                    if (r != 0) return r;
+                }
+                r = kiln_coll_ipc_barrier(ipc, timeout_ms);
+                if (r != 0) return r;
+
+                /* Step 2: FUSED Local 5 TB/s Reduce (from Half A) + POSTED XGMI PUSH to all W-1 peers' Half B! */
+                uint64_t my_lo = sb[ipc->rank];
+                uint64_t my_cnt = sb[ipc->rank + 1u] - my_lo;
+                if (my_cnt > 0ULL) {
+                    uint64_t src_vas[KILN_COLL_MAX_RANKS] = {0};
+                    uint64_t bcast_vas[KILN_COLL_MAX_RANKS] = {0};
+                    uint32_t nb = 0u;
+                    for (uint32_t k = 0; k < W; ++k) {
+                        src_vas[k] = (k == ipc->rank)
+                            ? (gpu_va + boff + my_lo * sizeof(float))
+                            : (ipc->peer_vas[ipc->rank] + (uint64_t)k * max_sh_bytes);
+                    }
+                    for (uint32_t step = 1u; step < W; ++step) {
+                        uint32_t p = (ipc->rank + step) % W;
+                        bcast_vas[nb++] = ipc->peer_vas[p] + half_bytes + (uint64_t)ipc->rank * max_sh_bytes;
+                    }
+                    r = ipc_launch_reduce_bcast(ipc, 0, src_vas, W,
+                                                gpu_va + boff + my_lo * sizeof(float),
+                                                bcast_vas, nb, (uint32_t)my_cnt, scale, 1);
+                    if (r != 0) return r;
+                    r = ipc_gpu_sync(ipc, timeout_ms);
+                    if (r != 0) return r;
+                }
+                r = kiln_coll_ipc_barrier(ipc, timeout_ms);
+                if (r != 0) return r;
+
+                /* Step 3: 100% LOCAL 5 TB/s HBM3E unpack of all W-1 peers' reduced shards from Half B! */
+                np = 0u;
+                for (uint32_t step = 1u; step < W; ++step) {
+                    uint32_t p = (ipc->rank + step) % W;
+                    uint64_t pcnt = sb[p + 1u] - sb[p];
+                    if (pcnt == 0ULL) continue;
+                    p_src[np] = ipc->peer_vas[ipc->rank] + half_bytes + (uint64_t)p * max_sh_bytes;
+                    p_dst[np] = gpu_va + boff + sb[p] * sizeof(float);
+                    p_len[np] = pcnt * sizeof(float);
+                    ++np;
+                }
+                if (np > 0u) {
+                    r = ipc_gpu_gather_multi_async(ipc, np, p_src, p_dst, p_len);
+                    if (r != 0) return r;
+                    r = ipc_gpu_sync(ipc, timeout_ms);
+                    if (r != 0) return r;
+                }
+                r = kiln_coll_ipc_barrier(ipc, timeout_ms);
+                if (r != 0) return r;
+            }
+            return 0;
+        }
+
         uint64_t chunk_elems = ipc->staging_bytes / sizeof(float);
         for (uint64_t off = 0; off < count; off += chunk_elems) {
             uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
@@ -993,6 +1561,92 @@ int kiln_coll_ipc_allreduce_bf16(kiln_coll_ipc *ipc,
     if (ipc->use_p2p && ipc->use_gpu_reduce && gpu_va != 0ULL) {
         int r = kiln_gpu_wait_idle(ipc->gpu, timeout_ms ? timeout_ms : 10000u);
         if (r != 0) return r;
+        const uint32_t W = ipc->world_size;
+        if (W >= 4u && count * sizeof(uint16_t) >= (256ULL << 10) && ((gpu_va & 15ULL) == 0ULL) && ((count & 7ULL) == 0ULL)) {
+            uint64_t half_bytes = (ipc->staging_bytes >> 1) & ~((uint64_t)W * 16ULL - 1ULL);
+            uint64_t slot_bytes = (half_bytes / W) & ~15ULL;
+            uint64_t chunk_elems = (slot_bytes / sizeof(uint16_t)) * W;
+            for (uint64_t off = 0; off < count; off += chunk_elems) {
+                uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
+                uint64_t boff = off * sizeof(uint16_t);
+                uint64_t sb[KILN_COLL_MAX_RANKS + 1u];
+                uint64_t n_v8 = n >> 3;
+                for (uint32_t k = 0; k <= W; ++k) sb[k] = ((n_v8 * k) / W) << 3;
+                sb[W] = n;
+                uint64_t max_sh_bytes = 0ULL;
+                for (uint32_t k = 0; k < W; ++k) {
+                    uint64_t b = (sb[k + 1u] - sb[k]) * sizeof(uint16_t);
+                    if (b > max_sh_bytes) max_sh_bytes = b;
+                }
+                max_sh_bytes = (max_sh_bytes + 15ULL) & ~15ULL;
+
+                uint64_t p_src[KILN_COLL_MAX_RANKS], p_dst[KILN_COLL_MAX_RANKS], p_len[KILN_COLL_MAX_RANKS];
+                uint32_t np = 0u;
+                for (uint32_t step = 1u; step < W; ++step) {
+                    uint32_t p = (ipc->rank + step) % W;
+                    uint64_t pcnt = sb[p + 1u] - sb[p];
+                    if (pcnt == 0ULL) continue;
+                    p_src[np] = gpu_va + boff + sb[p] * sizeof(uint16_t);
+                    p_dst[np] = ipc->peer_vas[p] + (uint64_t)ipc->rank * max_sh_bytes;
+                    p_len[np] = pcnt * sizeof(uint16_t);
+                    ++np;
+                }
+                if (np > 0u) {
+                    r = ipc_gpu_gather_multi_async(ipc, np, p_src, p_dst, p_len);
+                    if (r != 0) return r;
+                    r = ipc_gpu_sync(ipc, timeout_ms);
+                    if (r != 0) return r;
+                }
+                r = kiln_coll_ipc_barrier(ipc, timeout_ms);
+                if (r != 0) return r;
+
+                uint64_t my_lo = sb[ipc->rank];
+                uint64_t my_cnt = sb[ipc->rank + 1u] - my_lo;
+                if (my_cnt > 0ULL) {
+                    uint64_t src_vas[KILN_COLL_MAX_RANKS] = {0};
+                    uint64_t bcast_vas[KILN_COLL_MAX_RANKS] = {0};
+                    uint32_t nb = 0u;
+                    for (uint32_t k = 0; k < W; ++k) {
+                        src_vas[k] = (k == ipc->rank)
+                            ? (gpu_va + boff + my_lo * sizeof(uint16_t))
+                            : (ipc->peer_vas[ipc->rank] + (uint64_t)k * max_sh_bytes);
+                    }
+                    for (uint32_t step = 1u; step < W; ++step) {
+                        uint32_t p = (ipc->rank + step) % W;
+                        bcast_vas[nb++] = ipc->peer_vas[p] + half_bytes + (uint64_t)ipc->rank * max_sh_bytes;
+                    }
+                    r = ipc_launch_reduce_bcast(ipc, 1, src_vas, W,
+                                                gpu_va + boff + my_lo * sizeof(uint16_t),
+                                                bcast_vas, nb, (uint32_t)my_cnt, scale, 1);
+                    if (r != 0) return r;
+                    r = ipc_gpu_sync(ipc, timeout_ms);
+                    if (r != 0) return r;
+                }
+                r = kiln_coll_ipc_barrier(ipc, timeout_ms);
+                if (r != 0) return r;
+
+                np = 0u;
+                for (uint32_t step = 1u; step < W; ++step) {
+                    uint32_t p = (ipc->rank + step) % W;
+                    uint64_t pcnt = sb[p + 1u] - sb[p];
+                    if (pcnt == 0ULL) continue;
+                    p_src[np] = ipc->peer_vas[ipc->rank] + half_bytes + (uint64_t)p * max_sh_bytes;
+                    p_dst[np] = gpu_va + boff + sb[p] * sizeof(uint16_t);
+                    p_len[np] = pcnt * sizeof(uint16_t);
+                    ++np;
+                }
+                if (np > 0u) {
+                    r = ipc_gpu_gather_multi_async(ipc, np, p_src, p_dst, p_len);
+                    if (r != 0) return r;
+                    r = ipc_gpu_sync(ipc, timeout_ms);
+                    if (r != 0) return r;
+                }
+                r = kiln_coll_ipc_barrier(ipc, timeout_ms);
+                if (r != 0) return r;
+            }
+            return 0;
+        }
+
         uint64_t chunk_elems = ipc->staging_bytes / sizeof(uint16_t);
         for (uint64_t off = 0; off < count; off += chunk_elems) {
             uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
@@ -1188,18 +1842,21 @@ int kiln_coll_ipc_allgather(kiln_coll_ipc *ipc,
             r = kiln_coll_ipc_barrier(ipc, timeout_ms);
             if (r != 0) return r;
 
-            int launched = 0;
-            for (uint32_t p = 0; p < ipc->world_size; ++p) {
-                if (p == ipc->rank) continue;
+            uint64_t g_src[KILN_COLL_MAX_RANKS], g_dst[KILN_COLL_MAX_RANKS], g_len[KILN_COLL_MAX_RANKS];
+            uint32_t np = 0u;
+            for (uint32_t step = 1u; step < ipc->world_size; ++step) {
+                uint32_t p = (ipc->rank + step) % ipc->world_size;
                 uint64_t plen = byte_bounds[p + 1u] - byte_bounds[p];
                 if (off >= plen) continue;
                 uint64_t n = (plen - off < chunk) ? (plen - off) : chunk;
-                r = ipc_gpu_copy_bytes_async(ipc, ipc->peer_vas[p],
-                                             buf_va + byte_bounds[p] + off, n);
-                if (r != 0) return r;
-                launched = 1;
+                g_src[np] = ipc->peer_vas[p];
+                g_dst[np] = buf_va + byte_bounds[p] + off;
+                g_len[np] = n;
+                ++np;
             }
-            if (launched) {
+            if (np > 0u) {
+                r = ipc_gpu_gather_multi_async(ipc, np, g_src, g_dst, g_len);
+                if (r != 0) return r;
                 r = ipc_gpu_sync(ipc, timeout_ms);
                 if (r != 0) return r;
             }
@@ -1307,6 +1964,68 @@ int kiln_coll_ipc_alltoall_v(kiln_coll_ipc *ipc,
     if (use_gpu) {
         r = kiln_gpu_wait_idle(ipc->gpu, timeout_ms ? timeout_ms : 10000u);
         if (r != 0) return r;
+
+        /* Single-Stage 100% POSTED-WRITE (PUSH) Full-Mesh XGMI Fast Path:
+         * Each rank pushes all W-1 outgoing peer slices directly into receivers' staging buffers
+         * across all 7 XGMI links at ~350 GB/s wire speed -> 1 barrier -> local 5 TB/s HBM3E unpack! */
+        uint64_t max_rcv_stg = 0ULL;
+        uint64_t rcv_off[KILN_COLL_MAX_RANKS][KILN_COLL_MAX_RANKS];
+        memset(rcv_off, 0, sizeof(rcv_off));
+        for (uint32_t d = 0; d < W; ++d) {
+            uint64_t cur = 0ULL;
+            for (uint32_t s = 0; s < W; ++s) {
+                if (s == d) continue;
+                rcv_off[d][s] = cur;
+                cur += (ipc->shm->send_bytes[s][d] + 15ULL) & ~15ULL;
+            }
+            if (cur > max_rcv_stg) max_rcv_stg = cur;
+        }
+        if (max_rcv_stg <= ipc->staging_bytes) {
+            uint64_t g_src[KILN_COLL_MAX_RANKS], g_dst[KILN_COLL_MAX_RANKS], g_len[KILN_COLL_MAX_RANKS];
+            uint32_t np = 0u;
+            if (send_bytes[me] > 0ULL) {
+                g_src[np] = send_va + so[me];
+                g_dst[np] = recv_va + ro[me];
+                g_len[np] = send_bytes[me];
+                ++np;
+            }
+            for (uint32_t step = 1u; step < W; ++step) {
+                uint32_t d = (me + step) % W;
+                if (send_bytes[d] == 0ULL) continue;
+                g_src[np] = send_va + so[d];
+                g_dst[np] = ipc->peer_vas[d] + rcv_off[d][me];
+                g_len[np] = send_bytes[d];
+                ++np;
+            }
+            if (np > 0u) {
+                r = ipc_gpu_gather_multi_async(ipc, np, g_src, g_dst, g_len);
+                if (r != 0) return r;
+                r = ipc_gpu_sync(ipc, timeout_ms);
+                if (r != 0) return r;
+            }
+            r = kiln_coll_ipc_barrier(ipc, timeout_ms);
+            if (r != 0) return r;
+
+            np = 0u;
+            for (uint32_t step = 1u; step < W; ++step) {
+                uint32_t src = (me + W - step) % W;
+                if (recv_bytes[src] == 0ULL) continue;
+                g_src[np] = ipc->peer_vas[me] + rcv_off[me][src];
+                g_dst[np] = recv_va + ro[src];
+                g_len[np] = recv_bytes[src];
+                ++np;
+            }
+            if (np > 0u) {
+                r = ipc_gpu_gather_multi_async(ipc, np, g_src, g_dst, g_len);
+                if (r != 0) return r;
+                r = ipc_gpu_sync(ipc, timeout_ms);
+                if (r != 0) return r;
+            }
+            r = kiln_coll_ipc_barrier(ipc, timeout_ms);
+            if (r != 0) return r;
+            return 0;
+        }
+
         if (send_bytes[me] > 0ULL) {
             r = ipc_gpu_copy_bytes_async(ipc, send_va + so[me], recv_va + ro[me], send_bytes[me]);
             if (r != 0) return r;
