@@ -80,6 +80,7 @@ struct kiln_kfd {
   int has_va_slot;
   uint32_t va_slot_bit;
   uint32_t cwsr_size;
+  uint32_t cwsr_size_alt;
   uint32_t ctl_stack_size;
   uint32_t debug_memory_size;
   uint32_t compute_units;
@@ -466,6 +467,17 @@ static void kfd_derive_cwsr_sizes(kiln_kfd *kfd, uint32_t gfx_version,
                                   lds_per_cu + hwreg_per_cu), 4096ULL);
   uint64_t per_xcc = align_up_u64(ctl_stack + wg_data, 4096ULL);
   if (per_xcc <= UINT32_MAX) kfd->cwsr_size = (uint32_t)per_xcc;
+
+  /* Some ROCm amdgpu-dkms releases (e.g. 6.16.6) use 0x40000 VGPR/CU for APUs
+   * like gfx1151 instead of 0x60000 and enforce exact cwsr_size equality in
+   * kfd_queue_acquire_buffers(). Record the alternate size for -EINVAL retry. */
+  if (gfx_major >= 11u) {
+    uint64_t alt_vgpr = (vgpr_per_cu == 0x60000ULL) ? 0x40000ULL : 0x60000ULL;
+    uint64_t alt_wg = align_up_u64((uint64_t)cu_num * (alt_vgpr + sgpr_per_cu +
+                                   lds_per_cu + hwreg_per_cu), 4096ULL);
+    uint64_t alt_per_xcc = align_up_u64(ctl_stack + alt_wg, 4096ULL);
+    if (alt_per_xcc <= UINT32_MAX) kfd->cwsr_size_alt = (uint32_t)alt_per_xcc;
+  }
 }
 
 int kiln_kfd_open(const char *node, int drm_fd, kiln_kfd **out) {
@@ -1203,6 +1215,21 @@ static int kfd_queue_create_aql(kiln_kfd *kfd, uint32_t ring_entries,
   args.ctx_save_restore_size = kfd->cwsr_size;
   args.ctl_stack_size = kfd->ctl_stack_size ? kfd->ctl_stack_size : 16384u;
   rc = call_ioctl(kfd->fd, AMDKFD_IOC_CREATE_QUEUE, &args);
+  if (rc == -EINVAL && kfd->cwsr_size_alt && kfd->cwsr_size_alt != kfd->cwsr_size) {
+    uint64_t alt_bytes = align_up_u64(((uint64_t)kfd->cwsr_size_alt + kfd->debug_memory_size) * xcc, 4096ULL);
+    kiln_kfd_buffer *alt_cwsr = NULL;
+    if (kfd_make_buffer(kfd, alt_bytes, 0, alt_bytes, &alt_cwsr) == 0) {
+      memset(alt_cwsr->mapping, 0, alt_bytes);
+      kiln_kfd_buffer_free(queue->cwsr);
+      queue->cwsr = alt_cwsr;
+      args.ctx_save_restore_address = queue->cwsr->address;
+      args.ctx_save_restore_size = kfd->cwsr_size_alt;
+      rc = call_ioctl(kfd->fd, AMDKFD_IOC_CREATE_QUEUE, &args);
+      if (rc == 0) {
+        kfd->cwsr_size = kfd->cwsr_size_alt;
+      }
+    }
+  }
   if (rc) goto fail;
   queue->queue_id = args.queue_id;
   queue->created = 1;
