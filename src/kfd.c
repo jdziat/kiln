@@ -283,6 +283,12 @@ static int kfd_va_init(kiln_kfd *kfd, uint32_t va_slot) {
    * peer-mapped buffers and multiple handles never collide (16 GiB per slot). */
   uint64_t stride = 1ULL << 34;
   if (kfd->aperture.gpuvm_limit <= base) return -ENOSPC;
+  /* Keep secondary KFD handles (e.g. coll_ipc) clear of gpu.c's DRM VM allocator
+   * (which starts at 4 GiB and grows up to 256+ GiB for large models on MI325X). */
+  if (va_slot > 0 && kfd->aperture.gpuvm_limit > (1ULL << 42)) {
+    uint64_t min_base = 1ULL << 40; /* 1 TiB */
+    if (base < min_base) base = min_base;
+  }
   uint64_t span = kfd->aperture.gpuvm_limit - base;
   if (va_slot > 0) {
     if (span / stride <= (uint64_t)va_slot) return -ENOSPC;
