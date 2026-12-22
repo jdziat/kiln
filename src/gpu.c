@@ -718,14 +718,15 @@ static uint32_t gpu_default_vm_mtype(void) {
 
 static int gpu_flush_vm(kiln_gpu *gpu);
 
-static void gpu_mark_vm_dirty(kiln_gpu *gpu, kiln_gpu_buffer *buffer) {
-    if (!gpu || !buffer || gpu->vm_flushing) return;
+static int gpu_mark_vm_dirty(kiln_gpu *gpu, kiln_gpu_buffer *buffer) {
+    if (!gpu || !buffer || gpu->vm_flushing) return 0;
     if (gpu->vm_dirty_count >= 64u) {
-        (void)gpu_flush_vm(gpu);
+        int r = gpu_flush_vm(gpu);
+        if (r) return r;
     }
-    if (gpu->vm_dirty_count < 64u) {
-        gpu->vm_dirty[gpu->vm_dirty_count++] = buffer;
-    }
+    if (gpu->vm_dirty_count >= 64u) return -ENOSPC;
+    gpu->vm_dirty[gpu->vm_dirty_count++] = buffer;
+    return 0;
 }
 
 static void gpu_unmark_vm_dirty(kiln_gpu *gpu, kiln_gpu_buffer *buffer) {
@@ -784,8 +785,10 @@ static int gpu_buffer_alloc_mtype(kiln_gpu *gpu, uint64_t size, enum kiln_gpu_he
         free(buffer);
         return r;
     }
-    buffer->gpu = gpu; buffer->size = size; *out = buffer;
-    gpu_mark_vm_dirty(gpu, buffer);
+    buffer->gpu = gpu; buffer->size = size;
+    r = gpu_mark_vm_dirty(gpu, buffer);
+    if (r) { kiln_gpu_buffer_free(buffer); return r; }
+    *out = buffer;
     return 0;
 }
 
@@ -824,8 +827,10 @@ int kiln_gpu_buffer_import_dmabuf(kiln_gpu *gpu, int fd, kiln_gpu_buffer **out) 
         free(buffer);
         return r;
     }
-    buffer->gpu = gpu; *out = buffer;
-    gpu_mark_vm_dirty(gpu, buffer);
+    buffer->gpu = gpu;
+    r = gpu_mark_vm_dirty(gpu, buffer);
+    if (r) { kiln_gpu_buffer_free(buffer); return r; }
+    *out = buffer;
     return 0;
 }
 
