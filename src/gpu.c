@@ -768,6 +768,15 @@ static int gpu_buffer_alloc_mtype(kiln_gpu *gpu, uint64_t size, enum kiln_gpu_he
     }
     request.in.bo_size = size;
     int r = drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_GEM_CREATE, &request);
+    if (r == -EINVAL && heap == KILN_GPU_HEAP_GTT_COHERENT) {
+        /* Older amdgpu kernels (e.g. Ubuntu 6.17 generic) reject GEM_CREATE_COHERENT|UNCACHED
+         * on GTT; fall back to CPU-accessible GTT while keeping AMDGPU_VM_MTYPE_UC on the VA map. */
+        memset(&request, 0, sizeof(request));
+        request.in.bo_size = size;
+        request.in.domains = AMDGPU_GEM_DOMAIN_GTT;
+        request.in.domain_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
+        r = drm_ioctl_arg(gpu->fd, DRM_IOCTL_AMDGPU_GEM_CREATE, &request);
+    }
     if (r) { free(buffer); return r; }
     buffer->handle = request.out.handle;
     /* Every buffer has one stable GPU address for its whole lifetime. Shader
@@ -2365,6 +2374,11 @@ static void gpu_graph_compile_pm4_ib(kiln_gpu *gpu, kiln_gpu_graph *graph) {
     if (gpu_get_cached_ip(gpu, AMDGPU_HW_IP_COMPUTE, &comp_ip) != 0) return;
     int is_gfx942 = (comp_ip.hw_ip_version_major == 9u && comp_ip.hw_ip_version_minor == 4u);
     int is_gfx11  = (comp_ip.hw_ip_version_major == 11u || comp_ip.hw_ip_version_major == 12u);
+    /* GFX942 multi-XCC PM4 IB replay currently races across XCCs on barriers after
+     * the first dispatch (emit_gfx942_xcc_barrier omits atomic return). Fall back
+     * to native KFD AQL batch replay on GFX942 unless explicitly opted in. */
+    const char *enable_gfx942_ib = getenv("KILN_GRAPH_PM4_IB_GFX942");
+    if (is_gfx942 && !(enable_gfx942_ib && enable_gfx942_ib[0] == '1')) return;
     if (!is_gfx942 && !is_gfx11) return;
 
     for (uint32_t i = 0; i < graph->count; ++i) {
