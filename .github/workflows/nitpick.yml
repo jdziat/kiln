@@ -43,7 +43,7 @@ jobs:
 
       - name: Review pull request
         # yamllint disable-line rule:line-length
-        uses: nitpick-oss/nitpick@f47313768be49791edcd2cc479fee79ddacaccf5  # v3.20.0
+        uses: nitpick-oss/nitpick@6864e3c1c17d94c47c219eadd4cc15d34e9ecd29  # v3.25.2
         with:
           version: v3.20.0
           analyzers: auto
