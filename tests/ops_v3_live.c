@@ -357,7 +357,7 @@ static int test_bundle2_extensions(kiln_gpu *gpu, kiln_ops_ctx *ctx) {
         kiln_gpu_buffer *b_up = alloc_up(gpu, h_up, sizeof(h_up));
         kiln_gpu_buffer *b_dn = alloc_up(gpu, h_dn, sizeof(h_dn));
         kiln_gpu_buffer *b_sm = alloc_up(gpu, h_sm, sizeof(h_sm));
-        if (kiln_ops_smooth_up_down(ctx, b_up, b_dn, b_sm, H, I) != 0) { fprintf(stderr, "FAIL: smooth_up_down\n"); return 1; }
+        if (kiln_ops_smooth_up_down(ctx, b_up, b_dn, b_sm, H, I) != 0 || kiln_ops_sync(ctx, 5000) != 0) { fprintf(stderr, "FAIL: smooth_up_down\n"); return 1; }
         float g_up[24 * 32], g_dn[32 * 24];
         dl_buf(b_up, g_up, sizeof(g_up));
         dl_buf(b_dn, g_dn, sizeof(g_dn));
@@ -391,7 +391,7 @@ static int test_bundle2_extensions(kiln_gpu *gpu, kiln_ops_ctx *ctx) {
         kiln_gpu_buffer *b_w = alloc_up(gpu, w, sizeof(w));
         kiln_gpu_buffer *b_e = alloc_up(gpu, err, sizeof(err));
         kiln_gpu_buffer *b_l = alloc_up(gpu, linv, sizeof(linv));
-        if (kiln_ops_ldlq_col_update(ctx, b_w, b_e, b_l, R, C, J) != 0) { fprintf(stderr, "FAIL: ldlq_col_update\n"); return 1; }
+        if (kiln_ops_ldlq_col_update(ctx, b_w, b_e, b_l, R, C, J) != 0 || kiln_ops_sync(ctx, 5000) != 0) { fprintf(stderr, "FAIL: ldlq_col_update\n"); return 1; }
         float w_got[16 * 40];
         dl_buf(b_w, w_got, sizeof(w_got));
         double max_err = 0.0;
@@ -422,7 +422,8 @@ static int test_bundle2_extensions(kiln_gpu *gpu, kiln_ops_ctx *ctx) {
         kiln_gpu_buffer *b_ow = alloc_up(gpu, NULL, sizeof(w_got));
         kiln_gpu_buffer *b_ok = alloc_up(gpu, NULL, sizeof(keep_got));
         if (kiln_ops_rspo_icepop_mask(ctx, b_lp, b_ol, b_rs, b_ow, b_ok, T,
-                                      ice_lo, ice_hi, kpop_max, rspo_fl, c_lo, c_hi) != 0) {
+                                      ice_lo, ice_hi, kpop_max, rspo_fl, c_lo, c_hi) != 0 ||
+            kiln_ops_sync(ctx, 5000) != 0) {
             fprintf(stderr, "FAIL: rspo_icepop_mask\n"); return 1;
         }
         dl_buf(b_ow, w_got, sizeof(w_got));
@@ -464,7 +465,8 @@ static int test_bundle2_extensions(kiln_gpu *gpu, kiln_ops_ctx *ctx) {
         kiln_gpu_buffer *b_e = alloc_up(gpu, ent, sizeof(ent));
         kiln_gpu_buffer *b_a = alloc_up(gpu, adv, sizeof(adv));
         kiln_gpu_buffer *b_g = alloc_up(gpu, NULL, sizeof(g_got));
-        if (kiln_ops_simko_topk_grad(ctx, b_p, b_e, b_a, b_g, T, K, ent_thr, neg_m, sc) != 0) {
+        if (kiln_ops_simko_topk_grad(ctx, b_p, b_e, b_a, b_g, T, K, ent_thr, neg_m, sc) != 0 ||
+            kiln_ops_sync(ctx, 5000) != 0) {
             fprintf(stderr, "FAIL: simko_topk_grad\n"); return 1;
         }
         dl_buf(b_g, g_got, sizeof(g_got));
