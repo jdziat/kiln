@@ -63,9 +63,11 @@ static int is_pure_op(enum kiln_ir_op op) {
     case KILN_IR_OP_DOT4_I32_I8:
     case KILN_IR_OP_DOT4_U32_U8:
     case KILN_IR_OP_FRAG_ZERO_F32X8:
+    case KILN_IR_OP_FRAG_ZERO_I32X8:
     case KILN_IR_OP_FRAG_SPLAT_F16X16:
     case KILN_IR_OP_FRAG_SPLAT_BF16X16:
     case KILN_IR_OP_FRAG_EXTRACT_F32:
+    case KILN_IR_OP_FRAG_EXTRACT_I32:
         return 1;
     default:
         return 0;

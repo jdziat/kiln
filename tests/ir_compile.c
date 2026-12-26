@@ -3,6 +3,7 @@
 #include "kiln/ir.h"
 #include "kiln/npu_pdi.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -550,6 +551,48 @@ int main(void) {
               "GFX12 emitted assembly must pass static hazard checker with 0 hazards");
         kiln_ir_free(uco);
         kiln_ir_free(uasm);
+    }
+
+    /* GFX11 INT8 16x16x16 WMMA (iu8) C builder + typed i32x8 accumulator check. */
+    {
+        kiln_ir_module *m_iu8 = kiln_ir_module_create();
+        CHECK(m_iu8 != NULL, "iu8 module create");
+        kiln_ir_kernel *k_iu8 = kiln_ir_kernel_create(m_iu8, "wmma_iu8_test", 32, 1, 1);
+        CHECK(k_iu8 != NULL, "iu8 kernel create");
+        kiln_ir_val p_a   = kiln_ir_add_param(k_iu8, "a",   KILN_IR_PTR_GLOBAL, KILN_IR_U32, 1);
+        kiln_ir_val p_b   = kiln_ir_add_param(k_iu8, "b",   KILN_IR_PTR_GLOBAL, KILN_IR_U32, 1);
+        kiln_ir_val p_out = kiln_ir_add_param(k_iu8, "out", KILN_IR_PTR_GLOBAL, KILN_IR_I32, 0);
+        kiln_ir_val tid   = kiln_ir_builtin(k_iu8, KILN_IR_BUILTIN_LANE_ID_X);
+        kiln_ir_val va    = kiln_ir_load_global_v4(k_iu8, p_a, tid);
+        kiln_ir_val vb    = kiln_ir_load_global_v4(k_iu8, p_b, tid);
+        kiln_ir_val acc_f = kiln_ir_frag_zero_f32x8(k_iu8);
+        CHECK(kiln_ir_wmma_i32_16x16x16_iu8(k_iu8, va, vb, acc_f, 1, 1) == 0u,
+              "wmma_i32_16x16x16_iu8 must reject f32x8 accumulator");
+        kiln_ir_val acc_i = kiln_ir_frag_zero_i32x8(k_iu8);
+        acc_i = kiln_ir_wmma_i32_16x16x16_iu8(k_iu8, va, vb, acc_i, 1, 1);
+        CHECK(acc_i != 0u, "wmma_i32_16x16x16_iu8 with i32x8 accumulator");
+        kiln_ir_val elem0 = kiln_ir_frag_extract_i32(k_iu8, acc_i, 0u);
+        CHECK(elem0 != 0u, "frag_extract_i32 on i32x8 accumulator");
+        CHECK(kiln_ir_store_global(k_iu8, p_out, tid, elem0) == 0, "store i32 result");
+        uco = NULL; uco_sz = 0u; uasm = NULL;
+        memset(&bad_diag, 0, sizeof(bad_diag));
+        CHECK(kiln_ir_compile_gfx11(m_iu8, "gfx1151", &uco, &uco_sz, &uasm, &bad_diag) == 0,
+              "wmma_iu8_test should compile on gfx1151");
+        CHECK(uco != NULL && uco_sz > 256u && uco[0] == 0x7fu && uco[1] == 'E',
+              "wmma_iu8_test ELF64");
+        CHECK(uasm != NULL &&
+              strstr(uasm, "v_wmma_i32_16x16x16_iu8") != NULL &&
+              strstr(uasm, "neg_lo:[1,1,0]") != NULL,
+              "wmma_iu8_test must emit v_wmma_i32_16x16x16_iu8 with neg_lo:[1,1,0]");
+        struct kiln_gfx11_hazard iu8_haz[8];
+        size_t iu8_hcnt = 99u;
+        CHECK(kiln_gfx11_check_hazards(uasm, iu8_haz, 8u, &iu8_hcnt) == 0 && iu8_hcnt == 0u,
+              "wmma_iu8_test must pass static hazard checker with 0 hazards");
+        kiln_ir_free(uco);
+        kiln_ir_free(uasm);
+        CHECK(kiln_ir_emit_gfx9_asm(m_iu8, "gfx942", &uasm, &bad_diag) == -ENOTSUP,
+              "GFX9 backend must reject GFX11 WMMA iu8 with -ENOTSUP");
+        kiln_ir_module_destroy(m_iu8);
     }
 
     printf("ir-compile: all offline GFX11, GFX12 & AIE2P compiler checks passed\n");

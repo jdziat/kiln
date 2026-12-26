@@ -77,7 +77,7 @@ static uint8_t g9_width_for(enum kiln_ir_type t, enum kiln_ir_scope sc) {
     if (t == KILN_IR_BOOL && sc == KILN_IR_LANE) return 2u; /* 64-bit wave64 mask */
     if (t == KILN_IR_PTR_GLOBAL || t == KILN_IR_I64 || t == KILN_IR_U64) return 2u;
     if (t == KILN_IR_F16X16) return 2u; /* 4 f16/bf16 per lane in wave64 MFMA */
-    if (t == KILN_IR_F32X8) return 4u;  /* 4 f32 AccVGPRs per lane in wave64 MFMA */
+    if (t == KILN_IR_F32X8 || t == KILN_IR_I32X8) return 4u;  /* 4 AccVGPRs per lane in wave64 MFMA */
     if (t == KILN_IR_F32X4 || t == KILN_IR_U32X4) return 4u;
     return 1u;
 }
@@ -342,7 +342,7 @@ static int g9_allocate_regs(struct g9_ctx *c, struct kiln_ir_diag *diag) {
         if (in->op == KILN_IR_OP_SLOT_ALLOC) end = n + 2u;
 
         /* CDNA3 MFMA accumulator fragments live in AccVGPRs ('a'), 4-aligned. */
-        if (in->type == KILN_IR_F32X8) {
+        if (in->type == KILN_IR_F32X8 || in->type == KILN_IR_I32X8) {
             uint16_t reg = 0u;
             if (g9_pool_alloc(&ap, pos, end, 4u, 4u, &reg) != 0) {
                 free(last_use);
@@ -1385,6 +1385,7 @@ static void g9_emit_body(struct g9_ctx *c) {
 
         /* ---- CDNA3 Wave64 Matrix Core MFMA (AccVGPR accumulators!) ---- */
         case KILN_IR_OP_FRAG_ZERO_F32X8:
+        case KILN_IR_OP_FRAG_ZERO_I32X8:
             for (uint8_t r = 0; r < 4u; ++r)
                 ir_sb_printf(sb, "  v_accvgpr_write_b32 a%u, 0\n", (unsigned)(dst.reg + r));
             break;
@@ -1497,7 +1498,8 @@ static void g9_emit_body(struct g9_ctx *c) {
             break;
         }
 
-        case KILN_IR_OP_FRAG_EXTRACT_F32: {
+        case KILN_IR_OP_FRAG_EXTRACT_F32:
+        case KILN_IR_OP_FRAG_EXTRACT_I32: {
             g9_wait_val(c, in->a, 0);
             g9_wait_v(c, 'v', dst.reg, 1);
             struct g9_loc floc = c->locs[in->a];
@@ -1777,6 +1779,14 @@ int kiln_ir_emit_gfx9_asm(const kiln_ir_module *mod, const char *target,
 
     for (uint32_t ki = 0; ki < mod->kernel_count; ++ki) {
         const kiln_ir_kernel *k = mod->kernels[ki];
+        for (uint32_t i = 0; i < k->inst_count; ++i) {
+            if (!k->insts[i].dead && k->insts[i].op == KILN_IR_OP_WMMA_I32_16X16X16_IU8) {
+                ir_diag_set(diag, k->insts[i].line, 0,
+                            "GFX9 backend does not support GFX11 WMMA iu8 opcode");
+                ir_sb_free(&full);
+                return -ENOTSUP;
+            }
+        }
         struct ir_strbuf body;
         ir_sb_init(&body);
 

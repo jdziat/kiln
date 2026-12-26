@@ -1139,7 +1139,8 @@ int kiln_ir_compile_aie2p(const kiln_ir_module *mod,
             in->op == KILN_IR_OP_WAVE_REDUCE_SUM ||
             in->op == KILN_IR_OP_WAVE_REDUCE_MAX ||
             in->op == KILN_IR_OP_WMMA_F32_16X16X16 ||
-            in->op == KILN_IR_OP_WMMA_F32_16X16X16_BF16) {
+            in->op == KILN_IR_OP_WMMA_F32_16X16X16_BF16 ||
+            in->op == KILN_IR_OP_WMMA_I32_16X16X16_IU8) {
             ir_diag_set(diag, in->line, 0,
                         "AIE2P backend does not support control-flow or GPU-only op %d",
                         (int)in->op);

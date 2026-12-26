@@ -34,7 +34,8 @@ enum kiln_ir_type {
     KILN_IR_U8 = 13,
     KILN_IR_I8 = 14,
     KILN_IR_F32X4 = 15,   /* 128-bit 4-VGPR fp32 vector */
-    KILN_IR_U32X4 = 16    /* 128-bit 4-VGPR u32/packed vector */
+    KILN_IR_U32X4 = 16,   /* 128-bit 4-VGPR u32/packed vector */
+    KILN_IR_I32X8 = 17    /* wave32 WMMA 8-VGPR i32 accumulator fragment */
 };
 
 enum kiln_ir_scope {
@@ -122,14 +123,17 @@ enum kiln_ir_op {
     KILN_IR_OP_DOT4_I32_I8,           /* a(u32), b(u32), c(i32) -> i32 (signed) */
     KILN_IR_OP_DOT4_U32_U8,           /* a(u32), b(u32), c(u32) -> u32 */
     KILN_IR_OP_FRAG_ZERO_F32X8,       /* -> f32x8 (all zeros) */
+    KILN_IR_OP_FRAG_ZERO_I32X8,       /* -> i32x8 (all zeros) */
     KILN_IR_OP_FRAG_SPLAT_F16X16,     /* f32 scalar -> f16x16 fragment filled with f16(x) */
     KILN_IR_OP_FRAG_SPLAT_BF16X16,    /* f32 scalar -> f16x16 fragment filled with bf16(x) */
     KILN_IR_OP_FRAG_LOAD_F16X16,      /* ptr, base_elem_idx, stride_elems -> f16x16 */
     KILN_IR_OP_FRAG_LOAD_SHARED_F16X16, /* shared_id, base_elem_idx, stride_elems -> f16x16 */
     KILN_IR_OP_FRAG_STORE_F32X8,      /* ptr, base_elem_idx, stride_elems, frag(f32x8) */
     KILN_IR_OP_FRAG_EXTRACT_F32,      /* f32x8, imm_idx (0..7) -> f32 */
+    KILN_IR_OP_FRAG_EXTRACT_I32,      /* i32x8, imm_idx (0..7) -> i32 */
     KILN_IR_OP_WMMA_F32_16X16X16,     /* a(f16x16), b(f16x16), c(f32x8) -> f32x8 (f16) */
     KILN_IR_OP_WMMA_F32_16X16X16_BF16, /* a(f16x16), b(f16x16), c(f32x8) -> f32x8 (bf16) */
+    KILN_IR_OP_WMMA_I32_16X16X16_IU8,  /* a(u32x4), b(u32x4), c(i32x8) -> i32x8 (GFX11 iu8) */
 
     /* Mutable register slots (structured local variables & loop accumulators) */
     KILN_IR_OP_SLOT_ALLOC,
@@ -290,6 +294,7 @@ kiln_ir_val kiln_ir_dot(kiln_ir_kernel *k, enum kiln_ir_op op,
                             kiln_ir_val a, kiln_ir_val b, kiln_ir_val c);
 
 kiln_ir_val kiln_ir_frag_zero_f32x8(kiln_ir_kernel *k);
+kiln_ir_val kiln_ir_frag_zero_i32x8(kiln_ir_kernel *k);
 kiln_ir_val kiln_ir_frag_splat_f16x16(kiln_ir_kernel *k, kiln_ir_val f32_val);
 kiln_ir_val kiln_ir_frag_splat_bf16x16(kiln_ir_kernel *k, kiln_ir_val f32_val);
 kiln_ir_val kiln_ir_frag_load_f16x16(kiln_ir_kernel *k, kiln_ir_val ptr,
@@ -304,10 +309,15 @@ int kiln_ir_frag_store_f32x8(kiln_ir_kernel *k, kiln_ir_val ptr,
                                kiln_ir_val frag);
 kiln_ir_val kiln_ir_frag_extract_f32(kiln_ir_kernel *k, kiln_ir_val frag,
                                          uint32_t index);
+kiln_ir_val kiln_ir_frag_extract_i32(kiln_ir_kernel *k, kiln_ir_val frag,
+                                         uint32_t index);
 kiln_ir_val kiln_ir_wmma_f32_16x16x16(kiln_ir_kernel *k, kiln_ir_val a,
                                           kiln_ir_val b, kiln_ir_val c);
 kiln_ir_val kiln_ir_wmma_f32_16x16x16_bf16(kiln_ir_kernel *k, kiln_ir_val a,
                                                kiln_ir_val b, kiln_ir_val c);
+kiln_ir_val kiln_ir_wmma_i32_16x16x16_iu8(kiln_ir_kernel *k, kiln_ir_val a,
+                                          kiln_ir_val b, kiln_ir_val c,
+                                          int a_signed, int b_signed);
 
 kiln_ir_val kiln_ir_slot_alloc(kiln_ir_kernel *k, enum kiln_ir_type type,
                                    enum kiln_ir_scope scope, kiln_ir_val init);
