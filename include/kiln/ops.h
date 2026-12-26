@@ -922,6 +922,61 @@ int kiln_ops_mxfp4_moe_gemm(kiln_ops_ctx *ctx,
                               kiln_gpu_buffer *y_out_f32,               /* [M, N] */
                               uint32_t num_experts, uint32_t n_out, uint32_t k_in);
 
+/* ---- 8. Bundle 2 Frontier Extensions (Items 11, 12, 14, 16) ------------ */
+
+/* Item #11: Zero-runtime-cost SwiGLU expert channel smoothing (AWQ/SmoothQuant
+ * folded losslessly into W_up and W_down before 2-bit stock-GGUF quantization):
+ *   W_up[j, k]   *= smooth[j]
+ *   W_down[o, j] /= smooth[j]
+ * Preserves W_down @ (silu(W_gate x) * (W_up x)) bit-for-bit with 0 inference cost. */
+int kiln_ops_smooth_up_down(kiln_ops_ctx *ctx,
+                              kiln_gpu_buffer *w_up_f32,     /* [inter, hidden] in-place */
+                              kiln_gpu_buffer *w_down_f32,   /* [hidden, inter] in-place */
+                              const kiln_gpu_buffer *smooth_f32, /* [inter] positive scales */
+                              uint32_t hidden_dim, uint32_t inter_dim);
+
+/* Item #12: Fused GPU LDLQ / GPTQ Hessian error-feedback column update:
+ * For column j (0 <= j < cols), updates trailing columns c in (j, cols):
+ *   W[r, c] -= err_col[r] * l_inv_row[c]
+ * Eliminates sequential error accumulation before Stock-GGUF Codebook GSQ (#2). */
+int kiln_ops_ldlq_col_update(kiln_ops_ctx *ctx,
+                               kiln_gpu_buffer *w_f32,           /* [rows, cols] in-place */
+                               const kiln_gpu_buffer *err_col_f32,   /* [rows] = W_q[:,j] - W[:,j] */
+                               const kiln_gpu_buffer *l_inv_row_f32, /* [cols] L^{-1}[j, :] */
+                               uint32_t rows, uint32_t cols, uint32_t col_j);
+
+/* Item #14: Fused IcePop (double-sided ratio mask) + KPop (binary-KL mask) +
+ * RSPO (Router-Shift Policy Optimization soft rescaling) per-token IS weights:
+ *   ratio_ti  = exp(clamp(log_pi - old_logp, -10, 10))
+ *   kl_ti     = ratio_ti - 1 - (log_pi - old_logp)
+ *   mask      = (ratio_ti in [icepop_lo, icepop_hi]) && (kl_ti <= kpop_kl_max)
+ *   out_w[t]  = mask ? clamp(ratio_ti * max(rspo_floor, rs_ratio[t]), r_lo, r_hi) : 0 */
+int kiln_ops_rspo_icepop_mask(kiln_ops_ctx *ctx,
+                                const kiln_gpu_buffer *log_pi_f32,    /* [T] */
+                                const kiln_gpu_buffer *old_logp_f32,  /* [T] */
+                                const kiln_gpu_buffer *rs_ratio_f32,  /* [T] router-shift ratio */
+                                kiln_gpu_buffer *out_weight_f32,      /* [T] effective detached IS w */
+                                kiln_gpu_buffer *out_keep_u32,        /* [T] 1 if kept, 0 if masked */
+                                uint32_t num_tokens,
+                                float icepop_lo, float icepop_hi,
+                                float kpop_kl_max, float rspo_floor,
+                                float clip_lo, float clip_hi);
+
+/* Item #16: Fused SimKO (Simple Pass@K Policy Optimization) asymmetric top-K
+ * logit gradient to prevent RLVR probability over-concentration:
+ *   - For verified-correct high-entropy tokens (adv > 0 && entropy >= ent_thr):
+ *     distributes positive push across top-K plausible probabilities (p_k / sum_topk).
+ *   - For verified-incorrect tokens (adv < 0):
+ *     amplifies penalty on top-1 probability by neg_top1_mult. */
+int kiln_ops_simko_topk_grad(kiln_ops_ctx *ctx,
+                               const kiln_gpu_buffer *topk_probs_f32, /* [T, K] softmax probs of top-K */
+                               const kiln_gpu_buffer *entropy_f32,    /* [T] token entropy */
+                               const kiln_gpu_buffer *adv_f32,        /* [T] signed advantage */
+                               kiln_gpu_buffer *out_dlogits_f32,      /* [T, K] dL/d(topk_logits) */
+                               uint32_t num_tokens, uint32_t top_k,
+                               float entropy_thr, float neg_top1_mult,
+                               float scale);
+
 #ifdef __cplusplus
 }
 #endif

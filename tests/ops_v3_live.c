@@ -330,6 +330,165 @@ static int test_mxfp4_repack_and_moe_gemm(kiln_gpu *gpu, kiln_ops_ctx *ctx) {
     return 0;
 }
 
+/* ---- 4. Bundle 2 Frontier Extensions (Items 11, 12, 14, 16) ------------ */
+static int test_bundle2_extensions(kiln_gpu *gpu, kiln_ops_ctx *ctx) {
+    /* 4A. Item #11: Zero-cost SwiGLU Smooth Up/Down invariance check */
+    {
+        const uint32_t H = 32, I = 24;
+        float h_up[24 * 32], h_dn[32 * 24], h_sm[24], h_x[32], h_gate[24];
+        for (uint32_t i = 0; i < I * H; ++i) {
+            h_up[i] = 0.25f * sinf((float)i * 0.13f);
+            h_dn[i] = 0.25f * cosf((float)i * 0.17f);
+        }
+        for (uint32_t j = 0; j < I; ++j) {
+            h_sm[j] = 0.5f + 2.5f * ((float)j / (float)I);
+            h_gate[j] = 0.6f * sinf((float)j + 1.0f);
+        }
+        for (uint32_t h = 0; h < H; ++h) h_x[h] = cosf((float)h * 0.3f);
+
+        double y_ref[32] = {0};
+        for (uint32_t j = 0; j < I; ++j) {
+            double u = 0.0;
+            for (uint32_t h = 0; h < H; ++h) u += (double)h_up[j * H + h] * (double)h_x[h];
+            double act = (double)h_gate[j] * u;
+            for (uint32_t o = 0; o < H; ++o) y_ref[o] += (double)h_dn[o * I + j] * act;
+        }
+
+        kiln_gpu_buffer *b_up = alloc_up(gpu, h_up, sizeof(h_up));
+        kiln_gpu_buffer *b_dn = alloc_up(gpu, h_dn, sizeof(h_dn));
+        kiln_gpu_buffer *b_sm = alloc_up(gpu, h_sm, sizeof(h_sm));
+        if (kiln_ops_smooth_up_down(ctx, b_up, b_dn, b_sm, H, I) != 0) { fprintf(stderr, "FAIL: smooth_up_down\n"); return 1; }
+        float g_up[24 * 32], g_dn[32 * 24];
+        dl_buf(b_up, g_up, sizeof(g_up));
+        dl_buf(b_dn, g_dn, sizeof(g_dn));
+        double max_inv_err = 0.0;
+        for (uint32_t o = 0; o < H; ++o) {
+            double y_got = 0.0;
+            for (uint32_t j = 0; j < I; ++j) {
+                double u = 0.0;
+                for (uint32_t h = 0; h < H; ++h) u += (double)g_up[j * H + h] * (double)h_x[h];
+                y_got += (double)g_dn[o * I + j] * (double)h_gate[j] * u;
+            }
+            double e = fabs(y_got - y_ref[o]);
+            if (e > max_inv_err) max_inv_err = e;
+        }
+        kiln_gpu_buffer_free(b_up); kiln_gpu_buffer_free(b_dn); kiln_gpu_buffer_free(b_sm);
+        if (max_inv_err > 1e-5) { fprintf(stderr, "FAIL: smooth_up_down inv_err=%.6f\n", max_inv_err); return 1; }
+        printf("  [PASS] Item #11 Zero-Cost SwiGLU Smooth Up/Down (invariance_err=%.2e)\n", max_inv_err);
+    }
+
+    /* 4B. Item #12: Fused GPU LDLQ Hessian error-feedback column update */
+    {
+        const uint32_t R = 16, C = 40, J = 7;
+        float w[16 * 40], w_ref[16 * 40], err[16], linv[40];
+        for (uint32_t i = 0; i < R * C; ++i) w[i] = w_ref[i] = sinf((float)i * 0.11f);
+        for (uint32_t r = 0; r < R; ++r) err[r] = 0.15f * cosf((float)r);
+        for (uint32_t c = 0; c < C; ++c) linv[c] = 0.25f * sinf((float)c * 0.2f);
+        for (uint32_t r = 0; r < R; ++r)
+            for (uint32_t c = J + 1; c < C; ++c)
+                w_ref[r * C + c] -= err[r] * linv[c];
+
+        kiln_gpu_buffer *b_w = alloc_up(gpu, w, sizeof(w));
+        kiln_gpu_buffer *b_e = alloc_up(gpu, err, sizeof(err));
+        kiln_gpu_buffer *b_l = alloc_up(gpu, linv, sizeof(linv));
+        if (kiln_ops_ldlq_col_update(ctx, b_w, b_e, b_l, R, C, J) != 0) { fprintf(stderr, "FAIL: ldlq_col_update\n"); return 1; }
+        float w_got[16 * 40];
+        dl_buf(b_w, w_got, sizeof(w_got));
+        double max_err = 0.0;
+        for (uint32_t i = 0; i < R * C; ++i) {
+            double e = fabs((double)w_got[i] - (double)w_ref[i]);
+            if (e > max_err) max_err = e;
+        }
+        kiln_gpu_buffer_free(b_w); kiln_gpu_buffer_free(b_e); kiln_gpu_buffer_free(b_l);
+        if (max_err > 1e-6) { fprintf(stderr, "FAIL: ldlq_col_update err=%.6f\n", max_err); return 1; }
+        printf("  [PASS] Item #12 GPU LDLQ Column Error-Feedback Update (max_err=%.2e)\n", max_err);
+    }
+
+    /* 4C. Item #14: Fused IcePop + KPop + RSPO discrepancy mask & soft rescaling */
+    {
+        const uint32_t T = 32;
+        float lp[32], old_lp[32], rs[32], w_got[32];
+        uint32_t keep_got[32];
+        for (uint32_t t = 0; t < T; ++t) {
+            old_lp[t] = -1.2f;
+            float delta = -0.9f + 0.08f * (float)t;
+            lp[t] = old_lp[t] + delta;
+            rs[t] = 0.4f + 0.03f * (float)t;
+        }
+        const float ice_lo = 0.65f, ice_hi = 1.45f, kpop_max = 0.12f, rspo_fl = 0.60f, c_lo = 0.80f, c_hi = 1.28f;
+        kiln_gpu_buffer *b_lp = alloc_up(gpu, lp, sizeof(lp));
+        kiln_gpu_buffer *b_ol = alloc_up(gpu, old_lp, sizeof(old_lp));
+        kiln_gpu_buffer *b_rs = alloc_up(gpu, rs, sizeof(rs));
+        kiln_gpu_buffer *b_ow = alloc_up(gpu, NULL, sizeof(w_got));
+        kiln_gpu_buffer *b_ok = alloc_up(gpu, NULL, sizeof(keep_got));
+        if (kiln_ops_rspo_icepop_mask(ctx, b_lp, b_ol, b_rs, b_ow, b_ok, T,
+                                      ice_lo, ice_hi, kpop_max, rspo_fl, c_lo, c_hi) != 0) {
+            fprintf(stderr, "FAIL: rspo_icepop_mask\n"); return 1;
+        }
+        dl_buf(b_ow, w_got, sizeof(w_got));
+        dl_buf(b_ok, keep_got, sizeof(keep_got));
+        double max_err = 0.0;
+        uint32_t kept_cnt = 0;
+        for (uint32_t t = 0; t < T; ++t) {
+            double d = fmax(-10.0, fmin(10.0, (double)lp[t] - (double)old_lp[t]));
+            double r = exp(d);
+            double kl = fmax(0.0, r - 1.0 - d);
+            uint32_t k_ref = (r >= ice_lo && r <= ice_hi && kl <= kpop_max) ? 1u : 0u;
+            double rs_eff = fmax((double)rspo_fl, (double)rs[t]);
+            double w_ref = k_ref ? fmax((double)c_lo, fmin((double)c_hi, r * rs_eff)) : 0.0;
+            if (keep_got[t] != k_ref) { fprintf(stderr, "FAIL: rspo_icepop keep[%u]=%u != %u\n", t, keep_got[t], k_ref); return 1; }
+            double e = fabs((double)w_got[t] - w_ref);
+            if (e > max_err) max_err = e;
+            kept_cnt += k_ref;
+        }
+        kiln_gpu_buffer_free(b_lp); kiln_gpu_buffer_free(b_ol); kiln_gpu_buffer_free(b_rs);
+        kiln_gpu_buffer_free(b_ow); kiln_gpu_buffer_free(b_ok);
+        if (kept_cnt == 0 || kept_cnt == T || max_err > 1e-5) { fprintf(stderr, "FAIL: rspo_icepop err=%.6f kept=%u\n", max_err, kept_cnt); return 1; }
+        printf("  [PASS] Item #14 Fused IcePop + KPop + RSPO Mask (kept=%u/%u, max_err=%.2e)\n", kept_cnt, T, max_err);
+    }
+
+    /* 4D. Item #16: Fused SimKO Asymmetric Pass@K Top-K Logit Gradient */
+    {
+        const uint32_t T = 16, K = 4;
+        float probs[16 * 4], ent[16], adv[16], g_got[16 * 4];
+        for (uint32_t t = 0; t < T; ++t) {
+            probs[t * K + 0] = 0.45f;
+            probs[t * K + 1] = 0.25f;
+            probs[t * K + 2] = 0.15f;
+            probs[t * K + 3] = 0.05f;
+            ent[t] = (t % 2 == 0) ? 0.65f : 0.15f;
+            adv[t] = (t < 8) ? 1.0f : -1.0f;
+        }
+        const float ent_thr = 0.35f, neg_m = 1.5f, sc = 0.25f;
+        kiln_gpu_buffer *b_p = alloc_up(gpu, probs, sizeof(probs));
+        kiln_gpu_buffer *b_e = alloc_up(gpu, ent, sizeof(ent));
+        kiln_gpu_buffer *b_a = alloc_up(gpu, adv, sizeof(adv));
+        kiln_gpu_buffer *b_g = alloc_up(gpu, NULL, sizeof(g_got));
+        if (kiln_ops_simko_topk_grad(ctx, b_p, b_e, b_a, b_g, T, K, ent_thr, neg_m, sc) != 0) {
+            fprintf(stderr, "FAIL: simko_topk_grad\n"); return 1;
+        }
+        dl_buf(b_g, g_got, sizeof(g_got));
+        double max_err = 0.0;
+        for (uint32_t t = 0; t < T; ++t) {
+            double sp = 1e-8;
+            for (uint32_t k = 0; k < K; ++k) sp += probs[t * K + k];
+            for (uint32_t k = 0; k < K; ++k) {
+                double ref = 0.0;
+                if (adv[t] > 0.0f && ent[t] >= ent_thr) ref = -sc * adv[t] * (probs[t * K + k] / sp);
+                else if (adv[t] > 0.0f) ref = (k == 0) ? (-sc * adv[t]) : 0.0;
+                else ref = (k == 0) ? (-sc * adv[t] * neg_m) : 0.0;
+                double e = fabs((double)g_got[t * K + k] - ref);
+                if (e > max_err) max_err = e;
+            }
+        }
+        kiln_gpu_buffer_free(b_p); kiln_gpu_buffer_free(b_e); kiln_gpu_buffer_free(b_a); kiln_gpu_buffer_free(b_g);
+        if (max_err > 1e-6) { fprintf(stderr, "FAIL: simko_topk_grad err=%.6f\n", max_err); return 1; }
+        printf("  [PASS] Item #16 Fused SimKO Asymmetric Pass@K Grad (max_err=%.2e)\n", max_err);
+    }
+
+    return 0;
+}
+
 int main(void) {
     kiln_gpu *gpu = NULL;
     if (kiln_gpu_open(NULL, &gpu) != 0) {
@@ -356,11 +515,12 @@ int main(void) {
         return 1;
     }
 
-    printf("=== kiln Module 6 (Phase 3 Advanced Ops) Live gfx942 Verification ===\n");
+    printf("=== kiln Module 6 (Phase 3 + Bundle 2 Ops) Live gfx942 Verification ===\n");
     int rc = 0;
     rc |= test_gspo_cispo_opdvr_and_tiled_bwd(gpu, ctx);
     rc |= test_hessian_and_gsq_codebook(gpu, ctx);
     rc |= test_mxfp4_repack_and_moe_gemm(gpu, ctx);
+    rc |= test_bundle2_extensions(gpu, ctx);
 
     kiln_ops_destroy(ctx);
     kiln_gpu_close(gpu);

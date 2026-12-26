@@ -797,6 +797,268 @@ static char *gen_v3_mxfp4_moe_gemm(void) {
     return s.err ? (ops_sb_free(&s), NULL) : s.buf;
 }
 
+/* ---- 6. Bundle 2 Frontier Extensions (Items 11, 12, 14, 16) ------------ */
+
+struct ka_v3_smooth {
+    uint64_t w_up_va;
+    uint64_t w_down_va;
+    uint64_t smooth_va;
+    uint32_t hidden_dim;
+    uint32_t inter_dim;
+};
+
+static char *gen_v3_smooth_up_down(void) {
+    /* Grid = {ceil(hidden_dim / 64), inter_dim, 1}, WG = {64, 1, 1}.
+     * wgid_y = j in [0, inter_dim), h = wgid_x * 64 + lane in [0, hidden_dim).
+     * W_up[j, h] *= s[j]; W_down[h, j] /= s[j]. Zero-cost exact SwiGLU transform. */
+    struct ops_sb s = {0};
+    ops_sb_add(&s,
+        ".target gfx942\n.kernel ops_v3_smooth_up_down\n"
+        "  .wave64\n  .workgroup_id x y\n"
+        "  .vgprs 16\n  .sgprs 24\n  .kernarg_size 32\n  .max_workgroup_size 64\n"
+        "  s_load_dwordx4 s[4:7],  s[0:1], 0x00\n" /* w_up=s[4:5], w_down=s[6:7] */
+        "  s_load_dwordx4 s[8:11], s[0:1], 0x10\n" /* smooth=s[8:9], hidden=s10, inter=s11 */
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_lshl_b32 s12, s2, 6\n"
+        "  v_add_u32_e32 v1, s12, v0\n" /* h */
+        "  v_cmp_gt_u32_e32 vcc, s10, v1\n"
+        "  s_and_saveexec_b64 s[16:17], vcc\n"
+        "  s_cbranch_execz .Ldone\n"
+        "  s_lshl_b32 s13, s3, 2\n"
+        "  s_load_dword s14, s[8:9], s13\n" /* s[j] */
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  v_mov_b32_e32 v2, s14\n"
+        "  v_rcp_f32_e32 v3, v2\n  s_nop 0\n" /* inv_s = 1 / s[j] */
+        "  ; W_up[j, h] at offset (j * hidden + h) * 4\n"
+        "  s_mul_i32 s15, s3, s10\n"
+        "  v_add_u32_e32 v4, s15, v1\n"
+        "  v_lshlrev_b32_e32 v4, 2, v4\n"
+        "  global_load_dword v5, v4, s[4:5]\n"
+        "  ; W_down[h, j] at offset (h * inter + j) * 4\n"
+        "  v_mul_lo_u32 v6, v1, s11\n"
+        "  v_add_u32_e32 v6, s3, v6\n"
+        "  v_lshlrev_b32_e32 v6, 2, v6\n"
+        "  global_load_dword v7, v6, s[6:7]\n"
+        "  s_waitcnt vmcnt(0)\n"
+        "  v_mul_f32_e32 v5, v5, v2\n"
+        "  v_mul_f32_e32 v7, v7, v3\n"
+        "  global_store_dword v4, v5, s[4:5]\n"
+        "  global_store_dword v6, v7, s[6:7]\n"
+        ".Ldone:\n  s_mov_b64 exec, s[16:17]\n"
+        "  s_waitcnt vmcnt(0)\n  s_endpgm\n.end_kernel\n");
+    return s.err ? (ops_sb_free(&s), NULL) : s.buf;
+}
+
+struct ka_v3_ldlq {
+    uint64_t w_va;
+    uint64_t err_va;
+    uint64_t linv_va;
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t col_j;
+    uint32_t pad;
+};
+
+static char *gen_v3_ldlq_col_update(void) {
+    /* Grid = {ceil(trailing_cols / 64), rows, 1}, WG = {64, 1, 1}.
+     * r = wgid_y, c = col_j + 1 + wgid_x * 64 + lane < cols.
+     * W[r, c] -= err[r] * l_inv[c]. */
+    struct ops_sb s = {0};
+    ops_sb_add(&s,
+        ".target gfx942\n.kernel ops_v3_ldlq_col_update\n"
+        "  .wave64\n  .workgroup_id x y\n"
+        "  .vgprs 16\n  .sgprs 24\n  .kernarg_size 40\n  .max_workgroup_size 64\n"
+        "  s_load_dwordx4 s[4:7],   s[0:1], 0x00\n" /* w=s[4:5], err=s[6:7] */
+        "  s_load_dwordx4 s[8:11],  s[0:1], 0x10\n" /* linv=s[8:9], rows=s10, cols=s11 */
+        "  s_load_dword   s12,     s[0:1], 0x20\n" /* col_j=s12 */
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_lshl_b32 s13, s2, 6\n"
+        "  s_add_u32 s13, s13, s12\n"
+        "  s_add_u32 s13, s13, 1\n"
+        "  v_add_u32_e32 v1, s13, v0\n" /* c = col_j + 1 + wgid_x*64 + lane */
+        "  v_cmp_gt_u32_e32 vcc, s11, v1\n"
+        "  s_and_saveexec_b64 s[16:17], vcc\n"
+        "  s_cbranch_execz .Ldone\n"
+        "  s_lshl_b32 s14, s3, 2\n"
+        "  s_load_dword s15, s[6:7], s14\n" /* err[r] */
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  v_lshlrev_b32_e32 v2, 2, v1\n"
+        "  global_load_dword v3, v2, s[8:9]\n" /* l_inv[c] */
+        "  s_mul_i32 s18, s3, s11\n"
+        "  v_add_u32_e32 v4, s18, v1\n"
+        "  v_lshlrev_b32_e32 v4, 2, v4\n"
+        "  global_load_dword v5, v4, s[4:5]\n" /* W[r, c] */
+        "  s_waitcnt vmcnt(0)\n"
+        "  v_mul_f32_e32 v6, s15, v3\n"
+        "  v_sub_f32_e32 v5, v5, v6\n"
+        "  global_store_dword v4, v5, s[4:5]\n"
+        ".Ldone:\n  s_mov_b64 exec, s[16:17]\n"
+        "  s_waitcnt vmcnt(0)\n  s_endpgm\n.end_kernel\n");
+    return s.err ? (ops_sb_free(&s), NULL) : s.buf;
+}
+
+struct ka_v3_rspo_icepop {
+    uint64_t log_pi_va;
+    uint64_t old_lp_va;
+    uint64_t rs_ratio_va;
+    uint64_t out_w_va;
+    uint64_t out_keep_va;
+    uint32_t num_tokens;
+    float icepop_lo;
+    float icepop_hi;
+    float kpop_kl_max;
+    float rspo_floor;
+    float clip_lo;
+    float clip_hi;
+    uint32_t pad;
+};
+
+static char *gen_v3_rspo_icepop_mask(void) {
+    /* Grid = {ceil(num_tokens / 64), 1, 1}, WG = {64, 1, 1}.
+     * Computes IcePop ratio bounds + KPop binary-KL gate + RSPO soft-rescaled clipped weight. */
+    struct ops_sb s = {0};
+    ops_sb_add(&s,
+        ".target gfx942\n.kernel ops_v3_rspo_icepop_mask\n"
+        "  .wave64\n  .workgroup_id x\n"
+        "  .vgprs 20\n  .sgprs 32\n  .kernarg_size 72\n  .max_workgroup_size 64\n"
+        "  s_load_dwordx4 s[4:7],   s[0:1], 0x00\n" /* log_pi=s[4:5], old_lp=s[6:7] */
+        "  s_load_dwordx4 s[8:11],  s[0:1], 0x10\n" /* rs_ratio=s[8:9], out_w=s[10:11] */
+        "  s_load_dwordx4 s[12:15], s[0:1], 0x20\n" /* out_keep=s[12:13], T=s14, ice_lo=s15 */
+        "  s_load_dwordx4 s[16:19], s[0:1], 0x30\n" /* ice_hi=s16, kpop_max=s17, rspo_fl=s18, clip_lo=s19 */
+        "  s_load_dword   s20,      s[0:1], 0x40\n" /* clip_hi=s20 */
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_lshl_b32 s21, s2, 6\n"
+        "  v_add_u32_e32 v1, s21, v0\n"
+        "  v_cmp_gt_u32_e32 vcc, s14, v1\n"
+        "  s_and_saveexec_b64 s[24:25], vcc\n"
+        "  s_cbranch_execz .Ldone\n"
+        "  v_lshlrev_b32_e32 v2, 2, v1\n"
+        "  global_load_dword v3, v2, s[4:5]\n"  /* log_pi */
+        "  global_load_dword v4, v2, s[6:7]\n"  /* old_lp */
+        "  global_load_dword v5, v2, s[8:9]\n"  /* rs_ratio */
+        "  s_waitcnt vmcnt(0)\n"
+        "  ; d = clamp(log_pi - old_lp, -10, 10), r = exp(d)\n"
+        "  v_sub_f32_e32 v6, v3, v4\n"
+        "  v_max_f32_e32 v6, 0xc1200000, v6\n"
+        "  v_min_f32_e32 v6, 0x41200000, v6\n"
+        "  v_mul_f32_e32 v7, 0x3fb8aa3b, v6\n"
+        "  v_exp_f32_e32 v7, v7\n  s_nop 0\n" /* v7 = ratio_ti */
+        "  ; kl_ti = ratio_ti - 1.0 - d\n"
+        "  v_mov_b32_e32 v8, 1.0\n"
+        "  v_sub_f32_e32 v8, v7, v8\n"
+        "  v_sub_f32_e32 v8, v8, v6\n"
+        "  v_max_f32_e32 v8, 0, v8\n" /* v8 = kl_ti >= 0 */
+        "  ; keep = (r >= ice_lo) && (r <= ice_hi) && (kl_ti <= kpop_max)\n"
+        "  v_mov_b32_e32 v9, 1\n"
+        "  v_mov_b32_e32 v10, 0\n"
+        "  v_cmp_le_f32_e32 vcc, s15, v7\n"     /* s15 <= v7 */
+        "  v_cndmask_b32_e32 v9, v10, v9, vcc\n"
+        "  v_cmp_ge_f32_e32 vcc, s16, v7\n"     /* s16 >= v7 */
+        "  v_cndmask_b32_e32 v9, v10, v9, vcc\n"
+        "  v_cmp_ge_f32_e32 vcc, s17, v8\n"     /* s17 >= v8 */
+        "  v_cndmask_b32_e32 v9, v10, v9, vcc\n"
+        "  ; RSPO soft rescaling: w = clamp(ratio_ti * max(rspo_floor, rs_ratio), clip_lo, clip_hi)\n"
+        "  v_max_f32_e32 v11, s18, v5\n"
+        "  v_mul_f32_e32 v12, v7, v11\n"
+        "  v_max_f32_e32 v12, s19, v12\n"
+        "  v_min_f32_e32 v12, s20, v12\n"
+        "  v_cmp_eq_u32_e32 vcc, 1, v9\n"
+        "  v_cndmask_b32_e32 v12, v10, v12, vcc\n"
+        "  global_store_dword v2, v12, s[10:11]\n"
+        "  global_store_dword v2, v9,  s[12:13]\n"
+        ".Ldone:\n  s_mov_b64 exec, s[24:25]\n"
+        "  s_waitcnt vmcnt(0)\n  s_endpgm\n.end_kernel\n");
+    return s.err ? (ops_sb_free(&s), NULL) : s.buf;
+}
+
+struct ka_v3_simko {
+    uint64_t probs_va;
+    uint64_t ent_va;
+    uint64_t adv_va;
+    uint64_t out_g_va;
+    uint32_t num_tokens;
+    uint32_t top_k;
+    float ent_thr;
+    float neg_top1_mult;
+    float scale;
+    uint32_t pad;
+};
+
+static char *gen_v3_simko_topk_grad(void) {
+    /* Grid = {ceil(num_tokens / 64), 1, 1}, WG = {64, 1, 1}. One lane per token.
+     * Computes SimKO asymmetric top-K logit gradient:
+     *   - If adv > 0 and ent >= ent_thr: sum_p = sum_{k<K} p_k; g_k = -scale * adv * (p_k / sum_p)
+     *   - Else if adv > 0: g_0 = -scale * adv, g_{k>0} = 0
+     *   - Else (adv < 0): g_0 = -scale * adv * neg_top1_mult (positive push down on top-1), g_{k>0} = 0 */
+    struct ops_sb s = {0};
+    ops_sb_add(&s,
+        ".target gfx942\n.kernel ops_v3_simko_topk_grad\n"
+        "  .wave64\n  .workgroup_id x\n"
+        "  .vgprs 20\n  .sgprs 28\n  .kernarg_size 56\n  .max_workgroup_size 64\n"
+        "  s_load_dwordx4 s[4:7],   s[0:1], 0x00\n" /* probs=s[4:5], ent=s[6:7] */
+        "  s_load_dwordx4 s[8:11],  s[0:1], 0x10\n" /* adv=s[8:9], out_g=s[10:11] */
+        "  s_load_dwordx4 s[12:15], s[0:1], 0x20\n" /* T=s12, K=s13, ent_thr=s14, neg_m=s15 */
+        "  s_load_dword   s16,      s[0:1], 0x30\n" /* scale=s16 */
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_lshl_b32 s17, s2, 6\n"
+        "  v_add_u32_e32 v1, s17, v0\n" /* tok */
+        "  v_cmp_gt_u32_e32 vcc, s12, v1\n"
+        "  s_and_saveexec_b64 s[20:21], vcc\n"
+        "  s_cbranch_execz .Ldone\n"
+        "  v_lshlrev_b32_e32 v2, 2, v1\n"
+        "  global_load_dword v3, v2, s[6:7]\n" /* ent */
+        "  global_load_dword v4, v2, s[8:9]\n" /* adv */
+        "  s_waitcnt vmcnt(0)\n"
+        "  ; Pass 1: sum_p over k in [0, K)\n"
+        "  v_mul_lo_u32 v5, v1, s13\n" /* base_idx = tok * K */
+        "  v_mov_b32_e32 v6, 0x322bcc77\n" /* 1e-8 */
+        "  s_mov_b32 s18, 0\n"
+        ".Ls1:\n  s_cmp_lt_u32 s18, s13\n  s_cbranch_scc0 .Ls1d\n"
+        "  v_add_u32_e32 v7, s18, v5\n"
+        "  v_lshlrev_b32_e32 v7, 2, v7\n"
+        "  global_load_dword v8, v7, s[4:5]\n"
+        "  s_waitcnt vmcnt(0)\n"
+        "  v_add_f32_e32 v6, v6, v8\n"
+        "  s_add_u32 s18, s18, 1\n  s_branch .Ls1\n"
+        ".Ls1d:\n"
+        "  v_rcp_f32_e32 v9, v6\n  s_nop 0\n" /* inv_sum_p */
+        "  ; Determine mode: is_pos = (0 < adv), is_hi_ent = (ent_thr <= ent)\n"
+        "  v_mov_b32_e32 v10, 0\n"
+        "  v_mov_b32_e32 v11, 1\n"
+        "  v_cmp_lt_f32_e32 vcc, 0, v4\n"     /* 0 < adv */
+        "  v_cndmask_b32_e32 v12, v10, v11, vcc\n" /* v12 = is_pos */
+        "  v_cmp_le_f32_e32 vcc, s14, v3\n"   /* ent_thr <= ent */
+        "  v_cndmask_b32_e32 v13, v10, v12, vcc\n" /* v13 = use_topk_pos (is_pos && is_hi_ent) */
+        "  ; neg_scale_adv = -scale * adv\n"
+        "  v_mul_f32_e32 v14, s16, v4\n"
+        "  v_xor_b32_e32 v14, 0x80000000, v14\n"
+        "  ; Pass 2: store out_g[tok*K + k]\n"
+        "  s_mov_b32 s18, 0\n"
+        ".Ls2:\n  s_cmp_lt_u32 s18, s13\n  s_cbranch_scc0 .Ldone\n"
+        "  v_add_u32_e32 v7, s18, v5\n"
+        "  v_lshlrev_b32_e32 v7, 2, v7\n"
+        "  global_load_dword v8, v7, s[4:5]\n" /* p_k */
+        "  s_waitcnt vmcnt(0)\n"
+        "  ; topk_val = (-scale * adv) * (p_k * inv_sum_p)\n"
+        "  v_mul_f32_e32 v15, v8, v9\n"
+        "  v_mul_f32_e32 v15, v14, v15\n"
+        "  ; fallback_val for k==0: is_pos ? (-scale*adv) : (-scale*adv*neg_m); for k>0: 0\n"
+        "  v_mul_f32_e32 v16, s15, v14\n"
+        "  v_cmp_eq_u32_e32 vcc, 1, v12\n"
+        "  v_cndmask_b32_e32 v16, v16, v14, vcc\n"
+        "  s_cmp_eq_u32 s18, 0\n"
+        "  s_cbranch_scc1 .Lk0\n"
+        "  v_mov_b32_e32 v16, 0\n"
+        ".Lk0:\n"
+        "  v_cmp_eq_u32_e32 vcc, 1, v13\n"
+        "  v_cndmask_b32_e32 v17, v16, v15, vcc\n"
+        "  global_store_dword v7, v17, s[10:11]\n"
+        "  s_add_u32 s18, s18, 1\n  s_branch .Ls2\n"
+        ".Ldone:\n  s_mov_b64 exec, s[20:21]\n"
+        "  s_waitcnt vmcnt(0)\n  s_endpgm\n.end_kernel\n");
+    return s.err ? (ops_sb_free(&s), NULL) : s.buf;
+}
+
 /* ---- Module Lookup & Public Entry Points ------------------------------- */
 
 const char *ops_v3_advanced_kernel_src(enum kiln_ops_kid kid, char **owned_out) {
@@ -809,6 +1071,10 @@ const char *ops_v3_advanced_kernel_src(enum kiln_ops_kid kid, char **owned_out) 
     case OPS_KID_V3_GSQ_CODEBOOK_BWD: *owned_out = gen_v3_gsq_codebook_bwd(); return *owned_out;
     case OPS_KID_V3_REPACK_MXFP4:     *owned_out = gen_v3_repack_mxfp4(); return *owned_out;
     case OPS_KID_V3_MXFP4_MOE_GEMM:   *owned_out = gen_v3_mxfp4_moe_gemm(); return *owned_out;
+    case OPS_KID_V3_SMOOTH_UP_DOWN:   *owned_out = gen_v3_smooth_up_down(); return *owned_out;
+    case OPS_KID_V3_LDLQ_COL_UPDATE:  *owned_out = gen_v3_ldlq_col_update(); return *owned_out;
+    case OPS_KID_V3_RSPO_ICEPOP_MASK: *owned_out = gen_v3_rspo_icepop_mask(); return *owned_out;
+    case OPS_KID_V3_SIMKO_TOPK_GRAD:  *owned_out = gen_v3_simko_topk_grad(); return *owned_out;
     default: return NULL;
     }
 }
@@ -1003,4 +1269,103 @@ int kiln_ops_mxfp4_moe_gemm(kiln_ops_ctx *ctx,
     };
     return ops_launch(ctx, OPS_KID_V3_MXFP4_MOE_GEMM, 64u, 1u, 1u,
                       (n_out + 63u) / 64u, num_experts, 1u, &ka, 1);
+}
+
+int kiln_ops_smooth_up_down(kiln_ops_ctx *ctx,
+                              kiln_gpu_buffer *w_up_f32,
+                              kiln_gpu_buffer *w_down_f32,
+                              const kiln_gpu_buffer *smooth_f32,
+                              uint32_t hidden_dim, uint32_t inter_dim) {
+    if (!ctx || !w_up_f32 || !w_down_f32 || !smooth_f32 || !hidden_dim || !inter_dim)
+        return -EINVAL;
+    struct ka_v3_smooth ka = {
+        .w_up_va = kiln_gpu_buffer_address(w_up_f32),
+        .w_down_va = kiln_gpu_buffer_address(w_down_f32),
+        .smooth_va = kiln_gpu_buffer_address(smooth_f32),
+        .hidden_dim = hidden_dim,
+        .inter_dim = inter_dim,
+    };
+    return ops_launch(ctx, OPS_KID_V3_SMOOTH_UP_DOWN, 64u, 1u, 1u,
+                      (hidden_dim + 63u) / 64u, inter_dim, 1u, &ka, 1);
+}
+
+int kiln_ops_ldlq_col_update(kiln_ops_ctx *ctx,
+                               kiln_gpu_buffer *w_f32,
+                               const kiln_gpu_buffer *err_col_f32,
+                               const kiln_gpu_buffer *l_inv_row_f32,
+                               uint32_t rows, uint32_t cols, uint32_t col_j) {
+    if (!ctx || !w_f32 || !err_col_f32 || !l_inv_row_f32 || !rows || !cols)
+        return -EINVAL;
+    if (col_j + 1u >= cols) return 0;
+    uint32_t rem = cols - (col_j + 1u);
+    struct ka_v3_ldlq ka = {
+        .w_va = kiln_gpu_buffer_address(w_f32),
+        .err_va = kiln_gpu_buffer_address(err_col_f32),
+        .linv_va = kiln_gpu_buffer_address(l_inv_row_f32),
+        .rows = rows,
+        .cols = cols,
+        .col_j = col_j,
+        .pad = 0u,
+    };
+    return ops_launch(ctx, OPS_KID_V3_LDLQ_COL_UPDATE, 64u, 1u, 1u,
+                      (rem + 63u) / 64u, rows, 1u, &ka, 1);
+}
+
+int kiln_ops_rspo_icepop_mask(kiln_ops_ctx *ctx,
+                                const kiln_gpu_buffer *log_pi_f32,
+                                const kiln_gpu_buffer *old_logp_f32,
+                                const kiln_gpu_buffer *rs_ratio_f32,
+                                kiln_gpu_buffer *out_weight_f32,
+                                kiln_gpu_buffer *out_keep_u32,
+                                uint32_t num_tokens,
+                                float icepop_lo, float icepop_hi,
+                                float kpop_kl_max, float rspo_floor,
+                                float clip_lo, float clip_hi) {
+    if (!ctx || !log_pi_f32 || !old_logp_f32 || !rs_ratio_f32 ||
+        !out_weight_f32 || !out_keep_u32 || !num_tokens)
+        return -EINVAL;
+    struct ka_v3_rspo_icepop ka = {
+        .log_pi_va = kiln_gpu_buffer_address(log_pi_f32),
+        .old_lp_va = kiln_gpu_buffer_address(old_logp_f32),
+        .rs_ratio_va = kiln_gpu_buffer_address(rs_ratio_f32),
+        .out_w_va = kiln_gpu_buffer_address(out_weight_f32),
+        .out_keep_va = kiln_gpu_buffer_address(out_keep_u32),
+        .num_tokens = num_tokens,
+        .icepop_lo = icepop_lo,
+        .icepop_hi = icepop_hi,
+        .kpop_kl_max = kpop_kl_max,
+        .rspo_floor = rspo_floor,
+        .clip_lo = clip_lo,
+        .clip_hi = clip_hi,
+        .pad = 0u,
+    };
+    return ops_launch(ctx, OPS_KID_V3_RSPO_ICEPOP_MASK, 64u, 1u, 1u,
+                      (num_tokens + 63u) / 64u, 1u, 1u, &ka, 1);
+}
+
+int kiln_ops_simko_topk_grad(kiln_ops_ctx *ctx,
+                               const kiln_gpu_buffer *topk_probs_f32,
+                               const kiln_gpu_buffer *entropy_f32,
+                               const kiln_gpu_buffer *adv_f32,
+                               kiln_gpu_buffer *out_dlogits_f32,
+                               uint32_t num_tokens, uint32_t top_k,
+                               float entropy_thr, float neg_top1_mult,
+                               float scale) {
+    if (!ctx || !topk_probs_f32 || !entropy_f32 || !adv_f32 || !out_dlogits_f32 ||
+        !num_tokens || !top_k)
+        return -EINVAL;
+    struct ka_v3_simko ka = {
+        .probs_va = kiln_gpu_buffer_address(topk_probs_f32),
+        .ent_va = kiln_gpu_buffer_address(entropy_f32),
+        .adv_va = kiln_gpu_buffer_address(adv_f32),
+        .out_g_va = kiln_gpu_buffer_address(out_dlogits_f32),
+        .num_tokens = num_tokens,
+        .top_k = top_k,
+        .ent_thr = entropy_thr,
+        .neg_top1_mult = neg_top1_mult,
+        .scale = scale,
+        .pad = 0u,
+    };
+    return ops_launch(ctx, OPS_KID_V3_SIMKO_TOPK_GRAD, 64u, 1u, 1u,
+                      (num_tokens + 63u) / 64u, 1u, 1u, &ka, 1);
 }
