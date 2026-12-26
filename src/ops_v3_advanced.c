@@ -1108,6 +1108,18 @@ static void emit_add64_u64_u32_mul(struct ops_sb *s, int s_ptr_lo, int s_xlo, in
         s_ptr_lo + 1, s_ptr_lo + 1, s_tlo + 1);
 }
 
+static void emit_add64_bh_t_stride(struct ops_sb *s, int s_ptr_lo,
+                                   int s_T, int s_stride, int s_bh,
+                                   int s_xlo, int s_tlo) {
+    /* ptr += (uint64_t)bh * ((uint64_t)T * (uint64_t)stride) */
+    ops_sb_add(s,
+        "  s_mul_i32 s%d, s%d, s%d\n"
+        "  s_mul_hi_u32 s%d, s%d, s%d\n",
+        s_xlo, s_T, s_stride,
+        s_xlo + 1, s_T, s_stride);
+    emit_add64_u64_u32_mul(s, s_ptr_lo, s_xlo, s_bh, s_tlo);
+}
+
 static char *gen_v3_gdn_hh_fwd(void) {
     /* Grid = {B*H, 1, 1}, WG = {64, 1, 1}, LDS = 32768B (S[d_k][64]).
      * Lane l in [0, d_v) owns column l of S[0..d_k-1, l]; zero cross-lane syncs! */
@@ -1124,30 +1136,24 @@ static char *gen_v3_gdn_hh_fwd(void) {
         "  s_load_dwordx4 s[24:27], s[0:1], 0x48\n" /* T, r, d_k, d_v */
         "  s_load_dwordx2 s[28:29], s[0:1], 0x58\n" /* flags, pad */
         "  s_waitcnt lgkmcnt(0)\n"
-        "  ; Strides: s30=dk*4, s31=dv*4, s32=r*dk*4, s33=r*dv*4, s34=dk*dv*4, s35=r*4\n"
+        "  ; Strides: s30=dk*4, s31=dv*4, s32=r*dk*4, s33=r*dv*4, s34=dk*dv*4, s35=r*4, s36=4\n"
         "  s_lshl_b32 s30, s26, 2\n"
         "  s_lshl_b32 s31, s27, 2\n"
         "  s_mul_i32 s32, s25, s30\n"
         "  s_mul_i32 s33, s25, s31\n"
         "  s_mul_i32 s34, s26, s31\n"
         "  s_lshl_b32 s35, s25, 2\n"
-        "  ; Advance all BH pointers by bh = s2\n"
-        "  s_mul_i32 s36, s24, s30\n" /* T * dk * 4 */
-        "  s_mul_i32 s37, s24, s32\n" /* T * r * dk * 4 */
-        "  s_mul_i32 s38, s24, s33\n" /* T * r * dv * 4 */
-        "  s_lshl_b32 s39, s24, 2\n"  /* T * 4 */
-        "  s_mul_i32 s40, s24, s35\n" /* T * r * 4 */
-        "  s_mul_i32 s41, s24, s31\n" /* T * dv * 4 */
-        "  s_mul_i32 s42, s24, s34\n  s_mul_hi_u32 s43, s24, s34\n"); /* 64b T*dk*dv*4 */
-    emit_add64_u32_mul(&s, 4,  2, 36, 44); /* q */
-    emit_add64_u32_mul(&s, 6,  2, 37, 44); /* k */
-    emit_add64_u32_mul(&s, 8,  2, 38, 44); /* v */
-    emit_add64_u32_mul(&s, 10, 2, 39, 44); /* g */
-    emit_add64_u32_mul(&s, 12, 2, 40, 44); /* beta */
-    emit_add64_u32_mul(&s, 14, 2, 34, 44); /* init */
-    emit_add64_u32_mul(&s, 16, 2, 41, 44); /* out */
-    emit_add64_u32_mul(&s, 18, 2, 34, 44); /* final */
-    emit_add64_u64_u32_mul(&s, 20, 42, 2, 44); /* shist */
+        "  s_mov_b32 s36, 4\n");
+    /* Advance all BH pointers by 64-bit bh * T * stride (or bh * dk*dv*4) */
+    emit_add64_bh_t_stride(&s, 4,  24, 30, 2, 42, 44); /* q */
+    emit_add64_bh_t_stride(&s, 6,  24, 32, 2, 42, 44); /* k */
+    emit_add64_bh_t_stride(&s, 8,  24, 33, 2, 42, 44); /* v */
+    emit_add64_bh_t_stride(&s, 10, 24, 36, 2, 42, 44); /* g */
+    emit_add64_bh_t_stride(&s, 12, 24, 35, 2, 42, 44); /* beta */
+    emit_add64_u32_mul(&s, 14, 2, 34, 44);             /* init */
+    emit_add64_bh_t_stride(&s, 16, 24, 31, 2, 42, 44); /* out */
+    emit_add64_u32_mul(&s, 18, 2, 34, 44);             /* final */
+    emit_add64_bh_t_stride(&s, 20, 24, 34, 2, 42, 44); /* shist */
     ops_sb_add(&s,
         "  ; Save lane < d_v mask in s[50:51]; v1 = lane * 4\n"
         "  v_cmp_gt_u32_e32 vcc, s27, v0\n"
@@ -1314,35 +1320,29 @@ static char *gen_v3_gdn_hh_bwd(void) {
         "  s_load_dwordx4 s[32:35], s[0:1], 0x70\n" /* T, r, d_k, d_v */
         "  s_load_dwordx2 s[36:37], s[0:1], 0x80\n" /* flags, pad */
         "  s_waitcnt lgkmcnt(0)\n"
-        "  ; Strides: s40=dk*4, s41=dv*4, s42=r*dk*4, s43=r*dv*4, s44=dk*dv*4, s45=r*4\n"
+        "  ; Strides: s40=dk*4, s41=dv*4, s42=r*dk*4, s43=r*dv*4, s44=dk*dv*4, s45=r*4, s46=4\n"
         "  s_lshl_b32 s40, s34, 2\n"
         "  s_lshl_b32 s41, s35, 2\n"
         "  s_mul_i32 s42, s33, s40\n"
         "  s_mul_i32 s43, s33, s41\n"
         "  s_mul_i32 s44, s34, s41\n"
         "  s_lshl_b32 s45, s33, 2\n"
-        "  ; Per-BH sizes\n"
-        "  s_mul_i32 s46, s32, s40\n" /* T*dk*4 */
-        "  s_mul_i32 s47, s32, s42\n" /* T*r*dk*4 */
-        "  s_mul_i32 s48, s32, s43\n" /* T*r*dv*4 */
-        "  s_lshl_b32 s49, s32, 2\n"  /* T*4 */
-        "  s_mul_i32 s50, s32, s45\n" /* T*r*4 */
-        "  s_mul_i32 s51, s32, s41\n" /* T*dv*4 */
-        "  s_mul_i32 s52, s32, s44\n  s_mul_hi_u32 s53, s32, s44\n"); /* 64b T*dk*dv*4 */
-    emit_add64_u32_mul(&s, 4,  2, 46, 54); /* q */
-    emit_add64_u32_mul(&s, 6,  2, 47, 54); /* k */
-    emit_add64_u32_mul(&s, 8,  2, 48, 54); /* v */
-    emit_add64_u32_mul(&s, 10, 2, 49, 54); /* g */
-    emit_add64_u32_mul(&s, 12, 2, 50, 54); /* beta */
-    emit_add64_u64_u32_mul(&s, 14, 52, 2, 54); /* shist */
-    emit_add64_u32_mul(&s, 16, 2, 51, 54); /* dout */
-    emit_add64_u32_mul(&s, 18, 2, 44, 54); /* dfinal */
-    emit_add64_u32_mul(&s, 20, 2, 46, 54); /* dq */
-    emit_add64_u32_mul(&s, 22, 2, 47, 54); /* dk */
-    emit_add64_u32_mul(&s, 24, 2, 48, 54); /* dv */
-    emit_add64_u32_mul(&s, 26, 2, 49, 54); /* dg */
-    emit_add64_u32_mul(&s, 28, 2, 50, 54); /* dbeta */
-    emit_add64_u32_mul(&s, 30, 2, 44, 54); /* dinit */
+        "  s_mov_b32 s46, 4\n");
+    /* Advance all BH pointers by 64-bit bh * T * stride (or bh * dk*dv*4) */
+    emit_add64_bh_t_stride(&s, 4,  32, 40, 2, 52, 54); /* q */
+    emit_add64_bh_t_stride(&s, 6,  32, 42, 2, 52, 54); /* k */
+    emit_add64_bh_t_stride(&s, 8,  32, 43, 2, 52, 54); /* v */
+    emit_add64_bh_t_stride(&s, 10, 32, 46, 2, 52, 54); /* g */
+    emit_add64_bh_t_stride(&s, 12, 32, 45, 2, 52, 54); /* beta */
+    emit_add64_bh_t_stride(&s, 14, 32, 44, 2, 52, 54); /* shist */
+    emit_add64_bh_t_stride(&s, 16, 32, 41, 2, 52, 54); /* dout */
+    emit_add64_u32_mul(&s, 18, 2, 44, 54);             /* dfinal */
+    emit_add64_bh_t_stride(&s, 20, 32, 40, 2, 52, 54); /* dq */
+    emit_add64_bh_t_stride(&s, 22, 32, 42, 2, 52, 54); /* dk */
+    emit_add64_bh_t_stride(&s, 24, 32, 43, 2, 52, 54); /* dv */
+    emit_add64_bh_t_stride(&s, 26, 32, 46, 2, 52, 54); /* dg */
+    emit_add64_bh_t_stride(&s, 28, 32, 45, 2, 52, 54); /* dbeta */
+    emit_add64_u32_mul(&s, 30, 2, 44, 54);             /* dinit */
     ops_sb_add(&s,
         "  ; Save lane < d_v mask in s[58:59]; lane==0 mask in s[60:61]; v1 = lane*4\n"
         "  v_cmp_gt_u32_e32 vcc, s35, v0\n  s_mov_b64 s[58:59], vcc\n"
@@ -1910,7 +1910,7 @@ int kiln_ops_simko_topk_grad(kiln_ops_ctx *ctx,
 int kiln_ops_gdn_householder_fwd(kiln_ops_ctx *ctx,
                                    const struct kiln_ops_gdn_hh_fwd_desc *d) {
     if (!ctx || !d || !d->q || !d->k || !d->v || !d->g || !d->beta || !d->out ||
-        !d->batch_heads || !d->seq_len ||
+        !d->batch_heads || !d->seq_len || d->seq_len > (1u << 29) ||
         d->householder_r == 0u || d->householder_r > 4u ||
         d->d_k == 0u || d->d_k > 128u ||
         d->d_v == 0u || d->d_v > 64u)
@@ -1944,7 +1944,7 @@ int kiln_ops_gdn_householder_bwd(kiln_ops_ctx *ctx,
                                    const struct kiln_ops_gdn_hh_bwd_desc *d) {
     if (!ctx || !d || !d->q || !d->k || !d->v || !d->g || !d->beta ||
         !d->s_hist || !d->dout || !d->dq || !d->dk || !d->dv || !d->dg || !d->dbeta ||
-        !d->batch_heads || !d->seq_len ||
+        !d->batch_heads || !d->seq_len || d->seq_len > (1u << 29) ||
         d->householder_r == 0u || d->householder_r > 4u ||
         d->d_k == 0u || d->d_k > 128u ||
         d->d_v == 0u || d->d_v > 64u)
