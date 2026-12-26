@@ -503,7 +503,8 @@ static int allocate_registers(struct gfx11_emit_ctx *c, struct kiln_ir_diag *dia
 
         /* WMMA in-place accumulator reuse when src2 dies here (legal per GFX11 ABI). */
         if ((in->op == KILN_IR_OP_WMMA_F32_16X16X16 ||
-             in->op == KILN_IR_OP_WMMA_F32_16X16X16_BF16) && in->c &&
+             in->op == KILN_IR_OP_WMMA_F32_16X16X16_BF16 ||
+             in->op == KILN_IR_OP_WMMA_I32_16X16X16_IU8) && in->c &&
             last_use[in->c] == id && c->locs[in->c].bank == 'v' &&
             c->locs[in->c].width == 8u &&
             c->locs[in->c].reg != c->locs[in->a].reg &&
@@ -539,6 +540,7 @@ static int allocate_registers(struct gfx11_emit_ctx *c, struct kiln_ir_diag *dia
                          in->op == KILN_IR_OP_FRAG_SPLAT_BF16X16 ||
                          in->op == KILN_IR_OP_FRAG_LOAD_SHARED_F16X16 ||
                          in->op == KILN_IR_OP_WMMA_F32_16X16X16_BF16 ||
+                         in->op == KILN_IR_OP_WMMA_I32_16X16X16_IU8 ||
                          is_load64 || has_vgpr_src || cast_from_float ||
                          (in->op == KILN_IR_OP_MUL &&
                           (in->type == KILN_IR_U64 || in->type == KILN_IR_I64)) ||
@@ -1804,6 +1806,27 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                          la.reg, (unsigned)(la.reg + ab_last),
                          lb.reg, (unsigned)(lb.reg + ab_last),
                          lc.reg, (unsigned)(lc.reg + 7u));
+            clear_vgpr_dirty(c, dst.reg, 8);
+            break;
+        }
+
+        case KILN_IR_OP_WMMA_I32_16X16X16_IU8: {
+            uint8_t ab_last = c->is_gfx12 ? 1u : 3u;
+            wait_val(c, in->a, 0);
+            wait_val(c, in->b, 0);
+            wait_val(c, in->c, 0);
+            wait_vgpr_waw(c, dst.reg, 8);
+            struct reg_loc la = c->locs[in->a];
+            struct reg_loc lb = c->locs[in->b];
+            struct reg_loc lc = c->locs[in->c];
+            unsigned a_s = (in->imm_u32 & 1u) ? 1u : 0u;
+            unsigned b_s = (in->imm_u32 & 2u) ? 1u : 0u;
+            ir_sb_printf(sb, "  v_wmma_i32_16x16x16_iu8 v[%u:%u], v[%u:%u], v[%u:%u], v[%u:%u] neg_lo:[%u,%u,0]\n",
+                         dst.reg, (unsigned)(dst.reg + 7u),
+                         la.reg, (unsigned)(la.reg + ab_last),
+                         lb.reg, (unsigned)(lb.reg + ab_last),
+                         lc.reg, (unsigned)(lc.reg + 7u),
+                         a_s, b_s);
             clear_vgpr_dirty(c, dst.reg, 8);
             break;
         }

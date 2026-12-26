@@ -130,6 +130,7 @@ enum kiln_ir_op {
     KILN_IR_OP_FRAG_EXTRACT_F32,      /* f32x8, imm_idx (0..7) -> f32 */
     KILN_IR_OP_WMMA_F32_16X16X16,     /* a(f16x16), b(f16x16), c(f32x8) -> f32x8 (f16) */
     KILN_IR_OP_WMMA_F32_16X16X16_BF16, /* a(f16x16), b(f16x16), c(f32x8) -> f32x8 (bf16) */
+    KILN_IR_OP_WMMA_I32_16X16X16_IU8,  /* a(u32x4), b(u32x4), c(f32x8/i32x8) -> f32x8/i32x8 (GFX11 iu8) */
 
     /* Mutable register slots (structured local variables & loop accumulators) */
     KILN_IR_OP_SLOT_ALLOC,
@@ -308,6 +309,9 @@ kiln_ir_val kiln_ir_wmma_f32_16x16x16(kiln_ir_kernel *k, kiln_ir_val a,
                                           kiln_ir_val b, kiln_ir_val c);
 kiln_ir_val kiln_ir_wmma_f32_16x16x16_bf16(kiln_ir_kernel *k, kiln_ir_val a,
                                                kiln_ir_val b, kiln_ir_val c);
+kiln_ir_val kiln_ir_wmma_i32_16x16x16_iu8(kiln_ir_kernel *k, kiln_ir_val a,
+                                          kiln_ir_val b, kiln_ir_val c,
+                                          int a_signed, int b_signed);
 
 kiln_ir_val kiln_ir_slot_alloc(kiln_ir_kernel *k, enum kiln_ir_type type,
                                    enum kiln_ir_scope scope, kiln_ir_val init);

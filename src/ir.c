@@ -922,6 +922,28 @@ kiln_ir_val kiln_ir_wmma_f32_16x16x16_bf16(kiln_ir_kernel *k, kiln_ir_val a,
     return ir_emit(k, &in);
 }
 
+kiln_ir_val kiln_ir_wmma_i32_16x16x16_iu8(kiln_ir_kernel *k, kiln_ir_val a,
+                                          kiln_ir_val b, kiln_ir_val c,
+                                          int a_signed, int b_signed) {
+    const struct ir_inst *ai = ir_get(k, a);
+    const struct ir_inst *bi = ir_get(k, b);
+    const struct ir_inst *ci = ir_get(k, c);
+    if (!ai || !bi || !ci) return 0u;
+    if (ai->type != KILN_IR_U32X4 || bi->type != KILN_IR_U32X4 ||
+        ci->type != KILN_IR_F32X8)
+        return 0u;
+    struct ir_inst in;
+    memset(&in, 0, sizeof(in));
+    in.op = KILN_IR_OP_WMMA_I32_16X16X16_IU8;
+    in.type = KILN_IR_F32X8;
+    in.scope = KILN_IR_LANE;
+    in.a = a;
+    in.b = b;
+    in.c = c;
+    in.imm_u32 = (uint32_t)((a_signed ? 1u : 0u) | (b_signed ? 2u : 0u));
+    return ir_emit(k, &in);
+}
+
 kiln_ir_val kiln_ir_slot_alloc(kiln_ir_kernel *k, enum kiln_ir_type type,
                                    enum kiln_ir_scope scope, kiln_ir_val init) {
     if (!k) return 0u;
@@ -1249,6 +1271,7 @@ int kiln_ir_verify(const kiln_ir_module *mod, struct kiln_ir_diag *diag) {
             }
             case KILN_IR_OP_WMMA_F32_16X16X16:
             case KILN_IR_OP_WMMA_F32_16X16X16_BF16:
+            case KILN_IR_OP_WMMA_I32_16X16X16_IU8:
             case KILN_IR_OP_FRAG_LOAD_F16X16:
             case KILN_IR_OP_FRAG_LOAD_SHARED_F16X16:
             case KILN_IR_OP_FRAG_STORE_F32X8:
@@ -1371,6 +1394,7 @@ static const char *ir_op_name(enum kiln_ir_op op) {
     case KILN_IR_OP_FRAG_EXTRACT_F32: return "frag.extract.f32";
     case KILN_IR_OP_WMMA_F32_16X16X16: return "wmma.f32.16x16x16.f16";
     case KILN_IR_OP_WMMA_F32_16X16X16_BF16: return "wmma.f32.16x16x16.bf16";
+    case KILN_IR_OP_WMMA_I32_16X16X16_IU8: return "wmma.i32.16x16x16.iu8";
     case KILN_IR_OP_SLOT_ALLOC: return "slot.alloc";
     case KILN_IR_OP_SLOT_LOAD: return "slot.load";
     case KILN_IR_OP_SLOT_STORE: return "slot.store";
