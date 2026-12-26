@@ -13,6 +13,7 @@
  *  10. Multi-GPU XGMI cross-GPU compute kernel (GPU0 kernel reads GPU1 HBM directly via XGMI!)
  *
  * Exits 77 (CTest SKIP) on non-GFX9 GPUs (e.g. Strix Halo gfx1151). */
+#define _POSIX_C_SOURCE 200809L
 #include <kiln/gpu.h>
 #include <kiln/ir.h>
 #include <kiln/kfd.h>
@@ -372,6 +373,119 @@ static int test_xgmi_cross_gpu_kernel(kiln_gpu *g0) {
     return 0;
 }
 
+static int test_graph_multi_xcc_replay(kiln_gpu *gpu) {
+    /* Verify chained cross-XCC producer/consumer graph replay across all 304 CUs
+     * on both native KFD AQL batch replay and opt-in multi-XCC PM4 IB replay. */
+    const char *src =
+        "kernel k_bump(global u32* x) workgroup(64) {\n"
+        "  lane u32 lid = lane_id.x;\n"
+        "  x[lid] = x[lid] + 1u;\n"
+        "}\n"
+        "kernel k_read_all(global const u32* x, global u32* y) workgroup(64) {\n"
+        "  lane u32 lid = lane_id.x;\n"
+        "  lane u32 wg = workgroup_id.x;\n"
+        "  y[wg * 64u + lid] = x[lid];\n"
+        "}\n";
+    kiln_gpu_code_object *co = NULL;
+    kiln_gpu_buffer *bx = NULL, *by = NULL;
+    kiln_gpu_graph *g = NULL;
+    int rc = 1;
+
+    if (compile_and_load(gpu, src, &co) != 0) {
+        fprintf(stderr, "FAIL %s:%d: compile_and_load\n", __FILE__, __LINE__);
+        goto cleanup;
+    }
+    int idx_bump = kiln_gpu_code_object_find_kernel(co, "k_bump");
+    int idx_read = kiln_gpu_code_object_find_kernel(co, "k_read_all");
+    if (idx_bump < 0 || idx_read < 0) {
+        fprintf(stderr, "FAIL %s:%d: kernel lookup\n", __FILE__, __LINE__);
+        goto cleanup;
+    }
+
+    const uint32_t wgs = 608u;
+    if (kiln_gpu_buffer_alloc(gpu, 64u * 4u, KILN_GPU_HEAP_VRAM, &bx) != 0 ||
+        kiln_gpu_buffer_alloc(gpu, wgs * 64u * 4u, KILN_GPU_HEAP_VRAM, &by) != 0) {
+        fprintf(stderr, "FAIL %s:%d: buffer alloc\n", __FILE__, __LINE__);
+        goto cleanup;
+    }
+    uint32_t *px = NULL, *py = NULL;
+    if (kiln_gpu_buffer_map(bx, (void **)&px) != 0 ||
+        kiln_gpu_buffer_map(by, (void **)&py) != 0) {
+        fprintf(stderr, "FAIL %s:%d: buffer map\n", __FILE__, __LINE__);
+        goto cleanup;
+    }
+
+    struct kiln_gpu_kernel_arg_value va_bump[1] = { { .buffer = bx } };
+    struct kiln_gpu_kernel_arg_value va_read[2] = { { .buffer = bx }, { .buffer = by } };
+    unsigned char ka_bump[64] = {0}, ka_read[64] = {0};
+    if (kiln_gpu_kernel_pack_kernarg(co, idx_bump, va_bump, 1, ka_bump, sizeof(ka_bump)) != 0 ||
+        kiln_gpu_kernel_pack_kernarg(co, idx_read, va_read, 2, ka_read, sizeof(ka_read)) != 0) {
+        fprintf(stderr, "FAIL %s:%d: pack kernarg\n", __FILE__, __LINE__);
+        goto cleanup;
+    }
+    kiln_gpu_buffer *b1[1] = { bx };
+    kiln_gpu_buffer *b2[2] = { bx, by };
+    struct kiln_gpu_kernel k_bump = {
+        .kernel_index = idx_bump, .workgroup_size = { 64, 1, 1 },
+        .grid_workgroups = { 1, 1, 1 }, .kernarg = ka_bump, .buffers = b1, .buffer_count = 1
+    };
+    struct kiln_gpu_kernel k_read = {
+        .kernel_index = idx_read, .workgroup_size = { 64, 1, 1 },
+        .grid_workgroups = { wgs, 1, 1 }, .kernarg = ka_read, .buffers = b2, .buffer_count = 2
+    };
+
+    const uint32_t layers = 16u;
+    const uint32_t replays = 10u;
+    for (int mode = 0; mode < 2; ++mode) {
+        if (mode == 0) unsetenv("KILN_GRAPH_PM4_IB_GFX942");
+        else setenv("KILN_GRAPH_PM4_IB_GFX942", "1", 1);
+        memset(px, 0, 64u * 4u);
+        memset(py, 0, wgs * 64u * 4u);
+        if (kiln_gpu_graph_begin(gpu, &g) != 0) {
+            fprintf(stderr, "FAIL %s:%d: graph_begin mode=%d\n", __FILE__, __LINE__, mode);
+            goto cleanup;
+        }
+        for (uint32_t l = 0; l < layers; ++l) {
+            if (kiln_gpu_launch_kernel_async(gpu, co, &k_read, 1) != 0 ||
+                kiln_gpu_launch_kernel_async(gpu, co, &k_bump, 1) != 0 ||
+                kiln_gpu_launch_kernel_async(gpu, co, &k_read, 1) != 0) {
+                fprintf(stderr, "FAIL %s:%d: launch_async mode=%d layer=%u\n", __FILE__, __LINE__, mode, l);
+                goto cleanup;
+            }
+        }
+        if (kiln_gpu_graph_end(gpu, g) != 0 || kiln_gpu_wait_idle(gpu, 10000u) != 0) {
+            fprintf(stderr, "FAIL %s:%d: graph_end/wait mode=%d\n", __FILE__, __LINE__, mode);
+            goto cleanup;
+        }
+        for (uint32_t rep = 1u; rep <= replays; ++rep) {
+            if (kiln_gpu_graph_replay(gpu, g) != 0 || kiln_gpu_wait_idle(gpu, 10000u) != 0) {
+                fprintf(stderr, "FAIL %s:%d: replay mode=%d rep=%u\n", __FILE__, __LINE__, mode, rep);
+                goto cleanup;
+            }
+            uint32_t want = (rep + 1u) * layers;
+            for (uint32_t i = 0; i < wgs * 64u; ++i) {
+                if (py[i] != want) {
+                    fprintf(stderr, "graph mode=%d rep=%u mismatch[%u]: got %u want %u (x[0]=%u)\n",
+                            mode, rep, i, py[i], want, px[0]);
+                    goto cleanup;
+                }
+            }
+        }
+        kiln_gpu_graph_destroy(g);
+        g = NULL;
+    }
+    printf("  [PASS] multi-XCC graph replay coherency (AQL batch + GFX942 PM4 IB, 608 WGs x 10 replays)\n");
+    rc = 0;
+
+cleanup:
+    unsetenv("KILN_GRAPH_PM4_IB_GFX942");
+    if (g)  kiln_gpu_graph_destroy(g);
+    if (by) kiln_gpu_buffer_free(by);
+    if (bx) kiln_gpu_buffer_free(bx);
+    if (co) kiln_gpu_code_object_free(co);
+    return rc;
+}
+
 int main(void) {
     kiln_gpu *gpu = NULL;
     int r = kiln_gpu_open(NULL, &gpu);
@@ -391,6 +505,7 @@ int main(void) {
     if (test_q8_matvec_dot4_vec4(gpu)) return 1;
     if (test_rmsnorm_softmax_u64_2d(gpu)) return 1;
     if (test_mfma_f16_bf16(gpu)) return 1;
+    if (test_graph_multi_xcc_replay(gpu)) return 1;
     if (test_xgmi_cross_gpu_kernel(gpu)) return 1;
     kiln_gpu_close(gpu);
     printf("PASS: ALL live GFX942 CDNA3 IR compiler + Matrix Core MFMA + 2x XGMI compute tests passed!\n");

@@ -2294,8 +2294,9 @@ static int gpu_ensure_xcc_barrier_bo(kiln_gpu *gpu, uint32_t num_xcc) {
         gpu->xcc_barrier_bo = NULL;
     }
     kiln_gpu_buffer *bo = NULL;
-    int r = gpu_buffer_alloc_mtype(gpu, 4096u, KILN_GPU_HEAP_VRAM, AMDGPU_VM_MTYPE_DEFAULT, &bo);
-    if (r) r = gpu_buffer_alloc_mtype(gpu, 4096u, KILN_GPU_HEAP_GTT, AMDGPU_VM_MTYPE_DEFAULT, &bo);
+    int r = gpu_buffer_alloc_mtype(gpu, 4096u, KILN_GPU_HEAP_VRAM, AMDGPU_VM_MTYPE_UC, &bo);
+    if (r) r = gpu_buffer_alloc_mtype(gpu, 4096u, KILN_GPU_HEAP_GTT, AMDGPU_VM_MTYPE_UC, &bo);
+    if (r) r = gpu_buffer_alloc_mtype(gpu, 4096u, KILN_GPU_HEAP_VRAM, AMDGPU_VM_MTYPE_DEFAULT, &bo);
     if (r) return r;
     void *map = NULL;
     r = kiln_gpu_buffer_map(bo, &map);
@@ -2304,18 +2305,21 @@ static int gpu_ensure_xcc_barrier_bo(kiln_gpu *gpu, uint32_t num_xcc) {
         return r;
     }
     memset(map, 0, 4096u);
+    const uint32_t mask = ~(num_xcc - 1u);
     const uint32_t code[] = {
         0xE0A0C000u, 0x00000000u, /* buffer_wbl2 sc0 sc1 */
         0xBF8C0F70u,              /* s_waitcnt vmcnt(0) */
         0x7E000280u,              /* v_mov_b32_e32 v0, 0 */
         0x7E020281u,              /* v_mov_b32_e32 v1, 1 */
-        0xDF098000u, 0x01000100u, /* global_atomic_add v1, v0, v1, s[0:1] sc0 sc1 */
+        0xDF098000u, 0x03000100u, /* global_atomic_add v3, v0, v1, s[0:1] sc0 sc1 */
         0xBF8C0F70u,              /* s_waitcnt vmcnt(0) */
+        0x260206FFu, mask,        /* v_and_b32_e32 v1, ~(num_xcc-1), v3 */
+        0x680202FFu, num_xcc,     /* v_add_u32_e32 v1, num_xcc, v1 */
         0xDE518000u, 0x02000000u, /* .Lspin: global_load_dword v2, v0, s[0:1] sc0 sc1 */
         0xBF8C0F70u,              /* s_waitcnt vmcnt(0) */
-        0x2A040302u,              /* v_xor_b32_e32 v2, v2, v1 */
-        0x7D980480u | num_xcc,    /* v_cmp_gt_u32_e32 vcc, num_xcc, v2 */
-        0xBF87FFFAu,              /* s_cbranch_vccnz .Lspin */
+        0x6A040302u,              /* v_sub_u32_e32 v2, v2, v1 */
+        0x7D880480u,              /* v_cmp_gt_i32_e32 vcc, 0, v2 */
+        0xBF87FFFAu,              /* s_cbranch_vccnz .Lspin (-6 dwords) */
         0xE0A4C000u, 0x00000000u, /* buffer_inv sc0 sc1 */
         0xC0800000u, 0x00000000u, /* s_dcache_inv */
         0xBF8C0070u,              /* s_waitcnt vmcnt(0) lgkmcnt(0) */
@@ -2339,7 +2343,7 @@ static uint32_t emit_gfx942_xcc_barrier(uint32_t *tmp, uint32_t n,
     tmp[n++] = (uint32_t)(code_va >> 40);
     tmp[n++] = PM4_TYPE3(PM4_SET_SH_REG, 3);
     tmp[n++] = GFX9_SH_COMPUTE_PGM_RSRC1;
-    tmp[n++] = 0u;
+    tmp[n++] = (1u << 6); /* 8 VGPRs, 16 SGPRs (s[0:1] + reserved FLAT_SCRATCH/XNACK/VCC) */
     tmp[n++] = (2u << 1); /* user_sgpr = 2 (s[0:1] = barrier_va) */
     tmp[n++] = PM4_TYPE3(PM4_SET_SH_REG, 2);
     tmp[n++] = GFX9_SH_COMPUTE_PGM_RSRC3;
@@ -2359,6 +2363,15 @@ static uint32_t emit_gfx942_xcc_barrier(uint32_t *tmp, uint32_t n,
     tmp[n++] = 0x00000005u; /* COMPUTE_SHADER_EN | FORCE_START_AT_000 */
     tmp[n++] = PM4_TYPE3(PM4_EVENT_WRITE, 1);
     tmp[n++] = GFX9_EVENT_CS_PARTIAL_FLUSH;
+    /* Invalidate non-volatile vector L1, scalar K$, and L2 across ALL CUs of
+     * each XCC (not just the single CU that executed the barrier wave). */
+    tmp[n++] = GFX942_PM4_ACQUIRE_MEM_HDR;
+    tmp[n++] = GFX942_COHER_CNTL_FULL_SYNC;
+    tmp[n++] = 0xFFFFFFFFu;
+    tmp[n++] = 0x00FFFFFFu;
+    tmp[n++] = 0u;
+    tmp[n++] = 0u;
+    tmp[n++] = 10u;
     return n;
 }
 
@@ -2374,11 +2387,6 @@ static void gpu_graph_compile_pm4_ib(kiln_gpu *gpu, kiln_gpu_graph *graph) {
     if (gpu_get_cached_ip(gpu, AMDGPU_HW_IP_COMPUTE, &comp_ip) != 0) return;
     int is_gfx942 = (comp_ip.hw_ip_version_major == 9u && comp_ip.hw_ip_version_minor == 4u);
     int is_gfx11  = (comp_ip.hw_ip_version_major == 11u || comp_ip.hw_ip_version_major == 12u);
-    /* GFX942 multi-XCC PM4 IB replay currently races across XCCs on barriers after
-     * the first dispatch (emit_gfx942_xcc_barrier omits atomic return). Fall back
-     * to native KFD AQL batch replay on GFX942 unless explicitly opted in. */
-    const char *enable_gfx942_ib = getenv("KILN_GRAPH_PM4_IB_GFX942");
-    if (is_gfx942 && !(enable_gfx942_ib && enable_gfx942_ib[0] == '1')) return;
     if (!is_gfx942 && !is_gfx11) return;
 
     for (uint32_t i = 0; i < graph->count; ++i) {
@@ -2387,15 +2395,24 @@ static void gpu_graph_compile_pm4_ib(kiln_gpu *gpu, kiln_gpu_graph *graph) {
 
     uint32_t num_xcc = (is_gfx942 && gpu->kfd) ? kiln_kfd_num_xcc(gpu->kfd) : 1u;
     if (num_xcc == 0u) num_xcc = 1u;
+    /* On multi-XCC GFX942 (e.g. 8-XCC SPX MI300X/MI325X), native KFD AQL batch
+     * replay uses hardware MEC cross-XCC barriers + hardware workgroup chunking
+     * and is substantially faster than emulating cross-XCC barriers + full-CU
+     * ACQUIRE_MEM invalidation inside a PM4 IB. Enable PM4 IB by default on
+     * single-XCC GFX942 (e.g. CPX) and allow explicit opt-in on multi-XCC. */
+    if (is_gfx942 && num_xcc > 1u) {
+        const char *enable_gfx942_ib = getenv("KILN_GRAPH_PM4_IB_GFX942");
+        if (!(enable_gfx942_ib && enable_gfx942_ib[0] == '1')) return;
+    }
     uint64_t xcc_barrier_va = 0;
     if (is_gfx942 && num_xcc > 1u) {
         if (gpu_ensure_xcc_barrier_bo(gpu, num_xcc) != 0) return;
         xcc_barrier_va = kiln_gpu_buffer_address(gpu->xcc_barrier_bo);
     }
 
-    /* Upper bound: at most 76 dwords per dispatch (44 dispatch + 32 XCC barrier)
-     * plus 96 prologue/epilogue dwords. */
-    uint64_t max_dw = (uint64_t)graph->count * 80u + 96u;
+    /* Upper bound: at most 96 dwords per dispatch (44 dispatch + 48 XCC barrier)
+     * plus 128 prologue/epilogue dwords. */
+    uint64_t max_dw = (uint64_t)graph->count * 104u + 128u;
     if (max_dw > 0xFFFFFu) return;
     uint32_t *tmp = malloc((size_t)max_dw * sizeof(uint32_t));
     if (!tmp) return;
