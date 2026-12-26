@@ -169,7 +169,9 @@ static const char *lookup_kernel_src(enum kiln_ops_kid kid, char **owned_out) {
     if (src) return src;
     src = ops_opt_kernel_src(kid, owned_out);
     if (src) return src;
-    return ops_qat_rlvr_kernel_src(kid, owned_out);
+    src = ops_qat_rlvr_kernel_src(kid, owned_out);
+    if (src) return src;
+    return ops_v3_advanced_kernel_src(kid, owned_out);
 }
 
 int kiln_ops_verify_all_kernels(struct kiln_ops_verify_report *out) {
