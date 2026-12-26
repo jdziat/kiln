@@ -279,6 +279,7 @@ static int parse_type(struct parser *p, enum kiln_ir_type *out) {
     else if (strcmp(p->tok.text, "f32x4") == 0) *out = KILN_IR_F32X4;
     else if (strcmp(p->tok.text, "u32x4") == 0) *out = KILN_IR_U32X4;
     else if (strcmp(p->tok.text, "f32x8") == 0) *out = KILN_IR_F32X8;
+    else if (strcmp(p->tok.text, "i32x8") == 0) *out = KILN_IR_I32X8;
     else if (strcmp(p->tok.text, "f16x16") == 0) *out = KILN_IR_F16X16;
     else return -EINVAL;
     next_tok(p);

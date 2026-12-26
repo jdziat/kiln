@@ -127,6 +127,7 @@ uint32_t ir_type_bytes(enum kiln_ir_type t) {
     case KILN_IR_U32X4:
         return 16u;
     case KILN_IR_F32X8:
+    case KILN_IR_I32X8:
     case KILN_IR_F16X16:
         return 32u;
     default:
@@ -152,6 +153,7 @@ const char *ir_type_name(enum kiln_ir_type t) {
     case KILN_IR_F32X4: return "f32x4";
     case KILN_IR_U32X4: return "u32x4";
     case KILN_IR_F32X8: return "f32x8";
+    case KILN_IR_I32X8: return "i32x8";
     case KILN_IR_F16X16: return "f16x16";
     default: return "?";
     }
@@ -779,6 +781,15 @@ kiln_ir_val kiln_ir_frag_zero_f32x8(kiln_ir_kernel *k) {
     return ir_emit(k, &in);
 }
 
+kiln_ir_val kiln_ir_frag_zero_i32x8(kiln_ir_kernel *k) {
+    struct ir_inst in;
+    memset(&in, 0, sizeof(in));
+    in.op = KILN_IR_OP_FRAG_ZERO_I32X8;
+    in.type = KILN_IR_I32X8;
+    in.scope = KILN_IR_LANE;
+    return ir_emit(k, &in);
+}
+
 kiln_ir_val kiln_ir_frag_splat_f16x16(kiln_ir_kernel *k, kiln_ir_val f32_val) {
     if (!ir_get(k, f32_val)) return 0u;
     struct ir_inst in;
@@ -882,6 +893,20 @@ kiln_ir_val kiln_ir_frag_extract_f32(kiln_ir_kernel *k, kiln_ir_val frag,
     return ir_emit(k, &in);
 }
 
+kiln_ir_val kiln_ir_frag_extract_i32(kiln_ir_kernel *k, kiln_ir_val frag,
+                                         uint32_t index) {
+    const struct ir_inst *fi = ir_get(k, frag);
+    if (!fi || fi->type != KILN_IR_I32X8 || index >= 8u) return 0u;
+    struct ir_inst in;
+    memset(&in, 0, sizeof(in));
+    in.op = KILN_IR_OP_FRAG_EXTRACT_I32;
+    in.type = KILN_IR_I32;
+    in.scope = KILN_IR_LANE;
+    in.a = frag;
+    in.imm_u32 = index;
+    return ir_emit(k, &in);
+}
+
 kiln_ir_val kiln_ir_wmma_f32_16x16x16(kiln_ir_kernel *k, kiln_ir_val a,
                                           kiln_ir_val b, kiln_ir_val c) {
     const struct ir_inst *ai = ir_get(k, a);
@@ -930,12 +955,12 @@ kiln_ir_val kiln_ir_wmma_i32_16x16x16_iu8(kiln_ir_kernel *k, kiln_ir_val a,
     const struct ir_inst *ci = ir_get(k, c);
     if (!ai || !bi || !ci) return 0u;
     if (ai->type != KILN_IR_U32X4 || bi->type != KILN_IR_U32X4 ||
-        ci->type != KILN_IR_F32X8)
+        ci->type != KILN_IR_I32X8)
         return 0u;
     struct ir_inst in;
     memset(&in, 0, sizeof(in));
     in.op = KILN_IR_OP_WMMA_I32_16X16X16_IU8;
-    in.type = KILN_IR_F32X8;
+    in.type = KILN_IR_I32X8;
     in.scope = KILN_IR_LANE;
     in.a = a;
     in.b = b;
@@ -953,7 +978,7 @@ kiln_ir_val kiln_ir_slot_alloc(kiln_ir_kernel *k, enum kiln_ir_type type,
     in.op = KILN_IR_OP_SLOT_ALLOC;
     in.type = type;
     in.scope = (ir_type_is_float(type) || type == KILN_IR_F32X4 || type == KILN_IR_U32X4 ||
-                type == KILN_IR_F32X8 || type == KILN_IR_F16X16)
+                type == KILN_IR_F32X8 || type == KILN_IR_I32X8 || type == KILN_IR_F16X16)
                    ? KILN_IR_LANE
                    : scope;
     in.a = init;
@@ -1386,12 +1411,14 @@ static const char *ir_op_name(enum kiln_ir_op op) {
     case KILN_IR_OP_DOT4_I32_I8: return "dot4.i32.i8";
     case KILN_IR_OP_DOT4_U32_U8: return "dot4.u32.u8";
     case KILN_IR_OP_FRAG_ZERO_F32X8: return "frag.zero.f32x8";
+    case KILN_IR_OP_FRAG_ZERO_I32X8: return "frag.zero.i32x8";
     case KILN_IR_OP_FRAG_SPLAT_F16X16: return "frag.splat.f16x16";
     case KILN_IR_OP_FRAG_SPLAT_BF16X16: return "frag.splat.bf16x16";
     case KILN_IR_OP_FRAG_LOAD_F16X16: return "frag.load.f16x16";
     case KILN_IR_OP_FRAG_LOAD_SHARED_F16X16: return "frag.load.shared.f16x16";
     case KILN_IR_OP_FRAG_STORE_F32X8: return "frag.store.f32x8";
     case KILN_IR_OP_FRAG_EXTRACT_F32: return "frag.extract.f32";
+    case KILN_IR_OP_FRAG_EXTRACT_I32: return "frag.extract.i32";
     case KILN_IR_OP_WMMA_F32_16X16X16: return "wmma.f32.16x16x16.f16";
     case KILN_IR_OP_WMMA_F32_16X16X16_BF16: return "wmma.f32.16x16x16.bf16";
     case KILN_IR_OP_WMMA_I32_16X16X16_IU8: return "wmma.i32.16x16x16.iu8";
@@ -1447,7 +1474,8 @@ int kiln_ir_dump(const kiln_ir_module *mod, char **out_text) {
                        in->op == KILN_IR_OP_PARAM ||
                        in->op == KILN_IR_OP_BUILTIN ||
                        in->op == KILN_IR_OP_VEC4_EXTRACT ||
-                       in->op == KILN_IR_OP_FRAG_EXTRACT_F32) {
+                       in->op == KILN_IR_OP_FRAG_EXTRACT_F32 ||
+                       in->op == KILN_IR_OP_FRAG_EXTRACT_I32) {
                 ir_sb_printf(&sb, " #%u", in->imm_u32);
             } else if (in->op == KILN_IR_OP_CONST_F32) {
                 float f;
