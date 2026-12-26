@@ -26,6 +26,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -803,6 +804,123 @@ int kiln_ops_decode_gqa_flash(kiln_ops_ctx *ctx,
                                 uint32_t heads_q, uint32_t heads_kv,
                                 uint32_t seq_len, uint32_t head_dim,
                                 uint32_t split_k);
+
+/* ---- 7. Phase 3 Advanced MoE RLVR, GSQ Codebook, & Native MXFP4 -------- */
+
+/* Exact OCP MXFP4 (E2M1) 4-bit nibble lookup table (host reference). */
+static inline float kiln_mxfp4_e2m1_decode(uint32_t nibble) {
+    static const float tbl[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    return tbl[nibble & 15u];
+}
+
+/* Exact OCP MXFP4 E8M0 (UE8M0) shared exponent decode: 2^(e - 127). */
+static inline float kiln_mxfp4_ue8m0_decode(uint8_t e) {
+    if (e == 0u) return 0.0f;
+    uint32_t bits = (uint32_t)e << 23;
+    float f = 0.0f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+/* Sequence-level GSPO / token-level CISPO + Selective Reward-Aligned K3-KL
+ * (OPDVR) objective over per-token log_pi (produced by tiled LSE). */
+enum kiln_v3_rl_mode {
+    KILN_V3_RL_GSPO  = 0, /* Sequence-level geometric-mean IS ratio (Qwen3-MoE) */
+    KILN_V3_RL_CISPO = 1  /* Token-level clipped IS weight (MiniMax-M1) */
+};
+
+struct kiln_ops_gspo_desc {
+    const kiln_gpu_buffer *log_pi;       /* [T] F32 current policy log_pi */
+    const kiln_gpu_buffer *old_logp;     /* [T] F32 rollout policy log_pi_old */
+    const kiln_gpu_buffer *ref_logp;     /* optional [T] F32 base teacher log_ref */
+    const kiln_gpu_buffer *advantages;   /* [T] F32 per-token / per-seq advantage */
+    const kiln_gpu_buffer *kl_weights;   /* optional [T] F32 selective OPDVR beta */
+    const kiln_gpu_buffer *targets;      /* [T] int32 (<0 = prompt/pad masked) */
+    const kiln_gpu_buffer *seq_offsets;  /* [B + 1] uint32 token ranges per seq */
+    kiln_gpu_buffer *out_loss;           /* [T] F32 per-token total loss */
+    kiln_gpu_buffer *out_dlogp;          /* [T] F32 scalar dL/d_log_pi */
+    kiln_gpu_buffer *out_seq_ratios;     /* [B] F32 diagnostic seq IS ratios */
+    uint32_t num_seqs;
+    uint32_t num_tokens;
+    enum kiln_v3_rl_mode mode;
+    float eps_low;                       /* e.g. 0.20 */
+    float eps_high;                      /* e.g. 0.28 */
+    float default_kl_beta;               /* used when kl_weights == NULL */
+    float inv_scale;                     /* e.g. 1 / valid_tokens */
+};
+
+int kiln_ops_gspo_seq_loss(kiln_ops_ctx *ctx, const struct kiln_ops_gspo_desc *desc);
+
+/* Fused Tiled Vocab-Linear Backward (Liger-style, ZERO [T, V] materialization):
+ * computes d_hidden[T, D] from arbitrary per-token scalar d_logp[T] and lse[T]. */
+struct kiln_ops_tiled_vocab_bwd_desc {
+    const kiln_gpu_buffer *hidden;       /* [T, D] F32 or BF16 */
+    const kiln_gpu_buffer *lm_head;      /* [V, D] F32 or BF16 */
+    const kiln_gpu_buffer *targets;      /* [T] int32 (<0 skipped) */
+    const kiln_gpu_buffer *lse;          /* [T] F32 logsumexp */
+    const kiln_gpu_buffer *d_logp;       /* [T] F32 dL/d_log_pi */
+    kiln_gpu_buffer *d_hidden;           /* [T, D] F32 output */
+    uint32_t num_tokens;
+    uint32_t hidden_dim;
+    uint32_t vocab_size;
+    enum kiln_ops_dtype dtype;           /* F32 or BF16 */
+};
+
+int kiln_ops_tiled_vocab_dhidden(kiln_ops_ctx *ctx,
+                                   const struct kiln_ops_tiled_vocab_bwd_desc *desc);
+
+/* Batched Per-Expert Hessian Accumulation: H[e, i, j] = sum_{t in e} X[t, i]*X[t, j]
+ * (+ damp on diagonal i==j). Pairs directly with kiln_ops_moe_plan sorted tokens. */
+int kiln_ops_hessian_accum(kiln_ops_ctx *ctx,
+                             const kiln_gpu_buffer *x_sorted_f32, /* [M, D] F32 */
+                             const kiln_gpu_buffer *expert_offsets_u32, /* [E + 1] u32 */
+                             kiln_gpu_buffer *out_h_f32,          /* [E, D, D] F32 */
+                             uint32_t num_experts, uint32_t dim, float damp);
+
+/* Native Stock-GGUF Codebook GSQ (IQ2_XXS / IQ1_M / IQ2_S / IQ3_S) & PV-Tuning
+ * Gumbel-Softmax Forward + Backward kernels on gfx942. */
+int kiln_ops_gsq_codebook_fwd(kiln_ops_ctx *ctx,
+                                const kiln_gpu_buffer *logits_f32,    /* [G, K] */
+                                const kiln_gpu_buffer *cand_vals_f32, /* [G, K, Vd] */
+                                const kiln_gpu_buffer *scales_f32,    /* [G / gpsb] */
+                                kiln_gpu_buffer *out_probs_f32,       /* [G, K] */
+                                kiln_gpu_buffer *out_wq_f32,          /* [G, Vd] */
+                                uint32_t n_groups, uint32_t top_k,
+                                uint32_t vec_dim, uint32_t groups_per_sb,
+                                float tau, float noise_scale,
+                                uint32_t seed, uint32_t step);
+
+int kiln_ops_gsq_codebook_bwd(kiln_ops_ctx *ctx,
+                                const kiln_gpu_buffer *dw_f32,        /* [G, Vd] */
+                                const kiln_gpu_buffer *probs_f32,     /* [G, K] */
+                                const kiln_gpu_buffer *cand_vals_f32, /* [G, K, Vd] */
+                                const kiln_gpu_buffer *scales_f32,    /* [G / gpsb] */
+                                kiln_gpu_buffer *out_dlogits_f32,     /* [G, K] */
+                                kiln_gpu_buffer *out_dscale_grp_f32,  /* [G] */
+                                uint32_t n_groups, uint32_t top_k,
+                                uint32_t vec_dim, uint32_t groups_per_sb,
+                                float tau);
+
+/* Zero-copy in-VRAM BF16/F32 -> OCP MXFP4 (E2M1 nibbles + UE8M0 block-32 scales). */
+int kiln_ops_repack_to_mxfp4(kiln_ops_ctx *ctx,
+                               const kiln_gpu_buffer *w_src,
+                               enum kiln_ops_dtype src_dtype,
+                               kiln_gpu_buffer *out_q_u8,      /* [rows, cols/2] */
+                               kiln_gpu_buffer *out_scales_u8, /* [rows, cols/32] */
+                               uint32_t rows, uint32_t cols);
+
+/* Fused Native MXFP4 Grouped-MoE GEMM (on-the-fly E2M1+UE8M0 dequant in registers,
+ * zero BF16 expert materialization; supports MoE Routing Replay via expert_offsets). */
+int kiln_ops_mxfp4_moe_gemm(kiln_ops_ctx *ctx,
+                              const kiln_gpu_buffer *x_sorted_f32,      /* [M, K] */
+                              const kiln_gpu_buffer *w_q_u8,            /* [E, N, K/2] */
+                              const kiln_gpu_buffer *w_scales_u8,       /* [E, N, K/32] */
+                              const kiln_gpu_buffer *expert_offsets_u32,/* [E + 1] */
+                              kiln_gpu_buffer *y_out_f32,               /* [M, N] */
+                              uint32_t num_experts, uint32_t n_out, uint32_t k_in);
 
 #ifdef __cplusplus
 }

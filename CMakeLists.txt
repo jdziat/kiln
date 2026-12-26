@@ -147,7 +147,8 @@ add_library(kiln_ops
             src/ops_loss.c
             src/ops_attn_norm.c
             src/ops_opt.c
-            src/ops_qat_rlvr.c)
+            src/ops_qat_rlvr.c
+            src/ops_v3_advanced.c)
 add_library(kiln::ops ALIAS kiln_ops)
 set_target_properties(kiln_ops PROPERTIES EXPORT_NAME ops)
 target_include_directories(kiln_ops PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
@@ -165,6 +166,12 @@ target_link_libraries(kiln-ops-live-test PRIVATE kiln_ops kiln_kfd m)
 target_compile_options(kiln-ops-live-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME ops-live COMMAND kiln-ops-live-test)
 set_tests_properties(ops-live PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(kiln-ops-v3-live-test tests/ops_v3_live.c)
+target_link_libraries(kiln-ops-v3-live-test PRIVATE kiln_ops kiln_kfd m)
+target_compile_options(kiln-ops-v3-live-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME ops-v3-live COMMAND kiln-ops-v3-live-test)
+set_tests_properties(ops-v3-live PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(kiln-coll-live-test tests/coll_live.c)
 target_link_libraries(kiln-coll-live-test PRIVATE kiln_coll kiln_kfd m)

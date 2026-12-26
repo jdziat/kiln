@@ -1,0 +1,1006 @@
+/* SPDX-License-Identifier: MIT */
+/* libkiln_ops Module 6: Phase 3 Advanced MoE RLVR, Codebook GSQ, & Native MXFP4
+ *   1. Sequence-level GSPO / Token-level CISPO + Selective Reward-Aligned K3-KL (OPDVR)
+ *   2. Fused Tiled Vocab-Linear Backward (zero [T, V] logit materialization)
+ *   3. Batched Per-Expert Hessian Accumulation (H_e = X_e^T X_e + damp * I)
+ *   4. Native Stock-GGUF Codebook GSQ (IQ2_XXS / IQ1_M / IQ2_S) Fwd + Bwd
+ *   5. Zero-Copy BF16/F32 -> OCP MXFP4 (E2M1 + UE8M0) Repack & Fused MXFP4 Grouped-MoE GEMM */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include "ops_internal.h"
+
+#include <errno.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- 1. Sequence-Level GSPO / CISPO + Selective OPDVR K3-KL ------------ */
+
+struct ka_v3_gspo {
+    uint64_t log_pi_va;
+    uint64_t old_logp_va;
+    uint64_t ref_logp_va;
+    uint64_t adv_va;
+    uint64_t kl_w_va;
+    uint64_t targets_va;
+    uint64_t seq_off_va;
+    uint64_t out_loss_va;
+    uint64_t out_dlogp_va;
+    uint64_t out_seq_ratio_va;
+    uint32_t num_seqs;
+    uint32_t num_tokens;
+    uint32_t mode;         /* 0=GSPO, 1=CISPO */
+    uint32_t flags;        /* bit0: has_ref, bit1: has_kl_weights */
+    float eps_low;
+    float eps_high;
+    float default_kl_beta;
+    float inv_scale;
+};
+
+static char *gen_v3_gspo_seq_loss(void) {
+    /* Grid = {num_seqs, 1, 1}, WG = {64, 1, 1}. One wave64 per sequence.
+     * Pass A: reduce sum(log_pi - old_logp) and valid_count over [seq_off[s], seq_off[s+1]).
+     * Pass B: compute clipped IS weight (sequence-level for GSPO, token-level for CISPO),
+     *         selective OPDVR K3-KL, out_loss[t], and out_dlogp[t]. */
+    struct ops_sb s = {0};
+    ops_sb_add(&s,
+        ".target gfx942\n.kernel ops_v3_gspo_seq_loss\n"
+        "  .wave64\n  .workgroup_id x\n"
+        "  .vgprs 32\n  .sgprs 64\n  .kernarg_size 112\n  .max_workgroup_size 64\n"
+        "  s_load_dwordx4 s[4:7],   s[0:1], 0x00\n" /* log_pi, old_logp */
+        "  s_load_dwordx4 s[8:11],  s[0:1], 0x10\n" /* ref_logp, adv */
+        "  s_load_dwordx4 s[12:15], s[0:1], 0x20\n" /* kl_w, targets */
+        "  s_load_dwordx4 s[16:19], s[0:1], 0x30\n" /* seq_off, out_loss */
+        "  s_load_dwordx4 s[20:23], s[0:1], 0x40\n" /* out_dlogp, out_seq_ratio */
+        "  s_load_dwordx4 s[24:27], s[0:1], 0x50\n" /* num_seqs, num_tokens, mode, flags */
+        "  s_load_dwordx4 s[28:31], s[0:1], 0x60\n" /* eps_lo, eps_hi, def_kl, inv_scale */
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  ; Load t0 = seq_off[s2], t1 = seq_off[s2+1]\n"
+        "  s_lshl_b32 s32, s2, 2\n"
+        "  s_load_dword s33, s[16:17], s32\n"
+        "  s_add_u32 s34, s32, 4\n"
+        "  s_load_dword s35, s[16:17], s34\n"
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  ; Pass A: lane-strided sum of (log_pi - old_logp) and valid count\n"
+        "  v_mov_b32_e32 v10, 0\n" /* partial sum_lr */
+        "  v_mov_b32_e32 v11, 0\n" /* partial valid_cnt (f32) */
+        "  v_add_u32_e32 v1, s33, v0\n"
+        ".Lpa:\n"
+        "  v_cmp_gt_u32_e32 vcc, s35, v1\n"
+        "  s_and_saveexec_b64 s[40:41], vcc\n"
+        "  s_cbranch_execz .Lpad\n"
+        "  v_lshlrev_b32_e32 v2, 2, v1\n"
+        "  global_load_dword v3, v2, s[14:15]\n" /* target */
+        "  global_load_dword v4, v2, s[4:5]\n"   /* log_pi */
+        "  global_load_dword v5, v2, s[6:7]\n"   /* old_logp */
+        "  s_waitcnt vmcnt(0)\n"
+        "  v_cmp_le_i32_e32 vcc, 0, v3\n"
+        "  v_sub_f32_e32 v6, v4, v5\n"
+        "  v_mov_b32_e32 v7, 0\n"
+        "  v_cndmask_b32_e32 v6, v7, v6, vcc\n"
+        "  v_mov_b32_e32 v8, 1.0\n"
+        "  v_cndmask_b32_e32 v8, v7, v8, vcc\n"
+        "  v_add_f32_e32 v10, v10, v6\n"
+        "  v_add_f32_e32 v11, v11, v8\n"
+        "  s_mov_b64 exec, s[40:41]\n"
+        "  v_add_u32_e32 v1, 64, v1\n"
+        "  s_branch .Lpa\n"
+        ".Lpad:\n"
+        "  s_mov_b64 exec, s[40:41]\n");
+    ops_emit_wave64_sum_f32(&s, 10, 42);
+    ops_emit_wave64_sum_f32(&s, 11, 43);
+    ops_sb_add(&s,
+        "  ; mean_lr = sum_lr / max(valid_cnt, 1.0); seq_ratio = exp(clamp(mean_lr, -20, 20))\n"
+        "  v_max_f32_e32 v11, 1.0, v11\n"
+        "  v_rcp_f32_e32 v12, v11\n  s_nop 0\n"
+        "  v_mul_f32_e32 v13, v10, v12\n"
+        "  v_max_f32_e32 v13, 0xc1a00000, v13\n"
+        "  v_min_f32_e32 v13, 0x41a00000, v13\n"
+        "  v_mul_f32_e32 v13, 0x3fb8aa3b, v13\n"
+        "  v_exp_f32_e32 v13, v13\n  s_nop 0\n"
+        "  ; Store diagnostic out_seq_ratios[s2] from lane 0\n"
+        "  v_cmp_eq_u32_e32 vcc, 0, v0\n"
+        "  s_and_saveexec_b64 s[40:41], vcc\n"
+        "  v_mov_b32_e32 v2, s32\n"
+        "  global_store_dword v2, v13, s[22:23]\n"
+        "  s_mov_b64 exec, s[40:41]\n"
+        "  ; Precompute clip bounds: v14 = 1 - eps_low, v15 = 1 + eps_high\n"
+        "  v_mov_b32_e32 v14, 1.0\n  v_subrev_f32_e32 v14, s28, v14\n"
+        "  v_mov_b32_e32 v15, 1.0\n  v_add_f32_e32 v15, s29, v15\n"
+        "  ; v16 = clamped seq_ratio for GSPO\n"
+        "  v_max_f32_e32 v16, v14, v13\n"
+        "  v_min_f32_e32 v16, v15, v16\n"
+        "  ; Pass B: write out_loss[t] and out_dlogp[t]\n"
+        "  v_add_u32_e32 v1, s33, v0\n"
+        ".Lpb:\n"
+        "  v_cmp_gt_u32_e32 vcc, s35, v1\n"
+        "  s_and_saveexec_b64 s[40:41], vcc\n"
+        "  s_cbranch_execz .Lpbd\n"
+        "  v_lshlrev_b32_e32 v2, 2, v1\n"
+        "  global_load_dword v3, v2, s[14:15]\n" /* target */
+        "  global_load_dword v4, v2, s[4:5]\n"   /* log_pi */
+        "  global_load_dword v5, v2, s[6:7]\n"   /* old_logp */
+        "  global_load_dword v6, v2, s[10:11]\n" /* adv */
+        "  s_waitcnt vmcnt(0)\n"
+        "  ; Choose ratio: mode==0 -> v16 (GSPO seq); mode==1 -> token-level CISPO\n"
+        "  v_mov_b32_e32 v17, v16\n"
+        "  s_cmp_eq_u32 s26, 0\n  s_cbranch_scc1 .Lgok\n"
+        "  v_sub_f32_e32 v17, v4, v5\n"
+        "  v_max_f32_e32 v17, 0xc1a00000, v17\n"
+        "  v_min_f32_e32 v17, 0x41a00000, v17\n"
+        "  v_mul_f32_e32 v17, 0x3fb8aa3b, v17\n"
+        "  v_exp_f32_e32 v17, v17\n  s_nop 0\n"
+        "  v_max_f32_e32 v17, v14, v17\n"
+        "  v_min_f32_e32 v17, v15, v17\n"
+        ".Lgok:\n"
+        "  ; policy loss = -w_is * adv * log_pi, policy dlogp = -w_is * adv\n"
+        "  v_mul_f32_e32 v18, v17, v6\n"
+        "  v_xor_b32_e32 v18, 0x80000000, v18\n" /* -w_is * adv */
+        "  v_mul_f32_e32 v19, v18, v4\n"         /* loss_pg */
+        "  ; Optional selective OPDVR K3-KL when flags & 1\n"
+        "  s_and_b32 s44, s27, 1\n  s_cmp_eq_u32 s44, 0\n  s_cbranch_scc1 .Lnk\n"
+        "  global_load_dword v20, v2, s[8:9]\n"  /* ref_logp */
+        "  v_mov_b32_e32 v21, s30\n"             /* default_kl_beta */
+        "  s_and_b32 s45, s27, 2\n  s_cmp_eq_u32 s45, 0\n  s_cbranch_scc1 .Lkw\n"
+        "  global_load_dword v21, v2, s[12:13]\n"/* per-token kl_weight */
+        ".Lkw:\n"
+        "  s_waitcnt vmcnt(0)\n"
+        "  v_sub_f32_e32 v22, v20, v4\n"         /* delta = ref - log_pi */
+        "  v_max_f32_e32 v22, 0xc1a00000, v22\n"
+        "  v_min_f32_e32 v22, 0x41a00000, v22\n"
+        "  v_mul_f32_e32 v23, 0x3fb8aa3b, v22\n"
+        "  v_exp_f32_e32 v23, v23\n  s_nop 0\n"   /* exp(delta) */
+        "  v_sub_f32_e32 v24, v23, v22\n"
+        "  v_subrev_f32_e32 v24, 1.0, v24\n"     /* K3 = exp(d) - d - 1 */
+        "  v_fma_f32 v19, v21, v24, v19\n"       /* loss += kl_w * K3 */
+        "  v_sub_f32_e32 v25, 1.0, v23\n"        /* dK3/dlog_pi = 1 - exp(d) */
+        "  v_fma_f32 v18, v21, v25, v18\n"       /* dlogp += kl_w * (1 - exp(d)) */
+        ".Lnk:\n"
+        "  v_mul_f32_e32 v18, s31, v18\n"        /* scale by inv_scale */
+        "  ; Mask out target < 0\n"
+        "  v_cmp_le_i32_e32 vcc, 0, v3\n"
+        "  v_mov_b32_e32 v7, 0\n"
+        "  v_cndmask_b32_e32 v19, v7, v19, vcc\n"
+        "  v_cndmask_b32_e32 v18, v7, v18, vcc\n"
+        "  global_store_dword v2, v19, s[18:19]\n"
+        "  global_store_dword v2, v18, s[20:21]\n"
+        "  s_mov_b64 exec, s[40:41]\n"
+        "  v_add_u32_e32 v1, 64, v1\n"
+        "  s_branch .Lpb\n"
+        ".Lpbd:\n"
+        "  s_mov_b64 exec, s[40:41]\n"
+        "  s_waitcnt vmcnt(0)\n  s_endpgm\n.end_kernel\n");
+    return s.err ? (ops_sb_free(&s), NULL) : s.buf;
+}
+
+/* ---- 2. Fused Tiled Vocab-Linear Backward (Liger-style, zero [T,V]) ---- */
+
+struct ka_v3_tiled_bwd {
+    uint64_t hidden_va;
+    uint64_t lm_head_va;
+    uint64_t targets_va;
+    uint64_t lse_va;
+    uint64_t dlogp_va;
+    uint64_t dhidden_va;
+    uint32_t num_tokens;
+    uint32_t hidden_dim;
+    uint32_t vocab_size;
+    uint32_t is_bf16;
+};
+
+static void emit_v3_wave_dot(struct ops_sb *s, int s_a, int s_b, int s_dim, int s_bf16,
+                             int v_res, int v_k, int v_a, int v_b, int v_off, int s_tmp,
+                             const char *tag) {
+    ops_sb_add(s,
+        "  v_mov_b32_e32 v%d, 0\n  v_mov_b32_e32 v%d, v0\n"
+        ".L%s_lp:\n  v_cmp_gt_u32_e32 vcc, s%d, v%d\n"
+        "  s_and_saveexec_b64 s[%d:%d], vcc\n  s_cbranch_execz .L%s_dn\n"
+        "  s_cmp_eq_u32 s%d, 0\n  s_cbranch_scc0 .L%s_16\n"
+        "  v_lshlrev_b32_e32 v%d, 2, v%d\n"
+        "  global_load_dword v%d, v%d, s[%d:%d]\n"
+        "  global_load_dword v%d, v%d, s[%d:%d]\n"
+        "  s_waitcnt vmcnt(0)\n  s_branch .L%s_fm\n"
+        ".L%s_16:\n  v_lshlrev_b32_e32 v%d, 1, v%d\n"
+        "  global_load_ushort v%d, v%d, s[%d:%d]\n"
+        "  global_load_ushort v%d, v%d, s[%d:%d]\n"
+        "  s_waitcnt vmcnt(0)\n"
+        "  v_lshlrev_b32_e32 v%d, 16, v%d\n  v_lshlrev_b32_e32 v%d, 16, v%d\n"
+        ".L%s_fm:\n  v_fma_f32 v%d, v%d, v%d, v%d\n"
+        "  s_mov_b64 exec, s[%d:%d]\n  v_add_u32_e32 v%d, 64, v%d\n"
+        "  s_branch .L%s_lp\n.L%s_dn:\n  s_mov_b64 exec, s[%d:%d]\n",
+        v_res, v_k, tag, s_dim, v_k, s_tmp, s_tmp + 1, tag, s_bf16, tag,
+        v_off, v_k, v_a, v_off, s_a, s_a + 1, v_b, v_off, s_b, s_b + 1, tag,
+        tag, v_off, v_k, v_a, v_off, s_a, s_a + 1, v_b, v_off, s_b, s_b + 1,
+        v_a, v_a, v_b, v_b, tag, v_res, v_a, v_b, v_res,
+        s_tmp, s_tmp + 1, v_k, v_k, tag, tag, s_tmp, s_tmp + 1);
+    ops_emit_wave64_sum_f32(s, v_res, s_tmp);
+}
+
+static char *gen_v3_tiled_vocab_bwd(void) {
+    /* Grid = {T, 1, 1}, WG = {64, 1, 1}. Zero materialized [T, V] logits! */
+    struct ops_sb s = {0};
+    ops_sb_add(&s,
+        ".target gfx942\n.kernel ops_v3_tiled_vocab_bwd\n"
+        "  .wave64\n  .workgroup_id x\n"
+        "  .vgprs 24\n  .sgprs 60\n  .kernarg_size 64\n  .max_workgroup_size 64\n"
+        "  s_load_dwordx4 s[4:7],   s[0:1], 0x00\n" /* hidden, lm_head */
+        "  s_load_dwordx4 s[8:11],  s[0:1], 0x10\n" /* targets, lse */
+        "  s_load_dwordx4 s[12:15], s[0:1], 0x20\n" /* dlogp, dhidden */
+        "  s_load_dwordx4 s[16:19], s[0:1], 0x30\n" /* T, D, V, is_bf16 */
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  ; Advance dhidden to dhidden[t, 0] and zero it\n"
+        "  s_lshl_b32 s20, s17, 2\n"
+        "  s_mul_i32 s21, s2, s20\n  s_mul_hi_u32 s22, s2, s20\n"
+        "  s_add_u32 s14, s14, s21\n  s_addc_u32 s15, s15, s22\n"
+        "  v_mov_b32_e32 v2, v0\n  v_mov_b32_e32 v3, 0\n"
+        ".Lzl:\n  v_cmp_gt_u32_e32 vcc, s17, v2\n"
+        "  s_and_saveexec_b64 s[50:51], vcc\n  s_cbranch_execz .Lzd\n"
+        "  v_lshlrev_b32_e32 v4, 2, v2\n"
+        "  global_store_dword v4, v3, s[14:15]\n"
+        "  s_mov_b64 exec, s[50:51]\n  v_add_u32_e32 v2, 64, v2\n  s_branch .Lzl\n"
+        ".Lzd:\n  s_mov_b64 exec, s[50:51]\n  s_waitcnt vmcnt(0)\n"
+        "  s_lshl_b32 s24, s2, 2\n"
+        "  s_load_dword s25, s[8:9], s24\n"   /* target */
+        "  s_load_dword s26, s[10:11], s24\n" /* lse */
+        "  s_load_dword s27, s[12:13], s24\n" /* d_logp */
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_cmp_lt_i32 s25, 0\n  s_cbranch_scc1 .Lend\n"
+        "  s_cmp_ge_u32 s25, s18\n  s_cbranch_scc1 .Lend\n"
+        "  ; Row stride in bytes for hidden/lm_head -> s28\n"
+        "  s_cmp_eq_u32 s19, 0\n  s_cbranch_scc0 .Lrs16\n"
+        "  s_lshl_b32 s28, s17, 2\n  s_branch .Lrsok\n"
+        ".Lrs16:\n  s_lshl_b32 s28, s17, 1\n"
+        ".Lrsok:\n"
+        "  s_mul_i32 s21, s2, s28\n  s_mul_hi_u32 s22, s2, s28\n"
+        "  s_add_u32 s4, s4, s21\n  s_addc_u32 s5, s5, s22\n"
+        "  ; First write +d_logp * lm_head[target, :] into dhidden[t, :]\n"
+        "  s_mul_i32 s21, s25, s28\n  s_mul_hi_u32 s22, s25, s28\n"
+        "  s_add_u32 s30, s6, s21\n  s_addc_u32 s31, s7, s22\n"
+        "  v_mov_b32_e32 v2, v0\n"
+        ".Lta:\n  v_cmp_gt_u32_e32 vcc, s17, v2\n"
+        "  s_and_saveexec_b64 s[50:51], vcc\n  s_cbranch_execz .Ltad\n"
+        "  s_cmp_eq_u32 s19, 0\n  s_cbranch_scc0 .Lta16\n"
+        "  v_lshlrev_b32_e32 v4, 2, v2\n"
+        "  global_load_dword v5, v4, s[30:31]\n  s_waitcnt vmcnt(0)\n  s_branch .Ltam\n"
+        ".Lta16:\n  v_lshlrev_b32_e32 v4, 1, v2\n"
+        "  global_load_ushort v5, v4, s[30:31]\n  s_waitcnt vmcnt(0)\n"
+        "  v_lshlrev_b32_e32 v5, 16, v5\n"
+        ".Ltam:\n  v_mul_f32_e32 v5, s27, v5\n"
+        "  v_lshlrev_b32_e32 v4, 2, v2\n"
+        "  global_store_dword v4, v5, s[14:15]\n"
+        "  s_mov_b64 exec, s[50:51]\n  v_add_u32_e32 v2, 64, v2\n  s_branch .Lta\n"
+        ".Ltad:\n  s_mov_b64 exec, s[50:51]\n  s_waitcnt vmcnt(0)\n"
+        "  ; Loop over vocab v=0..V-1: dhidden -= (d_logp * exp(z_v - lse)) * lm_head[v, :]\n"
+        "  s_mov_b32 s30, s6\n  s_mov_b32 s31, s7\n  s_mov_b32 s32, 0\n"
+        ".Lvl:\n  s_cmp_lt_u32 s32, s18\n  s_cbranch_scc0 .Lend\n");
+    emit_v3_wave_dot(&s, 4, 30, 17, 19, 1, 2, 3, 4, 5, 36, "tvb");
+    ops_sb_add(&s,
+        "  v_subrev_f32_e32 v6, s26, v1\n" /* z_v - lse */
+        "  v_max_f32_e32 v6, 0xc1a00000, v6\n  v_min_f32_e32 v6, 0x41a00000, v6\n"
+        "  v_mul_f32_e32 v6, 0x3fb8aa3b, v6\n  v_exp_f32_e32 v6, v6\n  s_nop 0\n"
+        "  v_mul_f32_e32 v6, s27, v6\n"
+        "  v_xor_b32_e32 v6, 0x80000000, v6\n" /* -d_logp * p_v */
+        "  v_mov_b32_e32 v2, v0\n"
+        ".Lac:\n  v_cmp_gt_u32_e32 vcc, s17, v2\n"
+        "  s_and_saveexec_b64 s[50:51], vcc\n  s_cbranch_execz .Lacd\n"
+        "  v_lshlrev_b32_e32 v4, 2, v2\n"
+        "  global_load_dword v7, v4, s[14:15]\n"
+        "  s_cmp_eq_u32 s19, 0\n  s_cbranch_scc0 .Lac16\n"
+        "  global_load_dword v8, v4, s[30:31]\n  s_waitcnt vmcnt(0)\n  s_branch .Lacm\n"
+        ".Lac16:\n  v_lshlrev_b32_e32 v5, 1, v2\n"
+        "  global_load_ushort v8, v5, s[30:31]\n  s_waitcnt vmcnt(0)\n"
+        "  v_lshlrev_b32_e32 v8, 16, v8\n"
+        ".Lacm:\n  v_fma_f32 v7, v6, v8, v7\n"
+        "  global_store_dword v4, v7, s[14:15]\n"
+        "  s_mov_b64 exec, s[50:51]\n  v_add_u32_e32 v2, 64, v2\n  s_branch .Lac\n"
+        ".Lacd:\n  s_mov_b64 exec, s[50:51]\n  s_waitcnt vmcnt(0)\n"
+        "  s_add_u32 s30, s30, s28\n  s_addc_u32 s31, s31, 0\n"
+        "  s_add_u32 s32, s32, 1\n  s_branch .Lvl\n"
+        ".Lend:\n  s_waitcnt vmcnt(0)\n  s_endpgm\n.end_kernel\n");
+    return s.err ? (ops_sb_free(&s), NULL) : s.buf;
+}
+
+/* ---- 3. Batched Per-Expert Hessian Accumulation ------------------------ */
+
+struct ka_v3_hessian {
+    uint64_t x_va;
+    uint64_t off_va;
+    uint64_t out_h_va;
+    uint32_t num_experts;
+    uint32_t dim;
+    float damp;
+    uint32_t pad;
+};
+
+static char *gen_v3_hessian_accum(void) {
+    /* Grid = {ceil(D/64), D, E}, WG = {64, 1, 1}.
+     * s2 = col_tile, s3 = row_i, s4 = expert_e.
+     * Lane l computes H[e, row_i, col_j] where col_j = col_tile*64 + l. */
+    struct ops_sb s = {0};
+    ops_sb_add(&s,
+        ".target gfx942\n.kernel ops_v3_hessian_accum\n"
+        "  .wave64\n  .workgroup_id x y z\n"
+        "  .vgprs 16\n  .sgprs 40\n  .kernarg_size 40\n  .max_workgroup_size 64\n"
+        "  s_load_dwordx4 s[8:11],  s[0:1], 0x00\n" /* x_va=s[8:9], off_va=s[10:11] */
+        "  s_load_dwordx2 s[12:13], s[0:1], 0x10\n" /* out_h_va=s[12:13] */
+        "  s_load_dwordx4 s[16:19], s[0:1], 0x18\n" /* E=s16, D=s17, damp=s18 */
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  ; Load t0 = off[e], t1 = off[e+1]\n"
+        "  s_lshl_b32 s20, s4, 2\n"
+        "  s_load_dword s21, s[10:11], s20\n"
+        "  s_add_u32 s22, s20, 4\n"
+        "  s_load_dword s23, s[10:11], s22\n"
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  ; col_j = s2 * 64 + v0\n"
+        "  s_lshl_b32 s24, s2, 6\n"
+        "  v_add_u32_e32 v1, s24, v0\n"
+        "  v_cmp_gt_u32_e32 vcc, s17, v1\n"
+        "  s_and_saveexec_b64 s[34:35], vcc\n"
+        "  s_cbranch_execz .Ldone\n"
+        "  v_mov_b32_e32 v2, 0\n" /* acc */
+        "  ; Row stride of X in bytes = D * 4 -> s25\n"
+        "  s_lshl_b32 s25, s17, 2\n"
+        "  ; Advance x_va to X[t0, 0]\n"
+        "  s_mul_i32 s26, s21, s25\n  s_mul_hi_u32 s27, s21, s25\n"
+        "  s_add_u32 s8, s8, s26\n  s_addc_u32 s9, s9, s27\n"
+        "  s_lshl_b32 s28, s3, 2\n" /* row_i * 4 */
+        "  v_lshlrev_b32_e32 v3, 2, v1\n" /* col_j * 4 */
+        "  s_mov_b32 s29, s21\n"
+        ".Ltl:\n"
+        "  s_cmp_lt_u32 s29, s23\n  s_cbranch_scc0 .Ltd\n"
+        "  s_load_dword s30, s[8:9], s28\n" /* X[t, row_i] */
+        "  global_load_dword v4, v3, s[8:9]\n" /* X[t, col_j] */
+        "  s_waitcnt lgkmcnt(0) vmcnt(0)\n"
+        "  v_fma_f32 v2, s30, v4, v2\n"
+        "  s_add_u32 s8, s8, s25\n  s_addc_u32 s9, s9, 0\n"
+        "  s_add_u32 s29, s29, 1\n  s_branch .Ltl\n"
+        ".Ltd:\n"
+        "  ; Add damp when col_j == row_i\n"
+        "  v_cmp_eq_u32_e32 vcc, s3, v1\n"
+        "  v_add_f32_e32 v5, s18, v2\n"
+        "  v_cndmask_b32_e32 v2, v2, v5, vcc\n"
+        "  ; Store H[e, row_i, col_j]: base = (e * D + row_i) * D * 4\n"
+        "  s_mul_i32 s31, s4, s17\n  s_add_u32 s31, s31, s3\n"
+        "  s_mul_i32 s32, s31, s25\n  s_mul_hi_u32 s33, s31, s25\n"
+        "  s_add_u32 s12, s12, s32\n  s_addc_u32 s13, s13, s33\n"
+        "  global_store_dword v3, v2, s[12:13]\n"
+        ".Ldone:\n"
+        "  s_mov_b64 exec, s[34:35]\n"
+        "  s_waitcnt vmcnt(0)\n  s_endpgm\n.end_kernel\n");
+    return s.err ? (ops_sb_free(&s), NULL) : s.buf;
+}
+
+/* ---- 4. Native Stock-GGUF Codebook GSQ Forward & Backward -------------- */
+
+struct ka_v3_gsq_cb {
+    uint64_t a_va;         /* fwd: logits, bwd: dw */
+    uint64_t b_va;         /* fwd: cand_vals, bwd: probs */
+    uint64_t c_va;         /* fwd: scales, bwd: cand_vals */
+    uint64_t d_va;         /* fwd: out_probs, bwd: scales */
+    uint64_t e_va;         /* fwd: out_wq, bwd: out_dlogits */
+    uint64_t f_va;         /* fwd: unused, bwd: out_dscale_grp */
+    uint32_t n_groups;
+    uint32_t top_k;
+    uint32_t vec_dim;
+    uint32_t groups_per_sb;
+    float inv_tau;
+    float noise_scale;
+    uint32_t k_lo;         /* pre-mixed SplitMix64 seed lo */
+    uint32_t k_hi;         /* pre-mixed SplitMix64 seed hi */
+};
+
+static char *gen_v3_gsq_codebook_fwd(void) {
+    /* Grid = {ceil(n_groups / 64), 1, 1}, WG = {64, 1, 1}. One lane per group g! */
+    struct ops_sb s = {0};
+    ops_sb_add(&s,
+        ".target gfx942\n.kernel ops_v3_gsq_codebook_fwd\n"
+        "  .wave64\n  .workgroup_id x\n"
+        "  .vgprs 32\n  .sgprs 48\n  .kernarg_size 80\n  .max_workgroup_size 64\n"
+        "  s_load_dwordx4 s[4:7],   s[0:1], 0x00\n" /* logits=s[4:5], cand=s[6:7] */
+        "  s_load_dwordx4 s[8:11],  s[0:1], 0x10\n" /* scales=s[8:9], out_probs=s[10:11] */
+        "  s_load_dwordx2 s[12:13], s[0:1], 0x20\n" /* out_wq=s[12:13] */
+        "  s_load_dwordx4 s[16:19], s[0:1], 0x30\n" /* G=s16, K=s17, Vd=s18, gpsb=s19 */
+        "  s_load_dwordx4 s[20:23], s[0:1], 0x40\n" /* inv_tau=s20, nscale=s21, k_lo=s22, k_hi=s23 */
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_lshl_b32 s24, s2, 6\n"
+        "  v_add_u32_e32 v1, s24, v0\n" /* g = wgid_x * 64 + lane */
+        "  v_cmp_gt_u32_e32 vcc, s16, v1\n"
+        "  s_and_saveexec_b64 s[40:41], vcc\n"
+        "  s_cbranch_execz .Ldone\n"
+        "  ; Load subblock scale = scales[g / gpsb] via scalar-safe division approx or exact loop? Use exact u32 div via rcp+adjust\n"
+        "  v_cvt_f32_u32_e32 v2, v1\n"
+        "  v_mov_b32_e32 v3, s19\n  v_cvt_f32_u32_e32 v3, v3\n"
+        "  v_rcp_f32_e32 v3, v3\n  s_nop 0\n"
+        "  v_mul_f32_e32 v2, v2, v3\n  v_cvt_u32_f32_e32 v2, v2\n"
+        "  ; Adjust quotient q so q*gpsb <= g < (q+1)*gpsb\n"
+        "  v_mul_lo_u32 v3, v2, s19\n"
+        "  v_cmp_gt_u32_e32 vcc, v3, v1\n"
+        "  v_add_u32_e32 v4, 0xffffffff, v2\n"
+        "  v_cndmask_b32_e32 v2, v2, v4, vcc\n"
+        "  v_add_u32_e32 v4, 1, v2\n  v_mul_lo_u32 v3, v4, s19\n"
+        "  v_cmp_le_u32_e32 vcc, v3, v1\n"
+        "  v_cndmask_b32_e32 v2, v2, v4, vcc\n"
+        "  v_lshlrev_b32_e32 v2, 2, v2\n"
+        "  global_load_dword v10, v2, s[8:9]\n" /* v10 = scale */
+        "  s_waitcnt vmcnt(0)\n"
+        "  ; Base offset for logits[g, 0] = g * K * 4 -> v11\n"
+        "  v_mul_lo_u32 v11, v1, s17\n"
+        "  ; Pass 1: find max_k (logits[g,k] + gumbel) * inv_tau\n"
+        "  v_mov_b32_e32 v12, 0xff7fffff\n" /* max_z */
+        "  s_mov_b32 s25, 0\n"
+        ".Lm1:\n  s_cmp_lt_u32 s25, s17\n  s_cbranch_scc0 .Lm1d\n"
+        "  v_add_u32_e32 v13, s25, v11\n" /* idx = g*K + k */
+        "  v_lshlrev_b32_e32 v14, 2, v13\n"
+        "  global_load_dword v15, v14, s[4:5]\n  s_waitcnt vmcnt(0)\n"
+        "  ; Optional Gumbel noise when noise_scale > 0\n"
+        "  s_cmp_eq_u32 s21, 0\n  s_cbranch_scc1 .Lng1\n"
+        "  v_mov_b32_e32 v16, 0\n");
+    ops_emit_splitmix64_u32(&s, 22, 23, 13, 16, 17, 18, 19, 20, 21, 22, 23);
+    ops_sb_add(&s,
+        "  ; u = (rnd >> 8) * 2^-24 clamped to [1e-6, 1 - 1e-6]; gumbel = -ln(-ln(u))\n"
+        "  v_lshrrev_b32_e32 v17, 8, v17\n  v_cvt_f32_u32_e32 v17, v17\n"
+        "  v_mul_f32_e32 v17, 0x33800000, v17\n"
+        "  v_max_f32_e32 v17, 0x358637bd, v17\n  v_min_f32_e32 v17, 0x3f7fffee, v17\n"
+        "  v_log_f32_e32 v17, v17\n  s_nop 0\n"
+        "  v_mul_f32_e32 v17, 0xbf317218, v17\n" /* -ln(u) = -log2(u)*ln(2) */
+        "  v_max_f32_e32 v17, 0x358637bd, v17\n"
+        "  v_log_f32_e32 v17, v17\n  s_nop 0\n"
+        "  v_mul_f32_e32 v17, 0xbf317218, v17\n" /* -ln(-ln(u)) */
+        "  v_fma_f32 v15, s21, v17, v15\n"
+        ".Lng1:\n"
+        "  v_mul_f32_e32 v15, s20, v15\n"
+        "  ; Stash scaled z temporarily into out_probs[g, k]!\n"
+        "  global_store_dword v14, v15, s[10:11]\n"
+        "  v_max_f32_e32 v12, v12, v15\n"
+        "  s_add_u32 s25, s25, 1\n  s_branch .Lm1\n"
+        ".Lm1d:\n  s_waitcnt vmcnt(0)\n"
+        "  ; Pass 2: sum_exp and write exp(z - max_z) into out_probs\n"
+        "  v_mov_b32_e32 v24, 0\n" /* sum_exp */
+        "  s_mov_b32 s25, 0\n"
+        ".Lm2:\n  s_cmp_lt_u32 s25, s17\n  s_cbranch_scc0 .Lm2d\n"
+        "  v_add_u32_e32 v13, s25, v11\n  v_lshlrev_b32_e32 v14, 2, v13\n"
+        "  global_load_dword v15, v14, s[10:11]\n  s_waitcnt vmcnt(0)\n"
+        "  v_sub_f32_e32 v15, v15, v12\n"
+        "  v_mul_f32_e32 v15, 0x3fb8aa3b, v15\n  v_exp_f32_e32 v15, v15\n  s_nop 0\n"
+        "  global_store_dword v14, v15, s[10:11]\n"
+        "  v_add_f32_e32 v24, v24, v15\n"
+        "  s_add_u32 s25, s25, 1\n  s_branch .Lm2\n"
+        ".Lm2d:\n  s_waitcnt vmcnt(0)\n"
+        "  v_max_f32_e32 v24, 0x0d800000, v24\n  v_rcp_f32_e32 v24, v24\n  s_nop 0\n"
+        "  ; Pass 3: normalize out_probs[g, k]\n"
+        "  s_mov_b32 s25, 0\n"
+        ".Lm3:\n  s_cmp_lt_u32 s25, s17\n  s_cbranch_scc0 .Lm3d\n"
+        "  v_add_u32_e32 v13, s25, v11\n  v_lshlrev_b32_e32 v14, 2, v13\n"
+        "  global_load_dword v15, v14, s[10:11]\n  s_waitcnt vmcnt(0)\n"
+        "  v_mul_f32_e32 v15, v15, v24\n"
+        "  global_store_dword v14, v15, s[10:11]\n"
+        "  s_add_u32 s25, s25, 1\n  s_branch .Lm3\n"
+        ".Lm3d:\n  s_waitcnt vmcnt(0)\n"
+        "  ; Pass 4: for each d=0..Vd-1 compute out_wq[g, d] = scale * sum_k probs[g,k] * cand[g,k,d]\n"
+        "  v_mul_lo_u32 v25, v1, s18\n" /* g * Vd */
+        "  s_mov_b32 s26, 0\n"
+        ".Ld:\n  s_cmp_lt_u32 s26, s18\n  s_cbranch_scc0 .Ldone\n"
+        "  v_mov_b32_e32 v26, 0\n"
+        "  s_mov_b32 s25, 0\n"
+        ".Lk:\n  s_cmp_lt_u32 s25, s17\n  s_cbranch_scc0 .Lkd\n"
+        "  v_add_u32_e32 v13, s25, v11\n  v_lshlrev_b32_e32 v14, 2, v13\n"
+        "  global_load_dword v15, v14, s[10:11]\n" /* prob */
+        "  v_mul_lo_u32 v27, v13, s18\n  v_add_u32_e32 v27, s26, v27\n"
+        "  v_lshlrev_b32_e32 v27, 2, v27\n"
+        "  global_load_dword v28, v27, s[6:7]\n" /* cand[g, k, d] */
+        "  s_waitcnt vmcnt(0)\n"
+        "  v_fma_f32 v26, v15, v28, v26\n"
+        "  s_add_u32 s25, s25, 1\n  s_branch .Lk\n"
+        ".Lkd:\n"
+        "  v_mul_f32_e32 v26, v26, v10\n" /* * scale */
+        "  v_add_u32_e32 v29, s26, v25\n  v_lshlrev_b32_e32 v29, 2, v29\n"
+        "  global_store_dword v29, v26, s[12:13]\n"
+        "  s_add_u32 s26, s26, 1\n  s_branch .Ld\n"
+        ".Ldone:\n  s_mov_b64 exec, s[40:41]\n  s_waitcnt vmcnt(0)\n  s_endpgm\n.end_kernel\n");
+    return s.err ? (ops_sb_free(&s), NULL) : s.buf;
+}
+
+static char *gen_v3_gsq_codebook_bwd(void) {
+    /* Grid = {ceil(n_groups / 64), 1, 1}, WG = {64, 1, 1}. One lane per group g!
+     * Computes exact d_scale_grp[g] = sum_k probs[g,k] * (sum_d dw[g,d] * cand[g,k,d])
+     * and d_logits[g, k] = (probs[g,k] * scale * inv_tau) * (dot_k - mean_dot). */
+    struct ops_sb s = {0};
+    ops_sb_add(&s,
+        ".target gfx942\n.kernel ops_v3_gsq_codebook_bwd\n"
+        "  .wave64\n  .workgroup_id x\n"
+        "  .vgprs 28\n  .sgprs 48\n  .kernarg_size 80\n  .max_workgroup_size 64\n"
+        "  s_load_dwordx4 s[4:7],   s[0:1], 0x00\n" /* dw=s[4:5], probs=s[6:7] */
+        "  s_load_dwordx4 s[8:11],  s[0:1], 0x10\n" /* cand=s[8:9], scales=s[10:11] */
+        "  s_load_dwordx4 s[12:15], s[0:1], 0x20\n" /* out_dlogits=s[12:13], out_dscale=s[14:15] */
+        "  s_load_dwordx4 s[16:19], s[0:1], 0x30\n" /* G=s16, K=s17, Vd=s18, gpsb=s19 */
+        "  s_load_dword   s20,      s[0:1], 0x40\n" /* inv_tau=s20 */
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_lshl_b32 s24, s2, 6\n  v_add_u32_e32 v1, s24, v0\n"
+        "  v_cmp_gt_u32_e32 vcc, s16, v1\n"
+        "  s_and_saveexec_b64 s[40:41], vcc\n  s_cbranch_execz .Ldone\n"
+        "  ; Load scale = scales[g / gpsb]\n"
+        "  v_cvt_f32_u32_e32 v2, v1\n  v_mov_b32_e32 v3, s19\n  v_cvt_f32_u32_e32 v3, v3\n"
+        "  v_rcp_f32_e32 v3, v3\n  s_nop 0\n  v_mul_f32_e32 v2, v2, v3\n  v_cvt_u32_f32_e32 v2, v2\n"
+        "  v_mul_lo_u32 v3, v2, s19\n  v_cmp_gt_u32_e32 vcc, v3, v1\n"
+        "  v_add_u32_e32 v4, 0xffffffff, v2\n  v_cndmask_b32_e32 v2, v2, v4, vcc\n"
+        "  v_add_u32_e32 v4, 1, v2\n  v_mul_lo_u32 v3, v4, s19\n"
+        "  v_cmp_le_u32_e32 vcc, v3, v1\n  v_cndmask_b32_e32 v2, v2, v4, vcc\n"
+        "  v_lshlrev_b32_e32 v2, 2, v2\n  global_load_dword v10, v2, s[10:11]\n  s_waitcnt vmcnt(0)\n"
+        "  v_mul_lo_u32 v11, v1, s17\n" /* g * K */
+        "  v_mul_lo_u32 v12, v1, s18\n" /* g * Vd */
+        "  ; Pass 1: compute dot_k = sum_d dw[g,d] * cand[g,k,d], stash in out_dlogits[g,k], accumulate mean_dot = sum_k p_k * dot_k\n"
+        "  v_mov_b32_e32 v13, 0\n" /* mean_dot (which is ALSO exact d_scale_grp[g]!) */
+        "  s_mov_b32 s25, 0\n"
+        ".Lb1:\n  s_cmp_lt_u32 s25, s17\n  s_cbranch_scc0 .Lb1d\n"
+        "  v_add_u32_e32 v14, s25, v11\n" /* gk = g*K + k */
+        "  v_mul_lo_u32 v15, v14, s18\n"  /* gk * Vd */
+        "  v_mov_b32_e32 v16, 0\n"        /* dot_k */
+        "  s_mov_b32 s26, 0\n"
+        ".Lbd:\n  s_cmp_lt_u32 s26, s18\n  s_cbranch_scc0 .Lbdd\n"
+        "  v_add_u32_e32 v17, s26, v12\n  v_lshlrev_b32_e32 v17, 2, v17\n"
+        "  global_load_dword v18, v17, s[4:5]\n" /* dw[g, d] */
+        "  v_add_u32_e32 v19, s26, v15\n  v_lshlrev_b32_e32 v19, 2, v19\n"
+        "  global_load_dword v20, v19, s[8:9]\n" /* cand[g, k, d] */
+        "  s_waitcnt vmcnt(0)\n"
+        "  v_fma_f32 v16, v18, v20, v16\n"
+        "  s_add_u32 s26, s26, 1\n  s_branch .Lbd\n"
+        ".Lbdd:\n"
+        "  v_lshlrev_b32_e32 v21, 2, v14\n"
+        "  global_load_dword v22, v21, s[6:7]\n  s_waitcnt vmcnt(0)\n" /* prob */
+        "  global_store_dword v21, v16, s[12:13]\n" /* stash dot_k */
+        "  v_fma_f32 v13, v22, v16, v13\n"
+        "  s_add_u32 s25, s25, 1\n  s_branch .Lb1\n"
+        ".Lb1d:\n  s_waitcnt vmcnt(0)\n"
+        "  ; Store exact d_scale_grp[g] = mean_dot\n"
+        "  v_lshlrev_b32_e32 v23, 2, v1\n"
+        "  global_store_dword v23, v13, s[14:15]\n"
+        "  ; Pass 2: d_logits[g,k] = (scale * inv_tau) * prob * (dot_k - mean_dot)\n"
+        "  v_mul_f32_e32 v24, s20, v10\n" /* scale * inv_tau */
+        "  s_mov_b32 s25, 0\n"
+        ".Lb2:\n  s_cmp_lt_u32 s25, s17\n  s_cbranch_scc0 .Ldone\n"
+        "  v_add_u32_e32 v14, s25, v11\n  v_lshlrev_b32_e32 v21, 2, v14\n"
+        "  global_load_dword v16, v21, s[12:13]\n" /* dot_k */
+        "  global_load_dword v22, v21, s[6:7]\n"   /* prob */
+        "  s_waitcnt vmcnt(0)\n"
+        "  v_sub_f32_e32 v16, v16, v13\n"
+        "  v_mul_f32_e32 v16, v16, v22\n"
+        "  v_mul_f32_e32 v16, v16, v24\n"
+        "  global_store_dword v21, v16, s[12:13]\n"
+        "  s_add_u32 s25, s25, 1\n  s_branch .Lb2\n"
+        ".Ldone:\n  s_mov_b64 exec, s[40:41]\n  s_waitcnt vmcnt(0)\n  s_endpgm\n.end_kernel\n");
+    return s.err ? (ops_sb_free(&s), NULL) : s.buf;
+}
+
+/* ---- 5. Native OCP MXFP4 (E2M1 + UE8M0) Repack & Grouped-MoE GEMM ------ */
+
+struct ka_v3_repack_mxfp4 {
+    uint64_t src_va;
+    uint64_t q_va;
+    uint64_t s_va;
+    uint32_t total_blocks; /* rows * (cols / 32) */
+    uint32_t is_bf16;
+};
+
+static void emit_e2m1_encode(struct ops_sb *s, int v_val, int v_out, int v_t0, int v_t1) {
+    /* Encode normalized float v_val (already divided by block scale) into 4-bit OCP E2M1 nibble:
+     * sign bit (bit3) = (v_val < 0); mag thresholds = {0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0} -> 0..7 */
+    ops_sb_add(s,
+        "  v_and_b32_e32 v%d, 0x80000000, v%d\n"
+        "  v_lshrrev_b32_e32 v%d, 28, v%d\n"      /* sign bit in bit3 */
+        "  v_and_b32_e32 v%d, 0x7fffffff, v%d\n"  /* |x| */
+        "  v_mov_b32_e32 v%d, 0\n"
+        "  v_cmp_le_f32_e32 vcc, 0x3e800000, v%d\n  v_add_u32_e32 v%d, 1, v%d\n  v_cndmask_b32_e32 v%d, v%d, v%d, vcc\n" /* 0.25 */
+        "  v_cmp_le_f32_e32 vcc, 0x3f400000, v%d\n  v_add_u32_e32 v%d, 1, v%d\n  v_cndmask_b32_e32 v%d, v%d, v%d, vcc\n" /* 0.75 */
+        "  v_cmp_le_f32_e32 vcc, 0x3fa00000, v%d\n  v_add_u32_e32 v%d, 1, v%d\n  v_cndmask_b32_e32 v%d, v%d, v%d, vcc\n" /* 1.25 */
+        "  v_cmp_le_f32_e32 vcc, 0x3fe00000, v%d\n  v_add_u32_e32 v%d, 1, v%d\n  v_cndmask_b32_e32 v%d, v%d, v%d, vcc\n" /* 1.75 */
+        "  v_cmp_le_f32_e32 vcc, 0x40200000, v%d\n  v_add_u32_e32 v%d, 1, v%d\n  v_cndmask_b32_e32 v%d, v%d, v%d, vcc\n" /* 2.50 */
+        "  v_cmp_le_f32_e32 vcc, 0x40600000, v%d\n  v_add_u32_e32 v%d, 1, v%d\n  v_cndmask_b32_e32 v%d, v%d, v%d, vcc\n" /* 3.50 */
+        "  v_cmp_le_f32_e32 vcc, 0x40a00000, v%d\n  v_add_u32_e32 v%d, 1, v%d\n  v_cndmask_b32_e32 v%d, v%d, v%d, vcc\n" /* 5.00 */
+        "  v_or_b32_e32 v%d, v%d, v%d\n",
+        v_t0, v_val, v_t0, v_t0, v_t1, v_val, v_out,
+        v_t1, v_val, v_out, v_out, v_out, v_val,
+        v_t1, v_val, v_out, v_out, v_out, v_val,
+        v_t1, v_val, v_out, v_out, v_out, v_val,
+        v_t1, v_val, v_out, v_out, v_out, v_val,
+        v_t1, v_val, v_out, v_out, v_out, v_val,
+        v_t1, v_val, v_out, v_out, v_out, v_val,
+        v_t1, v_val, v_out, v_out, v_out, v_val,
+        v_out, v_out, v_t0);
+}
+
+static void emit_e2m1_decode(struct ops_sb *s, int v_nib, int v_out, int v_t0, int v_t1) {
+    /* Decode 4-bit OCP E2M1 nibble [0..15] -> float32 in v_out without memory table lookups.
+     * mag = nib & 7: 0->0.0, 1->0.5, 2->1.0, 3->1.5, 4->2.0, 5->3.0, 6->4.0, 7->6.0 */
+    ops_sb_add(s,
+        "  v_and_b32_e32 v%d, 7, v%d\n"
+        "  v_mov_b32_e32 v%d, 0\n"
+        "  v_cmp_eq_u32_e32 vcc, 1, v%d\n  v_mov_b32_e32 v%d, 0x3f000000\n  v_cndmask_b32_e32 v%d, v%d, v%d, vcc\n"
+        "  v_cmp_eq_u32_e32 vcc, 2, v%d\n  v_mov_b32_e32 v%d, 0x3f800000\n  v_cndmask_b32_e32 v%d, v%d, v%d, vcc\n"
+        "  v_cmp_eq_u32_e32 vcc, 3, v%d\n  v_mov_b32_e32 v%d, 0x3fc00000\n  v_cndmask_b32_e32 v%d, v%d, v%d, vcc\n"
+        "  v_cmp_eq_u32_e32 vcc, 4, v%d\n  v_mov_b32_e32 v%d, 0x40000000\n  v_cndmask_b32_e32 v%d, v%d, v%d, vcc\n"
+        "  v_cmp_eq_u32_e32 vcc, 5, v%d\n  v_mov_b32_e32 v%d, 0x40400000\n  v_cndmask_b32_e32 v%d, v%d, v%d, vcc\n"
+        "  v_cmp_eq_u32_e32 vcc, 6, v%d\n  v_mov_b32_e32 v%d, 0x40800000\n  v_cndmask_b32_e32 v%d, v%d, v%d, vcc\n"
+        "  v_cmp_eq_u32_e32 vcc, 7, v%d\n  v_mov_b32_e32 v%d, 0x40c00000\n  v_cndmask_b32_e32 v%d, v%d, v%d, vcc\n"
+        "  v_and_b32_e32 v%d, 8, v%d\n  v_lshlrev_b32_e32 v%d, 28, v%d\n"
+        "  v_or_b32_e32 v%d, v%d, v%d\n",
+        v_t0, v_nib, v_out,
+        v_t0, v_t1, v_out, v_out, v_t1,
+        v_t0, v_t1, v_out, v_out, v_t1,
+        v_t0, v_t1, v_out, v_out, v_t1,
+        v_t0, v_t1, v_out, v_out, v_t1,
+        v_t0, v_t1, v_out, v_out, v_t1,
+        v_t0, v_t1, v_out, v_out, v_t1,
+        v_t0, v_t1, v_out, v_out, v_t1,
+        v_t0, v_nib, v_t0, v_t0, v_out, v_out, v_t0);
+}
+
+static char *gen_v3_repack_mxfp4(void) {
+    /* Grid = {ceil(total_blocks / 64), 1, 1}, WG = {64, 1, 1}. One lane per 32-element block!
+     * Simple, 100% deterministic, zero LDS, handles both F32 and BF16 inputs. */
+    struct ops_sb s = {0};
+    ops_sb_add(&s,
+        ".target gfx942\n.kernel ops_v3_repack_mxfp4\n"
+        "  .wave64\n  .workgroup_id x\n"
+        "  .vgprs 24\n  .sgprs 32\n  .kernarg_size 32\n  .max_workgroup_size 64\n"
+        "  s_load_dwordx4 s[4:7],   s[0:1], 0x00\n" /* src_va=s[4:5], q_va=s[6:7] */
+        "  s_load_dwordx4 s[8:11],  s[0:1], 0x10\n" /* s_va=s[8:9], total_blocks=s10, is_bf16=s11 */
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_lshl_b32 s12, s2, 6\n  v_add_u32_e32 v1, s12, v0\n" /* blk = wgid_x * 64 + lane */
+        "  v_cmp_gt_u32_e32 vcc, s10, v1\n"
+        "  s_and_saveexec_b64 s[24:25], vcc\n  s_cbranch_execz .Ldone\n"
+        "  ; Pass 1: find absmax across 32 elements -> v2\n"
+        "  v_lshlrev_b32_e32 v3, 5, v1\n" /* elem_base = blk * 32 */
+        "  v_mov_b32_e32 v2, 0\n"
+        "  s_mov_b32 s13, 0\n"
+        ".Lm:\n  s_cmp_lt_u32 s13, 32\n  s_cbranch_scc0 .Lmd\n"
+        "  v_add_u32_e32 v4, s13, v3\n"
+        "  s_cmp_eq_u32 s11, 0\n  s_cbranch_scc0 .Lm16\n"
+        "  v_lshlrev_b32_e32 v5, 2, v4\n  global_load_dword v6, v5, s[4:5]\n  s_waitcnt vmcnt(0)\n  s_branch .Lma\n"
+        ".Lm16:\n  v_lshlrev_b32_e32 v5, 1, v4\n  global_load_ushort v6, v5, s[4:5]\n  s_waitcnt vmcnt(0)\n"
+        "  v_lshlrev_b32_e32 v6, 16, v6\n"
+        ".Lma:\n  v_and_b32_e32 v6, 0x7fffffff, v6\n  v_max_f32_e32 v2, v2, v6\n"
+        "  s_add_u32 s13, s13, 1\n  s_branch .Lm\n"
+        ".Lmd:\n"
+        "  ; Compute UE8M0 exponent: scale = 2^(e - 127) >= absmax / 6.0\n"
+        "  ; q_s = absmax / 6.0; e = ((bits(q_s) + 0x007fffff) >> 23) clamped to [1, 254], 0 if absmax == 0\n"
+        "  v_mul_f32_e32 v7, 0x3e2aaaab, v2\n" /* absmax * (1/6) */
+        "  v_add_u32_e32 v8, 0x007fffff, v7\n"
+        "  v_lshrrev_b32_e32 v8, 23, v8\n"
+        "  v_max_u32_e32 v8, 1, v8\n  v_min_u32_e32 v8, 254, v8\n"
+        "  v_cmp_eq_f32_e32 vcc, 0, v2\n  v_mov_b32_e32 v9, 0\n"
+        "  v_cndmask_b32_e32 v8, v8, v9, vcc\n"
+        "  global_store_byte v1, v8, s[8:9]\n" /* store UE8M0 scale byte */
+        "  ; inv_scale = 2^(127 - e) = ((254 - e) << 23) as float (0 when e == 0)\n"
+        "  v_sub_u32_e32 v10, 254, v8\n  v_lshlrev_b32_e32 v10, 23, v10\n"
+        "  v_cndmask_b32_e32 v10, v10, v9, vcc\n"
+        "  ; Pass 2: pack 16 byte pairs (lo=elem 2*p, hi=elem 2*p+1) into out_q_u8[blk*16 + p]\n"
+        "  v_lshlrev_b32_e32 v11, 4, v1\n" /* blk * 16 */
+        "  s_mov_b32 s13, 0\n"
+        ".Lp:\n  s_cmp_lt_u32 s13, 16\n  s_cbranch_scc0 .Ldone\n"
+        "  s_lshl_b32 s14, s13, 1\n"
+        "  v_add_u32_e32 v4, s14, v3\n"
+        "  s_cmp_eq_u32 s11, 0\n  s_cbranch_scc0 .Lp16\n"
+        "  v_lshlrev_b32_e32 v5, 2, v4\n  global_load_dword v12, v5, s[4:5]\n"
+        "  v_add_u32_e32 v5, 4, v5\n  global_load_dword v13, v5, s[4:5]\n"
+        "  s_waitcnt vmcnt(0)\n  s_branch .Lpq\n"
+        ".Lp16:\n  v_lshlrev_b32_e32 v5, 1, v4\n  global_load_ushort v12, v5, s[4:5]\n"
+        "  v_add_u32_e32 v5, 2, v5\n  global_load_ushort v13, v5, s[4:5]\n"
+        "  s_waitcnt vmcnt(0)\n"
+        "  v_lshlrev_b32_e32 v12, 16, v12\n  v_lshlrev_b32_e32 v13, 16, v13\n"
+        ".Lpq:\n"
+        "  v_mul_f32_e32 v12, v12, v10\n"
+        "  v_mul_f32_e32 v13, v13, v10\n");
+    emit_e2m1_encode(&s, 12, 14, 16, 17);
+    emit_e2m1_encode(&s, 13, 15, 16, 17);
+    ops_sb_add(&s,
+        "  v_lshlrev_b32_e32 v15, 4, v15\n"
+        "  v_or_b32_e32 v14, v14, v15\n"
+        "  v_add_u32_e32 v18, s13, v11\n"
+        "  global_store_byte v18, v14, s[6:7]\n"
+        "  s_add_u32 s13, s13, 1\n  s_branch .Lp\n"
+        ".Ldone:\n  s_mov_b64 exec, s[24:25]\n  s_waitcnt vmcnt(0)\n  s_endpgm\n.end_kernel\n");
+    return s.err ? (ops_sb_free(&s), NULL) : s.buf;
+}
+
+struct ka_v3_mxfp4_moe {
+    uint64_t x_va;
+    uint64_t wq_va;
+    uint64_t ws_va;
+    uint64_t off_va;
+    uint64_t y_va;
+    uint32_t num_experts;
+    uint32_t n_out;
+    uint32_t k_in;
+    uint32_t pad;
+};
+
+static char *gen_v3_mxfp4_moe_gemm(void) {
+    /* Grid = {ceil(N/64), E, 1}, WG = {64, 1, 1}.
+     * s2 = n_tile, s3 = expert_e. Lane l owns output row n = n_tile*64 + l.
+     * Loops over tokens t in [off[e], off[e+1]) and MXFP4 blocks b in [0, K/32):
+     * dequantizes E2M1 nibbles + UE8M0 scale on-the-fly in VGPRs -> ZERO BF16 expert HBM! */
+    struct ops_sb s = {0};
+    ops_sb_add(&s,
+        ".target gfx942\n.kernel ops_v3_mxfp4_moe_gemm\n"
+        "  .wave64\n  .workgroup_id x y\n"
+        "  .vgprs 28\n  .sgprs 48\n  .kernarg_size 56\n  .max_workgroup_size 64\n"
+        "  s_load_dwordx4 s[4:7],   s[0:1], 0x00\n" /* x=s[4:5], wq=s[6:7] */
+        "  s_load_dwordx4 s[8:11],  s[0:1], 0x10\n" /* ws=s[8:9], off=s[10:11] */
+        "  s_load_dwordx2 s[12:13], s[0:1], 0x20\n" /* y=s[12:13] */
+        "  s_load_dwordx4 s[16:19], s[0:1], 0x28\n" /* E=s16, N=s17, K=s18 */
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_lshl_b32 s20, s3, 2\n"
+        "  s_load_dword s21, s[10:11], s20\n"  /* t0 */
+        "  s_add_u32 s22, s20, 4\n"
+        "  s_load_dword s23, s[10:11], s22\n"  /* t1 */
+        "  s_waitcnt lgkmcnt(0)\n"
+        "  s_cmp_lt_u32 s21, s23\n  s_cbranch_scc0 .Lret\n"
+        "  s_lshl_b32 s24, s2, 6\n  v_add_u32_e32 v1, s24, v0\n" /* n = n_tile*64 + lane */
+        "  v_cmp_gt_u32_e32 vcc, s17, v1\n"
+        "  s_and_saveexec_b64 s[40:41], vcc\n  s_cbranch_execz .Ldone\n"
+        "  ; Global expert row index g_row = e * N + n -> v2\n"
+        "  s_mul_i32 s25, s3, s17\n  v_add_u32_e32 v2, s25, v1\n"
+        "  s_lshr_b32 s26, s18, 5\n" /* n_blks = K / 32 */
+        "  s_lshr_b32 s27, s18, 1\n" /* row_q_bytes = K / 2 */
+        "  v_mul_lo_u32 v3, v2, s27\n" /* wq row byte offset */
+        "  v_mul_lo_u32 v4, v2, s26\n" /* ws row byte offset */
+        "  s_lshl_b32 s28, s18, 2\n" /* X row stride = K * 4 */
+        "  s_lshl_b32 s29, s17, 2\n" /* Y row stride = N * 4 */
+        "  ; Advance x_va and y_va to token t0\n"
+        "  s_mul_i32 s30, s21, s28\n  s_mul_hi_u32 s31, s21, s28\n"
+        "  s_add_u32 s4, s4, s30\n  s_addc_u32 s5, s5, s31\n"
+        "  s_mul_i32 s30, s21, s29\n  s_mul_hi_u32 s31, s21, s29\n"
+        "  s_add_u32 s12, s12, s30\n  s_addc_u32 s13, s13, s31\n"
+        "  v_lshlrev_b32_e32 v5, 2, v1\n" /* n * 4 */
+        "  s_mov_b32 s32, s21\n"
+        ".Lt:\n  s_cmp_lt_u32 s32, s23\n  s_cbranch_scc0 .Ldone\n"
+        "  v_mov_b32_e32 v6, 0\n" /* acc */
+        "  s_mov_b32 s33, 0\n"    /* b = 0..n_blks-1 */
+        ".Lb:\n  s_cmp_lt_u32 s33, s26\n  s_cbranch_scc0 .Lbd\n"
+        "  v_add_u32_e32 v7, s33, v4\n"
+        "  global_load_ubyte v8, v7, s[8:9]\n  s_waitcnt vmcnt(0)\n"
+        "  ; Decode UE8M0 scale: e==0 -> 0.0f else (e << 23) as float\n"
+        "  v_cmp_eq_u32_e32 vcc, 0, v8\n  v_lshlrev_b32_e32 v9, 23, v8\n"
+        "  v_mov_b32_e32 v10, 0\n  v_cndmask_b32_e32 v9, v9, v10, vcc\n" /* v9 = scale */
+        "  v_mov_b32_e32 v11, 0\n" /* block_acc */
+        "  s_lshl_b32 s34, s33, 4\n" /* b * 16 */
+        "  s_lshl_b32 s35, s33, 7\n" /* b * 32 * 4 (byte offset in X) */
+        "  s_mov_b32 s36, 0\n"       /* p = 0..15 */
+        ".Lp:\n  s_cmp_lt_u32 s36, 16\n  s_cbranch_scc0 .Lpd\n"
+        "  s_add_u32 s37, s34, s36\n  v_add_u32_e32 v12, s37, v3\n"
+        "  global_load_ubyte v13, v12, s[6:7]\n" /* packed byte (lo, hi) */
+        "  s_lshl_b32 s38, s36, 3\n  s_add_u32 s38, s35, s38\n"
+        "  s_load_dword s39, s[4:5], s38\n"       /* X[t, 32*b + 2*p] */
+        "  s_add_u32 s38, s38, 4\n"
+        "  s_load_dword s42, s[4:5], s38\n"       /* X[t, 32*b + 2*p + 1] */
+        "  s_waitcnt lgkmcnt(0) vmcnt(0)\n"
+        "  v_and_b32_e32 v14, 15, v13\n"
+        "  v_lshrrev_b32_e32 v15, 4, v13\n");
+    emit_e2m1_decode(&s, 14, 16, 18, 19);
+    emit_e2m1_decode(&s, 15, 17, 18, 19);
+    ops_sb_add(&s,
+        "  v_fma_f32 v11, s39, v16, v11\n"
+        "  v_fma_f32 v11, s42, v17, v11\n"
+        "  s_add_u32 s36, s36, 1\n  s_branch .Lp\n"
+        ".Lpd:\n"
+        "  v_fma_f32 v6, v11, v9, v6\n"
+        "  s_add_u32 s33, s33, 1\n  s_branch .Lb\n"
+        ".Lbd:\n"
+        "  global_store_dword v5, v6, s[12:13]\n"
+        "  s_add_u32 s4, s4, s28\n  s_addc_u32 s5, s5, 0\n"
+        "  s_add_u32 s12, s12, s29\n  s_addc_u32 s13, s13, 0\n"
+        "  s_add_u32 s32, s32, 1\n  s_branch .Lt\n"
+        ".Ldone:\n  s_mov_b64 exec, s[40:41]\n"
+        ".Lret:\n  s_waitcnt vmcnt(0)\n  s_endpgm\n.end_kernel\n");
+    return s.err ? (ops_sb_free(&s), NULL) : s.buf;
+}
+
+/* ---- Module Lookup & Public Entry Points ------------------------------- */
+
+const char *ops_v3_advanced_kernel_src(enum kiln_ops_kid kid, char **owned_out) {
+    *owned_out = NULL;
+    switch (kid) {
+    case OPS_KID_V3_GSPO_SEQ_LOSS:    *owned_out = gen_v3_gspo_seq_loss(); return *owned_out;
+    case OPS_KID_V3_TILED_VOCAB_BWD:  *owned_out = gen_v3_tiled_vocab_bwd(); return *owned_out;
+    case OPS_KID_V3_HESSIAN_ACCUM:    *owned_out = gen_v3_hessian_accum(); return *owned_out;
+    case OPS_KID_V3_GSQ_CODEBOOK_FWD: *owned_out = gen_v3_gsq_codebook_fwd(); return *owned_out;
+    case OPS_KID_V3_GSQ_CODEBOOK_BWD: *owned_out = gen_v3_gsq_codebook_bwd(); return *owned_out;
+    case OPS_KID_V3_REPACK_MXFP4:     *owned_out = gen_v3_repack_mxfp4(); return *owned_out;
+    case OPS_KID_V3_MXFP4_MOE_GEMM:   *owned_out = gen_v3_mxfp4_moe_gemm(); return *owned_out;
+    default: return NULL;
+    }
+}
+
+int kiln_ops_gspo_seq_loss(kiln_ops_ctx *ctx, const struct kiln_ops_gspo_desc *d) {
+    if (!ctx || !d || !d->log_pi || !d->old_logp || !d->advantages || !d->targets ||
+        !d->seq_offsets || !d->out_loss || !d->out_dlogp || !d->out_seq_ratios ||
+        !d->num_seqs || !d->num_tokens)
+        return -EINVAL;
+    uint32_t flags = 0u;
+    if (d->ref_logp && (d->kl_weights || d->default_kl_beta > 0.0f)) flags |= 1u;
+    if (d->kl_weights) flags |= 2u;
+    struct ka_v3_gspo ka = {
+        .log_pi_va = kiln_gpu_buffer_address(d->log_pi),
+        .old_logp_va = kiln_gpu_buffer_address(d->old_logp),
+        .ref_logp_va = d->ref_logp ? kiln_gpu_buffer_address(d->ref_logp) : 0ULL,
+        .adv_va = kiln_gpu_buffer_address(d->advantages),
+        .kl_w_va = d->kl_weights ? kiln_gpu_buffer_address(d->kl_weights) : 0ULL,
+        .targets_va = kiln_gpu_buffer_address(d->targets),
+        .seq_off_va = kiln_gpu_buffer_address(d->seq_offsets),
+        .out_loss_va = kiln_gpu_buffer_address(d->out_loss),
+        .out_dlogp_va = kiln_gpu_buffer_address(d->out_dlogp),
+        .out_seq_ratio_va = kiln_gpu_buffer_address(d->out_seq_ratios),
+        .num_seqs = d->num_seqs,
+        .num_tokens = d->num_tokens,
+        .mode = (uint32_t)d->mode,
+        .flags = flags,
+        .eps_low = d->eps_low,
+        .eps_high = d->eps_high,
+        .default_kl_beta = d->default_kl_beta,
+        .inv_scale = (d->inv_scale == 0.0f) ? (1.0f / (float)d->num_tokens) : d->inv_scale,
+    };
+    return ops_launch(ctx, OPS_KID_V3_GSPO_SEQ_LOSS, 64u, 1u, 1u,
+                      d->num_seqs, 1u, 1u, &ka, 1);
+}
+
+int kiln_ops_tiled_vocab_dhidden(kiln_ops_ctx *ctx,
+                                   const struct kiln_ops_tiled_vocab_bwd_desc *d) {
+    if (!ctx || !d || !d->hidden || !d->lm_head || !d->targets || !d->lse ||
+        !d->d_logp || !d->d_hidden || !d->num_tokens || !d->hidden_dim || !d->vocab_size)
+        return -EINVAL;
+    struct ka_v3_tiled_bwd ka = {
+        .hidden_va = kiln_gpu_buffer_address(d->hidden),
+        .lm_head_va = kiln_gpu_buffer_address(d->lm_head),
+        .targets_va = kiln_gpu_buffer_address(d->targets),
+        .lse_va = kiln_gpu_buffer_address(d->lse),
+        .dlogp_va = kiln_gpu_buffer_address(d->d_logp),
+        .dhidden_va = kiln_gpu_buffer_address(d->d_hidden),
+        .num_tokens = d->num_tokens,
+        .hidden_dim = d->hidden_dim,
+        .vocab_size = d->vocab_size,
+        .is_bf16 = (d->dtype == KILN_DTYPE_BF16) ? 1u : 0u,
+    };
+    return ops_launch(ctx, OPS_KID_V3_TILED_VOCAB_BWD, 64u, 1u, 1u,
+                      d->num_tokens, 1u, 1u, &ka, 1);
+}
+
+int kiln_ops_hessian_accum(kiln_ops_ctx *ctx,
+                             const kiln_gpu_buffer *x_sorted_f32,
+                             const kiln_gpu_buffer *expert_offsets_u32,
+                             kiln_gpu_buffer *out_h_f32,
+                             uint32_t num_experts, uint32_t dim, float damp) {
+    if (!ctx || !x_sorted_f32 || !expert_offsets_u32 || !out_h_f32 || !num_experts || !dim)
+        return -EINVAL;
+    struct ka_v3_hessian ka = {
+        .x_va = kiln_gpu_buffer_address(x_sorted_f32),
+        .off_va = kiln_gpu_buffer_address(expert_offsets_u32),
+        .out_h_va = kiln_gpu_buffer_address(out_h_f32),
+        .num_experts = num_experts,
+        .dim = dim,
+        .damp = damp,
+        .pad = 0u,
+    };
+    return ops_launch(ctx, OPS_KID_V3_HESSIAN_ACCUM, 64u, 1u, 1u,
+                      (dim + 63u) / 64u, dim, num_experts, &ka, 1);
+}
+
+static uint64_t splitmix64_mix_host(uint64_t z) {
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+int kiln_ops_gsq_codebook_fwd(kiln_ops_ctx *ctx,
+                                const kiln_gpu_buffer *logits_f32,
+                                const kiln_gpu_buffer *cand_vals_f32,
+                                const kiln_gpu_buffer *scales_f32,
+                                kiln_gpu_buffer *out_probs_f32,
+                                kiln_gpu_buffer *out_wq_f32,
+                                uint32_t n_groups, uint32_t top_k,
+                                uint32_t vec_dim, uint32_t groups_per_sb,
+                                float tau, float noise_scale,
+                                uint32_t seed, uint32_t step) {
+    if (!ctx || !logits_f32 || !cand_vals_f32 || !scales_f32 || !out_probs_f32 ||
+        !out_wq_f32 || !n_groups || !top_k || !vec_dim || !groups_per_sb || tau <= 0.0f)
+        return -EINVAL;
+    uint64_t km = splitmix64_mix_host(((uint64_t)seed << 32) ^ (uint64_t)step ^ 0x9e3779b97f4a7c15ULL);
+    struct ka_v3_gsq_cb ka = {
+        .a_va = kiln_gpu_buffer_address(logits_f32),
+        .b_va = kiln_gpu_buffer_address(cand_vals_f32),
+        .c_va = kiln_gpu_buffer_address(scales_f32),
+        .d_va = kiln_gpu_buffer_address(out_probs_f32),
+        .e_va = kiln_gpu_buffer_address(out_wq_f32),
+        .f_va = 0ULL,
+        .n_groups = n_groups,
+        .top_k = top_k,
+        .vec_dim = vec_dim,
+        .groups_per_sb = groups_per_sb,
+        .inv_tau = 1.0f / tau,
+        .noise_scale = noise_scale,
+        .k_lo = (uint32_t)(km & 0xffffffffu),
+        .k_hi = (uint32_t)(km >> 32),
+    };
+    return ops_launch(ctx, OPS_KID_V3_GSQ_CODEBOOK_FWD, 64u, 1u, 1u,
+                      (n_groups + 63u) / 64u, 1u, 1u, &ka, 1);
+}
+
+int kiln_ops_gsq_codebook_bwd(kiln_ops_ctx *ctx,
+                                const kiln_gpu_buffer *dw_f32,
+                                const kiln_gpu_buffer *probs_f32,
+                                const kiln_gpu_buffer *cand_vals_f32,
+                                const kiln_gpu_buffer *scales_f32,
+                                kiln_gpu_buffer *out_dlogits_f32,
+                                kiln_gpu_buffer *out_dscale_grp_f32,
+                                uint32_t n_groups, uint32_t top_k,
+                                uint32_t vec_dim, uint32_t groups_per_sb,
+                                float tau) {
+    if (!ctx || !dw_f32 || !probs_f32 || !cand_vals_f32 || !scales_f32 ||
+        !out_dlogits_f32 || !out_dscale_grp_f32 || !n_groups || !top_k ||
+        !vec_dim || !groups_per_sb || tau <= 0.0f)
+        return -EINVAL;
+    struct ka_v3_gsq_cb ka = {
+        .a_va = kiln_gpu_buffer_address(dw_f32),
+        .b_va = kiln_gpu_buffer_address(probs_f32),
+        .c_va = kiln_gpu_buffer_address(cand_vals_f32),
+        .d_va = kiln_gpu_buffer_address(scales_f32),
+        .e_va = kiln_gpu_buffer_address(out_dlogits_f32),
+        .f_va = kiln_gpu_buffer_address(out_dscale_grp_f32),
+        .n_groups = n_groups,
+        .top_k = top_k,
+        .vec_dim = vec_dim,
+        .groups_per_sb = groups_per_sb,
+        .inv_tau = 1.0f / tau,
+        .noise_scale = 0.0f,
+        .k_lo = 0u,
+        .k_hi = 0u,
+    };
+    return ops_launch(ctx, OPS_KID_V3_GSQ_CODEBOOK_BWD, 64u, 1u, 1u,
+                      (n_groups + 63u) / 64u, 1u, 1u, &ka, 1);
+}
+
+int kiln_ops_repack_to_mxfp4(kiln_ops_ctx *ctx,
+                               const kiln_gpu_buffer *w_src,
+                               enum kiln_ops_dtype src_dtype,
+                               kiln_gpu_buffer *out_q_u8,
+                               kiln_gpu_buffer *out_scales_u8,
+                               uint32_t rows, uint32_t cols) {
+    if (!ctx || !w_src || !out_q_u8 || !out_scales_u8 || !rows || !cols || (cols & 31u))
+        return -EINVAL;
+    uint32_t total_blocks = rows * (cols / 32u);
+    struct ka_v3_repack_mxfp4 ka = {
+        .src_va = kiln_gpu_buffer_address(w_src),
+        .q_va = kiln_gpu_buffer_address(out_q_u8),
+        .s_va = kiln_gpu_buffer_address(out_scales_u8),
+        .total_blocks = total_blocks,
+        .is_bf16 = (src_dtype == KILN_DTYPE_BF16) ? 1u : 0u,
+    };
+    return ops_launch(ctx, OPS_KID_V3_REPACK_MXFP4, 64u, 1u, 1u,
+                      (total_blocks + 63u) / 64u, 1u, 1u, &ka, 1);
+}
+
+int kiln_ops_mxfp4_moe_gemm(kiln_ops_ctx *ctx,
+                              const kiln_gpu_buffer *x_sorted_f32,
+                              const kiln_gpu_buffer *w_q_u8,
+                              const kiln_gpu_buffer *w_scales_u8,
+                              const kiln_gpu_buffer *expert_offsets_u32,
+                              kiln_gpu_buffer *y_out_f32,
+                              uint32_t num_experts, uint32_t n_out, uint32_t k_in) {
+    if (!ctx || !x_sorted_f32 || !w_q_u8 || !w_scales_u8 || !expert_offsets_u32 ||
+        !y_out_f32 || !num_experts || !n_out || !k_in || (k_in & 31u))
+        return -EINVAL;
+    struct ka_v3_mxfp4_moe ka = {
+        .x_va = kiln_gpu_buffer_address(x_sorted_f32),
+        .wq_va = kiln_gpu_buffer_address(w_q_u8),
+        .ws_va = kiln_gpu_buffer_address(w_scales_u8),
+        .off_va = kiln_gpu_buffer_address(expert_offsets_u32),
+        .y_va = kiln_gpu_buffer_address(y_out_f32),
+        .num_experts = num_experts,
+        .n_out = n_out,
+        .k_in = k_in,
+        .pad = 0u,
+    };
+    return ops_launch(ctx, OPS_KID_V3_MXFP4_MOE_GEMM, 64u, 1u, 1u,
+                      (n_out + 63u) / 64u, num_experts, 1u, &ka, 1);
+}

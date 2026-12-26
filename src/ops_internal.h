@@ -90,6 +90,15 @@ enum kiln_ops_kid {
     OPS_KID_DECODE_GQA_S1,
     OPS_KID_DECODE_GQA_S2,
 
+    /* Module 6: Phase 3 Advanced MoE RLVR, GSQ Codebook, & Native MXFP4 (src/ops_v3_advanced.c) */
+    OPS_KID_V3_GSPO_SEQ_LOSS,
+    OPS_KID_V3_TILED_VOCAB_BWD,
+    OPS_KID_V3_HESSIAN_ACCUM,
+    OPS_KID_V3_GSQ_CODEBOOK_FWD,
+    OPS_KID_V3_GSQ_CODEBOOK_BWD,
+    OPS_KID_V3_REPACK_MXFP4,
+    OPS_KID_V3_MXFP4_MOE_GEMM,
+
     OPS_KID_COUNT
 };
 
@@ -117,6 +126,7 @@ const char *ops_loss_kernel_src(enum kiln_ops_kid kid, char **owned_out);
 const char *ops_attn_norm_kernel_src(enum kiln_ops_kid kid, char **owned_out);
 const char *ops_opt_kernel_src(enum kiln_ops_kid kid, char **owned_out);
 const char *ops_qat_rlvr_kernel_src(enum kiln_ops_kid kid, char **owned_out);
+const char *ops_v3_advanced_kernel_src(enum kiln_ops_kid kid, char **owned_out);
 
 /* Resolve, lazily compile + hazard-check + cache a kernel code object. */
 int ops_get_co(kiln_ops_ctx *ctx, enum kiln_ops_kid kid,
