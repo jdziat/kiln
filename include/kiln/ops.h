@@ -983,6 +983,61 @@ int kiln_ops_simko_topk_grad(kiln_ops_ctx *ctx,
                                float entropy_thr, float neg_top1_mult,
                                float scale);
 
+/* Fused Rectangular Multi-Step Householder-r Gated Delta Net (GDN) Fwd + Bwd
+ * for NemoChonk / DeltaProduct architectures (d_k <= 128, d_v <= 64, 1 <= r <= 4):
+ * avoids 2x v-padding and r-times q/g sequence expansion.
+ *
+ * Recurrence per (b, h) and token t in [0, T):
+ *   S <- exp(clamp(g[b, h, t], -80, 0)) * S           (saved in s_hist if non-NULL)
+ *   for u = 0..r-1:
+ *     delta = beta[b, h, t, u] * (v[b, h, t, u, :] - S^T @ k[b, h, t, u, :])
+ *     S    += k[b, h, t, u, :] @ delta^T
+ *   out[b, h, t, :] = S^T @ q[b, h, t, :] */
+struct kiln_ops_gdn_hh_fwd_desc {
+    const kiln_gpu_buffer *q;           /* [B*H, T, d_k] F32 */
+    const kiln_gpu_buffer *k;           /* [B*H, T, r, d_k] F32 */
+    const kiln_gpu_buffer *v;           /* [B*H, T, r, d_v] F32 */
+    const kiln_gpu_buffer *g;           /* [B*H, T] F32 (log decay <= 0) */
+    const kiln_gpu_buffer *beta;        /* [B*H, T, r] F32 */
+    const kiln_gpu_buffer *init_state;  /* optional [B*H, d_k, d_v] F32 */
+    kiln_gpu_buffer *out;               /* [B*H, T, d_v] F32 */
+    kiln_gpu_buffer *final_state;       /* optional [B*H, d_k, d_v] F32 */
+    kiln_gpu_buffer *s_hist;            /* optional [B*H, T, d_k, d_v] F32 (post-decay pre-update S) */
+    uint32_t batch_heads;
+    uint32_t seq_len;
+    uint32_t householder_r;             /* 1..4 (NemoChonk = 3) */
+    uint32_t d_k;                       /* 1..128 */
+    uint32_t d_v;                       /* 1..64 */
+};
+
+int kiln_ops_gdn_householder_fwd(kiln_ops_ctx *ctx,
+                                   const struct kiln_ops_gdn_hh_fwd_desc *desc);
+
+struct kiln_ops_gdn_hh_bwd_desc {
+    const kiln_gpu_buffer *q;             /* [B*H, T, d_k] F32 */
+    const kiln_gpu_buffer *k;             /* [B*H, T, r, d_k] F32 */
+    const kiln_gpu_buffer *v;             /* [B*H, T, r, d_v] F32 */
+    const kiln_gpu_buffer *g;             /* [B*H, T] F32 */
+    const kiln_gpu_buffer *beta;          /* [B*H, T, r] F32 */
+    const kiln_gpu_buffer *s_hist;        /* [B*H, T, d_k, d_v] F32 from fwd */
+    const kiln_gpu_buffer *dout;          /* [B*H, T, d_v] F32 */
+    const kiln_gpu_buffer *d_final_state; /* optional [B*H, d_k, d_v] F32 */
+    kiln_gpu_buffer *dq;                  /* [B*H, T, d_k] F32 */
+    kiln_gpu_buffer *dk;                  /* [B*H, T, r, d_k] F32 */
+    kiln_gpu_buffer *dv;                  /* [B*H, T, r, d_v] F32 */
+    kiln_gpu_buffer *dg;                  /* [B*H, T] F32 */
+    kiln_gpu_buffer *dbeta;               /* [B*H, T, r] F32 */
+    kiln_gpu_buffer *d_init_state;        /* optional [B*H, d_k, d_v] F32 */
+    uint32_t batch_heads;
+    uint32_t seq_len;
+    uint32_t householder_r;               /* 1..4 */
+    uint32_t d_k;                         /* 1..128 */
+    uint32_t d_v;                         /* 1..64 */
+};
+
+int kiln_ops_gdn_householder_bwd(kiln_ops_ctx *ctx,
+                                   const struct kiln_ops_gdn_hh_bwd_desc *desc);
+
 #ifdef __cplusplus
 }
 #endif

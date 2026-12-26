@@ -523,6 +523,202 @@ static int test_bundle2_extensions(kiln_gpu *gpu, kiln_ops_ctx *ctx) {
     return 0;
 }
 
+static void cpu_gdn_hh_fwd(uint32_t BH, uint32_t T, uint32_t R, uint32_t DK, uint32_t DV,
+                           const float *q, const float *k, const float *v,
+                           const float *g, const float *beta, const float *init_s,
+                           float *out, float *final_s) {
+    double *S = (double *)calloc((size_t)DK * DV, sizeof(double));
+    double *pred = (double *)calloc(DV, sizeof(double));
+    for (uint32_t bh = 0; bh < BH; ++bh) {
+        for (uint32_t i = 0; i < DK * DV; ++i) S[i] = init_s ? (double)init_s[bh * DK * DV + i] : 0.0;
+        for (uint32_t t = 0; t < T; ++t) {
+            double gv = (double)g[bh * T + t];
+            if (gv < -80.0) gv = -80.0;
+            if (gv > 0.0) gv = 0.0;
+            double dec = exp(gv);
+            for (uint32_t i = 0; i < DK * DV; ++i) S[i] *= dec;
+            for (uint32_t u = 0; u < R; ++u) {
+                const float *ku = k + ((bh * T + t) * R + u) * DK;
+                const float *vu = v + ((bh * T + t) * R + u) * DV;
+                double bu = (double)beta[(bh * T + t) * R + u];
+                for (uint32_t j = 0; j < DV; ++j) {
+                    double p = 0.0;
+                    for (uint32_t i = 0; i < DK; ++i) p += S[i * DV + j] * (double)ku[i];
+                    pred[j] = p;
+                }
+                for (uint32_t j = 0; j < DV; ++j) {
+                    double d = bu * ((double)vu[j] - pred[j]);
+                    for (uint32_t i = 0; i < DK; ++i) S[i * DV + j] += (double)ku[i] * d;
+                }
+            }
+            const float *qt = q + (bh * T + t) * DK;
+            float *ot = out + (bh * T + t) * DV;
+            for (uint32_t j = 0; j < DV; ++j) {
+                double acc = 0.0;
+                for (uint32_t i = 0; i < DK; ++i) acc += S[i * DV + j] * (double)qt[i];
+                ot[j] = (float)acc;
+            }
+        }
+        if (final_s) {
+            for (uint32_t i = 0; i < DK * DV; ++i) final_s[bh * DK * DV + i] = (float)S[i];
+        }
+    }
+    free(pred);
+    free(S);
+}
+
+static int test_gdn_householder_fwd_bwd(kiln_gpu *gpu, kiln_ops_ctx *ctx) {
+    /* NemoChonk exact rectangular geometry: d_k=128, d_v=64, r=3! */
+    const uint32_t BH = 2, T = 6, R = 3, DK = 128, DV = 64;
+    const size_t n_q = (size_t)BH * T * DK;
+    const size_t n_k = (size_t)BH * T * R * DK;
+    const size_t n_v = (size_t)BH * T * R * DV;
+    const size_t n_g = (size_t)BH * T;
+    const size_t n_b = (size_t)BH * T * R;
+    const size_t n_s = (size_t)BH * DK * DV;
+    const size_t n_o = (size_t)BH * T * DV;
+    const size_t n_h = (size_t)BH * T * DK * DV;
+
+    float *q = (float *)malloc(n_q * sizeof(float));
+    float *k = (float *)malloc(n_k * sizeof(float));
+    float *v = (float *)malloc(n_v * sizeof(float));
+    float *g = (float *)malloc(n_g * sizeof(float));
+    float *beta = (float *)malloc(n_b * sizeof(float));
+    float *init_s = (float *)malloc(n_s * sizeof(float));
+    float *dout = (float *)malloc(n_o * sizeof(float));
+    float *dfinal = (float *)malloc(n_s * sizeof(float));
+    float *out_ref = (float *)malloc(n_o * sizeof(float));
+    float *fin_ref = (float *)malloc(n_s * sizeof(float));
+    float *out_got = (float *)malloc(n_o * sizeof(float));
+    float *fin_got = (float *)malloc(n_s * sizeof(float));
+
+    for (size_t i = 0; i < n_q; ++i) q[i] = 0.08f * sinf((float)(i + 1) * 0.13f);
+    for (size_t i = 0; i < n_k; ++i) k[i] = 0.07f * cosf((float)(i + 3) * 0.17f);
+    for (size_t i = 0; i < n_v; ++i) v[i] = 0.15f * sinf((float)(i + 5) * 0.23f);
+    for (size_t i = 0; i < n_g; ++i) g[i] = -0.15f - 0.1f * (float)(i % 5);
+    for (size_t i = 0; i < n_b; ++i) beta[i] = 0.2f + 0.1f * (float)(i % 4);
+    for (size_t i = 0; i < n_s; ++i) init_s[i] = 0.05f * cosf((float)(i + 7) * 0.11f);
+    for (size_t i = 0; i < n_o; ++i) dout[i] = 0.2f * sinf((float)(i + 9) * 0.29f);
+    for (size_t i = 0; i < n_s; ++i) dfinal[i] = 0.04f * sinf((float)(i + 11) * 0.19f);
+
+    cpu_gdn_hh_fwd(BH, T, R, DK, DV, q, k, v, g, beta, init_s, out_ref, fin_ref);
+
+    kiln_gpu_buffer *bq = alloc_up(gpu, q, n_q * sizeof(float));
+    kiln_gpu_buffer *bk = alloc_up(gpu, k, n_k * sizeof(float));
+    kiln_gpu_buffer *bv = alloc_up(gpu, v, n_v * sizeof(float));
+    kiln_gpu_buffer *bg = alloc_up(gpu, g, n_g * sizeof(float));
+    kiln_gpu_buffer *bb = alloc_up(gpu, beta, n_b * sizeof(float));
+    kiln_gpu_buffer *bi = alloc_up(gpu, init_s, n_s * sizeof(float));
+    kiln_gpu_buffer *bo = alloc_up(gpu, NULL, n_o * sizeof(float));
+    kiln_gpu_buffer *bf = alloc_up(gpu, NULL, n_s * sizeof(float));
+    kiln_gpu_buffer *bh = alloc_up(gpu, NULL, n_h * sizeof(float));
+
+    struct kiln_ops_gdn_hh_fwd_desc fd = {
+        .q = bq, .k = bk, .v = bv, .g = bg, .beta = bb, .init_state = bi,
+        .out = bo, .final_state = bf, .s_hist = bh,
+        .batch_heads = BH, .seq_len = T, .householder_r = R, .d_k = DK, .d_v = DV,
+    };
+    int rc = kiln_ops_gdn_householder_fwd(ctx, &fd);
+    if (rc != 0 || kiln_ops_sync(ctx, 5000) != 0) {
+        fprintf(stderr, "FAIL: gdn_householder_fwd rc=%d\n", rc); return 1;
+    }
+    dl_buf(bo, out_got, n_o * sizeof(float));
+    dl_buf(bf, fin_got, n_s * sizeof(float));
+
+    double max_fo = 0.0, max_fs = 0.0;
+    for (size_t i = 0; i < n_o; ++i) { double e = fabs(out_got[i] - out_ref[i]); if (e > max_fo) max_fo = e; }
+    for (size_t i = 0; i < n_s; ++i) { double e = fabs(fin_got[i] - fin_ref[i]); if (e > max_fs) max_fs = e; }
+    if (max_fo > 1e-4 || max_fs > 1e-4) {
+        fprintf(stderr, "FAIL: gdn_householder_fwd parity out=%.3e fin=%.3e\n", max_fo, max_fs); return 1;
+    }
+
+    kiln_gpu_buffer *bdo = alloc_up(gpu, dout, n_o * sizeof(float));
+    kiln_gpu_buffer *bdf = alloc_up(gpu, dfinal, n_s * sizeof(float));
+    kiln_gpu_buffer *bdq = alloc_up(gpu, NULL, n_q * sizeof(float));
+    kiln_gpu_buffer *bdk = alloc_up(gpu, NULL, n_k * sizeof(float));
+    kiln_gpu_buffer *bdv = alloc_up(gpu, NULL, n_v * sizeof(float));
+    kiln_gpu_buffer *bdg = alloc_up(gpu, NULL, n_g * sizeof(float));
+    kiln_gpu_buffer *bdb = alloc_up(gpu, NULL, n_b * sizeof(float));
+    kiln_gpu_buffer *bdi = alloc_up(gpu, NULL, n_s * sizeof(float));
+
+    struct kiln_ops_gdn_hh_bwd_desc bd = {
+        .q = bq, .k = bk, .v = bv, .g = bg, .beta = bb, .s_hist = bh,
+        .dout = bdo, .d_final_state = bdf,
+        .dq = bdq, .dk = bdk, .dv = bdv, .dg = bdg, .dbeta = bdb, .d_init_state = bdi,
+        .batch_heads = BH, .seq_len = T, .householder_r = R, .d_k = DK, .d_v = DV,
+    };
+    rc = kiln_ops_gdn_householder_bwd(ctx, &bd);
+    if (rc != 0 || kiln_ops_sync(ctx, 5000) != 0) {
+        fprintf(stderr, "FAIL: gdn_householder_bwd rc=%d\n", rc); return 1;
+    }
+
+    float *dq = (float *)malloc(n_q * sizeof(float));
+    float *dk = (float *)malloc(n_k * sizeof(float));
+    float *dv = (float *)malloc(n_v * sizeof(float));
+    float *dg = (float *)malloc(n_g * sizeof(float));
+    float *db = (float *)malloc(n_b * sizeof(float));
+    float *di = (float *)malloc(n_s * sizeof(float));
+    dl_buf(bdq, dq, n_q * sizeof(float));
+    dl_buf(bdk, dk, n_k * sizeof(float));
+    dl_buf(bdv, dv, n_v * sizeof(float));
+    dl_buf(bdg, dg, n_g * sizeof(float));
+    dl_buf(bdb, db, n_b * sizeof(float));
+    dl_buf(bdi, di, n_s * sizeof(float));
+
+    /* Central finite-difference verification across all 6 gradient tensors */
+    const float eps = 1e-3f;
+    float *o_p = (float *)malloc(n_o * sizeof(float));
+    float *o_m = (float *)malloc(n_o * sizeof(float));
+    float *f_p = (float *)malloc(n_s * sizeof(float));
+    float *f_m = (float *)malloc(n_s * sizeof(float));
+    double max_bwd_err = 0.0;
+
+    #define CHECK_FD(arr, grad, idx, label) do { \
+        float orig = (arr)[(idx)]; \
+        (arr)[(idx)] = orig + eps; \
+        cpu_gdn_hh_fwd(BH, T, R, DK, DV, q, k, v, g, beta, init_s, o_p, f_p); \
+        (arr)[(idx)] = orig - eps; \
+        cpu_gdn_hh_fwd(BH, T, R, DK, DV, q, k, v, g, beta, init_s, o_m, f_m); \
+        (arr)[(idx)] = orig; \
+        double lp = 0.0, lm = 0.0; \
+        for (size_t _i = 0; _i < n_o; ++_i) { lp += (double)o_p[_i] * dout[_i]; lm += (double)o_m[_i] * dout[_i]; } \
+        for (size_t _i = 0; _i < n_s; ++_i) { lp += (double)f_p[_i] * dfinal[_i]; lm += (double)f_m[_i] * dfinal[_i]; } \
+        double fd_val = (lp - lm) / (2.0 * (double)eps); \
+        double err = fabs((double)(grad)[(idx)] - fd_val); \
+        if (err > max_bwd_err) max_bwd_err = err; \
+        if (err > 5e-4 * (1.0 + fabs(fd_val))) { \
+            fprintf(stderr, "FAIL: gdn_hh_bwd %s[%zu] got=%.6f fd=%.6f (err=%.3e)\n", \
+                    (label), (size_t)(idx), (double)(grad)[(idx)], fd_val, err); \
+            return 1; \
+        } \
+    } while (0)
+
+    for (size_t s = 0; s < 8; ++s) {
+        CHECK_FD(q,      dq, (s * 173) % n_q, "dq");
+        CHECK_FD(k,      dk, (s * 311) % n_k, "dk");
+        CHECK_FD(v,      dv, (s * 227) % n_v, "dv");
+        CHECK_FD(g,      dg, (s * 5)   % n_g, "dg");
+        CHECK_FD(beta,   db, (s * 7)   % n_b, "dbeta");
+        CHECK_FD(init_s, di, (s * 419) % n_s, "d_init_state");
+    }
+    #undef CHECK_FD
+
+    printf("  [PASS] Fused Rectangular Householder-3 GDN (d_k=128, d_v=64, r=3) Fwd+Bwd (fwd=%.2e, bwd_fd=%.2e)\n",
+           fmax(max_fo, max_fs), max_bwd_err);
+
+    kiln_gpu_buffer_free(bq); kiln_gpu_buffer_free(bk); kiln_gpu_buffer_free(bv);
+    kiln_gpu_buffer_free(bg); kiln_gpu_buffer_free(bb); kiln_gpu_buffer_free(bi);
+    kiln_gpu_buffer_free(bo); kiln_gpu_buffer_free(bf); kiln_gpu_buffer_free(bh);
+    kiln_gpu_buffer_free(bdo); kiln_gpu_buffer_free(bdf); kiln_gpu_buffer_free(bdq);
+    kiln_gpu_buffer_free(bdk); kiln_gpu_buffer_free(bdv); kiln_gpu_buffer_free(bdg);
+    kiln_gpu_buffer_free(bdb); kiln_gpu_buffer_free(bdi);
+    free(q); free(k); free(v); free(g); free(beta); free(init_s); free(dout); free(dfinal);
+    free(out_ref); free(fin_ref); free(out_got); free(fin_got);
+    free(dq); free(dk); free(dv); free(dg); free(db); free(di);
+    free(o_p); free(o_m); free(f_p); free(f_m);
+    return 0;
+}
+
 int main(void) {
     kiln_gpu *gpu = NULL;
     if (kiln_gpu_open(NULL, &gpu) != 0) {
@@ -555,6 +751,7 @@ int main(void) {
     rc |= test_hessian_and_gsq_codebook(gpu, ctx);
     rc |= test_mxfp4_repack_and_moe_gemm(gpu, ctx);
     rc |= test_bundle2_extensions(gpu, ctx);
+    rc |= test_gdn_householder_fwd_bwd(gpu, ctx);
 
     kiln_ops_destroy(ctx);
     kiln_gpu_close(gpu);
