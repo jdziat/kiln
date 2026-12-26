@@ -3,6 +3,7 @@
 #include "kiln/ir.h"
 #include "kiln/npu_pdi.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -589,6 +590,8 @@ int main(void) {
               "wmma_iu8_test must pass static hazard checker with 0 hazards");
         kiln_ir_free(uco);
         kiln_ir_free(uasm);
+        CHECK(kiln_ir_emit_gfx9_asm(m_iu8, "gfx942", &uasm, &bad_diag) == -ENOTSUP,
+              "GFX9 backend must reject GFX11 WMMA iu8 with -ENOTSUP");
         kiln_ir_module_destroy(m_iu8);
     }
 

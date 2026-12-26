@@ -1779,6 +1779,14 @@ int kiln_ir_emit_gfx9_asm(const kiln_ir_module *mod, const char *target,
 
     for (uint32_t ki = 0; ki < mod->kernel_count; ++ki) {
         const kiln_ir_kernel *k = mod->kernels[ki];
+        for (uint32_t i = 0; i < k->inst_count; ++i) {
+            if (!k->insts[i].dead && k->insts[i].op == KILN_IR_OP_WMMA_I32_16X16X16_IU8) {
+                ir_diag_set(diag, k->insts[i].line, 0,
+                            "GFX9 backend does not support GFX11 WMMA iu8 opcode");
+                ir_sb_free(&full);
+                return -ENOTSUP;
+            }
+        }
         struct ir_strbuf body;
         ir_sb_init(&body);
 
