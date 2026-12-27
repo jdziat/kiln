@@ -2,7 +2,8 @@
 /* Cross-process (fork) test suite for kiln_coll_ipc: verifies AllReduce
  * (F32/BF16, SUM/MEAN), ReduceScatter (equal, uneven, empty slices), Reduce,
  * AllGather (equal, uneven, arbitrary bytes), Broadcast, All-to-All-v, and
- * bounded abort. Uses live KFD XGMI P2P when >=2 AMD GPUs are present and
+ * bounded abort. Uses live KFD XGMI P2P when >=2 AMD GPUs are present, live
+ * NVIDIA GPU buffers + Copy Engine DMA/SHM when >=1 NVIDIA GPU is present, and
  * exercises the shared-memory fallback on any CPU host. */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -42,6 +43,33 @@ static float bf16_to_f32(uint16_t h) {
     return c.f;
 }
 
+static int alloc_mapped_buf(kiln_gpu *gpu, uint64_t bytes,
+                            kiln_gpu_buffer **out_buf, void **out_ptr) {
+    kiln_gpu_buffer *b = NULL;
+    void *p = NULL;
+    if (kiln_gpu_vendor(gpu) != KILN_GPU_VENDOR_NVIDIA) {
+        if (kiln_gpu_buffer_alloc(gpu, bytes, KILN_GPU_HEAP_VRAM, &b) == 0) {
+            if (kiln_gpu_buffer_map(b, &p) == 0 && p != NULL) {
+                *out_buf = b;
+                *out_ptr = p;
+                return 0;
+            }
+            kiln_gpu_buffer_free(b);
+            b = NULL;
+        }
+    }
+    int rc = kiln_gpu_buffer_alloc(gpu, bytes, KILN_GPU_HEAP_GTT, &b);
+    if (rc != 0) return rc;
+    rc = kiln_gpu_buffer_map(b, &p);
+    if (rc != 0 || !p) {
+        kiln_gpu_buffer_free(b);
+        return rc ? rc : -EIO;
+    }
+    *out_buf = b;
+    *out_ptr = p;
+    return 0;
+}
+
 static void run_rank(uint32_t world, uint32_t rank,
                      const uint8_t id[KILN_COLL_IPC_ID_BYTES],
                      const char *gpu_path) {
@@ -49,6 +77,8 @@ static void run_rank(uint32_t world, uint32_t rank,
     if (gpu_path) {
         int gr = kiln_gpu_open(gpu_path, &gpu);
         CHECK(gr == 0 && gpu != NULL);
+        enum kiln_gpu_vendor v = kiln_gpu_vendor(gpu);
+        CHECK(v == KILN_GPU_VENDOR_AMD || v == KILN_GPU_VENDOR_NVIDIA);
     }
 
     kiln_coll_ipc *ipc = NULL;
@@ -60,8 +90,12 @@ static void run_rank(uint32_t world, uint32_t rank,
     CHECK(kiln_coll_ipc_info(ipc, &info) == 0);
     CHECK(info.world_size == world && info.rank == rank);
     if (rank == 0) {
+        const char *gkind = "cpu";
+        if (gpu) {
+            gkind = (kiln_gpu_vendor(gpu) == KILN_GPU_VENDOR_NVIDIA) ? "nvidia" : "amd";
+        }
         printf("  world=%u gpu=%s use_p2p=%u use_gpu_reduce=%u xgmi_q=%u\n",
-               world, gpu_path ? "yes" : "cpu", info.use_p2p,
+               world, gkind, info.use_p2p,
                info.use_gpu_reduce, info.using_xgmi_queues);
     }
 
@@ -72,9 +106,7 @@ static void run_rank(uint32_t world, uint32_t rank,
     float *fbuf = NULL;
     uint64_t fva = 0;
     if (gpu) {
-        CHECK(kiln_gpu_buffer_alloc(gpu, N * sizeof(float), KILN_GPU_HEAP_VRAM, &gbuf) == 0 ||
-              kiln_gpu_buffer_alloc(gpu, N * sizeof(float), KILN_GPU_HEAP_GTT, &gbuf) == 0);
-        CHECK(kiln_gpu_buffer_map(gbuf, &raw_buf) == 0);
+        CHECK(alloc_mapped_buf(gpu, N * sizeof(float), &gbuf, &raw_buf) == 0);
         fva = kiln_gpu_buffer_address(gbuf);
     } else {
         raw_buf = calloc(N, sizeof(float));
@@ -117,9 +149,7 @@ static void run_rank(uint32_t world, uint32_t rank,
     float *obuf = NULL;
     uint64_t ova = 0;
     if (gpu) {
-        CHECK(kiln_gpu_buffer_alloc(gpu, (rs_total + 64u) * sizeof(float), KILN_GPU_HEAP_VRAM, &gout) == 0 ||
-              kiln_gpu_buffer_alloc(gpu, (rs_total + 64u) * sizeof(float), KILN_GPU_HEAP_GTT, &gout) == 0);
-        CHECK(kiln_gpu_buffer_map(gout, &raw_out) == 0);
+        CHECK(alloc_mapped_buf(gpu, (rs_total + 64u) * sizeof(float), &gout, &raw_out) == 0);
         ova = kiln_gpu_buffer_address(gout);
     } else {
         raw_out = calloc(rs_total + 64u, sizeof(float));
@@ -243,24 +273,51 @@ int main(void) {
     if (run_world_test(4u, NULL, 0u) != 0) return 1;
 
     char paths[16][64];
+    char amd_paths[16][64];
+    char nv_paths[16][64];
     uint32_t ngpus = 0;
     uint32_t namd = 0;
+    uint32_t nnv = 0;
     if (kiln_gpu_enumerate(paths, 16u, &ngpus) == 0) {
+        if (ngpus > 16u) ngpus = 16u;
         for (uint32_t i = 0; i < ngpus; ++i) {
             if (strncmp(paths[i], "/dev/dri/", 9) == 0) {
-                if (namd != i) memcpy(paths[namd], paths[i], sizeof(paths[0]));
-                ++namd;
+                memcpy(amd_paths[namd++], paths[i], sizeof(paths[0]));
+            } else if (strncmp(paths[i], "/dev/nvidia", 11) == 0) {
+                memcpy(nv_paths[nnv++], paths[i], sizeof(paths[0]));
             }
         }
     }
+
+    int ran_gpu = 0;
     if (namd >= 2u) {
         uint32_t w = namd > KILN_COLL_MAX_RANKS ? KILN_COLL_MAX_RANKS : namd;
         printf("Detected %u AMD GPUs — running live multi-process GPU IPC test (world=%u)...\n",
                namd, w);
-        if (run_world_test(2u, paths, namd) != 0) return 1;
-        if (w > 2u && run_world_test(w, paths, namd) != 0) return 1;
-    } else {
-        printf("Fewer than 2 AMD GPUs locally (%u) — CPU/SHM IPC tests passed.\n", namd);
+        if (run_world_test(2u, amd_paths, namd) != 0) return 1;
+        if (w > 2u && run_world_test(w, amd_paths, namd) != 0) return 1;
+        ran_gpu = 1;
+    }
+    if (nnv >= 2u) {
+        uint32_t w = nnv > KILN_COLL_MAX_RANKS ? KILN_COLL_MAX_RANKS : nnv;
+        printf("Detected %u NVIDIA GPUs — running live multi-process GPU IPC test (world=%u)...\n",
+               nnv, w);
+        if (run_world_test(2u, nv_paths, nnv) != 0) return 1;
+        if (w > 2u && run_world_test(w, nv_paths, nnv) != 0) return 1;
+        ran_gpu = 1;
+    } else if (nnv == 1u) {
+        char nv_pair[2][64];
+        memcpy(nv_pair[0], nv_paths[0], sizeof(nv_pair[0]));
+        memcpy(nv_pair[1], nv_paths[0], sizeof(nv_pair[1]));
+        printf("Detected 1 NVIDIA GPU — running live single-rank & 2-rank forked GPU IPC test...\n");
+        if (run_world_test(1u, nv_paths, 1u) != 0) return 1;
+        if (run_world_test(2u, nv_pair, 2u) != 0) return 1;
+        ran_gpu = 1;
+    }
+
+    if (!ran_gpu) {
+        printf("No live GPU IPC target (amd=%u, nvidia=%u) — CPU/SHM IPC tests passed.\n",
+               namd, nnv);
         printf("SKIP: coll-ipc\n");
         return 77;
     }

@@ -10,7 +10,9 @@
 #include <kiln/ops.h>
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <math.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -31,51 +33,73 @@
 
 struct worker_arg {
     uint32_t rank;
+    uint32_t world_size;
     uint16_t port;
+    const char *master_addr;
+    int init_rc;
+    int hostname_only;
     float ar_f32_out[1027];
     uint16_t ar_bf16_out[515];
 };
 
 static uint16_t pick_free_port(void) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return 0;
-    struct sockaddr_in sin;
-    memset(&sin, 0, sizeof(sin));
-    sin.sin_family = AF_INET;
-    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    sin.sin_port = 0;
-    if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0) { close(fd); return 0; }
-    socklen_t sl = sizeof(sin);
-    if (getsockname(fd, (struct sockaddr *)&sin, &sl) != 0) { close(fd); return 0; }
-    uint16_t port = ntohs(sin.sin_port);
-    close(fd);
-    return port;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return 0;
+        struct sockaddr_in sin;
+        memset(&sin, 0, sizeof(sin));
+        sin.sin_family = AF_INET;
+        sin.sin_addr.s_addr = htonl(INADDR_ANY);
+        sin.sin_port = 0;
+        if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
+            int err = errno;
+            close(fd);
+            if (err == EADDRINUSE) continue;
+            return 0;
+        }
+        socklen_t sl = sizeof(sin);
+        if (getsockname(fd, (struct sockaddr *)&sin, &sl) != 0) {
+            close(fd);
+            return 0;
+        }
+        uint16_t port = ntohs(sin.sin_port);
+        close(fd);
+        if (port != 0) return port;
+    }
+    return 0;
 }
 
 static void *worker_fn(void *p) {
     struct worker_arg *a = (struct worker_arg *)p;
     struct kiln_coll_net_config cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.master_addr = "127.0.0.1";
+    cfg.master_addr = a->master_addr ? a->master_addr : "127.0.0.1";
     cfg.master_port = a->port;
-    cfg.world_size = W_TEST;
+    cfg.world_size = a->world_size;
     cfg.rank = a->rank;
     cfg.staging_bytes = 65536u;
     cfg.timeout_ms = 10000u;
     cfg.force_tcp = 1;
 
     kiln_coll_net *net = NULL;
-    CHECK(kiln_coll_net_init(&cfg, &net) == 0);
+    a->init_rc = kiln_coll_net_init(&cfg, &net);
+    if (a->init_rc != 0) return (void *)(intptr_t)2;
 
     struct kiln_coll_net_info info;
     CHECK(kiln_coll_net_info(net, &info) == 0);
-    CHECK(info.world_size == W_TEST);
+    CHECK(info.world_size == a->world_size);
     CHECK(info.rank == a->rank);
     CHECK(info.using_rdma == 0u);
     CHECK(strcmp(info.transport, "tcp") == 0);
+    CHECK(kiln_coll_net_has_dmabuf_rdma(net) == 0);
 
     /* 1. Barrier */
     CHECK(kiln_coll_net_barrier(net) == 0);
+
+    if (a->hostname_only) {
+        kiln_coll_net_destroy(net);
+        return NULL;
+    }
 
     /* 2. AllReduce F32 (SUM, odd length 1027 to test shard + tail) */
     for (uint32_t i = 0; i < 1027u; ++i) {
@@ -142,6 +166,44 @@ static void *worker_fn(void *p) {
     return NULL;
 }
 
+static int run_workers_with_retry(uint32_t world_size, const char *master_addr,
+                                  int hostname_only, struct worker_arg args[W_TEST]) {
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        uint16_t port = pick_free_port();
+        if (port == 0) {
+            fprintf(stderr, "FAIL: pick_free_port\n");
+            return 1;
+        }
+
+        pthread_t th[W_TEST];
+        memset(args, 0, sizeof(args[0]) * world_size);
+        for (uint32_t r = 0; r < world_size; ++r) {
+            args[r].rank = r;
+            args[r].world_size = world_size;
+            args[r].port = port;
+            args[r].master_addr = master_addr;
+            args[r].hostname_only = hostname_only;
+            if (pthread_create(&th[r], NULL, worker_fn, &args[r]) != 0) {
+                for (uint32_t k = 0; k < r; ++k) pthread_join(th[k], NULL);
+                fprintf(stderr, "FAIL: pthread_create rank %u\n", r);
+                return 1;
+            }
+        }
+
+        int failed = 0;
+        for (uint32_t r = 0; r < world_size; ++r) {
+            void *ret = NULL;
+            pthread_join(th[r], &ret);
+            if (ret != NULL) failed = 1;
+        }
+        if (!failed) return 0;
+        if (args[0].init_rc == -EADDRINUSE && attempt + 1 < 8) continue;
+        fprintf(stderr, "FAIL: coll-rdma worker suite failed (rank0 init_rc=%d)\n", args[0].init_rc);
+        return 1;
+    }
+    return 1;
+}
+
 int main(void) {
     /* Probe RDMA HCAs (must succeed cleanly even with 0 HCAs). */
     struct kiln_coll_net_hca hcas[8];
@@ -150,32 +212,13 @@ int main(void) {
         fprintf(stderr, "FAIL: kiln_coll_net_probe returned error\n");
         return 1;
     }
-
-    uint16_t port = pick_free_port();
-    if (port == 0) {
-        fprintf(stderr, "FAIL: pick_free_port\n");
+    if (kiln_coll_net_has_dmabuf_rdma(NULL) != 0) {
+        fprintf(stderr, "FAIL: kiln_coll_net_has_dmabuf_rdma(NULL) != 0\n");
         return 1;
     }
 
-    pthread_t th[W_TEST];
     struct worker_arg args[W_TEST];
-    memset(args, 0, sizeof(args));
-    for (uint32_t r = 0; r < W_TEST; ++r) {
-        args[r].rank = r;
-        args[r].port = port;
-        if (pthread_create(&th[r], NULL, worker_fn, &args[r]) != 0) {
-            fprintf(stderr, "FAIL: pthread_create rank %u\n", r);
-            return 1;
-        }
-    }
-
-    int failed = 0;
-    for (uint32_t r = 0; r < W_TEST; ++r) {
-        void *ret = NULL;
-        pthread_join(th[r], &ret);
-        if (ret != NULL) failed = 1;
-    }
-    if (failed) return 1;
+    if (run_workers_with_retry(W_TEST, "127.0.0.1", 0, args) != 0) return 1;
 
     /* Verify bit-identical F32 & BF16 AllReduce across all 4 ranks. */
     for (uint32_t r = 1u; r < W_TEST; ++r) {
@@ -187,6 +230,17 @@ int main(void) {
             fprintf(stderr, "FAIL: non-deterministic BF16 AllReduce on rank %u\n", r);
             return 1;
         }
+    }
+
+    /* Verify hostname resolution via getaddrinfo() on rank 0 when "localhost" resolves. */
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo("localhost", NULL, &hints, &res) == 0 && res != NULL) {
+        freeaddrinfo(res);
+        struct worker_arg hargs[W_TEST];
+        if (run_workers_with_retry(2u, "localhost", 1, hargs) != 0) return 1;
     }
 
     printf("PASS: coll-rdma verified (rdma_hcas=%u, %ux loopback Barrier/AllReduce F32+BF16/ReduceScatter/AllGather/EP AllToAll-v bit-exact)\n",

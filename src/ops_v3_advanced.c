@@ -1813,6 +1813,35 @@ int kiln_ops_mxfp4_moe_gemm(kiln_ops_ctx *ctx,
                       (n_out + 63u) / 64u, num_experts, 1u, &ka, 1);
 }
 
+int kiln_ops_mxfp4_moe_gemm_bf16(kiln_ops_ctx *ctx,
+                                 const kiln_gpu_buffer *x_sorted_bf16,
+                                 const kiln_gpu_buffer *w_q_u8,
+                                 const kiln_gpu_buffer *w_scales_u8,
+                                 const kiln_gpu_buffer *expert_offsets_u32,
+                                 kiln_gpu_buffer *y_out_bf16,
+                                 uint32_t num_experts, uint32_t n_out, uint32_t k_in) {
+    if (!ctx || !x_sorted_bf16 || !w_q_u8 || !w_scales_u8 || !expert_offsets_u32 ||
+        !y_out_bf16 || !num_experts || !n_out || !k_in || (k_in & 31u))
+        return -EINVAL;
+    if (kiln_gpu_vendor(ctx->gpu) != KILN_GPU_VENDOR_NVIDIA ||
+        (n_out % 64u) != 0u || (k_in % 64u) != 0u)
+        return -ENOTSUP;
+
+    struct ka_v3_mxfp4_moe ka = {
+        .x_va = kiln_gpu_buffer_address(x_sorted_bf16),
+        .wq_va = kiln_gpu_buffer_address(w_q_u8),
+        .ws_va = kiln_gpu_buffer_address(w_scales_u8),
+        .off_va = kiln_gpu_buffer_address(expert_offsets_u32),
+        .y_va = kiln_gpu_buffer_address(y_out_bf16),
+        .num_experts = num_experts,
+        .n_out = n_out,
+        .k_in = k_in,
+        .pad = 0u,
+    };
+    return ops_launch_nv_fast(ctx, NV_FAST_MOE_MXFP4_BF16_MMA, 256u, 1u, 1u,
+                              n_out / 64u, num_experts, 1u, &ka, 1);
+}
+
 int kiln_ops_smooth_up_down(kiln_ops_ctx *ctx,
                               kiln_gpu_buffer *w_up_f32,
                               kiln_gpu_buffer *w_down_f32,

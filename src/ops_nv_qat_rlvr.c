@@ -10,40 +10,59 @@ static char *gen_nv_hadamard_fht(void) {
     struct ops_sb s = {0};
     ops_nv_ptx_header(&s, "ops_hadamard_fht", 32u, 64u);
     ops_sb_puts(&s,
-        "    .shared .align 4 .b8 sh[256];\n"
-        "    .reg .pred %p<3>;\n    .reg .b16 %h0;\n    .reg .u32 %r<12>;\n    .reg .u64 %rd<7>;\n    .reg .f32 %f<6>;\n"
+        "    .shared .align 4 .b8 sh[512];\n"
+        "    .reg .pred %p<4>;\n    .reg .b16 %h<2>;\n    .reg .u32 %r<16>;\n    .reg .u64 %rd<9>;\n    .reg .f32 %f<10>;\n"
         "    ld.param.u64 %rd0, [ka+0];\n"   /* x */
         "    ld.param.u64 %rd1, [ka+8];\n"   /* y */
         "    ld.param.u32 %r0,  [ka+16];\n"  /* rows */
         "    ld.param.u32 %r1,  [ka+20];\n"  /* cols */
-        "    ld.param.u32 %r2,  [ka+24];\n"  /* block_size (<=64) */
+        "    ld.param.u32 %r2,  [ka+24];\n"  /* block_size (64 or 128) */
         "    ld.param.u32 %r3,  [ka+28];\n"  /* is_bf16 */
         "    mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ctaid.x; mov.u32 %r6, %tid.x;\n"
-        "    setp.ge.u32 %p0, %r6, %r2; @%p0 bra $Ldone;\n"
+        "    setp.ge.u32 %p0, %r4, %r0; @%p0 bra $Ldone;\n"
         "    setp.ne.u32 %p1, %r3, 0;\n"
+        "    setp.eq.u32 %p3, %r2, 128;\n"
         "    mul.lo.u32 %r7, %r5, %r2; mad.lo.u32 %r7, %r4, %r1, %r7; add.u32 %r7, %r7, %r6;\n"
+        "    add.u32 %r12, %r7, 64;\n"
+        "    mov.f32 %f1, 0F00000000;\n"
         "    @%p1 bra $Lbf;\n"
-        "    mad.wide.u32 %rd2, %r7, 4, %rd0; ld.global.f32 %f0, [%rd2]; bra $Lld;\n"
+        "    mad.wide.u32 %rd2, %r7, 4, %rd0; ld.global.f32 %f0, [%rd2];\n"
+        "    @!%p3 bra $Lld;\n"
+        "    mad.wide.u32 %rd3, %r12, 4, %rd0; ld.global.f32 %f1, [%rd3]; bra $Lld;\n"
         "$Lbf:\n"
         "    mad.wide.u32 %rd2, %r7, 2, %rd0; ld.global.u16 %h0, [%rd2]; cvt.u32.u16 %r8, %h0; shl.b32 %r8, %r8, 16; mov.b32 %f0, %r8;\n"
+        "    @!%p3 bra $Lld;\n"
+        "    mad.wide.u32 %rd3, %r12, 2, %rd0; ld.global.u16 %h1, [%rd3]; cvt.u32.u16 %r8, %h1; shl.b32 %r8, %r8, 16; mov.b32 %f1, %r8;\n"
         "$Lld:\n"
         "    mov.u64 %rd4, sh; shl.b32 %r9, %r6, 2; cvt.u64.u32 %rd5, %r9; add.u64 %rd5, %rd4, %rd5;\n"
-        "    st.shared.f32 [%rd5], %f0; bar.sync 0;\n"
+        "    add.u64 %rd7, %rd5, 256;\n"
+        "    st.shared.f32 [%rd5], %f0; st.shared.f32 [%rd7], %f1; bar.sync 0;\n"
         "    mov.u32 %r10, 1;\n"
         "$Lstage:\n"
-        "    setp.ge.u32 %p0, %r10, %r2; @%p0 bra $Lst;\n"
+        "    setp.ge.u32 %p0, %r10, 64; @%p0 bra $Lst;\n"
         "    xor.b32 %r11, %r6, %r10; shl.b32 %r11, %r11, 2; cvt.u64.u32 %rd6, %r11; add.u64 %rd6, %rd4, %rd6;\n"
-        "    ld.shared.f32 %f1, [%rd6];\n"
+        "    add.u64 %rd8, %rd6, 256;\n"
+        "    ld.shared.f32 %f2, [%rd6]; ld.shared.f32 %f3, [%rd8];\n"
         "    and.b32 %r8, %r6, %r10; setp.eq.u32 %p2, %r8, 0;\n"
-        "    add.f32 %f2, %f0, %f1; sub.f32 %f3, %f1, %f0; selp.f32 %f0, %f2, %f3, %p2;\n"
-        "    bar.sync 0; st.shared.f32 [%rd5], %f0; bar.sync 0;\n"
+        "    add.f32 %f4, %f0, %f2; sub.f32 %f5, %f2, %f0; selp.f32 %f0, %f4, %f5, %p2;\n"
+        "    add.f32 %f6, %f1, %f3; sub.f32 %f7, %f3, %f1; selp.f32 %f1, %f6, %f7, %p2;\n"
+        "    bar.sync 0; st.shared.f32 [%rd5], %f0; st.shared.f32 [%rd7], %f1; bar.sync 0;\n"
         "    shl.b32 %r10, %r10, 1; bra $Lstage;\n"
         "$Lst:\n"
-        "    cvt.rn.f32.u32 %f4, %r2; rsqrt.approx.f32 %f4, %f4; mul.f32 %f0, %f0, %f4;\n"
+        "    @!%p3 bra $Ln64;\n"
+        "    add.f32 %f8, %f0, %f1; sub.f32 %f9, %f0, %f1;\n"
+        "    mul.f32 %f0, %f8, 0F3db504f3; mul.f32 %f1, %f9, 0F3db504f3; bra $Lw;\n"
+        "$Ln64:\n"
+        "    mul.f32 %f0, %f0, 0F3e000000;\n"
+        "$Lw:\n"
         "    @%p1 bra $Lsbf;\n"
-        "    mad.wide.u32 %rd3, %r7, 4, %rd1; st.global.f32 [%rd3], %f0; bra $Ldone;\n"
+        "    mad.wide.u32 %rd3, %r7, 4, %rd1; st.global.f32 [%rd3], %f0;\n"
+        "    @!%p3 bra $Ldone;\n"
+        "    mad.wide.u32 %rd3, %r12, 4, %rd1; st.global.f32 [%rd3], %f1; bra $Ldone;\n"
         "$Lsbf:\n"
         "    cvt.rn.bf16.f32 %h0, %f0; mad.wide.u32 %rd3, %r7, 2, %rd1; st.global.u16 [%rd3], %h0;\n"
+        "    @!%p3 bra $Ldone;\n"
+        "    cvt.rn.bf16.f32 %h1, %f1; mad.wide.u32 %rd3, %r12, 2, %rd1; st.global.u16 [%rd3], %h1;\n"
         "$Ldone:\n    ret;\n}\n");
     return s.err ? (ops_sb_free(&s), (char *)NULL) : s.buf;
 }
@@ -100,20 +119,22 @@ static char *gen_nv_quest_gsq(int is_bwd) {
             "$Ldone:\n    ret;\n}\n");
     } else {
         ops_sb_puts(&s,
-            "    .reg .pred %p<3>;\n    .reg .b16 %h<2>;\n    .reg .u32 %r<8>;\n    .reg .u64 %rd<8>;\n    .reg .f32 %f<8>;\n"
+            "    .reg .pred %p<4>;\n    .reg .b16 %h<2>;\n    .reg .u32 %r<9>;\n    .reg .u64 %rd<8>;\n    .reg .f32 %f<10>;\n"
             "    ld.param.u64 %rd0, [ka+0];\n"   /* dy */
             "    ld.param.u64 %rd1, [ka+8];\n"   /* x */
             "    ld.param.u64 %rd2, [ka+16];\n"  /* alpha */
             "    ld.param.u64 %rd3, [ka+24];\n"  /* dx */
             "    ld.param.u32 %r0,  [ka+32];\n"  /* rows */
             "    ld.param.u32 %r1,  [ka+36];\n"  /* cols */
+            "    ld.param.u32 %r8,  [ka+40];\n"  /* mode */
             "    ld.param.u32 %r2,  [ka+44];\n"  /* is_bf16 */
             "    ld.param.f32 %f0,  [ka+48];\n"  /* clip_mult */
+            "    ld.param.f32 %f5,  [ka+52];\n"  /* tau */
             "    mov.u32 %r3, %ctaid.x; shl.b32 %r3, %r3, 8; mov.u32 %r4, %tid.x; add.u32 %r3, %r3, %r4;\n"
             "    mov.u32 %r5, %ctaid.y;\n"
             "    setp.ge.u32 %p0, %r3, %r1; @%p0 bra $Ldone;\n"
             "    setp.ge.u32 %p0, %r5, %r0; @%p0 bra $Ldone;\n"
-            "    mad.wide.u32 %rd4, %r5, 4, %rd2; ld.global.f32 %f1, [%rd4]; mul.f32 %f1, %f1, %f0;\n"
+            "    mad.wide.u32 %rd4, %r5, 4, %rd2; ld.global.f32 %f1, [%rd4];\n"
             "    mad.lo.u32 %r6, %r5, %r1, %r3; setp.ne.u32 %p1, %r2, 0;\n"
             "    @%p1 bra $Lbf;\n"
             "    mad.wide.u32 %rd5, %r6, 4, %rd0; ld.global.f32 %f2, [%rd5];\n"
@@ -122,8 +143,20 @@ static char *gen_nv_quest_gsq(int is_bwd) {
             "    mad.wide.u32 %rd5, %r6, 2, %rd0; ld.global.u16 %h0, [%rd5]; cvt.u32.u16 %r7, %h0; shl.b32 %r7, %r7, 16; mov.b32 %f2, %r7;\n"
             "    mad.wide.u32 %rd6, %r6, 2, %rd1; ld.global.u16 %h1, [%rd6]; cvt.u32.u16 %r7, %h1; shl.b32 %r7, %r7, 16; mov.b32 %f3, %r7;\n"
             "$Lc:\n"
-            "    abs.f32 %f3, %f3; setp.le.f32 %p2, %f3, %f1; selp.f32 %f4, %f2, 0F00000000, %p2;\n"
-            "    mad.wide.u32 %rd7, %r6, 4, %rd3; st.global.f32 [%rd7], %f4;\n"
+            "    setp.eq.u32 %p3, %r8, 2; @%p3 bra $Lgsq;\n"
+            "    mul.f32 %f1, %f1, %f0; abs.f32 %f3, %f3; setp.le.f32 %p2, %f3, %f1; selp.f32 %f4, %f2, 0F00000000, %p2; bra $Lw;\n"
+            "$Lgsq:\n"
+            "    mul.f32 %f6, %f1, %f5; max.f32 %f6, %f6, 0F322bcc77; rcp.approx.f32 %f6, %f6;\n"
+            "    mul.f32 %f6, %f3, %f6; max.f32 %f6, %f6, 0Fc1200000; min.f32 %f6, %f6, 0F41200000;\n"
+            "    mul.f32 %f7, %f6, 0F4038aa3b; ex2.approx.f32 %f7, %f7; add.f32 %f7, %f7, 0F3f800000;\n"
+            "    rcp.approx.f32 %f7, %f7; mul.f32 %f7, %f7, 0F40000000; sub.f32 %f7, 0F3f800000, %f7;\n"
+            "    mul.f32 %f7, %f7, %f7; sub.f32 %f7, 0F3f800000, %f7; rcp.approx.f32 %f8, %f5;\n"
+            "    mul.f32 %f7, %f7, %f8; mul.f32 %f4, %f2, %f7;\n"
+            "$Lw:\n"
+            "    @%p1 bra $Lsbf;\n"
+            "    mad.wide.u32 %rd7, %r6, 4, %rd3; st.global.f32 [%rd7], %f4; bra $Ldone;\n"
+            "$Lsbf:\n"
+            "    cvt.rn.bf16.f32 %h0, %f4; mad.wide.u32 %rd7, %r6, 2, %rd3; st.global.u16 [%rd7], %h0;\n"
             "$Ldone:\n    ret;\n}\n");
     }
     return s.err ? (ops_sb_free(&s), (char *)NULL) : s.buf;
@@ -190,12 +223,13 @@ static char *gen_nv_cispo(int is_dhidden) {
     ops_nv_ptx_header(&s, is_dhidden ? "ops_cispo_dhidden" : "ops_cispo_lse", 112u, 64u);
     ops_sb_puts(&s,
         "    .shared .align 4 .b8 _red[8];\n"
-        "    .reg .pred %p<5>, %p_rt0;\n    .reg .b16 %h<2>;\n"
-        "    .reg .u32 %r<16>, %r_rt<3>;\n    .reg .u64 %rd<12>;\n    .reg .f32 %f<14>, %f_rt0;\n"
+        "    .reg .pred %p<6>, %p_rt0;\n    .reg .b16 %h<2>;\n"
+        "    .reg .u32 %r<16>, %r_rt<3>;\n    .reg .u64 %rd<14>;\n    .reg .f32 %f<18>, %f_rt0;\n"
         "    ld.param.u64 %rd0, [ka+0];\n"   /* hidden */
         "    ld.param.u64 %rd1, [ka+8];\n"   /* lm_head */
         "    ld.param.u64 %rd2, [ka+16];\n"  /* targets */
         "    ld.param.u64 %rd3, [ka+24];\n"  /* old_logp */
+        "    ld.param.u64 %rd12,[ka+32];\n"  /* ref_logp */
         "    ld.param.u64 %rd4, [ka+40];\n"  /* adv */
         "    ld.param.u64 %rd5, [ka+48];\n"  /* out_logp */
         "    ld.param.u64 %rd6, [ka+56];\n"  /* out_loss */
@@ -204,16 +238,26 @@ static char *gen_nv_cispo(int is_dhidden) {
         "    ld.param.u32 %r0,  [ka+80];\n"  /* T */
         "    ld.param.u32 %r1,  [ka+84];\n"  /* D */
         "    ld.param.u32 %r2,  [ka+88];\n"  /* V */
-        "    ld.param.u32 %r3,  [ka+92];\n"  /* flags */
+        "    ld.param.u32 %r3,  [ka+92];\n"  /* flags: bit0=bf16, bit1=has_ref_kl */
         "    ld.param.f32 %f0,  [ka+96];\n"  /* eps_low */
         "    ld.param.f32 %f1,  [ka+100];\n" /* eps_high */
+        "    ld.param.f32 %f14, [ka+104];\n" /* kl_beta */
         "    ld.param.f32 %f2,  [ka+108];\n" /* inv_scale */
         "    mov.u32 %r4, %ctaid.x; mov.u32 %r5, %tid.x;\n"
         "    setp.ge.u32 %p0, %r4, %r0; @%p0 bra $Ldone;\n"
         "    and.b32 %r6, %r3, 1; setp.ne.u32 %p1, %r6, 0;\n"
-        "    mad.wide.u32 %rd9, %r4, 4, %rd2; ld.global.u32 %r7, [%rd9];\n");
+        "    and.b32 %r6, %r3, 2; setp.ne.u32 %p3, %r6, 0;\n"
+        "    mad.wide.u32 %rd9, %r4, 4, %rd2; ld.global.s32 %r7, [%rd9];\n"
+        "    setp.lt.s32 %p4, %r7, 0; setp.ge.u32 %p5, %r7, %r2; or.pred %p4, %p4, %p5;\n");
     if (!is_dhidden) {
         ops_sb_puts(&s,
+            "    @!%p4 bra $Lact;\n"
+            "    setp.ne.u32 %p0, %r5, 0; @%p0 bra $Ldone;\n"
+            "    mad.wide.u32 %rd9, %r4, 4, %rd5; st.global.f32 [%rd9], 0F00000000;\n"
+            "    mad.wide.u32 %rd9, %r4, 4, %rd6; st.global.f32 [%rd9], 0F00000000;\n"
+            "    mad.wide.u32 %rd9, %r4, 4, %rd7; st.global.f32 [%rd9], 0F00000000;\n"
+            "    bra $Ldone;\n"
+            "$Lact:\n"
             "    mov.f32 %f3, 0Fff7fffff; mov.f32 %f4, 0F00000000; mov.f32 %f5, 0F00000000;\n"
             "    mov.u32 %r8, %r5;\n"
             "$Lvl:\n"
@@ -249,21 +293,45 @@ static char *gen_nv_cispo(int is_dhidden) {
             "    mad.wide.u32 %rd9, %r4, 4, %rd5; st.global.f32 [%rd9], %f12;\n"
             "    mad.wide.u32 %rd9, %r4, 4, %rd3; ld.global.f32 %f7, [%rd9];\n" /* old_logp */
             "    mad.wide.u32 %rd9, %r4, 4, %rd4; ld.global.f32 %f8, [%rd9];\n" /* adv */
-            "    sub.f32 %f13, %f12, %f7; mul.f32 %f13, %f13, 0F3fb8aa3b; ex2.approx.f32 %f13, %f13;\n" /* ratio */
+            "    sub.f32 %f13, %f12, %f7; max.f32 %f13, %f13, 0Fc1a00000; min.f32 %f13, %f13, 0F41a00000;\n"
+            "    mul.f32 %f13, %f13, 0F3fb8aa3b; ex2.approx.f32 %f13, %f13;\n" /* ratio */
             "    sub.f32 %f9, 0F3f800000, %f0; add.f32 %f10, 0F3f800000, %f1;\n"
             "    max.f32 %f13, %f13, %f9; min.f32 %f13, %f13, %f10;\n"
-            "    mul.f32 %f13, %f13, %f8; mul.f32 %f13, %f13, %f12; neg.f32 %f13, %f13; mul.f32 %f13, %f13, %f2;\n"
+            "    mul.f32 %f13, %f13, %f8; mul.f32 %f13, %f13, %f12; neg.f32 %f13, %f13;\n"
+            "    @!%p3 bra $Lwloss;\n"
+            "    mad.wide.u32 %rd13, %r4, 4, %rd12; ld.global.f32 %f15, [%rd13];\n" /* ref_logp */
+            "    sub.f32 %f15, %f15, %f12; max.f32 %f15, %f15, 0Fc1a00000; min.f32 %f15, %f15, 0F41a00000;\n"
+            "    mul.f32 %f16, %f15, 0F3fb8aa3b; ex2.approx.f32 %f16, %f16;\n"
+            "    sub.f32 %f16, %f16, %f15; sub.f32 %f16, %f16, 0F3f800000;\n"
+            "    fma.rn.f32 %f13, %f14, %f16, %f13;\n"
+            "$Lwloss:\n"
             "    mad.wide.u32 %rd9, %r4, 4, %rd6; st.global.f32 [%rd9], %f13;\n");
     } else {
         ops_sb_puts(&s,
+            "    @!%p4 bra $Lact;\n"
+            "    mov.u32 %r8, %r5;\n"
+            "$Lz:\n"
+            "    setp.ge.u32 %p0, %r8, %r1; @%p0 bra $Ldone;\n"
+            "    mad.lo.u32 %r11, %r4, %r1, %r8; mad.wide.u32 %rd10, %r11, 4, %rd8; st.global.f32 [%rd10], 0F00000000;\n"
+            "    add.u32 %r8, %r8, 64; bra $Lz;\n"
+            "$Lact:\n"
             "    mad.wide.u32 %rd9, %r4, 4, %rd7; ld.global.f32 %f3, [%rd9];\n" /* lse */
             "    mad.wide.u32 %rd9, %r4, 4, %rd5; ld.global.f32 %f4, [%rd9];\n" /* logp */
             "    mad.wide.u32 %rd9, %r4, 4, %rd3; ld.global.f32 %f5, [%rd9];\n" /* old_logp */
             "    mad.wide.u32 %rd9, %r4, 4, %rd4; ld.global.f32 %f6, [%rd9];\n" /* adv */
-            "    sub.f32 %f7, %f4, %f5; mul.f32 %f7, %f7, 0F3fb8aa3b; ex2.approx.f32 %f7, %f7;\n"
+            "    sub.f32 %f7, %f4, %f5; max.f32 %f7, %f7, 0Fc1a00000; min.f32 %f7, %f7, 0F41a00000;\n"
+            "    mul.f32 %f7, %f7, 0F3fb8aa3b; ex2.approx.f32 %f7, %f7;\n"
             "    sub.f32 %f8, 0F3f800000, %f0; add.f32 %f9, 0F3f800000, %f1;\n"
             "    max.f32 %f7, %f7, %f8; min.f32 %f7, %f7, %f9;\n"
-            "    mul.f32 %f7, %f7, %f6; mul.f32 %f7, %f7, %f2;\n" /* weight = clip(r)*adv*inv_scale */
+            "    mul.f32 %f7, %f7, %f6; neg.f32 %f7, %f7;\n" /* -clipped_ratio * adv */
+            "    @!%p3 bra $Lnkl;\n"
+            "    mad.wide.u32 %rd13, %r4, 4, %rd12; ld.global.f32 %f15, [%rd13];\n" /* ref_logp */
+            "    sub.f32 %f15, %f15, %f4; max.f32 %f15, %f15, 0Fc1a00000; min.f32 %f15, %f15, 0F41a00000;\n"
+            "    mul.f32 %f16, %f15, 0F3fb8aa3b; ex2.approx.f32 %f16, %f16;\n"
+            "    sub.f32 %f16, 0F3f800000, %f16;\n"
+            "    fma.rn.f32 %f7, %f14, %f16, %f7;\n"
+            "$Lnkl:\n"
+            "    mul.f32 %f7, %f7, %f2;\n" /* glp */
             "    mov.u32 %r8, %r5;\n"
             "$Ldl:\n"
             "    setp.ge.u32 %p0, %r8, %r1; @%p0 bra $Ldone;\n"
@@ -283,7 +351,8 @@ static char *gen_nv_cispo(int is_dhidden) {
             "$Ldp:\n    fma.rn.f32 %f11, %f12, %f13, %f11; add.u32 %r10, %r10, 1; bra $Lkl;\n"
             "$Lkld:\n"
             "    sub.f32 %f11, %f11, %f3; mul.f32 %f11, %f11, 0F3fb8aa3b; ex2.approx.f32 %f11, %f11;\n"
-            "    setp.eq.u32 %p2, %r9, %r7; @%p2 sub.f32 %f11, %f11, 0F3f800000;\n"
+            "    neg.f32 %f11, %f11;\n" /* -p_v */
+            "    setp.eq.u32 %p2, %r9, %r7; @%p2 add.f32 %f11, %f11, 0F3f800000;\n" /* 1[v==tgt] - p_v */
             "    mul.f32 %f11, %f11, %f7;\n"
             "    mad.lo.u32 %r12, %r9, %r1, %r8;\n"
             "    @%p1 bra $Lwbf;\n"

@@ -22,11 +22,17 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+
 #define NV_GPFIFO_ENTRIES       8192u      /* 64 KiB GPFIFO ring per channel */
 #define NV_GPFIFO_RING_BYTES    (NV_GPFIFO_ENTRIES * 8u)
 #define NV_USERD_BYTES          4096u
 #define NV_CHANNEL_STRIDE       0x20000u   /* 128 KiB per channel (ring + UserD) */
 #define NV_SCRATCH_RING_BYTES   (4u << 20) /* 4 MiB persistent QMD + cbuf0 + cmdbuf ring */
+#define NV_SCRATCH_RING_SEGS    4u         /* 4x 1 MiB tracked ring generations */
+#define NV_SCRATCH_SEG_BYTES    (NV_SCRATCH_RING_BYTES / NV_SCRATCH_RING_SEGS)
 #define NV_QMD_SLOT_STRIDE      512u       /* 256B aligned, fits 384B QMDv5 */
 #define NV_DEFAULT_WAIT_MS      30000u
 
@@ -77,6 +83,7 @@ static int uvm_ioctl(int fd, uint32_t cmd, void *arg) {
 struct nv_global_state {
     pthread_mutex_t mu;
     int initialized;
+    pid_t init_pid;
     int fd_ctl;
     int fd_uvm;
     int fd_uvm_mm;
@@ -93,6 +100,7 @@ struct nv_global_state {
 static struct nv_global_state g_nv = {
     .mu = PTHREAD_MUTEX_INITIALIZER,
     .initialized = 0,
+    .init_pid = 0,
     .fd_ctl = -1,
     .fd_uvm = -1,
     .fd_uvm_mm = -1,
@@ -100,6 +108,24 @@ static struct nv_global_state g_nv = {
     .high_va_cursor = 0x2000000000ULL,
     .host_obj_enum = 0x1000u
 };
+
+static pthread_once_t g_nv_atfork_once = PTHREAD_ONCE_INIT;
+
+static void nv_atfork_prepare(void) {
+    pthread_mutex_lock(&g_nv.mu);
+}
+
+static void nv_atfork_parent(void) {
+    pthread_mutex_unlock(&g_nv.mu);
+}
+
+static void nv_atfork_child(void) {
+    pthread_mutex_unlock(&g_nv.mu);
+}
+
+static void nv_register_atfork(void) {
+    (void)pthread_atfork(nv_atfork_prepare, nv_atfork_parent, nv_atfork_child);
+}
 
 static int nv_debug_enabled(void) {
     static int cached = -1;
@@ -180,10 +206,31 @@ static uint64_t alloc_uvm_va(uint64_t size, uint64_t align, int force_low) {
 }
 
 static int nv_global_init(void) {
+    (void)pthread_once(&g_nv_atfork_once, nv_register_atfork);
+    pid_t pid = getpid();
     pthread_mutex_lock(&g_nv.mu);
-    if (g_nv.initialized) {
+    if (g_nv.initialized && g_nv.init_pid == pid) {
         pthread_mutex_unlock(&g_nv.mu);
         return 0;
+    }
+    if (g_nv.initialized && g_nv.init_pid != pid) {
+        /* Inherited parent NVRM/UVM fds across fork(): close them without
+         * freeing the parent's RM root handle and re-initialize for this child. */
+        if (g_nv.fd_ctl >= 0) close(g_nv.fd_ctl);
+        if (g_nv.fd_uvm >= 0) close(g_nv.fd_uvm);
+        if (g_nv.fd_uvm_mm >= 0) close(g_nv.fd_uvm_mm);
+        g_nv.fd_ctl = -1;
+        g_nv.fd_uvm = -1;
+        g_nv.fd_uvm_mm = -1;
+        g_nv.root = 0;
+        g_nv.driver_version[0] = '\0';
+        g_nv.driver_major = 0;
+        g_nv.card_count = 0;
+        g_nv.low_va_cursor = 0x1000000000ULL;
+        g_nv.high_va_cursor = 0x2000000000ULL;
+        g_nv.host_obj_enum = 0x1000u;
+        g_nv.initialized = 0;
+        g_nv.init_pid = 0;
     }
 
     int fd_ctl = open("/dev/nvidiactl", O_RDWR | O_CLOEXEC);
@@ -259,6 +306,7 @@ static int nv_global_init(void) {
         g_nv.card_count = n;
     }
 
+    g_nv.init_pid = pid;
     g_nv.initialized = 1;
     pthread_mutex_unlock(&g_nv.mu);
     return 0;
@@ -302,21 +350,26 @@ struct nv_graph_node {
     uint32_t                   ka_size;
 };
 
+struct nv_graph_replay_state {
+    uint64_t last_sem_val;
+};
+
 struct kiln_nv_graph {
-    kiln_nv_gpu          *nv;
-    struct nv_graph_node *nodes;
-    uint32_t              count;
-    uint32_t              capacity;
-    uint8_t              *ka_host;
-    uint64_t              ka_used;
-    uint64_t              ka_cap;
+    kiln_nv_gpu                  *nv;
+    struct nv_graph_node         *nodes;
+    uint32_t                      count;
+    uint32_t                      capacity;
+    uint8_t                      *ka_host;
+    uint64_t                      ka_used;
+    uint64_t                      ka_cap;
     /* Finalized GPU-resident hardware-chained QMD graph buffer */
-    kiln_nv_buffer       *gpu_buf;
-    uint64_t              head_pb_va;
-    uint32_t              head_pb_dwords;
-    void                 *tail_qmd_cpu;
-    int                   finalized;
-    int                   failed;
+    kiln_nv_buffer               *gpu_buf;
+    uint64_t                      head_pb_va;
+    uint32_t                      head_pb_dwords;
+    void                         *tail_qmd_cpu;
+    struct nv_graph_replay_state *replay_state;
+    int                           finalized;
+    int                           failed;
 };
 
 struct kiln_nv_gpu {
@@ -358,6 +411,9 @@ struct kiln_nv_gpu {
     kiln_nv_buffer       *gpfifo_bo;
     kiln_nv_buffer       *scratch_bo;       /* QMD + cbuf0 + cmdbuf ring */
     uint64_t              scratch_cursor;
+    uint32_t              scratch_seg;
+    uint64_t              scratch_seg_compute_sem[NV_SCRATCH_RING_SEGS];
+    uint64_t              scratch_seg_copy_sem[NV_SCRATCH_RING_SEGS];
     kiln_nv_buffer       *local_mem_bo;
     uint32_t              local_mem_per_tpc;
     kiln_nv_buffer       *sem_bo;           /* [0]=compute_sem (64b), [1]=copy_sem (64b) */
@@ -392,7 +448,7 @@ static int gpu_mmap_object(kiln_nv_gpu *nv, uint32_t hMemory, uint64_t size,
                            void **out_ptr) {
     int mfd = system_mem ? open("/dev/nvidiactl", O_RDWR | O_CLOEXEC)
                          : open_gpu_fd(nv->minor_number);
-    if (mfd < 0) return mfd < 0 ? mfd : -errno;
+    if (mfd < 0) return system_mem ? -errno : mfd;
 
     struct kiln_nvos33_params_with_fd mp;
     memset(&mp, 0, sizeof(mp));
@@ -407,11 +463,20 @@ static int gpu_mmap_object(kiln_nv_gpu *nv, uint32_t hMemory, uint64_t size,
         close(mfd);
         return rc ? rc : -EIO;
     }
-    int mflags = MAP_SHARED | (target_va ? MAP_FIXED : 0);
-    void *ptr = mmap((void *)(uintptr_t)target_va, (size_t)size,
-                     PROT_READ | PROT_WRITE, mflags, mfd, 0);
+    void *ptr = MAP_FAILED;
+    if (target_va) {
+        ptr = mmap((void *)(uintptr_t)target_va, (size_t)size,
+                   PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, mfd, 0);
+        if (ptr == MAP_FAILED &&
+            (errno == EEXIST || errno == EINVAL || errno == EOPNOTSUPP)) {
+            ptr = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+        }
+    } else {
+        ptr = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+    }
+    int saved_errno = errno;
     close(mfd);
-    if (ptr == MAP_FAILED) return -errno;
+    if (ptr == MAP_FAILED) return -saved_errno;
     *out_ptr = ptr;
     return 0;
 }
@@ -472,8 +537,15 @@ static int nv_alloc_internal(kiln_nv_gpu *nv, uint64_t size, int host_os_desc,
     if (host_os_desc) {
         cpu_ptr = mmap((void *)(uintptr_t)va, (size_t)alloc_sz,
                        PROT_READ | PROT_WRITE,
-                       MAP_FIXED | MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+                       MAP_FIXED_NOREPLACE | MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (cpu_ptr == MAP_FAILED &&
+            (errno == EEXIST || errno == EINVAL || errno == EOPNOTSUPP)) {
+            cpu_ptr = mmap(NULL, (size_t)alloc_sz,
+                           PROT_READ | PROT_WRITE,
+                           MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        }
         if (cpu_ptr == MAP_FAILED) return -errno;
+        va = (uint64_t)(uintptr_t)cpu_ptr;
 
         pthread_mutex_lock(&g_nv.mu);
         uint32_t hNew = ++g_nv.host_obj_enum;
@@ -721,15 +793,58 @@ static int nv_sem_wait64(volatile uint64_t *sem, uint64_t target, uint32_t timeo
     }
 }
 
-static uint64_t nv_scratch_alloc(kiln_nv_gpu *nv, uint64_t bytes, uint64_t align,
-                                 void **out_cpu) {
+static void nv_scratch_record_compute(kiln_nv_gpu *nv, uint64_t sem_val) {
+    if (sem_val > nv->scratch_seg_compute_sem[nv->scratch_seg])
+        nv->scratch_seg_compute_sem[nv->scratch_seg] = sem_val;
+}
+
+static void nv_scratch_record_copy(kiln_nv_gpu *nv, uint64_t sem_val) {
+    if (sem_val > nv->scratch_seg_copy_sem[nv->scratch_seg])
+        nv->scratch_seg_copy_sem[nv->scratch_seg] = sem_val;
+}
+
+static int nv_scratch_alloc(kiln_nv_gpu *nv, uint64_t bytes, uint64_t align,
+                            uint64_t *out_va, void **out_cpu) {
+    if (!nv || !nv->scratch_bo || bytes == 0u || bytes > NV_SCRATCH_SEG_BYTES)
+        return -ENOSPC;
+    uint32_t seg = nv->scratch_seg;
+    uint64_t seg_end = (uint64_t)(seg + 1u) * NV_SCRATCH_SEG_BYTES;
     uint64_t cur = align_up_u64(nv->scratch_cursor, align);
-    if (cur + bytes > NV_SCRATCH_RING_BYTES) {
-        cur = 0;
+    if (cur + bytes > seg_end) {
+        nv_scratch_record_compute(nv, nv->compute_timeline);
+        nv_scratch_record_copy(nv, nv->copy_timeline);
+
+        uint32_t next_seg = (seg + 1u) % NV_SCRATCH_RING_SEGS;
+        if (nv->channels_ready && nv->sem_bo && nv->sem_bo->cpu_addr) {
+            uint64_t wait_comp = nv->scratch_seg_compute_sem[next_seg];
+            if (wait_comp > 0u) {
+                volatile uint64_t *csem = (volatile uint64_t *)nv->sem_bo->cpu_addr;
+                if (__atomic_load_n(csem, __ATOMIC_ACQUIRE) < wait_comp) {
+                    nv_ring_kick(nv, &nv->compute_ch);
+                    int wrc = nv_sem_wait64(csem, wait_comp, NV_DEFAULT_WAIT_MS);
+                    if (wrc) return wrc;
+                }
+            }
+            uint64_t wait_copy = nv->scratch_seg_copy_sem[next_seg];
+            if (wait_copy > 0u) {
+                volatile uint64_t *dsem =
+                    (volatile uint64_t *)((uint8_t *)nv->sem_bo->cpu_addr + 8u);
+                if (__atomic_load_n(dsem, __ATOMIC_ACQUIRE) < wait_copy) {
+                    nv_ring_kick(nv, &nv->copy_ch);
+                    int wrc = nv_sem_wait64(dsem, wait_copy, NV_DEFAULT_WAIT_MS);
+                    if (wrc) return wrc;
+                }
+            }
+        }
+        nv->scratch_seg_compute_sem[next_seg] = 0u;
+        nv->scratch_seg_copy_sem[next_seg] = 0u;
+        nv->scratch_seg = next_seg;
+        cur = (uint64_t)next_seg * NV_SCRATCH_SEG_BYTES;
     }
     nv->scratch_cursor = cur + bytes;
+    if (out_va) *out_va = nv->scratch_bo->va + cur;
     if (out_cpu) *out_cpu = (uint8_t *)nv->scratch_bo->cpu_addr + cur;
-    return nv->scratch_bo->va + cur;
+    return 0;
 }
 
 static int nv_create_channel(kiln_nv_gpu *nv, uint64_t gpfifo_off,
@@ -855,8 +970,10 @@ static int nv_ensure_channels(kiln_nv_gpu *nv) {
     if (rc) return rc;
 
     /* Initialize COMPUTE subchannel 1 (SET_OBJECT + local/shared windows) */
+    uint64_t pb_va = 0;
     void *pb_cpu = NULL;
-    uint64_t pb_va = nv_scratch_alloc(nv, 256u, 256u, &pb_cpu);
+    rc = nv_scratch_alloc(nv, 256u, 256u, &pb_va, &pb_cpu);
+    if (rc) return rc;
     uint32_t *pb = (uint32_t *)pb_cpu;
     size_t n = 0;
     pb[n++] = KILN_NV_METHOD_HDR(KILN_NV_SUBCH_COMPUTE, KILN_NV_COMP_SET_OBJECT, 1u);
@@ -867,22 +984,29 @@ static int nv_ensure_channels(kiln_nv_gpu *nv) {
     pb[n++] = KILN_NV_METHOD_HDR(KILN_NV_SUBCH_COMPUTE, KILN_NV_COMP_SET_SHARED_MEM_WINDOW_A, 2u);
     pb[n++] = (uint32_t)(KILN_NV_SHARED_MEM_WINDOW >> 32);
     pb[n++] = (uint32_t)(KILN_NV_SHARED_MEM_WINDOW & 0xFFFFFFFFULL);
-    int rsem = kiln_nv_pb_host_sem_release(pb + n, 64u - n, nv->sem_bo->va, ++nv->compute_timeline);
+    uint64_t init_comp_sem = nv->compute_timeline + 1u;
+    int rsem = kiln_nv_pb_host_sem_release(pb + n, 64u - n, nv->sem_bo->va, init_comp_sem);
     if (rsem < 0) return rsem;
     n += (size_t)rsem;
+    nv->compute_timeline = init_comp_sem;
+    nv_scratch_record_compute(nv, init_comp_sem);
     nv_ring_submit(nv, &nv->compute_ch, pb_va, (uint32_t)n);
     rc = nv_sem_wait64((volatile uint64_t *)nv->sem_bo->cpu_addr, nv->compute_timeline, NV_DEFAULT_WAIT_MS);
     if (rc) return rc;
 
     /* Initialize COPY subchannel 4 (SET_OBJECT) */
-    pb_va = nv_scratch_alloc(nv, 256u, 256u, &pb_cpu);
+    rc = nv_scratch_alloc(nv, 256u, 256u, &pb_va, &pb_cpu);
+    if (rc) return rc;
     pb = (uint32_t *)pb_cpu;
     n = 0;
     pb[n++] = KILN_NV_METHOD_HDR(KILN_NV_SUBCH_DMA, KILN_NV_COMP_SET_OBJECT, 1u);
     pb[n++] = nv->dma_class;
-    rsem = kiln_nv_pb_host_sem_release(pb + n, 64u - n, nv->sem_bo->va + 8u, ++nv->copy_timeline);
+    uint64_t init_copy_sem = nv->copy_timeline + 1u;
+    rsem = kiln_nv_pb_host_sem_release(pb + n, 64u - n, nv->sem_bo->va + 8u, init_copy_sem);
     if (rsem < 0) return rsem;
     n += (size_t)rsem;
+    nv->copy_timeline = init_copy_sem;
+    nv_scratch_record_copy(nv, init_copy_sem);
     nv_ring_submit(nv, &nv->copy_ch, pb_va, (uint32_t)n);
     rc = nv_sem_wait64((volatile uint64_t *)((uint8_t *)nv->sem_bo->cpu_addr + 8u),
                        nv->copy_timeline, NV_DEFAULT_WAIT_MS);
@@ -911,8 +1035,10 @@ static int nv_ensure_local_mem(kiln_nv_gpu *nv, uint32_t slm_bytes) {
     if (rc) return rc;
     nv->local_mem_per_tpc = per_tpc;
 
+    uint64_t pb_va = 0;
     void *pb_cpu = NULL;
-    uint64_t pb_va = nv_scratch_alloc(nv, 256u, 256u, &pb_cpu);
+    rc = nv_scratch_alloc(nv, 256u, 256u, &pb_va, &pb_cpu);
+    if (rc) return rc;
     uint32_t *pb = (uint32_t *)pb_cpu;
     size_t n = 0;
     pb[n++] = KILN_NV_METHOD_HDR(KILN_NV_SUBCH_COMPUTE, KILN_NV_COMP_SET_LOCAL_MEM_A, 2u);
@@ -922,6 +1048,12 @@ static int nv_ensure_local_mem(kiln_nv_gpu *nv, uint32_t slm_bytes) {
     pb[n++] = 0u;
     pb[n++] = per_tpc;
     pb[n++] = 0xFFu;
+    uint64_t next_sem = nv->compute_timeline + 1u;
+    int rsem = kiln_nv_pb_host_sem_release(pb + n, 64u - n, nv->sem_bo->va, next_sem);
+    if (rsem < 0) return rsem;
+    n += (size_t)rsem;
+    nv->compute_timeline = next_sem;
+    nv_scratch_record_compute(nv, next_sem);
     nv_ring_submit(nv, &nv->compute_ch, pb_va, (uint32_t)n);
     return 0;
 }
@@ -1314,14 +1446,19 @@ int kiln_nv_copy_async(kiln_nv_gpu *nv, uint64_t dst_va, uint64_t src_va, uint64
     int rc = nv_ensure_channels(nv);
     if (rc) return rc;
 
+    uint64_t pb_va = 0;
     void *pb_cpu = NULL;
-    uint64_t pb_va = nv_scratch_alloc(nv, 1024u, 256u, &pb_cpu);
+    rc = nv_scratch_alloc(nv, 1024u, 256u, &pb_va, &pb_cpu);
+    if (rc) return rc;
     uint32_t *pb = (uint32_t *)pb_cpu;
     int n1 = kiln_nv_pb_dma_copy(pb, 200u, dst_va, src_va, bytes);
     if (n1 < 0) return n1;
+    uint64_t next_copy = nv->copy_timeline + 1u;
     int n2 = kiln_nv_pb_host_sem_release(pb + n1, 256u - (size_t)n1,
-                                         nv->sem_bo->va + 8u, ++nv->copy_timeline);
+                                         nv->sem_bo->va + 8u, next_copy);
     if (n2 < 0) return n2;
+    nv->copy_timeline = next_copy;
+    nv_scratch_record_copy(nv, next_copy);
     nv_ring_submit(nv, &nv->copy_ch, pb_va, (uint32_t)(n1 + n2));
     return 0;
 }
@@ -1339,14 +1476,19 @@ int kiln_nv_fill(kiln_nv_gpu *nv, uint64_t dst_va, uint64_t bytes, uint32_t patt
     int rc = nv_ensure_channels(nv);
     if (rc) return rc;
 
+    uint64_t pb_va = 0;
     void *pb_cpu = NULL;
-    uint64_t pb_va = nv_scratch_alloc(nv, 1024u, 256u, &pb_cpu);
+    rc = nv_scratch_alloc(nv, 1024u, 256u, &pb_va, &pb_cpu);
+    if (rc) return rc;
     uint32_t *pb = (uint32_t *)pb_cpu;
     int n1 = kiln_nv_pb_dma_fill32(pb, 200u, dst_va, bytes, pattern);
     if (n1 < 0) return n1;
+    uint64_t next_copy = nv->copy_timeline + 1u;
     int n2 = kiln_nv_pb_host_sem_release(pb + n1, 256u - (size_t)n1,
-                                         nv->sem_bo->va + 8u, ++nv->copy_timeline);
+                                         nv->sem_bo->va + 8u, next_copy);
     if (n2 < 0) return n2;
+    nv->copy_timeline = next_copy;
+    nv_scratch_record_copy(nv, next_copy);
     nv_ring_submit(nv, &nv->copy_ch, pb_va, (uint32_t)(n1 + n2));
     return nv_sem_wait64((volatile uint64_t *)((uint8_t *)nv->sem_bo->cpu_addr + 8u),
                          nv->copy_timeline, NV_DEFAULT_WAIT_MS);
@@ -1599,13 +1741,21 @@ int kiln_nv_launch_kernel_async(kiln_nv_gpu *nv, const kiln_nv_code_object *co,
     uint32_t need_cbuf = k->cbuf0_param_offset + k->cbuf0_param_size;
     if (need_cbuf < min_cbuf) need_cbuf = min_cbuf;
     uint32_t cbuf0_bytes = (uint32_t)align_up_u64(need_cbuf, KILN_NV_CBUF_ALIGN);
+    uint64_t slot_bytes = (uint64_t)cbuf0_bytes + NV_QMD_SLOT_STRIDE + 256u;
 
-    void *cbuf0_cpu = NULL, *qmd_cpu = NULL, *pb_cpu = NULL;
-    uint64_t cbuf0_va = nv_scratch_alloc(nv, cbuf0_bytes, KILN_NV_CBUF_ALIGN, &cbuf0_cpu);
-    uint64_t qmd_va   = nv_scratch_alloc(nv, NV_QMD_SLOT_STRIDE, KILN_NV_QMD_ALIGN, &qmd_cpu);
-    uint64_t pb_va    = nv_scratch_alloc(nv, 256u, 256u, &pb_cpu);
+    uint64_t slot_va = 0;
+    void *slot_cpu = NULL;
+    rc = nv_scratch_alloc(nv, slot_bytes, KILN_NV_CBUF_ALIGN, &slot_va, &slot_cpu);
+    if (rc) return rc;
 
-    uint64_t next_sem = ++nv->compute_timeline;
+    uint64_t cbuf0_va = slot_va;
+    void *cbuf0_cpu = slot_cpu;
+    uint64_t qmd_va = slot_va + cbuf0_bytes;
+    void *qmd_cpu = (uint8_t *)slot_cpu + cbuf0_bytes;
+    uint64_t pb_va = qmd_va + NV_QMD_SLOT_STRIDE;
+    void *pb_cpu = (uint8_t *)qmd_cpu + NV_QMD_SLOT_STRIDE;
+
+    uint64_t next_sem = nv->compute_timeline + 1u;
     rc = nv_populate_qmd_and_cbuf0(nv, co, kernel->kernel_index,
                                    kernel->grid_workgroups, kernel->workgroup_size,
                                    kernel->kernarg, cbuf0_va, cbuf0_cpu, cbuf0_bytes,
@@ -1613,9 +1763,12 @@ int kiln_nv_launch_kernel_async(kiln_nv_gpu *nv, const kiln_nv_code_object *co,
     if (rc) return rc;
 
     uint32_t pb_stack[64];
+    memset(pb_stack, 0, sizeof(pb_stack));
     int pb_dw = kiln_nv_pb_compute_launch(pb_stack, 64u, qmd_va, barrier != 0);
     if (pb_dw < 0) return pb_dw;
     memcpy(pb_cpu, pb_stack, (size_t)pb_dw * 4u);
+    nv->compute_timeline = next_sem;
+    nv_scratch_record_compute(nv, next_sem);
     nv_ring_enqueue(nv, &nv->compute_ch, pb_va, (uint32_t)pb_dw);
     return 0;
 }
@@ -1654,6 +1807,11 @@ int kiln_nv_graph_begin(kiln_nv_gpu *nv, kiln_nv_graph **out_graph) {
     if (nv->capturing_graph) return -EBUSY;
     kiln_nv_graph *g = calloc(1, sizeof(*g));
     if (!g) return -ENOMEM;
+    g->replay_state = calloc(1, sizeof(*g->replay_state));
+    if (!g->replay_state) {
+        free(g);
+        return -ENOMEM;
+    }
     g->nv = nv;
     nv->capturing_graph = g;
     *out_graph = g;
@@ -1744,6 +1902,22 @@ int kiln_nv_graph_replay(kiln_nv_gpu *nv, const kiln_nv_graph *g) {
     int rc = nv_ensure_channels(nv);
     if (rc) return rc;
 
+    /* Guard against back-to-back replays overwriting the tail QMD's release
+     * semaphore payload while an earlier replay is still in flight. Drain to
+     * compute_timeline rather than only last_sem_val so interleaved barrier=0
+     * launches on the shared semaphore cannot mask an in-flight graph tail. */
+    if (g->replay_state && g->replay_state->last_sem_val > 0u) {
+        uint64_t wait_val = nv->compute_timeline;
+        if (wait_val < g->replay_state->last_sem_val)
+            wait_val = g->replay_state->last_sem_val;
+        volatile uint64_t *csem = (volatile uint64_t *)nv->sem_bo->cpu_addr;
+        if (__atomic_load_n(csem, __ATOMIC_ACQUIRE) < wait_val) {
+            nv_ring_kick(nv, &nv->compute_ch);
+            rc = nv_sem_wait64(csem, wait_val, NV_DEFAULT_WAIT_MS);
+            if (rc) return rc;
+        }
+    }
+
     /* Update only the tail QMD completion semaphore payload (pure WC writes,
      * zero BAR1 reads!), then ring ONE doorbell! */
     uint64_t next_sem = ++nv->compute_timeline;
@@ -1757,6 +1931,7 @@ int kiln_nv_graph_replay(kiln_nv_gpu *nv, const kiln_nv_graph *g) {
     }
     cpu_write_barrier();
     nv_ring_submit(nv, &nv->compute_ch, g->head_pb_va, g->head_pb_dwords);
+    if (g->replay_state) g->replay_state->last_sem_val = next_sem;
     return 0;
 }
 
@@ -1767,7 +1942,19 @@ uint32_t kiln_nv_graph_count(const kiln_nv_graph *g) {
 void kiln_nv_graph_destroy(kiln_nv_graph *g) {
     if (!g) return;
     if (g->nv && g->nv->capturing_graph == g) g->nv->capturing_graph = NULL;
+    if (g->nv && g->nv->channels_ready && g->nv->sem_bo && g->nv->sem_bo->cpu_addr &&
+        g->replay_state && g->replay_state->last_sem_val > 0u) {
+        uint64_t wait_val = g->nv->compute_timeline;
+        if (wait_val < g->replay_state->last_sem_val)
+            wait_val = g->replay_state->last_sem_val;
+        volatile uint64_t *csem = (volatile uint64_t *)g->nv->sem_bo->cpu_addr;
+        if (__atomic_load_n(csem, __ATOMIC_ACQUIRE) < wait_val) {
+            nv_ring_kick(g->nv, &g->nv->compute_ch);
+            (void)nv_sem_wait64(csem, wait_val, 2000u);
+        }
+    }
     if (g->gpu_buf) kiln_nv_buffer_free(g->gpu_buf);
+    free(g->replay_state);
     free(g->nodes);
     free(g->ka_host);
     free(g);

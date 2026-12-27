@@ -150,6 +150,102 @@ static void bench_graph_512(kiln_gpu *gpu) {
     kiln_gpu_code_object_free(co);
 }
 
+static void bench_cubin_cache(kiln_gpu *gpu) {
+    const char *ptx =
+        ".version 8.8\n.target sm_121a\n.address_size 64\n"
+        ".visible .entry cache_bench_fma(.param .align 8 .b8 ka[24])\n"
+        ".maxntid 256, 1, 1\n{\n"
+        "    .reg .pred %p0;\n"
+        "    .reg .u64 %rd<4>; .reg .u32 %r<4>; .reg .f32 %f<4>;\n"
+        "    ld.param.u64 %rd0, [ka+0];\n"
+        "    ld.param.u64 %rd1, [ka+8];\n"
+        "    ld.param.u32 %r2,  [ka+16];\n"
+        "    mov.u32 %r0, %ctaid.x; shl.b32 %r0, %r0, 8; mov.u32 %r1, %tid.x; add.u32 %r0, %r0, %r1;\n"
+        "    setp.ge.u32 %p0, %r0, %r2; @%p0 bra $Ldone;\n"
+        "    mad.wide.u32 %rd2, %r0, 4, %rd0;\n"
+        "    mad.wide.u32 %rd3, %r0, 4, %rd1;\n"
+        "    ld.global.f32 %f0, [%rd2];\n"
+        "    ld.global.f32 %f1, [%rd3];\n"
+        "    mov.f32 %f2, %f0;\n"
+        "    mov.u32 %r3, 0;\n"
+        "$Lloop:\n"
+        "    setp.ge.u32 %p0, %r3, 32; @%p0 bra $Lstore;\n"
+        "    fma.rn.f32 %f2, %f2, %f1, %f0;\n"
+        "    add.u32 %r3, %r3, 1;\n"
+        "    bra $Lloop;\n"
+        "$Lstore:\n"
+        "    st.global.f32 [%rd2], %f2;\n"
+        "$Ldone:\n"
+        "    ret;\n}\n";
+    const size_t ptx_len = strlen(ptx);
+
+    char saved_env[64] = {0};
+    int had_env = 0;
+    const char *cur = getenv("KILN_NO_CUBIN_CACHE");
+    if (cur) {
+        had_env = 1;
+        snprintf(saved_env, sizeof(saved_env), "%s", cur);
+    }
+
+    printf("\n--- Kiln CUBIN Disk Cache Startup Benchmark ---\n");
+
+    /* 1. Cold JIT compile (KILN_NO_CUBIN_CACHE=1): untimed warmup removes
+     * one-time dlopen/JIT init so cold_us is consistent across invocations. */
+    (void)setenv("KILN_NO_CUBIN_CACHE", "1", 1);
+    {
+        kiln_gpu_code_object *wco = NULL;
+        if (kiln_gpu_code_object_load(gpu, ptx, ptx_len, &wco) != 0) {
+            printf("  CUBIN Cache bench: cold JIT warmup failed\n");
+            goto restore_env;
+        }
+        kiln_gpu_code_object_free(wco);
+    }
+    const int cold_iters = 3;
+    double t0 = now_us();
+    for (int i = 0; i < cold_iters; ++i) {
+        kiln_gpu_code_object *co = NULL;
+        if (kiln_gpu_code_object_load(gpu, ptx, ptx_len, &co) != 0) {
+            printf("  CUBIN Cache bench: cold JIT load failed\n");
+            goto restore_env;
+        }
+        kiln_gpu_code_object_free(co);
+    }
+    double cold_us = (now_us() - t0) / (double)cold_iters;
+
+    /* 2. Warm disk cache (populate once, then time cache hits) */
+    (void)unsetenv("KILN_NO_CUBIN_CACHE");
+    {
+        kiln_gpu_code_object *co = NULL;
+        if (kiln_gpu_code_object_load(gpu, ptx, ptx_len, &co) != 0) {
+            printf("  CUBIN Cache bench: cache populate load failed\n");
+            goto restore_env;
+        }
+        kiln_gpu_code_object_free(co);
+    }
+    const int warm_iters = 10;
+    t0 = now_us();
+    for (int i = 0; i < warm_iters; ++i) {
+        kiln_gpu_code_object *co = NULL;
+        if (kiln_gpu_code_object_load(gpu, ptx, ptx_len, &co) != 0) {
+            printf("  CUBIN Cache bench: warm cache load failed\n");
+            goto restore_env;
+        }
+        kiln_gpu_code_object_free(co);
+    }
+    double warm_us = (now_us() - t0) / (double)warm_iters;
+
+    printf("  PTX Cold JIT (no cache)       : %8.2f ms (%8.1f us)\n", cold_us / 1000.0, cold_us);
+    printf("  CUBIN Disk Cache Hit (warm)   : %8.2f ms (%8.1f us) | startup speedup: %.2fx\n",
+           warm_us / 1000.0, warm_us, warm_us > 0.0 ? (cold_us / warm_us) : 0.0);
+
+restore_env:
+    if (had_env) {
+        (void)setenv("KILN_NO_CUBIN_CACHE", saved_env, 1);
+    } else {
+        (void)unsetenv("KILN_NO_CUBIN_CACHE");
+    }
+}
+
 static void bench_bf16_gemms(kiln_gpu *gpu, kiln_ops_ctx *ops, int only_idx) {
     struct { const char *name; uint32_t m, n, k; double cuda_us; } shapes[] = {
         { "Muse-1.5 FFN Up (pp1024)",    1024, 19968,  6656,  726.11 },
@@ -240,6 +336,10 @@ static void bench_fp8_gemms(kiln_gpu *gpu, kiln_ops_ctx *ops) {
         { "NemoChonk Dense Up (pp1024)", 1024, 12288,  3072,  146.85 },
         { "Qwen4 QKV (pp1024)",          1024,  6144,  2048,   49.13 },
         { "Inkling2 FFN (pp1024)",       1024,  6912,  2304,   67.08 },
+        { "Muse-1.5 FFN Up (tg1)",          1, 19968,  6656,    0.0  },
+        { "Muse-1.5 FFN Up (tg4)",          4, 19968,  6656,    0.0  },
+        { "Muse-1.5 FFN Up (tg5)",          5, 19968,  6656,    0.0  },
+        { "NemoChonk Dense Up (tg1)",       1, 12288,  3072,    0.0  },
     };
     printf("\n--- Kiln FP8 E4M3 GEMM vs PyTorch CUDA (_scaled_mm) ---\n");
     for (size_t i = 0; i < sizeof(shapes) / sizeof(*shapes); ++i) {
@@ -247,7 +347,10 @@ static void bench_fp8_gemms(kiln_gpu *gpu, kiln_ops_ctx *ops) {
         kiln_gpu_buffer *A = alloc_vram(gpu, (uint64_t)M * K);
         kiln_gpu_buffer *B = alloc_vram(gpu, (uint64_t)N * K);
         kiln_gpu_buffer *C = alloc_vram(gpu, (uint64_t)M * N * 2u);
-        if (!A || !B || !C) continue;
+        if (!A || !B || !C) {
+            kiln_gpu_buffer_free(A); kiln_gpu_buffer_free(B); kiln_gpu_buffer_free(C);
+            continue;
+        }
         (void)kiln_gpu_fill(gpu, A, 0, (uint64_t)M * K, 0x38383838u);
         (void)kiln_gpu_fill(gpu, B, 0, (uint64_t)N * K, 0x38383838u);
 
@@ -259,7 +362,7 @@ static void bench_fp8_gemms(kiln_gpu *gpu, kiln_ops_ctx *ops) {
             kiln_gpu_buffer_free(A); kiln_gpu_buffer_free(B); kiln_gpu_buffer_free(C);
             continue;
         }
-        int iters = 20;
+        int iters = (M <= 16u) ? 50 : 20;
         for (int w = 0; w < 5; ++w)
             (void)kiln_ops_gemm_fp8(ops, A, B, C, NULL, M, N, K, 1.0f,
                                     KILN_DTYPE_BF16, KILN_EPILOGUE_NONE);
@@ -271,8 +374,14 @@ static void bench_fp8_gemms(kiln_gpu *gpu, kiln_ops_ctx *ops) {
         (void)kiln_ops_sync(ops, 30000u);
         double us = (now_us() - t0) / (double)iters;
         double tflops = (2.0 * (double)M * (double)N * (double)K) / (us * 1e-6) / 1e12;
-        printf("  %-30s: %9.2f us | %6.2f TFLOPS | vs CUDA: %.2fx (CUDA %.2f us)\n",
-               shapes[i].name, us, tflops, shapes[i].cuda_us / us, shapes[i].cuda_us);
+        double gbs = ((double)M * K + (double)N * K + 2.0 * (double)M * N) / (us * 1e-6) / 1e9;
+        if (shapes[i].cuda_us > 0.0) {
+            printf("  %-30s: %9.2f us | %6.2f TFLOPS | %7.1f GB/s | vs CUDA: %.2fx (CUDA %.2f us)\n",
+                   shapes[i].name, us, tflops, gbs, shapes[i].cuda_us / us, shapes[i].cuda_us);
+        } else {
+            printf("  %-30s: %9.2f us | %6.2f TFLOPS | %7.1f GB/s | Small-M FP8\n",
+                   shapes[i].name, us, tflops, gbs);
+        }
         kiln_gpu_buffer_free(A); kiln_gpu_buffer_free(B); kiln_gpu_buffer_free(C);
     }
 }
@@ -875,6 +984,277 @@ static void verify_fast_kernels(kiln_gpu *gpu, kiln_ops_ctx *ops) {
         free(ha); free(hb);
         kiln_gpu_buffer_free(A); kiln_gpu_buffer_free(B); kiln_gpu_buffer_free(C); kiln_gpu_buffer_free(stg);
     }
+
+    /* 8. Batched Multi-Token Speculative Decode GQA (M=4 and M=5, causal, 18Q:2KV, S=256, D=128, SK=8) */
+    for (uint32_t M = 4u; M <= 5u; ++M) {
+        uint32_t Hq = 18u, Hkv = 2u, S = 256u, D = 128u, SK = 8u;
+        size_t qn = (size_t)M * Hq * D, kvn = (size_t)Hkv * S * D;
+        size_t stg_bytes = (qn > kvn ? qn : kvn) * 4u;
+        kiln_gpu_buffer *Q  = alloc_vram(gpu, (uint64_t)qn * 4u),
+                        *K  = alloc_vram(gpu, (uint64_t)kvn * 4u),
+                        *V  = alloc_vram(gpu, (uint64_t)kvn * 4u),
+                        *PO = alloc_vram(gpu, (uint64_t)M * Hq * SK * D * 4u),
+                        *PL = alloc_vram(gpu, (uint64_t)M * Hq * SK * 4u),
+                        *O  = alloc_vram(gpu, (uint64_t)qn * 4u);
+        kiln_gpu_buffer *stg = NULL;
+        (void)kiln_gpu_buffer_alloc(gpu, (uint64_t)stg_bytes, KILN_GPU_HEAP_GTT, &stg);
+        float *fq = xmalloc(qn * 4u), *fk = xmalloc(kvn * 4u), *fv = xmalloc(kvn * 4u);
+        for (size_t i = 0; i < qn; ++i)  fq[i] = ((float)((int)((i * 7u) % 13u) - 6)) * 0.1f;
+        for (size_t i = 0; i < kvn; ++i) fk[i] = ((float)((int)((i * 5u) % 11u) - 5)) * 0.1f;
+        for (size_t i = 0; i < kvn; ++i) fv[i] = ((float)((int)((i * 3u) % 9u)  - 4)) * 0.2f;
+        void *sp = NULL;
+        if (!Q || !K || !V || !PO || !PL || !O || !stg || kiln_gpu_buffer_map(stg, &sp) != 0 || !sp) {
+            printf("  Batched GQA Decode M=%u causal   : ALLOC/MAP ERROR [FAIL]\n", M);
+            fails++;
+        } else {
+            memcpy(sp, fq, qn * 4u);  (void)kiln_gpu_copy(gpu, Q, 0, stg, 0, (uint64_t)qn * 4u);
+            memcpy(sp, fk, kvn * 4u); (void)kiln_gpu_copy(gpu, K, 0, stg, 0, (uint64_t)kvn * 4u);
+            memcpy(sp, fv, kvn * 4u); (void)kiln_gpu_copy(gpu, V, 0, stg, 0, (uint64_t)kvn * 4u);
+            int rc = kiln_ops_decode_gqa_flash_batch(ops, Q, K, V, PO, PL, O, M, Hq, Hkv, S, D, SK, 1);
+            rc |= kiln_ops_sync(ops, 10000u);
+            (void)kiln_gpu_copy(gpu, stg, 0, O, 0, (uint64_t)qn * 4u);
+            const float *fo = (const float *)sp;
+            double max_err = 0.0, scale = 1.0 / sqrt((double)D);
+            for (uint32_t m = 0; m < M; ++m) {
+                uint32_t max_pos = S - M + m;
+                for (uint32_t h = 0; h < Hq; ++h) {
+                    uint32_t hkv = h / (Hq / Hkv);
+                    double sc[256], mx = -1e30, sum = 0.0;
+                    for (uint32_t ki = 0; ki <= max_pos; ++ki) {
+                        double dot = 0.0;
+                        for (uint32_t dd = 0; dd < D; ++dd)
+                            dot += (double)fq[((size_t)m * Hq + h) * D + dd] *
+                                   (double)fk[((size_t)hkv * S + ki) * D + dd];
+                        sc[ki] = dot * scale;
+                        if (sc[ki] > mx) mx = sc[ki];
+                    }
+                    for (uint32_t ki = 0; ki <= max_pos; ++ki) { sc[ki] = exp(sc[ki] - mx); sum += sc[ki]; }
+                    for (uint32_t dd = 0; dd < D; ++dd) {
+                        double ref = 0.0;
+                        for (uint32_t ki = 0; ki <= max_pos; ++ki)
+                            ref += (sc[ki] / sum) * (double)fv[((size_t)hkv * S + ki) * D + dd];
+                        double err = fabs((double)fo[((size_t)m * Hq + h) * D + dd] - ref);
+                        if (err > max_err) max_err = err;
+                    }
+                }
+            }
+            int ok = (rc == 0 && max_err < 1e-3);
+            printf("  Batched GQA Decode M=%u causal   : max_err = %.6f [%s]\n",
+                   M, max_err, ok ? "PASS" : "FAIL");
+            if (!ok) fails++;
+        }
+        free(fq); free(fk); free(fv);
+        kiln_gpu_buffer_free(Q); kiln_gpu_buffer_free(K); kiln_gpu_buffer_free(V);
+        kiln_gpu_buffer_free(PO); kiln_gpu_buffer_free(PL); kiln_gpu_buffer_free(O);
+        kiln_gpu_buffer_free(stg);
+    }
+
+    /* 9. Fused BF16 Gate+Up+SwiGLU FFN (Small-M M=1,4,5 and Tensor Core MMA M=64) */
+    {
+        struct { uint32_t M, N, K; const char *tag; } ffn_cases[] = {
+            {  1u, 128u, 256u, "Small-M M=1" },
+            {  4u, 128u, 256u, "Small-M M=4" },
+            {  5u, 128u, 256u, "Small-M M=5" },
+            { 64u, 128u, 128u, "MMA M=64"    },
+        };
+        for (size_t ci = 0; ci < sizeof(ffn_cases) / sizeof(*ffn_cases); ++ci) {
+            uint32_t M = ffn_cases[ci].M, N = ffn_cases[ci].N, K = ffn_cases[ci].K;
+            size_t xn = (size_t)M * K, wn = (size_t)N * K, yn = (size_t)M * N;
+            size_t stg_elems = xn > wn ? xn : wn;
+            if (yn > stg_elems) stg_elems = yn;
+            kiln_gpu_buffer *X  = alloc_vram(gpu, (uint64_t)xn * 2u),
+                            *Wg = alloc_vram(gpu, (uint64_t)wn * 2u),
+                            *Wu = alloc_vram(gpu, (uint64_t)wn * 2u),
+                            *Y  = alloc_vram(gpu, (uint64_t)yn * 2u);
+            kiln_gpu_buffer *stg = NULL;
+            (void)kiln_gpu_buffer_alloc(gpu, (uint64_t)stg_elems * 2u, KILN_GPU_HEAP_GTT, &stg);
+            uint16_t *hx  = xmalloc(xn * 2u),
+                     *hwg = xmalloc(wn * 2u),
+                     *hwu = xmalloc(wn * 2u);
+            for (size_t i = 0; i < xn; ++i) hx[i]  = f32_to_bf16(((float)((int)((i * 5u) % 13u) - 6)) * 0.0625f);
+            for (size_t i = 0; i < wn; ++i) hwg[i] = f32_to_bf16(((float)((int)((i * 7u) % 11u) - 5)) * 0.0625f);
+            for (size_t i = 0; i < wn; ++i) hwu[i] = f32_to_bf16(((float)((int)((i * 3u) % 9u)  - 4)) * 0.0625f);
+            void *sp = NULL;
+            if (!X || !Wg || !Wu || !Y || !stg || kiln_gpu_buffer_map(stg, &sp) != 0 || !sp) {
+                printf("  Fused BF16 FFN %-11s      : ALLOC/MAP ERROR [FAIL]\n", ffn_cases[ci].tag);
+                fails++;
+            } else {
+                memcpy(sp, hx,  xn * 2u); (void)kiln_gpu_copy(gpu, X,  0, stg, 0, (uint64_t)xn * 2u);
+                memcpy(sp, hwg, wn * 2u); (void)kiln_gpu_copy(gpu, Wg, 0, stg, 0, (uint64_t)wn * 2u);
+                memcpy(sp, hwu, wn * 2u); (void)kiln_gpu_copy(gpu, Wu, 0, stg, 0, (uint64_t)wn * 2u);
+                int rc = kiln_ops_fused_ffn_bf16(ops, X, Wg, Wu, Y, M, N, K);
+                rc |= kiln_ops_sync(ops, 10000u);
+                (void)kiln_gpu_copy(gpu, stg, 0, Y, 0, (uint64_t)yn * 2u);
+                const uint16_t *hy = (const uint16_t *)sp;
+                double max_err = 0.0;
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t n = 0; n < N; ++n) {
+                        double g = 0.0, u = 0.0;
+                        for (uint32_t kk = 0; kk < K; ++kk) {
+                            double xv = (double)bf16_to_f32(hx[(size_t)m * K + kk]);
+                            g += xv * (double)bf16_to_f32(hwg[(size_t)n * K + kk]);
+                            u += xv * (double)bf16_to_f32(hwu[(size_t)n * K + kk]);
+                        }
+                        double ref = (g / (1.0 + exp(-g))) * u;
+                        double err = fabs((double)bf16_to_f32(hy[(size_t)m * N + n]) - ref);
+                        if (err > max_err) max_err = err;
+                    }
+                }
+                int ok = (rc == 0 && max_err < 0.05);
+                printf("  Fused BF16 FFN %-11s      : max_err = %.5f [%s]\n",
+                       ffn_cases[ci].tag, max_err, ok ? "PASS" : "FAIL");
+                if (!ok) fails++;
+            }
+            free(hx); free(hwg); free(hwu);
+            kiln_gpu_buffer_free(X); kiln_gpu_buffer_free(Wg);
+            kiln_gpu_buffer_free(Wu); kiln_gpu_buffer_free(Y);
+            kiln_gpu_buffer_free(stg);
+        }
+    }
+
+    /* 10. FP8 E4M3 Small-M Decode GEMM (M=1, 4, 5, N=128, K=256, BF16 output) */
+    {
+        static const uint8_t fp8_lut_b[9] = {
+            0x00u, 0x30u, 0x38u, 0x3cu, 0x40u, 0xb0u, 0xb8u, 0xbcu, 0xc0u
+        };
+        static const double fp8_lut_v[9] = {
+            0.0, 0.5, 1.0, 1.5, 2.0, -0.5, -1.0, -1.5, -2.0
+        };
+        const uint32_t ms[3] = { 1u, 4u, 5u };
+        const uint32_t N = 128u, K = 256u;
+        const float scale_ab = 0.0625f;
+        for (size_t mi = 0; mi < 3u; ++mi) {
+            uint32_t M = ms[mi];
+            size_t an = (size_t)M * K, bn = (size_t)N * K, cn = (size_t)M * N;
+            size_t stg_bytes = bn;
+            if (an > stg_bytes) stg_bytes = an;
+            if (cn * 2u > stg_bytes) stg_bytes = cn * 2u;
+            kiln_gpu_buffer *A = alloc_vram(gpu, (uint64_t)an),
+                            *B = alloc_vram(gpu, (uint64_t)bn),
+                            *C = alloc_vram(gpu, (uint64_t)cn * 2u);
+            kiln_gpu_buffer *stg = NULL;
+            (void)kiln_gpu_buffer_alloc(gpu, (uint64_t)stg_bytes, KILN_GPU_HEAP_GTT, &stg);
+            uint8_t *ha = xmalloc(an), *hb = xmalloc(bn);
+            uint8_t *ia = xmalloc(an), *ib = xmalloc(bn);
+            for (size_t i = 0; i < an; ++i) {
+                uint8_t idx = (uint8_t)((i * 5u + (i / 9u)) % 9u);
+                ia[i] = idx;
+                ha[i] = fp8_lut_b[idx];
+            }
+            for (size_t i = 0; i < bn; ++i) {
+                uint8_t idx = (uint8_t)((i * 7u + (i / 11u)) % 9u);
+                ib[i] = idx;
+                hb[i] = fp8_lut_b[idx];
+            }
+            void *sp = NULL;
+            if (!A || !B || !C || !stg || kiln_gpu_buffer_map(stg, &sp) != 0 || !sp) {
+                printf("  FP8 E4M3 Small-M GEMM (M=%u)     : ALLOC/MAP ERROR [FAIL]\n", M);
+                fails++;
+            } else {
+                memcpy(sp, ha, an); (void)kiln_gpu_copy(gpu, A, 0, stg, 0, (uint64_t)an);
+                memcpy(sp, hb, bn); (void)kiln_gpu_copy(gpu, B, 0, stg, 0, (uint64_t)bn);
+                int rc = kiln_ops_gemm_fp8(ops, A, B, C, NULL, M, N, K, scale_ab,
+                                           KILN_DTYPE_BF16, KILN_EPILOGUE_NONE);
+                rc |= kiln_ops_sync(ops, 10000u);
+                (void)kiln_gpu_copy(gpu, stg, 0, C, 0, (uint64_t)cn * 2u);
+                const uint16_t *hc = (const uint16_t *)sp;
+                double max_err = 0.0;
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t n = 0; n < N; ++n) {
+                        double dot = 0.0;
+                        for (uint32_t kk = 0; kk < K; ++kk)
+                            dot += fp8_lut_v[ia[(size_t)m * K + kk]] *
+                                   fp8_lut_v[ib[(size_t)n * K + kk]];
+                        double ref = dot * (double)scale_ab;
+                        double err = fabs((double)bf16_to_f32(hc[(size_t)m * N + n]) - ref);
+                        if (err > max_err) max_err = err;
+                    }
+                }
+                int ok = (rc == 0 && max_err < 0.05);
+                printf("  FP8 E4M3 Small-M GEMM (M=%u)     : max_err = %.5f [%s]\n",
+                       M, max_err, ok ? "PASS" : "FAIL");
+                if (!ok) fails++;
+            }
+            free(ha); free(hb); free(ia); free(ib);
+            kiln_gpu_buffer_free(A); kiln_gpu_buffer_free(B); kiln_gpu_buffer_free(C);
+            kiln_gpu_buffer_free(stg);
+        }
+    }
+
+    /* 11. Native Blackwell BF16-I/O MXFP4 MoE (E=4, slots=96 -> 24 tok/exp, N=64, K=128) */
+    {
+        uint32_t E = 4u, slots = 96u, N = 64u, K = 128u;
+        size_t x_bytes  = (size_t)slots * K * 2u;
+        size_t wq_bytes = (size_t)E * N * (K / 2u);
+        size_t ws_bytes = (size_t)E * N * (K / 32u);
+        size_t y_bytes  = (size_t)slots * N * 2u;
+        size_t stg_bytes = x_bytes > wq_bytes ? x_bytes : wq_bytes;
+        if (y_bytes > stg_bytes) stg_bytes = y_bytes;
+        kiln_gpu_buffer *X   = alloc_vram(gpu, (uint64_t)x_bytes),
+                        *WQ  = alloc_vram(gpu, (uint64_t)wq_bytes),
+                        *WS  = alloc_vram(gpu, (uint64_t)ws_bytes),
+                        *Y   = alloc_vram(gpu, (uint64_t)y_bytes),
+                        *off = alloc_vram(gpu, (uint64_t)(E + 1u) * 4u);
+        kiln_gpu_buffer *stg = NULL;
+        (void)kiln_gpu_buffer_alloc(gpu, (uint64_t)stg_bytes, KILN_GPU_HEAP_GTT, &stg);
+        static const float e2m1_lut[16] = {
+            0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+            -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+        };
+        uint16_t *hx = xmalloc(x_bytes);
+        uint8_t  *wq = xmalloc(wq_bytes);
+        uint8_t  *ws = xmalloc(ws_bytes);
+        uint32_t uo[5] = { 0u, 24u, 48u, 72u, 96u };
+        for (size_t i = 0; i < (size_t)slots * K; ++i)
+            hx[i] = f32_to_bf16(((float)((int)((i * 3u) % 9u) - 4)) * 0.0625f);
+        for (size_t i = 0; i < wq_bytes; ++i)
+            wq[i] = (uint8_t)(((i * 5u) & 0xFu) | (((i * 3u + 1u) & 0xFu) << 4));
+        for (size_t i = 0; i < ws_bytes; ++i)
+            ws[i] = (uint8_t)(124u + (i % 4u));
+        void *sp = NULL;
+        if (!X || !WQ || !WS || !Y || !off || !stg || kiln_gpu_buffer_map(stg, &sp) != 0 || !sp) {
+            printf("  Native MXFP4 MoE BF16-IO MMA    : ALLOC/MAP ERROR [FAIL]\n");
+            fails++;
+        } else {
+            memcpy(sp, hx, x_bytes);    (void)kiln_gpu_copy(gpu, X,   0, stg, 0, (uint64_t)x_bytes);
+            memcpy(sp, wq, wq_bytes);   (void)kiln_gpu_copy(gpu, WQ,  0, stg, 0, (uint64_t)wq_bytes);
+            memcpy(sp, ws, ws_bytes);   (void)kiln_gpu_copy(gpu, WS,  0, stg, 0, (uint64_t)ws_bytes);
+            memcpy(sp, uo, sizeof(uo)); (void)kiln_gpu_copy(gpu, off, 0, stg, 0, sizeof(uo));
+            int rc = kiln_ops_mxfp4_moe_gemm_bf16(ops, X, WQ, WS, off, Y, E, N, K);
+            rc |= kiln_ops_sync(ops, 10000u);
+            (void)kiln_gpu_copy(gpu, stg, 0, Y, 0, (uint64_t)y_bytes);
+            const uint16_t *hy = (const uint16_t *)sp;
+            double max_err = 0.0;
+            for (uint32_t e = 0; e < E; ++e) {
+                for (uint32_t s = uo[e]; s < uo[e + 1]; ++s) {
+                    for (uint32_t n = 0; n < N; ++n) {
+                        double ref = 0.0;
+                        for (uint32_t kb = 0; kb < K / 32u; ++kb) {
+                            uint32_t sb = (uint32_t)ws[(e * N + n) * (K / 32u) + kb] << 23;
+                            float sc;
+                            memcpy(&sc, &sb, 4);
+                            double bdot = 0.0;
+                            for (uint32_t p = 0; p < 16u; ++p) {
+                                uint8_t b = wq[((e * N + n) * (K / 32u) + kb) * 16u + p];
+                                bdot += (double)bf16_to_f32(hx[(size_t)s * K + kb * 32u + p * 2u])      * (double)e2m1_lut[b & 0xFu];
+                                bdot += (double)bf16_to_f32(hx[(size_t)s * K + kb * 32u + p * 2u + 1u]) * (double)e2m1_lut[(b >> 4) & 0xFu];
+                            }
+                            ref += bdot * (double)sc;
+                        }
+                        double err = fabs((double)bf16_to_f32(hy[(size_t)s * N + n]) - ref);
+                        if (err > max_err) max_err = err;
+                    }
+                }
+            }
+            int ok = (rc == 0 && max_err < 0.05);
+            printf("  Native MXFP4 MoE BF16-IO MMA    : max_err = %.5f [%s]\n",
+                   max_err, ok ? "PASS" : "FAIL");
+            if (!ok) fails++;
+        }
+        free(hx); free(wq); free(ws);
+        kiln_gpu_buffer_free(X); kiln_gpu_buffer_free(WQ); kiln_gpu_buffer_free(WS);
+        kiln_gpu_buffer_free(Y); kiln_gpu_buffer_free(off); kiln_gpu_buffer_free(stg);
+    }
     if (fails > 0) {
         fprintf(stderr, "ERROR: %d verification check(s) FAILED!\n", fails);
         exit(1);
@@ -1140,6 +1520,7 @@ static void bench_mtp_suite(kiln_gpu *gpu, kiln_ops_ctx *ops) {
 
     const uint32_t S_kv_tg = 1088u; /* midpoint of tg128 after pp1024 (1024..1152) */
     const uint32_t SK_tg   = 16u;   /* 1088 / 16 = 68 tokens/split -> optimal L2 residency */
+    const uint32_t Tmax_tg = 5u;    /* max batched speculative decode tokens (MTP-4) */
 
     /* 1. Muse-Glimmer-1.5-30B (52L Dense, H=6656, I=19968, 32Q:2KV D=128) */
     {
@@ -1160,15 +1541,13 @@ static void bench_mtp_suite(kiln_gpu *gpu, kiln_ops_ctx *ops) {
                         *V = alloc_vram(gpu, (uint64_t)Hkv * Tmax * D * 2u),
                         *AO = alloc_vram(gpu, (uint64_t)Hq * Tmax * D * 2u),
                         *LSE = alloc_vram(gpu, (uint64_t)Hq * Tmax * 4u),
-                        *G = alloc_vram(gpu, (uint64_t)Tmax * I * 2u),
-                        *U = alloc_vram(gpu, (uint64_t)Tmax * I * 2u),
                         *S = alloc_vram(gpu, (uint64_t)Tmax * I * 2u);
-        kiln_gpu_buffer *Qd = alloc_vram(gpu, (uint64_t)Hq * D * 4u),
+        kiln_gpu_buffer *Qd = alloc_vram(gpu, (uint64_t)Tmax_tg * Hq * D * 4u),
                         *Kd = alloc_vram(gpu, (uint64_t)Hkv * S_kv_tg * D * 4u),
                         *Vd = alloc_vram(gpu, (uint64_t)Hkv * S_kv_tg * D * 4u),
-                        *PO = alloc_vram(gpu, (uint64_t)Hq * SK_tg * D * 4u),
-                        *PL = alloc_vram(gpu, (uint64_t)Hq * SK_tg * 4u),
-                        *Od = alloc_vram(gpu, (uint64_t)Hq * D * 4u);
+                        *PO = alloc_vram(gpu, (uint64_t)Tmax_tg * Hq * SK_tg * D * 4u),
+                        *PL = alloc_vram(gpu, (uint64_t)Tmax_tg * Hq * SK_tg * 4u),
+                        *Od = alloc_vram(gpu, (uint64_t)Tmax_tg * Hq * D * 4u);
 
         double us_modes[4] = {0}; /* [0]=pp1024, [1]=tg1, [2]=tg4, [3]=tg5 */
         const uint32_t Ts[4] = { 1024u, 1u, 4u, 5u };
@@ -1176,20 +1555,21 @@ static void bench_mtp_suite(kiln_gpu *gpu, kiln_ops_ctx *ops) {
             uint32_t T = Ts[m];
             struct kiln_ops_gemm_desc d_qkv = { .a=XN, .b=W_qkv, .c=QKV_o, .m=T, .n=QKV, .k=H, .trans_b=1, .alpha=1.0f, .out_dtype=KILN_DTYPE_BF16 };
             struct kiln_ops_gemm_desc d_o   = { .a=AO, .b=W_o,   .c=X,     .m=T, .n=H,   .k=Hq*D, .trans_b=1, .alpha=1.0f, .out_dtype=KILN_DTYPE_BF16 };
-            struct kiln_ops_gemm_desc d_g   = { .a=XN, .b=W_g,   .c=G,     .m=T, .n=I,   .k=H, .trans_b=1, .alpha=1.0f, .out_dtype=KILN_DTYPE_BF16 };
-            struct kiln_ops_gemm_desc d_u   = { .a=XN, .b=W_u,   .c=U,     .m=T, .n=I,   .k=H, .trans_b=1, .alpha=1.0f, .out_dtype=KILN_DTYPE_BF16 };
             struct kiln_ops_gemm_desc d_d   = { .a=S,  .b=W_d,   .c=X,     .m=T, .n=H,   .k=I, .trans_b=1, .alpha=1.0f, .out_dtype=KILN_DTYPE_BF16 };
             struct kiln_ops_flash_attn_desc fa = { .q=Q, .k=K, .v=V, .o=AO, .lse=LSE, .batch=1, .heads_q=Hq, .heads_kv=Hkv, .seq_len=T, .head_dim=D, .causal=1, .sm_scale=1.0f/sqrtf((float)D), .dtype=KILN_DTYPE_BF16 };
 
             /* Warmup JIT before graph capture */
             (void)kiln_ops_rmsnorm_fwd(ops, X, W_rn, XN, NULL, T, H, 1e-5f, KILN_DTYPE_BF16);
             (void)kiln_ops_gemm_bf16(ops, &d_qkv);
-            if (T == 1024u) (void)kiln_ops_flash_attn_fwd(ops, &fa);
-            else (void)kiln_ops_decode_gqa_flash(ops, Qd, Kd, Vd, PO, PL, Od, Hq, Hkv, S_kv_tg, D, SK_tg);
+            if (T == 1024u) {
+                (void)kiln_ops_flash_attn_fwd(ops, &fa);
+            } else if (T == 1u) {
+                (void)kiln_ops_decode_gqa_flash(ops, Qd, Kd, Vd, PO, PL, Od, Hq, Hkv, S_kv_tg, D, SK_tg);
+            } else {
+                (void)kiln_ops_decode_gqa_flash_batch(ops, Qd, Kd, Vd, PO, PL, Od, T, Hq, Hkv, S_kv_tg, D, SK_tg, 1);
+            }
             (void)kiln_ops_gemm_bf16(ops, &d_o);
-            (void)kiln_ops_gemm_bf16(ops, &d_g);
-            (void)kiln_ops_gemm_bf16(ops, &d_u);
-            (void)kiln_ops_swiglu_fwd(ops, G, U, S, (uint64_t)T * I, KILN_DTYPE_BF16);
+            (void)kiln_ops_fused_ffn_bf16(ops, XN, W_g, W_u, S, T, I, H);
             (void)kiln_ops_gemm_bf16(ops, &d_d);
             (void)kiln_ops_sync(ops, 30000u);
 
@@ -1199,15 +1579,14 @@ static void bench_mtp_suite(kiln_gpu *gpu, kiln_ops_ctx *ops) {
                 (void)kiln_ops_gemm_bf16(ops, &d_qkv);
                 if (T == 1024u) {
                     (void)kiln_ops_flash_attn_fwd(ops, &fa);
+                } else if (T == 1u) {
+                    (void)kiln_ops_decode_gqa_flash(ops, Qd, Kd, Vd, PO, PL, Od, Hq, Hkv, S_kv_tg, D, SK_tg);
                 } else {
-                    for (uint32_t t = 0; t < T; ++t)
-                        (void)kiln_ops_decode_gqa_flash(ops, Qd, Kd, Vd, PO, PL, Od, Hq, Hkv, S_kv_tg, D, SK_tg);
+                    (void)kiln_ops_decode_gqa_flash_batch(ops, Qd, Kd, Vd, PO, PL, Od, T, Hq, Hkv, S_kv_tg, D, SK_tg, 1);
                 }
                 (void)kiln_ops_gemm_bf16(ops, &d_o);
                 (void)kiln_ops_rmsnorm_fwd(ops, X, W_rn, XN, NULL, T, H, 1e-5f, KILN_DTYPE_BF16);
-                (void)kiln_ops_gemm_bf16(ops, &d_g);
-                (void)kiln_ops_gemm_bf16(ops, &d_u);
-                (void)kiln_ops_swiglu_fwd(ops, G, U, S, (uint64_t)T * I, KILN_DTYPE_BF16);
+                (void)kiln_ops_fused_ffn_bf16(ops, XN, W_g, W_u, S, T, I, H);
                 (void)kiln_ops_gemm_bf16(ops, &d_d);
                 (void)kiln_gpu_graph_end(gpu, g);
                 int wu = (T == 1024u) ? 5 : 10;
@@ -1223,7 +1602,7 @@ static void bench_mtp_suite(kiln_gpu *gpu, kiln_ops_ctx *ops) {
         double tg1_ms  = us_modes[1] * (double)L * 128.0 / 1000.0;
         double mtp3_ms = (us_modes[2] * (double)L + 3.0 * us_modes[1]) * (128.0 / 2.952) / 1000.0;
         double mtp4_ms = (us_modes[3] * (double)L + 4.0 * us_modes[1]) * (128.0 / 3.362) / 1000.0;
-        printf("[Muse-1.5-30B (52L Dense)]\n");
+        printf("[Muse-1.5-30B (52L Dense, Fused BF16 FFN)]\n");
         printf("  pp1024         : %8.2f us/L | %7.2f ms | %8.1f tok/s | vs CUDA: %.2fx (CUDA 6858.0)\n",
                us_modes[0], pp_ms,   1024000.0 / pp_ms,   (1024000.0 / pp_ms) / 6858.0);
         printf("  tg128 (no MTP) : %8.2f us/L | %7.2f ms | %8.1f tok/s | vs CUDA: %.2fx (CUDA   27.7)\n",
@@ -1237,8 +1616,7 @@ static void bench_mtp_suite(kiln_gpu *gpu, kiln_ops_ctx *ops) {
         kiln_gpu_buffer_free(W_u); kiln_gpu_buffer_free(W_d); kiln_gpu_buffer_free(W_rn);
         kiln_gpu_buffer_free(X); kiln_gpu_buffer_free(XN); kiln_gpu_buffer_free(QKV_o);
         kiln_gpu_buffer_free(Q); kiln_gpu_buffer_free(K); kiln_gpu_buffer_free(V);
-        kiln_gpu_buffer_free(AO); kiln_gpu_buffer_free(LSE); kiln_gpu_buffer_free(G);
-        kiln_gpu_buffer_free(U); kiln_gpu_buffer_free(S);
+        kiln_gpu_buffer_free(AO); kiln_gpu_buffer_free(LSE); kiln_gpu_buffer_free(S);
         kiln_gpu_buffer_free(Qd); kiln_gpu_buffer_free(Kd); kiln_gpu_buffer_free(Vd);
         kiln_gpu_buffer_free(PO); kiln_gpu_buffer_free(PL); kiln_gpu_buffer_free(Od);
     }
@@ -1278,12 +1656,12 @@ static void bench_mtp_suite(kiln_gpu *gpu, kiln_ops_ctx *ops) {
                         *stok = alloc_vram(gpu, (uint64_t)slots_max * 4u);
         kiln_gpu_buffer *offs[4] = {0};
         for (int m = 0; m < 4; ++m) offs[m] = alloc_vram(gpu, (uint64_t)(E + 1u) * 4u);
-        kiln_gpu_buffer *Qd = alloc_vram(gpu, (uint64_t)Hq * D * 4u),
+        kiln_gpu_buffer *Qd = alloc_vram(gpu, (uint64_t)Tmax_tg * Hq * D * 4u),
                         *Kd = alloc_vram(gpu, (uint64_t)Hkv * S_kv_tg * D * 4u),
                         *Vd = alloc_vram(gpu, (uint64_t)Hkv * S_kv_tg * D * 4u),
-                        *PO = alloc_vram(gpu, (uint64_t)Hq * SK_tg * D * 4u),
-                        *PL = alloc_vram(gpu, (uint64_t)Hq * SK_tg * 4u),
-                        *Od = alloc_vram(gpu, (uint64_t)Hq * D * 4u);
+                        *PO = alloc_vram(gpu, (uint64_t)Tmax_tg * Hq * SK_tg * D * 4u),
+                        *PL = alloc_vram(gpu, (uint64_t)Tmax_tg * Hq * SK_tg * 4u),
+                        *Od = alloc_vram(gpu, (uint64_t)Tmax_tg * Hq * D * 4u);
 
         kiln_gpu_buffer *stg = NULL;
         (void)kiln_gpu_buffer_alloc(gpu, (uint64_t)(slots_max + E + 1u) * 4u, KILN_GPU_HEAP_GTT, &stg);
@@ -1315,8 +1693,13 @@ static void bench_mtp_suite(kiln_gpu *gpu, kiln_ops_ctx *ops) {
             /* Warmup JIT */
             (void)kiln_ops_rmsnorm_fwd(ops, X, W_rn, XN, NULL, T, H, 1e-5f, KILN_DTYPE_BF16);
             (void)kiln_ops_gemm_bf16(ops, &d_qkv);
-            if (T == 1024u) (void)kiln_ops_flash_attn_fwd(ops, &fa);
-            else (void)kiln_ops_decode_gqa_flash(ops, Qd, Kd, Vd, PO, PL, Od, Hq, Hkv, S_kv_tg, D, SK_tg);
+            if (T == 1024u) {
+                (void)kiln_ops_flash_attn_fwd(ops, &fa);
+            } else if (T == 1u) {
+                (void)kiln_ops_decode_gqa_flash(ops, Qd, Kd, Vd, PO, PL, Od, Hq, Hkv, S_kv_tg, D, SK_tg);
+            } else {
+                (void)kiln_ops_decode_gqa_flash_batch(ops, Qd, Kd, Vd, PO, PL, Od, T, Hq, Hkv, S_kv_tg, D, SK_tg, 1);
+            }
             (void)kiln_ops_gemm_bf16(ops, &d_o);
             (void)kiln_ops_grouped_moe_gemm(ops, &m_up);
             (void)kiln_ops_swiglu_fwd(ops, MY1, MY1, MY1, (uint64_t)sl * Nm, KILN_DTYPE_BF16);
@@ -1329,9 +1712,10 @@ static void bench_mtp_suite(kiln_gpu *gpu, kiln_ops_ctx *ops) {
                 (void)kiln_ops_gemm_bf16(ops, &d_qkv);
                 if (T == 1024u) {
                     (void)kiln_ops_flash_attn_fwd(ops, &fa);
+                } else if (T == 1u) {
+                    (void)kiln_ops_decode_gqa_flash(ops, Qd, Kd, Vd, PO, PL, Od, Hq, Hkv, S_kv_tg, D, SK_tg);
                 } else {
-                    for (uint32_t t = 0; t < T; ++t)
-                        (void)kiln_ops_decode_gqa_flash(ops, Qd, Kd, Vd, PO, PL, Od, Hq, Hkv, S_kv_tg, D, SK_tg);
+                    (void)kiln_ops_decode_gqa_flash_batch(ops, Qd, Kd, Vd, PO, PL, Od, T, Hq, Hkv, S_kv_tg, D, SK_tg, 1);
                 }
                 (void)kiln_ops_gemm_bf16(ops, &d_o);
                 (void)kiln_ops_rmsnorm_fwd(ops, X, W_rn, XN, NULL, T, H, 1e-5f, KILN_DTYPE_BF16);
@@ -1395,17 +1779,17 @@ static void bench_mtp_suite(kiln_gpu *gpu, kiln_ops_ctx *ops) {
                         *V = alloc_vram(gpu, (uint64_t)Hkv * Tmax * D * 2u),
                         *AO = alloc_vram(gpu, (uint64_t)Hq * Tmax * D * 2u),
                         *LSE = alloc_vram(gpu, (uint64_t)Hq * Tmax * 4u),
-                        *MX_f32  = alloc_vram(gpu, (uint64_t)slots_max * Km * 4u),
-                        *MY1_f32 = alloc_vram(gpu, (uint64_t)slots_max * Nm * 4u),
-                        *MY2_f32 = alloc_vram(gpu, (uint64_t)slots_max * Km * 4u);
+                        *MX_bf16  = alloc_vram(gpu, (uint64_t)slots_max * Km * 2u),
+                        *MY1_bf16 = alloc_vram(gpu, (uint64_t)slots_max * Nm * 2u),
+                        *MY2_bf16 = alloc_vram(gpu, (uint64_t)slots_max * Km * 2u);
         kiln_gpu_buffer *offs[4] = {0};
         for (int m = 0; m < 4; ++m) offs[m] = alloc_vram(gpu, (uint64_t)(E + 1u) * 4u);
-        kiln_gpu_buffer *Qd = alloc_vram(gpu, (uint64_t)Hq * D * 4u),
+        kiln_gpu_buffer *Qd = alloc_vram(gpu, (uint64_t)Tmax_tg * Hq * D * 4u),
                         *Kd = alloc_vram(gpu, (uint64_t)Hkv * S_kv_tg * D * 4u),
                         *Vd = alloc_vram(gpu, (uint64_t)Hkv * S_kv_tg * D * 4u),
-                        *PO = alloc_vram(gpu, (uint64_t)Hq * SK_tg * D * 4u),
-                        *PL = alloc_vram(gpu, (uint64_t)Hq * SK_tg * 4u),
-                        *Od = alloc_vram(gpu, (uint64_t)Hq * D * 4u);
+                        *PO = alloc_vram(gpu, (uint64_t)Tmax_tg * Hq * SK_tg * D * 4u),
+                        *PL = alloc_vram(gpu, (uint64_t)Tmax_tg * Hq * SK_tg * 4u),
+                        *Od = alloc_vram(gpu, (uint64_t)Tmax_tg * Hq * D * 4u);
         (void)kiln_gpu_fill(gpu, WQ_mg, 0, (uint64_t)E * Nm * (Km / 2u), 0x22222222u);
         (void)kiln_gpu_fill(gpu, WS_mg, 0, (uint64_t)E * Nm * (Km / 32u), 0x7f7f7f7fu);
         (void)kiln_gpu_fill(gpu, WQ_md, 0, (uint64_t)E * Km * (Nm / 2u), 0x22222222u);
@@ -1435,12 +1819,17 @@ static void bench_mtp_suite(kiln_gpu *gpu, kiln_ops_ctx *ops) {
 
             (void)kiln_ops_rmsnorm_fwd(ops, X, W_rn, XN, NULL, T, H, 1e-5f, KILN_DTYPE_BF16);
             (void)kiln_ops_gemm_bf16(ops, &d_qkv);
-            if (T == 1024u) (void)kiln_ops_flash_attn_fwd(ops, &fa);
-            else (void)kiln_ops_decode_gqa_flash(ops, Qd, Kd, Vd, PO, PL, Od, Hq, Hkv, S_kv_tg, D, SK_tg);
+            if (T == 1024u) {
+                (void)kiln_ops_flash_attn_fwd(ops, &fa);
+            } else if (T == 1u) {
+                (void)kiln_ops_decode_gqa_flash(ops, Qd, Kd, Vd, PO, PL, Od, Hq, Hkv, S_kv_tg, D, SK_tg);
+            } else {
+                (void)kiln_ops_decode_gqa_flash_batch(ops, Qd, Kd, Vd, PO, PL, Od, T, Hq, Hkv, S_kv_tg, D, SK_tg, 1);
+            }
             (void)kiln_ops_gemm_bf16(ops, &d_o);
-            (void)kiln_ops_mxfp4_moe_gemm(ops, MX_f32, WQ_mg, WS_mg, offs[m], MY1_f32, E, Nm, Km);
-            (void)kiln_ops_swiglu_fwd(ops, MY1_f32, MY1_f32, MY1_f32, (uint64_t)sl * Nm, KILN_DTYPE_F32);
-            (void)kiln_ops_mxfp4_moe_gemm(ops, MY1_f32, WQ_md, WS_md, offs[m], MY2_f32, E, Km, Nm);
+            (void)kiln_ops_mxfp4_moe_gemm_bf16(ops, MX_bf16, WQ_mg, WS_mg, offs[m], MY1_bf16, E, Nm, Km);
+            (void)kiln_ops_swiglu_fwd(ops, MY1_bf16, MY1_bf16, MY1_bf16, (uint64_t)sl * Nm, KILN_DTYPE_BF16);
+            (void)kiln_ops_mxfp4_moe_gemm_bf16(ops, MY1_bf16, WQ_md, WS_md, offs[m], MY2_bf16, E, Km, Nm);
             (void)kiln_ops_sync(ops, 30000u);
 
             kiln_gpu_graph *g = NULL;
@@ -1449,15 +1838,16 @@ static void bench_mtp_suite(kiln_gpu *gpu, kiln_ops_ctx *ops) {
                 (void)kiln_ops_gemm_bf16(ops, &d_qkv);
                 if (T == 1024u) {
                     (void)kiln_ops_flash_attn_fwd(ops, &fa);
+                } else if (T == 1u) {
+                    (void)kiln_ops_decode_gqa_flash(ops, Qd, Kd, Vd, PO, PL, Od, Hq, Hkv, S_kv_tg, D, SK_tg);
                 } else {
-                    for (uint32_t t = 0; t < T; ++t)
-                        (void)kiln_ops_decode_gqa_flash(ops, Qd, Kd, Vd, PO, PL, Od, Hq, Hkv, S_kv_tg, D, SK_tg);
+                    (void)kiln_ops_decode_gqa_flash_batch(ops, Qd, Kd, Vd, PO, PL, Od, T, Hq, Hkv, S_kv_tg, D, SK_tg, 1);
                 }
                 (void)kiln_ops_gemm_bf16(ops, &d_o);
                 (void)kiln_ops_rmsnorm_fwd(ops, X, W_rn, XN, NULL, T, H, 1e-5f, KILN_DTYPE_BF16);
-                (void)kiln_ops_mxfp4_moe_gemm(ops, MX_f32, WQ_mg, WS_mg, offs[m], MY1_f32, E, Nm, Km);
-                (void)kiln_ops_swiglu_fwd(ops, MY1_f32, MY1_f32, MY1_f32, (uint64_t)sl * Nm, KILN_DTYPE_F32);
-                (void)kiln_ops_mxfp4_moe_gemm(ops, MY1_f32, WQ_md, WS_md, offs[m], MY2_f32, E, Km, Nm);
+                (void)kiln_ops_mxfp4_moe_gemm_bf16(ops, MX_bf16, WQ_mg, WS_mg, offs[m], MY1_bf16, E, Nm, Km);
+                (void)kiln_ops_swiglu_fwd(ops, MY1_bf16, MY1_bf16, MY1_bf16, (uint64_t)sl * Nm, KILN_DTYPE_BF16);
+                (void)kiln_ops_mxfp4_moe_gemm_bf16(ops, MY1_bf16, WQ_md, WS_md, offs[m], MY2_bf16, E, Km, Nm);
                 (void)kiln_gpu_graph_end(gpu, g);
                 int wu = (T == 1024u) ? 3 : 10;
                 int iters = (T == 1024u) ? 10 : 50;
@@ -1472,7 +1862,7 @@ static void bench_mtp_suite(kiln_gpu *gpu, kiln_ops_ctx *ops) {
         double tg1_ms  = us_modes[1] * (double)L * 128.0 / 1000.0;
         double mtp3_ms = (us_modes[2] * (double)L + 3.0 * us_modes[1]) * (128.0 / 2.952) / 1000.0;
         double mtp4_ms = (us_modes[3] * (double)L + 4.0 * us_modes[1]) * (128.0 / 3.362) / 1000.0;
-        printf("[NemoChonk-95B-A7B (40L, 512E k=10, Native Blackwell MXFP4)]\n");
+        printf("[NemoChonk-95B-A7B (40L, 512E k=10, Native Blackwell MXFP4 BF16-IO)]\n");
         printf("  pp1024         : %8.2f us/L (E_act=%3u) | %7.2f ms | %8.1f tok/s | vs CUDA BF16: %.2fx (CUDA %7.1f)\n",
                us_modes[0], e_acts[0], pp_ms,   1024000.0 / pp_ms,   (1024000.0 / pp_ms) / cuda_bf16[0], cuda_bf16[0]);
         printf("  tg128 (no MTP) : %8.2f us/L (E_act=%3u) | %7.2f ms | %8.1f tok/s | vs CUDA BF16: %.2fx (CUDA %7.1f)\n",
@@ -1488,7 +1878,7 @@ static void bench_mtp_suite(kiln_gpu *gpu, kiln_ops_ctx *ops) {
         kiln_gpu_buffer_free(X); kiln_gpu_buffer_free(XN); kiln_gpu_buffer_free(QKV_o);
         kiln_gpu_buffer_free(Q); kiln_gpu_buffer_free(K); kiln_gpu_buffer_free(V);
         kiln_gpu_buffer_free(AO); kiln_gpu_buffer_free(LSE);
-        kiln_gpu_buffer_free(MX_f32); kiln_gpu_buffer_free(MY1_f32); kiln_gpu_buffer_free(MY2_f32);
+        kiln_gpu_buffer_free(MX_bf16); kiln_gpu_buffer_free(MY1_bf16); kiln_gpu_buffer_free(MY2_bf16);
         for (int m = 0; m < 4; ++m) kiln_gpu_buffer_free(offs[m]);
         kiln_gpu_buffer_free(Qd); kiln_gpu_buffer_free(Kd); kiln_gpu_buffer_free(Vd);
         kiln_gpu_buffer_free(PO); kiln_gpu_buffer_free(PL); kiln_gpu_buffer_free(Od);
@@ -1536,6 +1926,7 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(only, "all") == 0 || strcmp(only, "verify") == 0) verify_fast_kernels(gpu, ops);
+    if (strcmp(only, "all") == 0 || strcmp(only, "cache") == 0)  bench_cubin_cache(gpu);
     if (strcmp(only, "all") == 0 || strcmp(only, "graph") == 0)  bench_graph_512(gpu);
     if (strcmp(only, "all") == 0 || strcmp(only, "bf16") == 0)   bench_bf16_gemms(gpu, ops, -1);
     else if (strncmp(only, "bf16:", 5) == 0) bench_bf16_gemms(gpu, ops, atoi(only + 5));

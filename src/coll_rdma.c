@@ -291,6 +291,9 @@ struct ibv_api {
     int (*modify_qp)(struct kiln_ibv_qp *qp, struct kiln_ibv_qp_attr *attr, int mask);
     struct kiln_ibv_mr *(*reg_mr)(struct kiln_ibv_pd *pd, void *addr,
                                   size_t length, int access);
+    struct kiln_ibv_mr *(*reg_dmabuf_mr)(struct kiln_ibv_pd *pd, uint64_t offset,
+                                         size_t length, uint64_t iova, int fd,
+                                         int access);
     int (*dereg_mr)(struct kiln_ibv_mr *mr);
     int (*query_port)(struct kiln_ibv_context *ctx, uint8_t port_num,
                       struct kiln_ibv_port_attr *attr);
@@ -324,6 +327,11 @@ static int ibv_load_api(struct ibv_api *api) {
     LOAD_SYM(query_port, "ibv_query_port");
     LOAD_SYM(query_gid, "ibv_query_gid");
 #undef LOAD_SYM
+    /* Optional GPUDirect RDMA dma-buf MR registration (rdma-core >= v34). */
+    {
+        void *p = dlsym(api->dl, "ibv_reg_dmabuf_mr");
+        if (p) memcpy(&api->reg_dmabuf_mr, &p, sizeof(p));
+    }
     return 0;
 }
 
@@ -939,9 +947,29 @@ int kiln_coll_net_init(const struct kiln_coll_net_config *cfg,
 
         table[0].magic = COLL_NET_MAGIC;
         table[0].rank = 0u;
-        table[0].ip_be = htonl(INADDR_LOOPBACK);
         struct in_addr m_in;
-        if (inet_pton(AF_INET, cfg->master_addr, &m_in) == 1) table[0].ip_be = m_in.s_addr;
+        if (inet_pton(AF_INET, cfg->master_addr, &m_in) == 1) {
+            table[0].ip_be = m_in.s_addr;
+        } else {
+            struct addrinfo hints;
+            struct addrinfo *res = NULL;
+            memset(&hints, 0, sizeof(hints));
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_STREAM;
+            int gai_rc = getaddrinfo(cfg->master_addr, NULL, &hints, &res);
+            if (gai_rc != 0 || !res || !res->ai_addr ||
+                res->ai_addrlen < sizeof(struct sockaddr_in)) {
+                if (res) freeaddrinfo(res);
+                close(boot_fd);
+                close(p2p_listen);
+                kiln_coll_net_destroy(net);
+                return -EHOSTUNREACH;
+            }
+            struct sockaddr_in sin_m;
+            memcpy(&sin_m, res->ai_addr, sizeof(sin_m));
+            table[0].ip_be = sin_m.sin_addr.s_addr;
+            freeaddrinfo(res);
+        }
         table[0].p2p_port = p2p_port;
         table[0].has_rdma = (uint16_t)local_rdma_ok;
 
@@ -1091,6 +1119,12 @@ int kiln_coll_net_info(const kiln_coll_net *net, struct kiln_coll_net_info *out)
         snprintf(out->hca_name, sizeof(out->hca_name), "%s", net->hca_name);
     }
     return 0;
+}
+
+int kiln_coll_net_has_dmabuf_rdma(const kiln_coll_net *net) {
+    if (!net) return 0;
+    return (net->using_rdma && net->ib_ctx != NULL && net->pd != NULL &&
+            net->ibv.reg_dmabuf_mr != NULL) ? 1 : 0;
 }
 
 int kiln_coll_net_barrier(kiln_coll_net *net) {

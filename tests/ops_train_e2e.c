@@ -1,24 +1,24 @@
 /* SPDX-License-Identifier: MIT */
-/* End-to-end 2x MI325X (CDNA3) fast training, QAT, and RLVR validation test.
+/* End-to-end CDNA3 (gfx942) & NVIDIA fast training, QAT, and RLVR validation test.
  *
- * Exercises the full CDNA3 multi-GPU training, QAT, and RLVR stack purely in
- * ISO C11 (zero ROCm/HIP/LLVM/PyTorch) on live CDNA3 silicon:
- *   Phase 1: 2x GPU Data-Parallel Transformer-MoE+LoRA pre-training (40 steps)
+ * Exercises the full single- or multi-GPU training, QAT, and RLVR stack purely in
+ * ISO C11 (zero ROCm/HIP/CUDA/LLVM/PyTorch) on live CDNA3 or NVIDIA silicon:
+ *   Phase 1: 1x/2x GPU Data-Parallel Transformer-MoE+LoRA pre-training (40 steps)
  *     - GPU Embedding -> RMSNorm -> QKV BF16 GEMM -> RoPE -> GQA FlashAttention
  *       (causal + sliding window + packed doc-ID mask) -> O-proj -> Residual ->
  *       Zero-CPU-sync MoE Plan -> Grouped MoE + Fused LoRA -> SwiGLU -> MoE Down
  *       + LoRA -> Top-K Weighted Combine -> Residual -> Final RMSNorm -> Tiled
  *       Cut-Cross-Entropy (zero [T, V] HBM logits)
  *     - Full GPU backward pass + L2 gradient clipping
- *     - Direct 2x MI325X XGMI P2P gradient AllReduce (libkiln_coll)
+ *     - Direct multi-GPU P2P gradient AllReduce (libkiln_coll) when >=2 GPUs
  *     - Bit-exact hybrid optimizer (Dion3 Polar Express on Attn,
  *       4-bit ZIP-SR AdamW on MoE+LoRA, 8-bit AdamW on Emb/LM-Head, AdamW on Norms)
  *     - 2:4 Sparse FP8 SMFMAC inference verification on trained weights
  *   Phase 2: QuEST FHT + INT4 / GSQ SmoothSign QAT continuation (10 steps)
- *   Phase 3: In-VRAM BF16->Q4 repack + PM4_IB rollout decode + 8 CISPO + K3-KL
+ *   Phase 3: In-VRAM/GTT BF16->Q4 repack + captured graph rollout decode + 8 CISPO + K3-KL
  *     RLVR policy-gradient steps
  *
- * Exits 77 (CTest SKIP) on non-CDNA3 hosts. */
+ * Exits 77 (CTest SKIP) on hosts without a CDNA3 or NVIDIA GPU. */
 #define _POSIX_C_SOURCE 200809L
 #include <kiln/coll.h>
 #include <kiln/gpu.h>
@@ -96,9 +96,26 @@ static int zero_buf(kiln_gpu_buffer *b, size_t n) {
 
 static int alloc_vram(kiln_gpu *g, size_t bytes, kiln_gpu_buffer **out) {
     if (bytes < 64u) bytes = 64u;
-    int r = kiln_gpu_buffer_alloc(g, (uint64_t)bytes, KILN_GPU_HEAP_VRAM, out);
+    enum kiln_gpu_heap heap = (kiln_gpu_vendor(g) == KILN_GPU_VENDOR_NVIDIA)
+                                  ? KILN_GPU_HEAP_GTT
+                                  : KILN_GPU_HEAP_VRAM;
+    int r = kiln_gpu_buffer_alloc(g, (uint64_t)bytes, heap, out);
     if (r != 0) return r;
-    return zero_buf(*out, bytes);
+    r = zero_buf(*out, bytes);
+    if (r != 0) {
+        kiln_gpu_buffer_free(*out);
+        *out = NULL;
+        if (heap == KILN_GPU_HEAP_GTT) return r;
+        r = kiln_gpu_buffer_alloc(g, (uint64_t)bytes, KILN_GPU_HEAP_GTT, out);
+        if (r != 0) return r;
+        r = zero_buf(*out, bytes);
+        if (r != 0) {
+            kiln_gpu_buffer_free(*out);
+            *out = NULL;
+            return r;
+        }
+    }
+    return 0;
 }
 
 enum param_kind {
@@ -764,33 +781,46 @@ static int verify_bit_identical(struct rank_state *ranks, uint32_t world, const 
 }
 
 int main(void) {
-    char paths[8][64];
+    char paths[16][64];
     uint32_t ngpus = 0;
-    if (kiln_gpu_enumerate(paths, 8, &ngpus) != 0 || ngpus == 0) {
-        printf("SKIP: no AMD GPU detected\n");
+    if (kiln_gpu_enumerate(paths, 16u, &ngpus) != 0 || ngpus == 0) {
+        printf("SKIP: no supported GPU detected\n");
         return 77;
     }
+    if (ngpus > 16u) ngpus = 16u;
 
     kiln_gpu *gpus[2] = {NULL, NULL};
     uint32_t world = 0;
+    enum kiln_gpu_vendor selected_vendor = KILN_GPU_VENDOR_UNKNOWN;
     for (uint32_t i = 0; i < ngpus && world < 2u; ++i) {
         kiln_gpu *g = NULL;
-        if (kiln_gpu_open(paths[i], &g) != 0) continue;
+        if (kiln_gpu_open(paths[i], &g) != 0 || !g) continue;
+        enum kiln_gpu_vendor v = kiln_gpu_vendor(g);
+        if (v == KILN_GPU_VENDOR_NVIDIA) {
+            if (world == 0u || selected_vendor == KILN_GPU_VENDOR_NVIDIA) {
+                selected_vendor = KILN_GPU_VENDOR_NVIDIA;
+                gpus[world++] = g;
+                continue;
+            }
+            kiln_gpu_close(g);
+            continue;
+        }
         kiln_kfd *kfd = NULL;
-        if (kiln_kfd_open(NULL, kiln_gpu_fd(g), &kfd) != 0) {
+        if (kiln_kfd_open(NULL, kiln_gpu_fd(g), &kfd) != 0 || !kfd) {
             kiln_gpu_close(g);
             continue;
         }
         uint32_t gfx = kiln_kfd_gfx_version(kfd);
         kiln_kfd_close(kfd);
-        if (gfx != 90402u) {
+        if (gfx != 90402u || (world > 0u && selected_vendor != KILN_GPU_VENDOR_AMD)) {
             kiln_gpu_close(g);
             continue;
         }
+        selected_vendor = KILN_GPU_VENDOR_AMD;
         gpus[world++] = g;
     }
     if (world == 0) {
-        printf("SKIP: no CDNA3 (gfx942) GPU detected\n");
+        printf("SKIP: no CDNA3 (gfx942) or NVIDIA GPU detected\n");
         return 77;
     }
 
@@ -961,6 +991,7 @@ int main(void) {
         CHECK(kiln_ops_decode_gqa_flash(ranks[0].ops, dec_y, kv_k, kv_v, po, plse, ao,
                                           HEADS_Q, HEADS_K, SEQ_LEN, HEAD_D, 4u));
         CHECK(kiln_gpu_graph_end(gpus[0], g_roll));
+        CHECK(kiln_ops_sync(ranks[0].ops, 5000));
         for (int i = 0; i < 4; ++i) {
             CHECK(kiln_gpu_graph_replay(gpus[0], g_roll));
             CHECK(kiln_gpu_wait_idle(gpus[0], 5000));
@@ -1057,6 +1088,7 @@ int main(void) {
     for (uint32_t r = 0; r < world; ++r) free_rank(&ranks[r]);
     if (coll) kiln_coll_group_destroy(coll);
     for (uint32_t r = 0; r < world; ++r) kiln_gpu_close(gpus[r]);
-    printf("PASS: End-to-End 2x MI325X Training + QAT + RLVR Validation Succeeded!\n");
+    printf("PASS: End-to-End %ux %s Training + QAT + RLVR Validation Succeeded!\n",
+           world, selected_vendor == KILN_GPU_VENDOR_NVIDIA ? "NVIDIA" : "CDNA3");
     return 0;
 }

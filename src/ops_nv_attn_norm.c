@@ -7,13 +7,58 @@
 
 #include <stdlib.h>
 
+/* Emit cooperative load of a row of length D <= 128 into (f_lo, f_hi).
+ * Preconditions:
+ *   %p1 = is_bf16 (uniform), %p2 = (tid < D), %p3 = (tid + 64 < D)
+ *   %rd_o0 = tid * elem_bytes, %rd_o1 = (tid + 64) * elem_bytes
+ * Scratch: %rd_t0, %h0, %r_t0. */
+static void emit_nv_fa_load_d128(struct ops_sb *s, const char *base_rd,
+                                 const char *f_lo, const char *f_hi,
+                                 const char *lbl) {
+    ops_sb_add(s,
+        "    mov.f32 %s, 0F00000000; mov.f32 %s, 0F00000000;\n"
+        "    @%%p1 bra.uni $L%s_bf;\n"
+        "    add.u64 %%rd_t0, %s, %%rd_o0; @%%p2 ld.global.f32 %s, [%%rd_t0];\n"
+        "    add.u64 %%rd_t0, %s, %%rd_o1; @%%p3 ld.global.f32 %s, [%%rd_t0];\n"
+        "    bra.uni $L%s_dn;\n"
+        "$L%s_bf:\n"
+        "    add.u64 %%rd_t0, %s, %%rd_o0;\n"
+        "    @%%p2 ld.global.u16 %%h0, [%%rd_t0];\n"
+        "    @%%p2 cvt.u32.u16 %%r_t0, %%h0;\n"
+        "    @%%p2 shl.b32 %%r_t0, %%r_t0, 16;\n"
+        "    @%%p2 mov.b32 %s, %%r_t0;\n"
+        "    add.u64 %%rd_t0, %s, %%rd_o1;\n"
+        "    @%%p3 ld.global.u16 %%h0, [%%rd_t0];\n"
+        "    @%%p3 cvt.u32.u16 %%r_t0, %%h0;\n"
+        "    @%%p3 shl.b32 %%r_t0, %%r_t0, 16;\n"
+        "    @%%p3 mov.b32 %s, %%r_t0;\n"
+        "$L%s_dn:\n",
+        f_lo, f_hi, lbl,
+        base_rd, f_lo, base_rd, f_hi, lbl,
+        lbl, base_rd, f_lo, base_rd, f_hi, lbl);
+}
+
+/* Emit F32 store of a row of length D <= 128 from (f_lo, f_hi).
+ * Preconditions: %p2 = (tid < D), %p3 = (tid + 64 < D),
+ *                %rd_f0 = tid * 4, %rd_f1 = (tid + 64) * 4.
+ * Scratch: %rd_t0. */
+static void emit_nv_fa_store_d128_f32(struct ops_sb *s, const char *base_rd,
+                                      const char *f_lo, const char *f_hi) {
+    ops_sb_add(s,
+        "    add.u64 %%rd_t0, %s, %%rd_f0; @%%p2 st.global.f32 [%%rd_t0], %s;\n"
+        "    add.u64 %%rd_t0, %s, %%rd_f1; @%%p3 st.global.f32 [%%rd_t0], %s;\n",
+        base_rd, f_lo, base_rd, f_hi);
+}
+
 static char *gen_nv_flash_attn_fwd(void) {
     struct ops_sb s = {0};
     ops_nv_ptx_header(&s, "ops_flash_attn_fwd", 112u, 64u);
     ops_sb_puts(&s,
         "    .shared .align 4 .b8 _red[8];\n"
-        "    .reg .pred %p<6>, %p_rt0;\n    .reg .b16 %h<3>;\n"
-        "    .reg .u32 %r<24>, %r_rt<3>;\n    .reg .u64 %rd<12>;\n    .reg .f32 %f<14>, %f_rt0;\n"
+        "    .reg .pred %p<6>, %p_rt0;\n    .reg .b16 %h<2>;\n"
+        "    .reg .u32 %r<24>, %r_t0, %r_rt<3>;\n"
+        "    .reg .u64 %rd<14>, %rd_o0, %rd_o1, %rd_t0, %rd_rb;\n"
+        "    .reg .f32 %f<16>, %f_rt0;\n"
         "    ld.param.u64 %rd0, [ka+0];\n"   /* Q */
         "    ld.param.u64 %rd1, [ka+8];\n"   /* K */
         "    ld.param.u64 %rd2, [ka+16];\n"  /* V */
@@ -27,83 +72,73 @@ static char *gen_nv_flash_attn_fwd(void) {
         "    ld.param.u32 %r4,  [ka+100];\n" /* window_size */
         "    ld.param.f32 %f0,  [ka+104];\n" /* sm_scale */
         "    ld.param.u32 %r5,  [ka+108];\n" /* flags: bit0=bf16, bit1=causal, bit2=doc */
-        "    mov.u32 %r6, %ctaid.x;\n"       /* qi */
-        "    mov.u32 %r7, %ctaid.y;\n"       /* hq */
-        "    mov.u32 %r8, %ctaid.z;\n"       /* b */
-        "    mov.u32 %r9, %tid.x;\n"         /* tid 0..63 */
+        "    mov.u32 %r6, %ctaid.x; mov.u32 %r7, %ctaid.y;\n"
+        "    mov.u32 %r8, %ctaid.z; mov.u32 %r9, %tid.x;\n"
         "    div.u32 %r10, %r0, %r1; div.u32 %r10, %r7, %r10;\n" /* hkv */
-        "    and.b32 %r11, %r5, 1; setp.ne.u32 %p1, %r11, 0;\n"  /* bf16 */
-        "    /* q_base = ((b*Hq + hq)*S + qi)*D, kv_head_base = (b*Hkv + hkv)*S*D */\n"
-        "    mad.lo.u32 %r12, %r8, %r0, %r7; mad.lo.u32 %r13, %r12, %r2, %r6; mul.lo.u32 %r14, %r13, %r3;\n"
-        "    mad.lo.u32 %r15, %r8, %r1, %r10; mul.lo.u32 %r15, %r15, %r2; mul.lo.u32 %r15, %r15, %r3;\n"
-        "    /* Causal & window bounds [k_lo, k_hi) */\n"
+        "    and.b32 %r11, %r5, 1; setp.ne.u32 %p1, %r11, 0;\n"  /* is_bf16 */
+        "    setp.lt.u32 %p2, %r9, %r3;\n"
+        "    add.u32 %r12, %r9, 64; setp.lt.u32 %p3, %r12, %r3;\n"
+        "    shl.b32 %r13, %r3, 2; shl.b32 %r14, %r3, 1; selp.u32 %r11, %r14, %r13, %p1;\n"
+        "    cvt.u64.u32 %rd_rb, %r11;\n"
+        "    selp.u32 %r14, 2, 4, %p1;\n"
+        "    mul.wide.u32 %rd_o0, %r9, %r14; mul.wide.u32 %rd_o1, %r12, %r14;\n"
+        "    mad.lo.u32 %r13, %r8, %r0, %r7; mad.lo.u32 %r13, %r13, %r2, %r6;\n" /* q_row */
+        "    mul.wide.u32 %rd6, %r13, %r11; add.u64 %rd7, %rd4, %rd6; add.u64 %rd6, %rd0, %rd6;\n"
+        "    /* Causal & sliding window bounds [k_lo, k_hi) */\n"
         "    mov.u32 %r16, 0; mov.u32 %r17, %r2;\n"
-        "    and.b32 %r18, %r5, 2; setp.eq.u32 %p2, %r18, 0; @%p2 bra $Lnc;\n"
+        "    and.b32 %r18, %r5, 2; setp.eq.u32 %p0, %r18, 0; @%p0 bra.uni $Lnc;\n"
         "    add.u32 %r17, %r6, 1;\n"
         "$Lnc:\n"
-        "    setp.eq.u32 %p2, %r4, 0; @%p2 bra $Lnw;\n"
-        "    setp.gt.u32 %p2, %r6, %r4; @%p2 sub.u32 %r16, %r6, %r4;\n"
+        "    setp.eq.u32 %p0, %r4, 0; @%p0 bra.uni $Lnw;\n"
+        "    setp.lt.u32 %p0, %r6, %r4; @%p0 bra.uni $Lnw;\n"
+        "    sub.u32 %r16, %r6, %r4; add.u32 %r16, %r16, 1;\n"
         "$Lnw:\n"
+        "    mad.lo.u32 %r15, %r8, %r1, %r10; mad.lo.u32 %r15, %r15, %r2, %r16;\n"
+        "    mul.wide.u32 %rd8, %r15, %r11; add.u64 %rd9, %rd2, %rd8; add.u64 %rd8, %rd1, %rd8;\n"
         "    /* Doc ID for qi */\n"
-        "    mov.u32 %r19, 0; and.b32 %r18, %r5, 4; setp.eq.u32 %p3, %r18, 0; @%p3 bra $Lnd0;\n"
-        "    mad.lo.u32 %r20, %r8, %r2, %r6; mad.wide.u32 %rd6, %r20, 4, %rd3; ld.global.u32 %r19, [%rd6];\n"
-        "$Lnd0:\n"
-        "    /* Compute per-d outputs for tid (stride 64) using online softmax */\n"
-        "    mov.u32 %r21, %r9;\n" /* d */
-        "    mov.f32 %f1, 0Fff7fffff;\n" /* m = -inf */
-        "    mov.f32 %f2, 0F00000000;\n" /* l = 0 */
-        "    mov.f32 %f3, 0F00000000;\n" /* o_acc */
-        "    mov.u32 %r22, %r16;\n"      /* ki */
-        "$Lkl:\n"
-        "    setp.ge.u32 %p0, %r22, %r17; @%p0 bra $Lkld;\n"
-        "    @%p3 bra $Ldok;\n"
-        "    mad.lo.u32 %r20, %r8, %r2, %r22; mad.wide.u32 %rd6, %r20, 4, %rd3; ld.global.u32 %r23, [%rd6];\n"
-        "    setp.ne.u32 %p0, %r23, %r19; @%p0 bra $Lkn;\n"
-        "$Ldok:\n"
-        "    /* Dot Q[qi] . K[ki] cooperatively across 64 lanes */\n"
-        "    mov.f32 %f4, 0F00000000; mov.u32 %r20, %r9;\n"
-        "$Ldl:\n"
-        "    setp.ge.u32 %p0, %r20, %r3; @%p0 bra $Ldld;\n"
-        "    add.u32 %r18, %r14, %r20; mad.lo.u32 %r23, %r22, %r3, %r15; add.u32 %r23, %r23, %r20;\n"
-        "    @%p1 bra $Lqbf;\n"
-        "    mad.wide.u32 %rd7, %r18, 4, %rd0; ld.global.f32 %f5, [%rd7];\n"
-        "    mad.wide.u32 %rd8, %r23, 4, %rd1; ld.global.f32 %f6, [%rd8]; bra $Lqdp;\n"
-        "$Lqbf:\n"
-        "    mad.wide.u32 %rd7, %r18, 2, %rd0; ld.global.u16 %h0, [%rd7];\n"
-        "    cvt.u32.u16 %r18, %h0; shl.b32 %r18, %r18, 16; mov.b32 %f5, %r18;\n"
-        "    mad.wide.u32 %rd8, %r23, 2, %rd1; ld.global.u16 %h1, [%rd8];\n"
-        "    cvt.u32.u16 %r23, %h1; shl.b32 %r23, %r23, 16; mov.b32 %f6, %r23;\n"
-        "$Lqdp:\n    fma.rn.f32 %f4, %f5, %f6, %f4; add.u32 %r20, %r20, 64; bra $Ldl;\n"
-        "$Ldld:\n");
-    ops_nv_emit_wg64_sum_f32(&s, "%f4", "fas");
+        "    mov.u32 %r19, 0; mul.lo.u32 %r20, %r8, %r2;\n"
+        "    and.b32 %r18, %r5, 4; setp.ne.u32 %p4, %r18, 0; @!%p4 bra.uni $Lnd0;\n"
+        "    add.u32 %r21, %r20, %r6; mad.wide.u32 %rd10, %r21, 4, %rd3; ld.global.u32 %r19, [%rd10];\n"
+        "$Lnd0:\n");
+    emit_nv_fa_load_d128(&s, "%rd6", "%f1", "%f2", "fq");
     ops_sb_puts(&s,
-        "    mul.f32 %f4, %f4, %f0;\n" /* score */
-        "    max.f32 %f7, %f1, %f4;\n"
-        "    sub.f32 %f8, %f1, %f7; mul.f32 %f8, %f8, 0F3fb8aa3b; ex2.approx.f32 %f8, %f8;\n"
-        "    sub.f32 %f9, %f4, %f7; mul.f32 %f9, %f9, 0F3fb8aa3b; ex2.approx.f32 %f9, %f9;\n"
-        "    fma.rn.f32 %f2, %f2, %f8, %f9; mov.f32 %f1, %f7;\n"
-        "    mul.f32 %f3, %f3, %f8;\n"
-        "    setp.ge.u32 %p0, %r21, %r3; @%p0 bra $Lkn;\n"
-        "    mad.lo.u32 %r23, %r22, %r3, %r15; add.u32 %r23, %r23, %r21;\n"
-        "    @%p1 bra $Lvbf;\n"
-        "    mad.wide.u32 %rd9, %r23, 4, %rd2; ld.global.f32 %f10, [%rd9]; bra $Lvd;\n"
-        "$Lvbf:\n"
-        "    mad.wide.u32 %rd9, %r23, 2, %rd2; ld.global.u16 %h2, [%rd9];\n"
-        "    cvt.u32.u16 %r23, %h2; shl.b32 %r23, %r23, 16; mov.b32 %f10, %r23;\n"
-        "$Lvd:\n    fma.rn.f32 %f3, %f9, %f10, %f3;\n"
-        "$Lkn:\n    add.u32 %r22, %r22, 1; bra $Lkl;\n"
+        "    mov.f32 %f3, 0Fff7fffff; mov.f32 %f4, 0F00000000;\n"
+        "    mov.f32 %f5, 0F00000000; mov.f32 %f6, 0F00000000;\n"
+        "    mov.u32 %r22, %r16;\n"
+        "$Lkl:\n"
+        "    setp.ge.u32 %p0, %r22, %r17; @%p0 bra.uni $Lkld;\n"
+        "    @!%p4 bra.uni $Ldok;\n"
+        "    add.u32 %r21, %r20, %r22; mad.wide.u32 %rd10, %r21, 4, %rd3; ld.global.u32 %r23, [%rd10];\n"
+        "    setp.ne.u32 %p0, %r23, %r19; @%p0 bra.uni $Lkn;\n"
+        "$Ldok:\n");
+    emit_nv_fa_load_d128(&s, "%rd8", "%f7", "%f8", "fk");
+    emit_nv_fa_load_d128(&s, "%rd9", "%f9", "%f10", "fv");
+    ops_sb_puts(&s,
+        "    mul.f32 %f11, %f1, %f7; fma.rn.f32 %f11, %f2, %f8, %f11;\n");
+    ops_nv_emit_wg64_sum_f32(&s, "%f11", "fas");
+    ops_sb_puts(&s,
+        "    mul.f32 %f11, %f11, %f0;\n"
+        "    max.f32 %f12, %f3, %f11;\n"
+        "    sub.f32 %f13, %f3, %f12; mul.f32 %f13, %f13, 0F3fb8aa3b; ex2.approx.f32 %f13, %f13;\n"
+        "    sub.f32 %f14, %f11, %f12; mul.f32 %f14, %f14, 0F3fb8aa3b; ex2.approx.f32 %f14, %f14;\n"
+        "    fma.rn.f32 %f4, %f4, %f13, %f14; mov.f32 %f3, %f12;\n"
+        "    mul.f32 %f5, %f5, %f13; fma.rn.f32 %f5, %f14, %f9, %f5;\n"
+        "    mul.f32 %f6, %f6, %f13; fma.rn.f32 %f6, %f14, %f10, %f6;\n"
+        "$Lkn:\n"
+        "    add.u64 %rd8, %rd8, %rd_rb; add.u64 %rd9, %rd9, %rd_rb;\n"
+        "    add.u32 %r22, %r22, 1; bra.uni $Lkl;\n"
         "$Lkld:\n"
-        "    rcp.approx.f32 %f11, %f2; mul.f32 %f3, %f3, %f11;\n"
-        "    setp.ge.u32 %p0, %r21, %r3; @%p0 bra $Llse;\n"
-        "    add.u32 %r18, %r14, %r21;\n"
-        "    @%p1 bra $Lobf;\n"
-        "    mad.wide.u32 %rd10, %r18, 4, %rd4; st.global.f32 [%rd10], %f3; bra $Llse;\n"
+        "    rcp.approx.f32 %f15, %f4; mul.f32 %f5, %f5, %f15; mul.f32 %f6, %f6, %f15;\n"
+        "    @%p1 bra.uni $Lobf;\n"
+        "    add.u64 %rd_t0, %rd7, %rd_o0; @%p2 st.global.f32 [%rd_t0], %f5;\n"
+        "    add.u64 %rd_t0, %rd7, %rd_o1; @%p3 st.global.f32 [%rd_t0], %f6; bra.uni $Llse;\n"
         "$Lobf:\n"
-        "    cvt.rn.bf16.f32 %h0, %f3; mad.wide.u32 %rd10, %r18, 2, %rd4; st.global.u16 [%rd10], %h0;\n"
+        "    add.u64 %rd_t0, %rd7, %rd_o0; cvt.rn.bf16.f32 %h0, %f5; @%p2 st.global.u16 [%rd_t0], %h0;\n"
+        "    add.u64 %rd_t0, %rd7, %rd_o1; cvt.rn.bf16.f32 %h1, %f6; @%p3 st.global.u16 [%rd_t0], %h1;\n"
         "$Llse:\n"
         "    setp.ne.u32 %p0, %r9, 0; @%p0 bra $Ldone;\n"
         "    setp.eq.u64 %p0, %rd5, 0; @%p0 bra $Ldone;\n"
-        "    lg2.approx.f32 %f12, %f2; mul.f32 %f12, %f12, 0F3f317218; add.f32 %f12, %f12, %f1;\n"
+        "    lg2.approx.f32 %f12, %f4; mul.f32 %f12, %f12, 0F3f317218; add.f32 %f12, %f12, %f3;\n"
         "    mad.wide.u32 %rd11, %r13, 4, %rd5; st.global.f32 [%rd11], %f12;\n"
         "$Ldone:\n    ret;\n}\n");
     return s.err ? (ops_sb_free(&s), (char *)NULL) : s.buf;
@@ -115,145 +150,216 @@ static char *gen_nv_flash_attn_bwd(enum kiln_ops_kid kid) {
                        (kid == OPS_KID_FLASH_ATTN_BWD_DQ) ? "ops_flash_attn_bwd_dq" :
                                                             "ops_flash_attn_bwd_dkv";
     ops_nv_ptx_header(&s, name, 112u, 64u);
-    ops_sb_puts(&s,
-        "    .shared .align 4 .b8 _red[8];\n"
-        "    .reg .pred %p<6>, %p_rt0;\n    .reg .b16 %h<3>;\n"
-        "    .reg .u32 %r<24>, %r_rt<3>;\n    .reg .u64 %rd<14>;\n    .reg .f32 %f<16>, %f_rt0;\n"
-        "    ld.param.u64 %rd0, [ka+0];\n"   /* Q */
-        "    ld.param.u64 %rd1, [ka+8];\n"   /* K */
-        "    ld.param.u64 %rd2, [ka+16];\n"  /* V */
-        "    ld.param.u64 %rd3, [ka+32];\n"  /* O */
-        "    ld.param.u64 %rd4, [ka+40];\n"  /* LSE */
-        "    ld.param.u64 %rd5, [ka+48];\n"  /* dO */
-        "    ld.param.u64 %rd6, [ka+56];\n"  /* dQ */
-        "    ld.param.u64 %rd7, [ka+64];\n"  /* dK */
-        "    ld.param.u64 %rd8, [ka+72];\n"  /* dV */
-        "    ld.param.u32 %r0,  [ka+84];\n"  /* Hq */
-        "    ld.param.u32 %r1,  [ka+88];\n"  /* Hkv */
-        "    ld.param.u32 %r2,  [ka+92];\n"  /* S */
-        "    ld.param.u32 %r3,  [ka+96];\n"  /* D */
-        "    ld.param.f32 %f0,  [ka+104];\n" /* sm_scale */
-        "    ld.param.u32 %r4,  [ka+108];\n" /* flags */
-        "    mov.u32 %r5, %ctaid.x; mov.u32 %r6, %ctaid.y; mov.u32 %r7, %ctaid.z; mov.u32 %r8, %tid.x;\n"
-        "    and.b32 %r9, %r4, 1; setp.ne.u32 %p1, %r9, 0;\n");
     if (kid == OPS_KID_FLASH_ATTN_BWD_D) {
-        ops_sb_puts(&s, "    ret;\n}\n");
+        ops_sb_puts(&s,
+            "    .shared .align 4 .b8 _red[8];\n"
+            "    .reg .pred %p<3>, %p_rt0;\n    .reg .b16 %h<2>;\n"
+            "    .reg .u32 %r<16>, %r_rt<3>;\n    .reg .u64 %rd<10>;\n    .reg .f32 %f<4>, %f_rt0;\n"
+            "    ld.param.u64 %rd0, [ka+32];\n"  /* O */
+            "    ld.param.u64 %rd1, [ka+48];\n"  /* dO */
+            "    ld.param.u64 %rd2, [ka+56];\n"  /* optional out D (dq_va) */
+            "    ld.param.u32 %r0,  [ka+84];\n"  /* Hq */
+            "    ld.param.u32 %r1,  [ka+92];\n"  /* S */
+            "    ld.param.u32 %r2,  [ka+96];\n"  /* D */
+            "    ld.param.u32 %r3,  [ka+108];\n" /* flags: bit0=bf16 */
+            "    mov.u32 %r4, %ctaid.x; mov.u32 %r5, %ctaid.y;\n"
+            "    mov.u32 %r6, %ctaid.z; mov.u32 %r7, %tid.x;\n"
+            "    and.b32 %r8, %r3, 1; setp.ne.u32 %p1, %r8, 0;\n"
+            "    shl.b32 %r9, %r2, 2; shl.b32 %r10, %r2, 1; selp.u32 %r9, %r10, %r9, %p1;\n"
+            "    mad.lo.u32 %r11, %r6, %r0, %r5; mad.lo.u32 %r11, %r11, %r1, %r4;\n" /* row_idx */
+            "    mul.wide.u32 %rd3, %r11, %r9;\n"
+            "    add.u64 %rd4, %rd0, %rd3; add.u64 %rd5, %rd1, %rd3;\n" /* O_row, dO_row */
+            "    mov.f32 %f0, 0F00000000; mov.u32 %r12, %r7;\n"
+            "$Ldl:\n"
+            "    setp.ge.u32 %p0, %r12, %r2; @%p0 bra $Ldld;\n"
+            "    @%p1 bra.uni $Lbf;\n"
+            "    mad.wide.u32 %rd6, %r12, 4, %rd4; ld.global.f32 %f1, [%rd6];\n"
+            "    mad.wide.u32 %rd7, %r12, 4, %rd5; ld.global.f32 %f2, [%rd7]; bra.uni $Lfm;\n"
+            "$Lbf:\n"
+            "    mad.wide.u32 %rd6, %r12, 2, %rd4; ld.global.u16 %h0, [%rd6];\n"
+            "    cvt.u32.u16 %r13, %h0; shl.b32 %r13, %r13, 16; mov.b32 %f1, %r13;\n"
+            "    mad.wide.u32 %rd7, %r12, 2, %rd5; ld.global.u16 %h1, [%rd7];\n"
+            "    cvt.u32.u16 %r14, %h1; shl.b32 %r14, %r14, 16; mov.b32 %f2, %r14;\n"
+            "$Lfm:\n"
+            "    fma.rn.f32 %f0, %f1, %f2, %f0; add.u32 %r12, %r12, 64; bra $Ldl;\n"
+            "$Ldld:\n");
+        ops_nv_emit_wg64_sum_f32(&s, "%f0", "fbwd_d");
+        ops_sb_puts(&s,
+            "    setp.ne.u32 %p0, %r7, 0; @%p0 bra $Ldone;\n"
+            "    setp.eq.u64 %p0, %rd2, 0; @%p0 bra $Ldone;\n"
+            "    mad.wide.u32 %rd8, %r11, 4, %rd2; st.global.f32 [%rd8], %f0;\n"
+            "$Ldone:\n    ret;\n}\n");
     } else if (kid == OPS_KID_FLASH_ATTN_BWD_DQ) {
         ops_sb_puts(&s,
-            "    div.u32 %r10, %r0, %r1; div.u32 %r10, %r6, %r10;\n"
-            "    mad.lo.u32 %r11, %r7, %r0, %r6; mad.lo.u32 %r12, %r11, %r2, %r5; mul.lo.u32 %r13, %r12, %r3;\n"
-            "    mad.lo.u32 %r14, %r7, %r1, %r10; mul.lo.u32 %r14, %r14, %r2; mul.lo.u32 %r14, %r14, %r3;\n"
-            "    mad.wide.u32 %rd9, %r12, 4, %rd4; ld.global.f32 %f1, [%rd9];\n" /* lse */
-            "    /* Di = dot(dO[qi], O[qi]) */\n"
-            "    mov.f32 %f2, 0F00000000; mov.u32 %r15, %r8;\n"
-            "$Ldi:\n"
-            "    setp.ge.u32 %p0, %r15, %r3; @%p0 bra $Ldid;\n"
-            "    add.u32 %r16, %r13, %r15;\n"
-            "    @%p1 bra $Ldb;\n"
-            "    mad.wide.u32 %rd10, %r16, 4, %rd3; ld.global.f32 %f3, [%rd10];\n"
-            "    mad.wide.u32 %rd11, %r16, 4, %rd5; ld.global.f32 %f4, [%rd11]; bra $Ldd;\n"
-            "$Ldb:\n"
-            "    mad.wide.u32 %rd10, %r16, 2, %rd3; ld.global.u16 %h0, [%rd10]; cvt.u32.u16 %r17, %h0; shl.b32 %r17, %r17, 16; mov.b32 %f3, %r17;\n"
-            "    mad.wide.u32 %rd11, %r16, 2, %rd5; ld.global.u16 %h1, [%rd11]; cvt.u32.u16 %r18, %h1; shl.b32 %r18, %r18, 16; mov.b32 %f4, %r18;\n"
-            "$Ldd:\n    fma.rn.f32 %f2, %f3, %f4, %f2; add.u32 %r15, %r15, 64; bra $Ldi;\n"
-            "$Ldid:\n");
-        ops_nv_emit_wg64_sum_f32(&s, "%f2", "fbdq_d");
+            "    .shared .align 4 .b8 _red[8];\n"
+            "    .reg .pred %p<6>, %p_rt0;\n    .reg .b16 %h<2>;\n"
+            "    .reg .u32 %r<24>, %r_t0, %r_rt<3>;\n"
+            "    .reg .u64 %rd<16>, %rd_o0, %rd_o1, %rd_f0, %rd_f1, %rd_t0, %rd_rb;\n"
+            "    .reg .f32 %f<18>, %f_rt0;\n"
+            "    ld.param.u64 %rd0, [ka+0];\n"   /* Q */
+            "    ld.param.u64 %rd1, [ka+8];\n"   /* K */
+            "    ld.param.u64 %rd2, [ka+16];\n"  /* V */
+            "    ld.param.u64 %rd3, [ka+24];\n"  /* doc_ids */
+            "    ld.param.u64 %rd4, [ka+32];\n"  /* O */
+            "    ld.param.u64 %rd5, [ka+40];\n"  /* LSE */
+            "    ld.param.u64 %rd6, [ka+48];\n"  /* dO */
+            "    ld.param.u64 %rd7, [ka+56];\n"  /* dQ */
+            "    ld.param.u32 %r0,  [ka+84];\n"  /* Hq */
+            "    ld.param.u32 %r1,  [ka+88];\n"  /* Hkv */
+            "    ld.param.u32 %r2,  [ka+92];\n"  /* S */
+            "    ld.param.u32 %r3,  [ka+96];\n"  /* D */
+            "    ld.param.u32 %r4,  [ka+100];\n" /* window_size */
+            "    ld.param.f32 %f0,  [ka+104];\n" /* sm_scale */
+            "    ld.param.u32 %r5,  [ka+108];\n" /* flags: bit0=bf16, bit1=causal, bit2=doc */
+            "    mov.u32 %r6, %ctaid.x; mov.u32 %r7, %ctaid.y;\n"
+            "    mov.u32 %r8, %ctaid.z; mov.u32 %r9, %tid.x;\n"
+            "    div.u32 %r10, %r0, %r1; div.u32 %r10, %r7, %r10;\n" /* hkv */
+            "    and.b32 %r11, %r5, 1; setp.ne.u32 %p1, %r11, 0;\n"  /* is_bf16 */
+            "    setp.lt.u32 %p2, %r9, %r3;\n"
+            "    add.u32 %r12, %r9, 64; setp.lt.u32 %p3, %r12, %r3;\n"
+            "    shl.b32 %r13, %r3, 2; shl.b32 %r14, %r3, 1; selp.u32 %r11, %r14, %r13, %p1;\n"
+            "    cvt.u64.u32 %rd_rb, %r11;\n"
+            "    mul.wide.u32 %rd_f0, %r9, 4; mul.wide.u32 %rd_f1, %r12, 4;\n"
+            "    selp.u32 %r14, 2, 4, %p1;\n"
+            "    mul.wide.u32 %rd_o0, %r9, %r14; mul.wide.u32 %rd_o1, %r12, %r14;\n"
+            "    mad.lo.u32 %r15, %r8, %r0, %r7; mad.lo.u32 %r15, %r15, %r2, %r6;\n" /* q_row */
+            "    mad.wide.u32 %rd8, %r15, 4, %rd5; ld.global.f32 %f1, [%rd8];\n"     /* lse_i */
+            "    mul.wide.u32 %rd8, %r15, %r11;\n"
+            "    add.u64 %rd9, %rd0, %rd8; add.u64 %rd10, %rd4, %rd8; add.u64 %rd11, %rd6, %rd8;\n"
+            "    mul.wide.u32 %rd8, %r15, %r13; add.u64 %rd12, %rd7, %rd8;\n");      /* dQ_row */
+        emit_nv_fa_load_d128(&s, "%rd9",  "%f2", "%f3", "bq");
+        emit_nv_fa_load_d128(&s, "%rd10", "%f4", "%f5", "bo");
+        emit_nv_fa_load_d128(&s, "%rd11", "%f6", "%f7", "bdo");
         ops_sb_puts(&s,
-            "    mov.u32 %r19, %r2; and.b32 %r20, %r4, 2; setp.ne.u32 %p2, %r20, 0; @%p2 add.u32 %r19, %r5, 1;\n"
-            "    mov.f32 %f5, 0F00000000; mov.u32 %r21, 0;\n"
+            "    mul.f32 %f8, %f4, %f6; fma.rn.f32 %f8, %f5, %f7, %f8;\n");
+        ops_nv_emit_wg64_sum_f32(&s, "%f8", "fbdq_d"); /* D_i */
+        ops_sb_puts(&s,
+            "    mov.u32 %r16, 0; mov.u32 %r17, %r2;\n"
+            "    and.b32 %r18, %r5, 2; setp.eq.u32 %p0, %r18, 0; @%p0 bra.uni $Lnc;\n"
+            "    add.u32 %r17, %r6, 1;\n"
+            "$Lnc:\n"
+            "    setp.eq.u32 %p0, %r4, 0; @%p0 bra.uni $Lnw;\n"
+            "    setp.lt.u32 %p0, %r6, %r4; @%p0 bra.uni $Lnw;\n"
+            "    sub.u32 %r16, %r6, %r4; add.u32 %r16, %r16, 1;\n"
+            "$Lnw:\n"
+            "    mad.lo.u32 %r15, %r8, %r1, %r10; mad.lo.u32 %r15, %r15, %r2, %r16;\n"
+            "    mul.wide.u32 %rd8, %r15, %r11; add.u64 %rd13, %rd1, %rd8; add.u64 %rd14, %rd2, %rd8;\n"
+            "    mov.u32 %r19, 0; mul.lo.u32 %r20, %r8, %r2;\n"
+            "    and.b32 %r18, %r5, 4; setp.ne.u32 %p4, %r18, 0; @!%p4 bra.uni $Lnd0;\n"
+            "    add.u32 %r21, %r20, %r6; mad.wide.u32 %rd15, %r21, 4, %rd3; ld.global.u32 %r19, [%rd15];\n"
+            "$Lnd0:\n"
+            "    mov.f32 %f9, 0F00000000; mov.f32 %f10, 0F00000000; mov.u32 %r22, %r16;\n"
             "$Lkl:\n"
-            "    setp.ge.u32 %p0, %r21, %r19; @%p0 bra $Lkld;\n"
-            "    mov.f32 %f6, 0F00000000; mov.f32 %f7, 0F00000000; mov.u32 %r15, %r8;\n"
-            "$Ldl:\n"
-            "    setp.ge.u32 %p0, %r15, %r3; @%p0 bra $Ldld;\n"
-            "    add.u32 %r16, %r13, %r15; mad.lo.u32 %r22, %r21, %r3, %r14; add.u32 %r22, %r22, %r15;\n"
-            "    @%p1 bra $Lqbf;\n"
-            "    mad.wide.u32 %rd10, %r16, 4, %rd0; ld.global.f32 %f8, [%rd10];\n"
-            "    mad.wide.u32 %rd11, %r22, 4, %rd1; ld.global.f32 %f9, [%rd11];\n"
-            "    mad.wide.u32 %rd12, %r16, 4, %rd5; ld.global.f32 %f10, [%rd12];\n"
-            "    mad.wide.u32 %rd13, %r22, 4, %rd2; ld.global.f32 %f11, [%rd13]; bra $Ldp;\n"
-            "$Lqbf:\n"
-            "    mad.wide.u32 %rd10, %r16, 2, %rd0; ld.global.u16 %h0, [%rd10]; cvt.u32.u16 %r17, %h0; shl.b32 %r17, %r17, 16; mov.b32 %f8, %r17;\n"
-            "    mad.wide.u32 %rd11, %r22, 2, %rd1; ld.global.u16 %h1, [%rd11]; cvt.u32.u16 %r18, %h1; shl.b32 %r18, %r18, 16; mov.b32 %f9, %r18;\n"
-            "    mad.wide.u32 %rd12, %r16, 2, %rd5; ld.global.u16 %h0, [%rd12]; cvt.u32.u16 %r17, %h0; shl.b32 %r17, %r17, 16; mov.b32 %f10, %r17;\n"
-            "    mad.wide.u32 %rd13, %r22, 2, %rd2; ld.global.u16 %h1, [%rd13]; cvt.u32.u16 %r18, %h1; shl.b32 %r18, %r18, 16; mov.b32 %f11, %r18;\n"
-            "$Ldp:\n    fma.rn.f32 %f6, %f8, %f9, %f6; fma.rn.f32 %f7, %f10, %f11, %f7; add.u32 %r15, %r15, 64; bra $Ldl;\n"
-            "$Ldld:\n");
-        ops_nv_emit_wg64_sum_f32(&s, "%f6", "fbdq_s");
-        ops_nv_emit_wg64_sum_f32(&s, "%f7", "fbdq_dp");
+            "    setp.ge.u32 %p0, %r22, %r17; @%p0 bra.uni $Lkld;\n"
+            "    @!%p4 bra.uni $Ldok;\n"
+            "    add.u32 %r21, %r20, %r22; mad.wide.u32 %rd15, %r21, 4, %rd3; ld.global.u32 %r23, [%rd15];\n"
+            "    setp.ne.u32 %p0, %r23, %r19; @%p0 bra.uni $Lkn;\n"
+            "$Ldok:\n");
+        emit_nv_fa_load_d128(&s, "%rd13", "%f11", "%f12", "bk");
+        emit_nv_fa_load_d128(&s, "%rd14", "%f13", "%f14", "bv");
         ops_sb_puts(&s,
-            "    mul.f32 %f6, %f6, %f0; sub.f32 %f6, %f6, %f1; mul.f32 %f6, %f6, 0F3fb8aa3b; ex2.approx.f32 %f6, %f6;\n"
-            "    sub.f32 %f7, %f7, %f2; mul.f32 %f6, %f6, %f7; mul.f32 %f6, %f6, %f0;\n" /* dS */
-            "    setp.ge.u32 %p0, %r8, %r3; @%p0 bra $Lkn;\n"
-            "    mad.lo.u32 %r22, %r21, %r3, %r14; add.u32 %r22, %r22, %r8;\n"
-            "    @%p1 bra $Lkbf;\n"
-            "    mad.wide.u32 %rd11, %r22, 4, %rd1; ld.global.f32 %f9, [%rd11]; bra $Lkd;\n"
-            "$Lkbf:\n"
-            "    mad.wide.u32 %rd11, %r22, 2, %rd1; ld.global.u16 %h1, [%rd11]; cvt.u32.u16 %r18, %h1; shl.b32 %r18, %r18, 16; mov.b32 %f9, %r18;\n"
-            "$Lkd:\n    fma.rn.f32 %f5, %f6, %f9, %f5;\n"
-            "$Lkn:\n    add.u32 %r21, %r21, 1; bra $Lkl;\n"
-            "$Lkld:\n"
-            "    setp.ge.u32 %p0, %r8, %r3; @%p0 bra $Ldone;\n"
-            "    add.u32 %r16, %r13, %r8; mad.wide.u32 %rd10, %r16, 4, %rd6; st.global.f32 [%rd10], %f5;\n"
-            "$Ldone:\n    ret;\n}\n");
+            "    mul.f32 %f15, %f2, %f11; fma.rn.f32 %f15, %f3, %f12, %f15;\n"
+            "    mul.f32 %f16, %f6, %f13; fma.rn.f32 %f16, %f7, %f14, %f16;\n");
+        ops_nv_emit_wg64_sum_f32(&s, "%f15", "fbdq_s");
+        ops_nv_emit_wg64_sum_f32(&s, "%f16", "fbdq_dp");
+        ops_sb_puts(&s,
+            "    mul.f32 %f15, %f15, %f0; sub.f32 %f15, %f15, %f1;\n"
+            "    mul.f32 %f15, %f15, 0F3fb8aa3b; ex2.approx.f32 %f15, %f15;\n"
+            "    sub.f32 %f16, %f16, %f8; mul.f32 %f15, %f15, %f16; mul.f32 %f15, %f15, %f0;\n"
+            "    fma.rn.f32 %f9, %f15, %f11, %f9; fma.rn.f32 %f10, %f15, %f12, %f10;\n"
+            "$Lkn:\n"
+            "    add.u64 %rd13, %rd13, %rd_rb; add.u64 %rd14, %rd14, %rd_rb;\n"
+            "    add.u32 %r22, %r22, 1; bra.uni $Lkl;\n"
+            "$Lkld:\n");
+        emit_nv_fa_store_d128_f32(&s, "%rd12", "%f9", "%f10");
+        ops_sb_puts(&s, "$Ldone:\n    ret;\n}\n");
     } else {
         ops_sb_puts(&s,
-            "    div.u32 %r10, %r0, %r1;\n" /* group_size = Hq / Hkv */
-            "    mul.lo.u32 %r11, %r6, %r10;\n" /* hq0 */
-            "    mad.lo.u32 %r12, %r7, %r1, %r6; mad.lo.u32 %r13, %r12, %r2, %r5; mul.lo.u32 %r14, %r13, %r3;\n"
-            "    mov.f32 %f1, 0F00000000; mov.f32 %f2, 0F00000000;\n" /* dK, dV acc */
-            "    mov.u32 %r15, 0;\n" /* g = 0..group_size-1 */
-            "$Lgl:\n"
-            "    setp.ge.u32 %p0, %r15, %r10; @%p0 bra $Lgld;\n"
-            "    add.u32 %r16, %r11, %r15;\n" /* hq */
-            "    mov.u32 %r17, 0; and.b32 %r18, %r4, 2; setp.ne.u32 %p2, %r18, 0; @%p2 mov.u32 %r17, %r5;\n"
-            "$Lql:\n"
-            "    setp.ge.u32 %p0, %r17, %r2; @%p0 bra $Lqgn;\n"
-            "    mad.lo.u32 %r19, %r7, %r0, %r16; mad.lo.u32 %r20, %r19, %r2, %r17; mul.lo.u32 %r21, %r20, %r3;\n"
-            "    mad.wide.u32 %rd9, %r20, 4, %rd4; ld.global.f32 %f3, [%rd9];\n" /* lse */
-            "    mov.f32 %f4, 0F00000000; mov.f32 %f5, 0F00000000; mov.f32 %f6, 0F00000000; mov.u32 %r22, %r8;\n"
-            "$Ldl:\n"
-            "    setp.ge.u32 %p0, %r22, %r3; @%p0 bra $Ldld;\n"
-            "    add.u32 %r23, %r21, %r22; add.u32 %r18, %r14, %r22;\n"
-            "    @%p1 bra $Lqbf;\n"
-            "    mad.wide.u32 %rd10, %r23, 4, %rd0; ld.global.f32 %f7, [%rd10];\n"
-            "    mad.wide.u32 %rd11, %r18, 4, %rd1; ld.global.f32 %f8, [%rd11];\n"
-            "    mad.wide.u32 %rd12, %r23, 4, %rd5; ld.global.f32 %f9, [%rd12];\n"
-            "    mad.wide.u32 %rd13, %r18, 4, %rd2; ld.global.f32 %f10, [%rd13];\n"
-            "    mad.wide.u32 %rd10, %r23, 4, %rd3; ld.global.f32 %f11, [%rd10]; bra $Ldp;\n"
-            "$Lqbf:\n"
-            "    mad.wide.u32 %rd10, %r23, 2, %rd0; ld.global.u16 %h0, [%rd10]; cvt.u32.u16 %r19, %h0; shl.b32 %r19, %r19, 16; mov.b32 %f7, %r19;\n"
-            "    mad.wide.u32 %rd11, %r18, 2, %rd1; ld.global.u16 %h1, [%rd11]; cvt.u32.u16 %r19, %h1; shl.b32 %r19, %r19, 16; mov.b32 %f8, %r19;\n"
-            "    mad.wide.u32 %rd12, %r23, 2, %rd5; ld.global.u16 %h0, [%rd12]; cvt.u32.u16 %r19, %h0; shl.b32 %r19, %r19, 16; mov.b32 %f9, %r19;\n"
-            "    mad.wide.u32 %rd13, %r18, 2, %rd2; ld.global.u16 %h1, [%rd13]; cvt.u32.u16 %r19, %h1; shl.b32 %r19, %r19, 16; mov.b32 %f10, %r19;\n"
-            "    mad.wide.u32 %rd10, %r23, 2, %rd3; ld.global.u16 %h2, [%rd10]; cvt.u32.u16 %r19, %h2; shl.b32 %r19, %r19, 16; mov.b32 %f11, %r19;\n"
-            "$Ldp:\n"
-            "    fma.rn.f32 %f4, %f7, %f8, %f4; fma.rn.f32 %f5, %f9, %f10, %f5; fma.rn.f32 %f6, %f9, %f11, %f6;\n"
-            "    add.u32 %r22, %r22, 64; bra $Ldl;\n"
-            "$Ldld:\n");
-        ops_nv_emit_wg64_sum_f32(&s, "%f4", "fbkv_s");
-        ops_nv_emit_wg64_sum_f32(&s, "%f5", "fbkv_dp");
-        ops_nv_emit_wg64_sum_f32(&s, "%f6", "fbkv_di");
+            "    .shared .align 4 .b8 _red[8];\n"
+            "    .reg .pred %p<6>, %p_rt0;\n    .reg .b16 %h<2>;\n"
+            "    .reg .u32 %r<26>, %r_t0, %r_rt<3>;\n"
+            "    .reg .u64 %rd<18>, %rd_o0, %rd_o1, %rd_f0, %rd_f1, %rd_t0;\n"
+            "    .reg .f32 %f<20>, %f_rt0;\n"
+            "    ld.param.u64 %rd0, [ka+0];\n"   /* Q */
+            "    ld.param.u64 %rd1, [ka+8];\n"   /* K */
+            "    ld.param.u64 %rd2, [ka+16];\n"  /* V */
+            "    ld.param.u64 %rd3, [ka+24];\n"  /* doc_ids */
+            "    ld.param.u64 %rd4, [ka+32];\n"  /* O */
+            "    ld.param.u64 %rd5, [ka+40];\n"  /* LSE */
+            "    ld.param.u64 %rd6, [ka+48];\n"  /* dO */
+            "    ld.param.u64 %rd7, [ka+64];\n"  /* dK */
+            "    ld.param.u64 %rd8, [ka+72];\n"  /* dV */
+            "    ld.param.u32 %r0,  [ka+84];\n"  /* Hq */
+            "    ld.param.u32 %r1,  [ka+88];\n"  /* Hkv */
+            "    ld.param.u32 %r2,  [ka+92];\n"  /* S */
+            "    ld.param.u32 %r3,  [ka+96];\n"  /* D */
+            "    ld.param.u32 %r4,  [ka+100];\n" /* window_size */
+            "    ld.param.f32 %f0,  [ka+104];\n" /* sm_scale */
+            "    ld.param.u32 %r5,  [ka+108];\n" /* flags: bit0=bf16, bit1=causal, bit2=doc */
+            "    mov.u32 %r6, %ctaid.x; mov.u32 %r7, %ctaid.y;\n"
+            "    mov.u32 %r8, %ctaid.z; mov.u32 %r9, %tid.x;\n"
+            "    and.b32 %r11, %r5, 1; setp.ne.u32 %p1, %r11, 0;\n"
+            "    setp.lt.u32 %p2, %r9, %r3;\n"
+            "    add.u32 %r12, %r9, 64; setp.lt.u32 %p3, %r12, %r3;\n"
+            "    shl.b32 %r13, %r3, 2; shl.b32 %r14, %r3, 1; selp.u32 %r11, %r14, %r13, %p1;\n"
+            "    mul.wide.u32 %rd_f0, %r9, 4; mul.wide.u32 %rd_f1, %r12, 4;\n"
+            "    selp.u32 %r14, 2, 4, %p1;\n"
+            "    mul.wide.u32 %rd_o0, %r9, %r14; mul.wide.u32 %rd_o1, %r12, %r14;\n"
+            "    mad.lo.u32 %r15, %r8, %r1, %r7; mad.lo.u32 %r15, %r15, %r2, %r6;\n" /* kv_row */
+            "    mul.wide.u32 %rd9, %r15, %r11; add.u64 %rd10, %rd1, %rd9; add.u64 %rd11, %rd2, %rd9;\n"
+            "    mul.wide.u32 %rd9, %r15, %r13; add.u64 %rd12, %rd7, %rd9; add.u64 %rd13, %rd8, %rd9;\n");
+        emit_nv_fa_load_d128(&s, "%rd10", "%f2", "%f3", "kvk");
+        emit_nv_fa_load_d128(&s, "%rd11", "%f4", "%f5", "kvv");
         ops_sb_puts(&s,
-            "    mul.f32 %f4, %f4, %f0; sub.f32 %f4, %f4, %f3; mul.f32 %f4, %f4, 0F3fb8aa3b; ex2.approx.f32 %f4, %f4;\n" /* P */
-            "    sub.f32 %f5, %f5, %f6; mul.f32 %f12, %f4, %f5; mul.f32 %f12, %f12, %f0;\n" /* dS */
-            "    setp.ge.u32 %p0, %r8, %r3; @%p0 bra $Lqn;\n"
-            "    add.u32 %r23, %r21, %r8;\n"
-            "    @%p1 bra $Lxbf;\n"
-            "    mad.wide.u32 %rd10, %r23, 4, %rd0; ld.global.f32 %f7, [%rd10];\n"
-            "    mad.wide.u32 %rd12, %r23, 4, %rd5; ld.global.f32 %f9, [%rd12]; bra $Lxd;\n"
-            "$Lxbf:\n"
-            "    mad.wide.u32 %rd10, %r23, 2, %rd0; ld.global.u16 %h0, [%rd10]; cvt.u32.u16 %r19, %h0; shl.b32 %r19, %r19, 16; mov.b32 %f7, %r19;\n"
-            "    mad.wide.u32 %rd12, %r23, 2, %rd5; ld.global.u16 %h1, [%rd12]; cvt.u32.u16 %r19, %h1; shl.b32 %r19, %r19, 16; mov.b32 %f9, %r19;\n"
-            "$Lxd:\n    fma.rn.f32 %f1, %f12, %f7, %f1; fma.rn.f32 %f2, %f4, %f9, %f2;\n"
-            "$Lqn:\n    add.u32 %r17, %r17, 1; bra $Lql;\n"
-            "$Lqgn:\n   add.u32 %r15, %r15, 1; bra $Lgl;\n"
-            "$Lgld:\n"
-            "    setp.ge.u32 %p0, %r8, %r3; @%p0 bra $Ldone;\n"
-            "    add.u32 %r18, %r14, %r8;\n"
-            "    mad.wide.u32 %rd11, %r18, 4, %rd7; st.global.f32 [%rd11], %f1;\n"
-            "    mad.wide.u32 %rd12, %r18, 4, %rd8; st.global.f32 [%rd12], %f2;\n"
-            "$Ldone:\n    ret;\n}\n");
+            "    /* Attending query range [q_start, q_end) */\n"
+            "    mov.u32 %r16, 0; mov.u32 %r17, %r2;\n"
+            "    and.b32 %r18, %r5, 2; setp.ne.u32 %p0, %r18, 0; @%p0 mov.u32 %r16, %r6;\n"
+            "    setp.eq.u32 %p0, %r4, 0; @%p0 bra.uni $Lnw;\n"
+            "    setp.ge.u32 %p0, %r4, %r2; @%p0 bra.uni $Lnw;\n"
+            "    add.u32 %r18, %r6, %r4; min.u32 %r17, %r17, %r18;\n"
+            "$Lnw:\n"
+            "    mov.u32 %r19, 0; mul.lo.u32 %r20, %r8, %r2;\n"
+            "    and.b32 %r18, %r5, 4; setp.ne.u32 %p4, %r18, 0; @!%p4 bra.uni $Lnd0;\n"
+            "    add.u32 %r21, %r20, %r6; mad.wide.u32 %rd14, %r21, 4, %rd3; ld.global.u32 %r19, [%rd14];\n"
+            "$Lnd0:\n"
+            "    div.u32 %r10, %r0, %r1; mul.lo.u32 %r22, %r7, %r10; add.u32 %r23, %r22, %r10;\n"
+            "    mov.f32 %f6, 0F00000000; mov.f32 %f7, 0F00000000;\n" /* dK */
+            "    mov.f32 %f8, 0F00000000; mov.f32 %f9, 0F00000000;\n" /* dV */
+            "$Lhql:\n"
+            "    setp.ge.u32 %p0, %r22, %r23; @%p0 bra.uni $Lhqd;\n"
+            "    mov.u32 %r24, %r16;\n"
+            "$Lqil:\n"
+            "    setp.ge.u32 %p0, %r24, %r17; @%p0 bra.uni $Lqid;\n"
+            "    @!%p4 bra.uni $Ldok;\n"
+            "    add.u32 %r21, %r20, %r24; mad.wide.u32 %rd14, %r21, 4, %rd3; ld.global.u32 %r25, [%rd14];\n"
+            "    setp.ne.u32 %p0, %r25, %r19; @%p0 bra.uni $Lqin;\n"
+            "$Ldok:\n"
+            "    mad.lo.u32 %r15, %r8, %r0, %r22; mad.lo.u32 %r15, %r15, %r2, %r24;\n"
+            "    mad.wide.u32 %rd14, %r15, 4, %rd5; ld.global.f32 %f1, [%rd14];\n"
+            "    mul.wide.u32 %rd14, %r15, %r11;\n"
+            "    add.u64 %rd15, %rd0, %rd14; add.u64 %rd16, %rd4, %rd14; add.u64 %rd17, %rd6, %rd14;\n");
+        emit_nv_fa_load_d128(&s, "%rd15", "%f10", "%f11", "kvq");
+        emit_nv_fa_load_d128(&s, "%rd16", "%f12", "%f13", "kvo");
+        emit_nv_fa_load_d128(&s, "%rd17", "%f14", "%f15", "kvdo");
+        ops_sb_puts(&s,
+            "    mul.f32 %f16, %f10, %f2; fma.rn.f32 %f16, %f11, %f3, %f16;\n"
+            "    mul.f32 %f17, %f14, %f4; fma.rn.f32 %f17, %f15, %f5, %f17;\n"
+            "    mul.f32 %f18, %f14, %f12; fma.rn.f32 %f18, %f15, %f13, %f18;\n");
+        ops_nv_emit_wg64_sum_f32(&s, "%f16", "fbkv_s");
+        ops_nv_emit_wg64_sum_f32(&s, "%f17", "fbkv_dp");
+        ops_nv_emit_wg64_sum_f32(&s, "%f18", "fbkv_di");
+        ops_sb_puts(&s,
+            "    mul.f32 %f16, %f16, %f0; sub.f32 %f16, %f16, %f1;\n"
+            "    mul.f32 %f16, %f16, 0F3fb8aa3b; ex2.approx.f32 %f16, %f16;\n" /* P */
+            "    fma.rn.f32 %f8, %f16, %f14, %f8; fma.rn.f32 %f9, %f16, %f15, %f9;\n"
+            "    sub.f32 %f17, %f17, %f18; mul.f32 %f19, %f16, %f17; mul.f32 %f19, %f19, %f0;\n" /* dS */
+            "    fma.rn.f32 %f6, %f19, %f10, %f6; fma.rn.f32 %f7, %f19, %f11, %f7;\n"
+            "$Lqin:\n    add.u32 %r24, %r24, 1; bra.uni $Lqil;\n"
+            "$Lqid:\n    add.u32 %r22, %r22, 1; bra.uni $Lhql;\n"
+            "$Lhqd:\n");
+        emit_nv_fa_store_d128_f32(&s, "%rd12", "%f6", "%f7");
+        emit_nv_fa_store_d128_f32(&s, "%rd13", "%f8", "%f9");
+        ops_sb_puts(&s, "$Ldone:\n    ret;\n}\n");
     }
     return s.err ? (ops_sb_free(&s), (char *)NULL) : s.buf;
 }
@@ -361,8 +467,11 @@ static char *gen_nv_rmsnorm_bwd_dx(void) {
         "    mad.wide.u32 %rd8, %r5, 4, %rd2; ld.global.f32 %f4, [%rd8];\n"
         "$Lwd:\n"
         "    mul.f32 %f5, %f2, %f4; neg.f32 %f8, %f1; fma.rn.f32 %f5, %f8, %f3, %f5; mul.f32 %f5, %f5, %f0;\n"
-        "    mad.wide.u32 %rd9, %r6, 4, %rd4; st.global.f32 [%rd9], %f5;\n"
-        "    add.u32 %r5, %r5, 64; bra $Lw;\n"
+        "    @%p1 bra $Lsbf;\n"
+        "    mad.wide.u32 %rd9, %r6, 4, %rd4; st.global.f32 [%rd9], %f5; bra $Lwn;\n"
+        "$Lsbf:\n"
+        "    cvt.rn.bf16.f32 %h0, %f5; mad.wide.u32 %rd9, %r6, 2, %rd4; st.global.u16 [%rd9], %h0;\n"
+        "$Lwn:\n    add.u32 %r5, %r5, 64; bra $Lw;\n"
         "$Ldone:\n    ret;\n}\n");
     return s.err ? (ops_sb_free(&s), (char *)NULL) : s.buf;
 }
@@ -498,8 +607,12 @@ static char *gen_nv_act_elem(enum kiln_ops_kid kid) {
             "    mul.f32 %f5, %f0, %f4;\n" /* du = dy * silu */
             "    sub.f32 %f6, 0F3f800000, %f3; fma.rn.f32 %f6, %f4, %f6, %f3;\n" /* dsilu */
             "    mul.f32 %f7, %f0, %f2; mul.f32 %f7, %f7, %f6;\n" /* dg */
+            "    @%p1 bra $Lsbf;\n"
             "    mad.wide.u32 %rd8, %r2, 4, %rd3; st.global.f32 [%rd8], %f7;\n"
-            "    mad.wide.u32 %rd9, %r2, 4, %rd4; st.global.f32 [%rd9], %f5;\n");
+            "    mad.wide.u32 %rd9, %r2, 4, %rd4; st.global.f32 [%rd9], %f5; bra $Ldone;\n"
+            "$Lsbf:\n"
+            "    cvt.rn.bf16.f32 %h0, %f7; mad.wide.u32 %rd8, %r2, 2, %rd3; st.global.u16 [%rd8], %h0;\n"
+            "    cvt.rn.bf16.f32 %h1, %f5; mad.wide.u32 %rd9, %r2, 2, %rd4; st.global.u16 [%rd9], %h1;\n");
     } else if (kid == OPS_KID_RELU2_FWD) {
         ops_sb_puts(&s,
             "    @%p1 bra $Lbf;\n"
@@ -522,7 +635,10 @@ static char *gen_nv_act_elem(enum kiln_ops_kid kid) {
             "    mad.wide.u32 %rd6, %r2, 2, %rd1; ld.global.u16 %h1, [%rd6]; cvt.u32.u16 %r5, %h1; shl.b32 %r5, %r5, 16; mov.b32 %f1, %r5;\n"
             "$Lc:\n"
             "    max.f32 %f1, %f1, 0F00000000; mul.f32 %f2, %f1, 0F40000000; mul.f32 %f2, %f2, %f0;\n"
-            "    mad.wide.u32 %rd7, %r2, 4, %rd2; st.global.f32 [%rd7], %f2;\n");
+            "    @%p1 bra $Lsbf;\n"
+            "    mad.wide.u32 %rd7, %r2, 4, %rd2; st.global.f32 [%rd7], %f2; bra $Ldone;\n"
+            "$Lsbf:\n"
+            "    cvt.rn.bf16.f32 %h0, %f2; mad.wide.u32 %rd7, %r2, 2, %rd2; st.global.u16 [%rd7], %h0;\n");
     }
     ops_sb_puts(&s, "$Ldone:\n    ret;\n}\n");
     return s.err ? (ops_sb_free(&s), (char *)NULL) : s.buf;
@@ -684,12 +800,16 @@ static char *gen_nv_elem_arith(enum kiln_ops_kid kid) {
             "    mad.wide.u32 %rd5, %r2, 2, %rd2; st.global.u16 [%rd5], %h0;\n");
     } else if (kid == OPS_KID_ELEM_CAST) {
         ops_sb_puts(&s,
-            "    @%p1 bra $Lbf2f;\n"
-            "    mad.wide.u32 %rd3, %r2, 4, %rd0; ld.global.f32 %f2, [%rd3]; cvt.rn.bf16.f32 %h0, %f2;\n"
-            "    mad.wide.u32 %rd5, %r2, 2, %rd2; st.global.u16 [%rd5], %h0; bra $Ldone;\n"
-            "$Lbf2f:\n"
+            "    and.b32 %r6, %r1, 2; setp.ne.u32 %p2, %r6, 0;\n"
+            "    @%p1 bra $Lldbf;\n"
+            "    mad.wide.u32 %rd3, %r2, 4, %rd0; ld.global.f32 %f2, [%rd3]; bra $Lst;\n"
+            "$Lldbf:\n"
             "    mad.wide.u32 %rd3, %r2, 2, %rd0; ld.global.u16 %h0, [%rd3]; cvt.u32.u16 %r5, %h0; shl.b32 %r5, %r5, 16; mov.b32 %f2, %r5;\n"
-            "    mad.wide.u32 %rd5, %r2, 4, %rd2; st.global.f32 [%rd5], %f2;\n");
+            "$Lst:\n"
+            "    @%p2 bra $Lstbf;\n"
+            "    mad.wide.u32 %rd5, %r2, 4, %rd2; st.global.f32 [%rd5], %f2; bra $Ldone;\n"
+            "$Lstbf:\n"
+            "    cvt.rn.bf16.f32 %h0, %f2; mad.wide.u32 %rd5, %r2, 2, %rd2; st.global.u16 [%rd5], %h0;\n");
     } else {
         ops_sb_puts(&s,
             "    @%p1 bra $Lbf;\n"

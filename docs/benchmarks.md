@@ -46,11 +46,12 @@ Measured with `./build/kiln-bench --iters 1000` and `./build/kiln-coll-live-test
 | GPU chained async dispatch (512 kernels) | **2.21 µs/k** (**452k/s**) | **1.16 µs/k** (**862k/s**) | **16.00 µs/k** (63k/s) |
 | GPU QMDv5 hardware-chained graph (512 kernels) | **1.100 µs/k** (`563.40 µs`) | **0.438 µs/k** (`224.2 µs` noop / `288.8 µs` add1) | **2.324 µs/k** (`1189.71 µs`) |
 | Copy Engine 64 MiB copy | **17.78–20.42 GB/s** (unified) | **74.15 GB/s** (VRAM) | **67.73 GB/s** (VRAM) |
+| Persistent CUBIN disk cache (`kiln-nv-shootout cache`) | — | **`5.42 ms → 84.5 µs`** (**64.10×** startup) | — |
 | 2× UVM PCIe P2P 16 MiB AllReduce (`coll-live`) | — (single GB10) | — (1× GPU) | **2.20 GB/s** (`xgmi_mesh=1`, `gpu_reduce=1`) |
 
 ### Head-to-Head NVIDIA Blackwell Shootout: `kiln` (Zero `libcuda.so`) vs PyTorch `2.10.0+cu128` (RTX PRO 6000 `sm_120`)
 
-Measured back-to-back on the same **NVIDIA RTX PRO 6000 Blackwell Workstation Edition** (`sm_120`, 188 SMs, 96 GiB GDDR7 @ `~1.79 TB/s`, 128 MB L2, Driver `610.43.02`) using `./build/kiln-nv-shootout` vs stock **PyTorch `2.10.0+cu128`** (`cuBLASLt`, `F.scaled_dot_product_attention`, `torch.bmm`, `CUDA Graphs`). All fast kernels are numerically verified against CPU references (`verify` mode: `max_err = 0.00000` on GQA Decode, BF16 MoE, and MXFP4 MoE; `0.00113` on BF16 FlashAttention).
+Measured back-to-back on the same **NVIDIA RTX PRO 6000 Blackwell Workstation Edition** (`sm_120`, 188 SMs, 96 GiB GDDR7 @ `~1.79 TB/s`, 128 MB L2, Driver `610.43.02`) using `./build/kiln-nv-shootout` vs stock **PyTorch `2.10.0+cu128`** (`cuBLASLt`, `F.scaled_dot_product_attention`, `torch.bmm`, `CUDA Graphs`). All fast kernels are numerically verified against CPU references (`verify` mode: **19/19 PASS** including `max_err = 0.00000` on GQA Decode, Batched MTP GQA M=4/5, FP8 Small-M M=1/4/5, BF16 MoE, and MXFP4 MoE; `0.00006–0.00023` on Fused BF16 FFN Small-M/MMA; `0.00113` on BF16 FlashAttention; `0.00781` on BF16-I/O MXFP4 MoE), alongside **127/127 live CTests** including `ops-live` (29/29), `ops-v3-live` (9/9), `ops-train-e2e` (Phase 1 pre-training 14.33× loss drop + Phase 2 QuEST/GSQ QAT + Phase 3 in-VRAM Q4/CISPO RLVR, 3/3 bit-identical), and `coll-ipc`.
 
 #### `pp1024` & `tg128` Shootout — Without vs With MTP-3 / MTP-4 Speculative Decoding (`kiln` QMDv5 Graph vs PyTorch CUDA Graph)
 

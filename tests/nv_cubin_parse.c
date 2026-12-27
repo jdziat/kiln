@@ -137,6 +137,129 @@ int main(void) {
     CHECK(parsed.image[k->cbuf_offset[2]] == 0x50u);
 
     kiln_nv_cubin_free(&parsed);
+
+    /* 3. Malformed CUBIN with unterminated .strtab, out-of-bounds st_name,
+     *    and UINT32_MAX sym_idx in .nv.info: must handle cleanly without OOB. */
+    {
+        const char m_shstr[] =
+            "\0"
+            ".shstrtab\0"
+            ".text.safe_k\0"
+            ".symtab\0"
+            ".strtab\0"
+            ".nv.info\0";
+        uint32_t o_shstr  = 1u;
+        uint32_t o_text   = 11u;
+        uint32_t o_symtab = 24u;
+        uint32_t o_strtab = 32u;
+        uint32_t o_info   = 40u;
+
+        /* 2 ELF64 symbols (24 bytes each):
+         *   sym[0]: st_name = 0 (points to unterminated strtab filled with 'A')
+         *   sym[1]: st_name = 9999 (out-of-bounds beyond strtab_sz) */
+        uint8_t symtab[48];
+        memset(symtab, 0, sizeof(symtab));
+        wr32(symtab + 0, 0u);
+        wr32(symtab + 24, 9999u);
+
+        /* .nv.info: EIATTR_REGCOUNT for sym 0 (unterminated), sym 1 (OOB st_name),
+         * and sym UINT32_MAX (overflow guard); EIATTR_MIN_STACK_SIZE for sym 0. */
+        uint8_t minfo[64];
+        memset(minfo, 0, sizeof(minfo));
+        size_t mp = 0;
+        /* REGCOUNT sym=0 */
+        minfo[mp++] = 4; minfo[mp++] = 0x2F; wr16(minfo + mp, 8); mp += 2;
+        wr32(minfo + mp, 0u); wr32(minfo + mp + 4, 40u); mp += 8;
+        /* REGCOUNT sym=1 (OOB st_name) */
+        minfo[mp++] = 4; minfo[mp++] = 0x2F; wr16(minfo + mp, 8); mp += 2;
+        wr32(minfo + mp, 1u); wr32(minfo + mp + 4, 48u); mp += 8;
+        /* REGCOUNT sym=UINT32_MAX (uint32 wraparound guard) */
+        minfo[mp++] = 4; minfo[mp++] = 0x2F; wr16(minfo + mp, 8); mp += 2;
+        wr32(minfo + mp, 0xFFFFFFFFu); wr32(minfo + mp + 4, 64u); mp += 8;
+        /* MIN_STACK_SIZE sym=0 (unterminated strtab) */
+        minfo[mp++] = 4; minfo[mp++] = 0x12; wr16(minfo + mp, 8); mp += 2;
+        wr32(minfo + mp, 0u); wr32(minfo + mp + 4, 128u); mp += 8;
+
+        /* Exact-sized heap allocation with unterminated .strtab at the very end
+         * so ASan immediately detects any 1-byte over-read. */
+        size_t shoff = 512u;
+        size_t strtab_off = shoff + 6u * 64u;
+        size_t strtab_sz = 16u;
+        size_t total_sz = strtab_off + strtab_sz;
+        uint8_t *melf = calloc(1u, total_sz);
+        CHECK(melf != NULL);
+
+        melf[0] = 0x7F; melf[1] = 'E'; melf[2] = 'L'; melf[3] = 'F';
+        melf[4] = 2; melf[5] = 1; melf[6] = 1;
+        wr16(melf + 16, 2);
+        wr16(melf + 18, 0xBE);
+        wr32(melf + 20, 1);
+        wr64(melf + 40, shoff);
+        wr32(melf + 48, 121u);
+        wr16(melf + 52, 64);
+        wr16(melf + 58, 64);
+        wr16(melf + 60, 6);
+        wr16(melf + 62, 1);
+
+        memcpy(melf + 128, m_shstr, sizeof(m_shstr));
+        memset(melf + 256, 0x90, 32u);
+        memcpy(melf + 320, symtab, sizeof(symtab));
+        memcpy(melf + 384, minfo, mp);
+        /* Fill .strtab with non-NUL bytes right up to end of heap allocation */
+        memset(melf + strtab_off, 'A', strtab_sz);
+
+        uint8_t *msh = melf + shoff;
+        write_shdr(msh + 0 * 64, 0,        0, 0, 0,          0,               0, 0, 0,  0);
+        write_shdr(msh + 1 * 64, o_shstr,  3, 0, 128,        sizeof(m_shstr), 0, 0, 1,  0);
+        write_shdr(msh + 2 * 64, o_text,   1, 6, 256,        32,              0, (16u << 24), 128, 0);
+        write_shdr(msh + 3 * 64, o_symtab, 2, 0, 320,        sizeof(symtab),  4, 0, 8,  24);
+        write_shdr(msh + 4 * 64, o_strtab, 3, 0, strtab_off, strtab_sz,       0, 0, 1,  0);
+        write_shdr(msh + 5 * 64, o_info,   1, 0, 384,        mp,              0, 0, 4,  0);
+
+        struct kiln_nv_cubin mparsed;
+        CHECK(kiln_nv_cubin_parse(melf, total_sz, &mparsed) == 0);
+        CHECK(mparsed.kernel_count == 1u);
+        CHECK(strcmp(mparsed.kernels[0].name, "safe_k") == 0);
+        CHECK(mparsed.kernels[0].reg_count == 16u);
+        kiln_nv_cubin_free(&mparsed);
+        free(melf);
+    }
+
+    /* 4. Malformed CUBIN with unterminated .shstrtab at the exact end of a
+     *    heap buffer: must return -ENOEXEC cleanly without reading OOB. */
+    {
+        size_t shoff = 128u;
+        size_t shstr_off = shoff + 3u * 64u;
+        const char raw_names[] = ".text.unterminated"; /* intentionally omit NUL */
+        size_t shstr_sz = sizeof(raw_names) - 1u;
+        size_t total_sz = shstr_off + shstr_sz;
+        uint8_t *uelf = calloc(1u, total_sz);
+        CHECK(uelf != NULL);
+
+        uelf[0] = 0x7F; uelf[1] = 'E'; uelf[2] = 'L'; uelf[3] = 'F';
+        uelf[4] = 2; uelf[5] = 1; uelf[6] = 1;
+        wr16(uelf + 16, 2);
+        wr16(uelf + 18, 0xBE);
+        wr32(uelf + 20, 1);
+        wr64(uelf + 40, shoff);
+        wr32(uelf + 48, 121u);
+        wr16(uelf + 52, 64);
+        wr16(uelf + 58, 64);
+        wr16(uelf + 60, 3);
+        wr16(uelf + 62, 1);
+
+        memcpy(uelf + shstr_off, raw_names, shstr_sz);
+        uint8_t *ush = uelf + shoff;
+        write_shdr(ush + 0 * 64, 0, 0, 0, 0,         0,        0, 0, 0,   0);
+        write_shdr(ush + 1 * 64, 0, 3, 0, shstr_off, shstr_sz, 0, 0, 1,   0);
+        write_shdr(ush + 2 * 64, 0, 1, 6, 64,        32,       0, 0, 128, 0);
+
+        struct kiln_nv_cubin uparsed;
+        CHECK(kiln_nv_cubin_parse(uelf, total_sz, &uparsed) == -ENOEXEC);
+        kiln_nv_cubin_free(&uparsed);
+        free(uelf);
+    }
+
     printf("nv-cubin-parse: PASS\n");
     return 0;
 }

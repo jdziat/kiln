@@ -1742,6 +1742,48 @@ int kiln_ops_gemm_bf16(kiln_ops_ctx *ctx, const struct kiln_ops_gemm_desc *d) {
                       (d->n + 15u) / 16u, (d->m + 15u) / 16u, 1u, &ka, 1);
 }
 
+int kiln_ops_fused_ffn_bf16(kiln_ops_ctx *ctx,
+                            const kiln_gpu_buffer *x_bf16,
+                            const kiln_gpu_buffer *w_gate_bf16,
+                            const kiln_gpu_buffer *w_up_bf16,
+                            kiln_gpu_buffer *y_bf16,
+                            uint32_t m, uint32_t n_inter, uint32_t k_in) {
+    if (!ctx || !x_bf16 || !w_gate_bf16 || !w_up_bf16 || !y_bf16 ||
+        !m || !n_inter || !k_in)
+        return -EINVAL;
+    if (kiln_gpu_vendor(ctx->gpu) != KILN_GPU_VENDOR_NVIDIA) return -ENOTSUP;
+
+    struct {
+        uint64_t x_va;
+        uint64_t wg_va;
+        uint64_t wu_va;
+        uint64_t y_va;
+        uint32_t m;
+        uint32_t n_inter;
+        uint32_t k_in;
+        uint32_t pad;
+    } ka = {
+        .x_va = kiln_gpu_buffer_address(x_bf16),
+        .wg_va = kiln_gpu_buffer_address(w_gate_bf16),
+        .wu_va = kiln_gpu_buffer_address(w_up_bf16),
+        .y_va = kiln_gpu_buffer_address(y_bf16),
+        .m = m,
+        .n_inter = n_inter,
+        .k_in = k_in,
+        .pad = 0u,
+    };
+
+    if ((m % 64u == 0u) && (n_inter % 64u == 0u) && (k_in % 32u == 0u)) {
+        return ops_launch_nv_fast(ctx, NV_FAST_FUSED_FFN_BF16_MMA, 256u, 1u, 1u,
+                                  n_inter / 64u, m / 64u, 1u, &ka, 1);
+    }
+    if ((k_in % 8u) == 0u) {
+        return ops_launch_nv_fast(ctx, NV_FAST_FUSED_FFN_BF16_SMALL_M, 128u, 1u, 1u,
+                                  (n_inter + 3u) / 4u, 1u, 1u, &ka, 1);
+    }
+    return -ENOTSUP;
+}
+
 int kiln_ops_gemm_fp8(kiln_ops_ctx *ctx,
                         const kiln_gpu_buffer *a_fp8,
                         const kiln_gpu_buffer *b_fp8,
@@ -1818,6 +1860,10 @@ int kiln_ops_gemm_fp8(kiln_ops_ctx *ctx,
         if ((m % 64u == 0) && (n % 64u == 0) && (k % 64u == 0)) {
             return ops_launch_nv_fast(ctx, NV_FAST_FP8_64x128, 256u, 1u, 1u,
                                       (n + 127u) / 128u, m / 64u, 1u, &ka, 1);
+        }
+        if (m <= 16u && (k % 16u == 0u)) {
+            return ops_launch_nv_fast(ctx, NV_FAST_FP8_SMALL_M, 128u, 1u, 1u,
+                                      (n + 3u) / 4u, 1u, 1u, &ka, 1);
         }
     }
 

@@ -267,6 +267,19 @@ struct kiln_ops_gemm_desc {
 /* Dense BF16 MFMA GEMM (supports NT, NN, TN for Fwd, dX, dW). */
 int kiln_ops_gemm_bf16(kiln_ops_ctx *ctx, const struct kiln_ops_gemm_desc *desc);
 
+/* Fused BF16 Gate+Up+SwiGLU FFN:
+ *   Y[m, n] = SiLU(X[m] . W_gate[n]^T) * (X[m] . W_up[n]^T)
+ * Layouts: X [m, k_in] BF16, W_gate [n_inter, k_in] BF16,
+ *          W_up [n_inter, k_in] BF16, Y [m, n_inter] BF16.
+ * Eliminates intermediate [m, n_inter] global HBM reads/writes.
+ * On non-NVIDIA backends (where no scratch buffer is provided), returns -ENOTSUP. */
+int kiln_ops_fused_ffn_bf16(kiln_ops_ctx *ctx,
+                            const kiln_gpu_buffer *x_bf16,
+                            const kiln_gpu_buffer *w_gate_bf16,
+                            const kiln_gpu_buffer *w_up_bf16,
+                            kiln_gpu_buffer *y_bf16,
+                            uint32_t m, uint32_t n_inter, uint32_t k_in);
+
 /* Dense FP8 (E4M3FNUZ) 8-wave 256x256x128 MFMA GEMM (A[M,K] * B[N,K]^T).
  * scale_ab multiplies the F32 accumulator before optional bias/epilogue. */
 int kiln_ops_gemm_fp8(kiln_ops_ctx *ctx,
@@ -810,6 +823,28 @@ int kiln_ops_decode_gqa_flash(kiln_ops_ctx *ctx,
                                 uint32_t seq_len, uint32_t head_dim,
                                 uint32_t split_k);
 
+/* Batched multi-token speculative decode GQA FlashDecoding (M = 1..8).
+ * Layouts:
+ *   q_f32           : [num_q_tokens, heads_q, head_dim]
+ *   k_cache_f32     : [heads_kv, seq_len, head_dim]
+ *   v_cache_f32     : [heads_kv, seq_len, head_dim]
+ *   partial_o_f32   : [num_q_tokens, heads_q, split_k, head_dim]
+ *   partial_lse_f32 : [num_q_tokens, heads_q, split_k]
+ *   out_f32         : [num_q_tokens, heads_q, head_dim]
+ * When causal != 0, query token m (0..M-1) attends to KV positions
+ * 0 .. (seq_len - M + m) inclusive. */
+int kiln_ops_decode_gqa_flash_batch(kiln_ops_ctx *ctx,
+                                    const kiln_gpu_buffer *q_f32,
+                                    const kiln_gpu_buffer *k_cache_f32,
+                                    const kiln_gpu_buffer *v_cache_f32,
+                                    kiln_gpu_buffer *partial_o_f32,
+                                    kiln_gpu_buffer *partial_lse_f32,
+                                    kiln_gpu_buffer *out_f32,
+                                    uint32_t num_q_tokens,
+                                    uint32_t heads_q, uint32_t heads_kv,
+                                    uint32_t seq_len, uint32_t head_dim,
+                                    uint32_t split_k, int causal);
+
 /* ---- 7. Phase 3 Advanced MoE RLVR, GSQ Codebook, & Native MXFP4 -------- */
 
 /* Exact OCP MXFP4 (E2M1) 4-bit nibble lookup table (host reference). */
@@ -932,6 +967,16 @@ int kiln_ops_mxfp4_moe_gemm(kiln_ops_ctx *ctx,
                               const kiln_gpu_buffer *expert_offsets_u32,/* [E + 1] */
                               kiln_gpu_buffer *y_out_f32,               /* [M, N] */
                               uint32_t num_experts, uint32_t n_out, uint32_t k_in);
+
+/* Native BF16-I/O MXFP4 Grouped-MoE GEMM (on-the-fly E2M1+UE8M0 dequant,
+ * BF16 activations & BF16 outputs for 2x lower activation/output bandwidth). */
+int kiln_ops_mxfp4_moe_gemm_bf16(kiln_ops_ctx *ctx,
+                                 const kiln_gpu_buffer *x_sorted_bf16,
+                                 const kiln_gpu_buffer *w_q_u8,
+                                 const kiln_gpu_buffer *w_scales_u8,
+                                 const kiln_gpu_buffer *expert_offsets_u32,
+                                 kiln_gpu_buffer *y_out_bf16,
+                                 uint32_t num_experts, uint32_t n_out, uint32_t k_in);
 
 /* ---- 8. Bundle 2 Frontier Extensions (Items 11, 12, 14, 16) ------------ */
 

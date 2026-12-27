@@ -1016,3 +1016,94 @@ int kiln_ops_decode_gqa_flash(kiln_ops_ctx *ctx, const kiln_gpu_buffer *q_f32,
     if (r != 0) return r;
     return ops_launch(ctx, OPS_KID_DECODE_GQA_S2, 64u, 1u, 1u, heads_q, 1u, 1u, &ka, 1);
 }
+
+int kiln_ops_decode_gqa_flash_batch(kiln_ops_ctx *ctx,
+                                    const kiln_gpu_buffer *q_f32,
+                                    const kiln_gpu_buffer *k_cache_f32,
+                                    const kiln_gpu_buffer *v_cache_f32,
+                                    kiln_gpu_buffer *partial_o_f32,
+                                    kiln_gpu_buffer *partial_lse_f32,
+                                    kiln_gpu_buffer *out_f32,
+                                    uint32_t num_q_tokens,
+                                    uint32_t heads_q, uint32_t heads_kv,
+                                    uint32_t seq_len, uint32_t head_dim,
+                                    uint32_t split_k, int causal) {
+    if (!ctx || !q_f32 || !k_cache_f32 || !v_cache_f32 || !partial_o_f32 ||
+        !partial_lse_f32 || !out_f32 || !num_q_tokens || !heads_q || !heads_kv ||
+        !seq_len || !head_dim || head_dim > 128u || !split_k ||
+        (heads_q % heads_kv) != 0)
+        return -EINVAL;
+    if (causal && seq_len < num_q_tokens) return -EINVAL;
+
+    if (num_q_tokens == 1u) {
+        return kiln_ops_decode_gqa_flash(ctx, q_f32, k_cache_f32, v_cache_f32,
+                                         partial_o_f32, partial_lse_f32, out_f32,
+                                         heads_q, heads_kv, seq_len, head_dim, split_k);
+    }
+
+    if (kiln_gpu_vendor(ctx->gpu) == KILN_GPU_VENDOR_NVIDIA &&
+        head_dim == 128u && num_q_tokens <= 8u) {
+        struct {
+            uint64_t q_va, k_va, v_va, po_va, plse_va, out_va;
+            uint32_t num_q, heads_q, heads_kv, seq_len, head_dim, split_k, causal;
+            float sm_scale;
+        } ka = {
+            .q_va = kiln_gpu_buffer_address(q_f32),
+            .k_va = kiln_gpu_buffer_address(k_cache_f32),
+            .v_va = kiln_gpu_buffer_address(v_cache_f32),
+            .po_va = kiln_gpu_buffer_address(partial_o_f32),
+            .plse_va = kiln_gpu_buffer_address(partial_lse_f32),
+            .out_va = kiln_gpu_buffer_address(out_f32),
+            .num_q = num_q_tokens,
+            .heads_q = heads_q,
+            .heads_kv = heads_kv,
+            .seq_len = seq_len,
+            .head_dim = head_dim,
+            .split_k = split_k,
+            .causal = causal ? 1u : 0u,
+            .sm_scale = 1.0f / sqrtf((float)head_dim),
+        };
+        int r = ops_launch_nv_fast(ctx, NV_FAST_DECODE_GQA_BATCH_S1, 256u, 1u, 1u,
+                                   split_k, heads_q, 1u, &ka, 1);
+        if (r != 0) return r;
+        return ops_launch_nv_fast(ctx, NV_FAST_DECODE_GQA_BATCH_S2, 32u, 1u, 1u,
+                                  heads_q, num_q_tokens, 1u, &ka, 1);
+    }
+
+    if (causal) return -ENOTSUP;
+
+    uint64_t q_base    = kiln_gpu_buffer_address(q_f32);
+    uint64_t k_base    = kiln_gpu_buffer_address(k_cache_f32);
+    uint64_t v_base    = kiln_gpu_buffer_address(v_cache_f32);
+    uint64_t po_base   = kiln_gpu_buffer_address(partial_o_f32);
+    uint64_t plse_base = kiln_gpu_buffer_address(partial_lse_f32);
+    uint64_t out_base  = kiln_gpu_buffer_address(out_f32);
+    uint64_t q_stride    = (uint64_t)heads_q * head_dim * 4u;
+    uint64_t po_stride   = (uint64_t)heads_q * split_k * head_dim * 4u;
+    uint64_t plse_stride = (uint64_t)heads_q * split_k * 4u;
+    float sm_scale = 1.0f / sqrtf((float)head_dim);
+
+    for (uint32_t m = 0; m < num_q_tokens; ++m) {
+        struct ka_decode_gqa ka = {
+            .q_va = q_base + (uint64_t)m * q_stride,
+            .k_va = k_base,
+            .v_va = v_base,
+            .po_va = po_base + (uint64_t)m * po_stride,
+            .plse_va = plse_base + (uint64_t)m * plse_stride,
+            .out_va = out_base + (uint64_t)m * q_stride,
+            .heads_q = heads_q,
+            .heads_kv = heads_kv,
+            .seq_len = seq_len,
+            .head_dim = head_dim,
+            .split_k = split_k,
+            .sm_scale = sm_scale,
+        };
+        int r = ops_launch(ctx, OPS_KID_DECODE_GQA_S1, 64u, 1u, 1u,
+                           split_k, heads_q, 1u, &ka, 1);
+        if (r != 0) return r;
+        r = ops_launch(ctx, OPS_KID_DECODE_GQA_S2, 64u, 1u, 1u,
+                       heads_q, 1u, 1u, &ka, 1);
+        if (r != 0) return r;
+    }
+    return 0;
+}

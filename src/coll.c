@@ -1051,6 +1051,226 @@ static int launch_gpu_copy_dwords(kiln_coll_group *g, uint32_t rank,
     return launch_gpu_copy_dwords_ex(g, rank, src_va, dst_va, dwords, 1);
 }
 
+static void coll_partition_shards(uint64_t n, uint32_t W, uint64_t vec_elems,
+                                  uint64_t sb[KILN_COLL_MAX_RANKS + 1u]) {
+    uint64_t n_vec = n / vec_elems;
+    for (uint32_t k = 0; k <= W; ++k) {
+        sb[k] = ((n_vec * (uint64_t)k) / (uint64_t)W) * vec_elems;
+    }
+    sb[W] = n;
+}
+
+/* Chunked double-buffered pipelined Ring Reduce-Scatter + AllGather for
+ * multi-GPU NVIDIA UVM P2P (world_size >= 2, payloads >= 1 MiB). Overlaps
+ * concurrent vec4/BF16 peer-read reduction kernels on compute_ch with
+ * full-duplex staggered ring AllGather + stage-in DMA on copy_ch across all
+ * ranks simultaneously while preserving deterministic rank-order summation. */
+static int coll_nv_allreduce_pipelined(kiln_coll_group *g,
+                                       kiln_gpu_buffer *const *bufs,
+                                       uint64_t count, int is_bf16,
+                                       float scale) {
+    const uint32_t W = g->world_size;
+    const uint64_t elem_bytes = is_bf16 ? sizeof(uint16_t) : sizeof(float);
+    const uint64_t vec_elems = is_bf16 ? 8ULL : 4ULL;
+    const uint64_t total_bytes = count * elem_bytes;
+    const uint64_t align = (uint64_t)W * 16ULL;
+
+    uint64_t target_bytes = 4ULL << 20;
+    if (total_bytes / 4ULL < target_bytes) target_bytes = total_bytes / 4ULL;
+    if (target_bytes < (256ULL << 10)) target_bytes = 256ULL << 10;
+
+    uint64_t avail = (g->staging_bytes > 256ULL) ? (g->staging_bytes - 256ULL) : 0ULL;
+    uint64_t max_chunk_bytes =
+        ((avail * (uint64_t)W) / (2ULL * ((uint64_t)W + 1ULL))) & ~(align - 1ULL);
+    if (max_chunk_bytes < align) return -EAGAIN;
+
+    uint64_t chunk_bytes = target_bytes & ~(align - 1ULL);
+    if (chunk_bytes < align) chunk_bytes = align;
+    if (chunk_bytes > max_chunk_bytes) chunk_bytes = max_chunk_bytes;
+    uint64_t shard_stride = ((chunk_bytes / (uint64_t)W) + 64ULL + 15ULL) & ~15ULL;
+    if (2ULL * chunk_bytes + 2ULL * shard_stride > g->staging_bytes) return -EAGAIN;
+
+    uint64_t chunk_elems = chunk_bytes / elem_bytes;
+    uint64_t num_chunks = (count + chunk_elems - 1ULL) / chunk_elems;
+
+    uint64_t buf_vas[KILN_COLL_MAX_RANKS] = {0};
+    uint64_t stg_vas[KILN_COLL_MAX_RANKS] = {0};
+    for (uint32_t i = 0; i < W; ++i) {
+        buf_vas[i] = kiln_gpu_buffer_address(bufs[i]);
+        stg_vas[i] = coll_staging_va(g, i);
+    }
+
+    int r = wait_all_gpu(g);
+    if (r != 0) return r;
+
+    for (uint64_t t = 0; t < num_chunks + 2ULL; ++t) {
+        /* Stage 2: Reduce-Scatter chunk (t - 1) on compute_ch across all ranks. */
+        if (t >= 1ULL && t <= num_chunks) {
+            uint64_t c = t - 1ULL;
+            uint64_t slot = c & 1ULL;
+            uint64_t off = c * chunk_elems;
+            uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
+            uint64_t boff = off * elem_bytes;
+            uint64_t sb[KILN_COLL_MAX_RANKS + 1u];
+            coll_partition_shards(n, W, vec_elems, sb);
+
+            for (uint32_t i = 0; i < W; ++i) {
+                uint64_t ilo = sb[i];
+                uint64_t icnt = sb[i + 1u] - ilo;
+                if (icnt == 0ULL) continue;
+                uint64_t src_vas[KILN_COLL_MAX_RANKS] = {0};
+                uint64_t in_off = slot * chunk_bytes + ilo * elem_bytes;
+                for (uint32_t k = 0; k < W; ++k) src_vas[k] = stg_vas[k] + in_off;
+                uint64_t dst_va = buf_vas[i] + boff + ilo * elem_bytes;
+                uint64_t out_va = stg_vas[i] + 2ULL * chunk_bytes + slot * shard_stride;
+                r = launch_gpu_reduce_ex(g, i, is_bf16, src_vas, W,
+                                         dst_va, out_va, (uint32_t)icnt, scale, 1);
+                if (r != 0) return r;
+            }
+            for (uint32_t i = 0; i < W; ++i) {
+                r = kiln_gpu_flush(g->gpus[i]);
+                if (r != 0) return r;
+            }
+        }
+
+        /* Stage 3: AllGather chunk (t - 2) on copy_ch in staggered ring order. */
+        if (t >= 2ULL) {
+            uint64_t c = t - 2ULL;
+            uint64_t slot = c & 1ULL;
+            uint64_t off = c * chunk_elems;
+            uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
+            uint64_t boff = off * elem_bytes;
+            uint64_t sb[KILN_COLL_MAX_RANKS + 1u];
+            coll_partition_shards(n, W, vec_elems, sb);
+
+            for (uint32_t step = 1u; step < W; ++step) {
+                for (uint32_t i = 0; i < W; ++i) {
+                    uint32_t p = (i + step) % W;
+                    uint64_t plo = sb[p];
+                    uint64_t pcnt = sb[p + 1u] - plo;
+                    if (pcnt == 0ULL) continue;
+                    uint64_t src_va = stg_vas[p] + 2ULL * chunk_bytes + slot * shard_stride;
+                    uint64_t dst_va = buf_vas[i] + boff + plo * elem_bytes;
+                    r = kiln_gpu_copy_va_async(g->gpus[i], dst_va, src_va, pcnt * elem_bytes);
+                    if (r != 0) return r;
+                }
+            }
+        }
+
+        /* Stage 1: Stage-in chunk t on copy_ch across all ranks concurrently. */
+        if (t < num_chunks) {
+            uint64_t slot = t & 1ULL;
+            uint64_t off = t * chunk_elems;
+            uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
+            uint64_t boff = off * elem_bytes;
+            for (uint32_t i = 0; i < W; ++i) {
+                uint64_t dst_va = stg_vas[i] + slot * chunk_bytes;
+                r = kiln_gpu_copy_va_async(g->gpus[i], dst_va, buf_vas[i] + boff, n * elem_bytes);
+                if (r != 0) return r;
+            }
+        }
+
+        r = wait_all_gpu(g);
+        if (r != 0) return r;
+    }
+    return 0;
+}
+
+/* Zero-input-copy double-buffered pipelined Reduce-Scatter + AllGather for
+ * peer-mapped NVIDIA kiln_coll_buffer objects (world_size >= 2, >= 1 MiB). */
+static int coll_nv_allreduce_f32_p2p_pipelined(kiln_coll_group *g,
+                                               kiln_coll_buffer *const *bufs,
+                                               uint64_t count, float scale) {
+    const uint32_t W = g->world_size;
+    const uint64_t elem_bytes = sizeof(float);
+    const uint64_t vec_elems = 4ULL;
+    const uint64_t total_bytes = count * elem_bytes;
+    const uint64_t align = (uint64_t)W * 16ULL;
+
+    uint64_t target_bytes = 4ULL << 20;
+    if (total_bytes / 4ULL < target_bytes) target_bytes = total_bytes / 4ULL;
+    if (target_bytes < (256ULL << 10)) target_bytes = 256ULL << 10;
+
+    uint64_t half_stg = (g->staging_bytes / 2ULL) & ~15ULL;
+    if (half_stg <= 64ULL) return -EAGAIN;
+    uint64_t max_chunk_bytes = ((half_stg - 64ULL) * (uint64_t)W) & ~(align - 1ULL);
+    if (max_chunk_bytes < align) return -EAGAIN;
+
+    uint64_t chunk_bytes = target_bytes & ~(align - 1ULL);
+    if (chunk_bytes < align) chunk_bytes = align;
+    if (chunk_bytes > max_chunk_bytes) chunk_bytes = max_chunk_bytes;
+
+    uint64_t chunk_elems = chunk_bytes / elem_bytes;
+    uint64_t num_chunks = (count + chunk_elems - 1ULL) / chunk_elems;
+
+    uint64_t buf_vas[KILN_COLL_MAX_RANKS] = {0};
+    uint64_t stg_vas[KILN_COLL_MAX_RANKS] = {0};
+    for (uint32_t i = 0; i < W; ++i) {
+        buf_vas[i] = kiln_coll_buffer_address(bufs[i]);
+        stg_vas[i] = coll_staging_va(g, i);
+    }
+
+    int r = wait_all_gpu(g);
+    if (r != 0) return r;
+
+    for (uint64_t t = 0; t <= num_chunks; ++t) {
+        /* Stage 1: Reduce-Scatter chunk t directly from peer bufs -> out_slot[t&1]. */
+        if (t < num_chunks) {
+            uint64_t slot = t & 1ULL;
+            uint64_t off = t * chunk_elems;
+            uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
+            uint64_t boff = off * elem_bytes;
+            uint64_t sb[KILN_COLL_MAX_RANKS + 1u];
+            coll_partition_shards(n, W, vec_elems, sb);
+
+            for (uint32_t i = 0; i < W; ++i) {
+                uint64_t ilo = sb[i];
+                uint64_t icnt = sb[i + 1u] - ilo;
+                if (icnt == 0ULL) continue;
+                uint64_t src_vas[KILN_COLL_MAX_RANKS] = {0};
+                uint64_t rel_off = boff + ilo * elem_bytes;
+                for (uint32_t k = 0; k < W; ++k) src_vas[k] = buf_vas[k] + rel_off;
+                uint64_t out_va = stg_vas[i] + slot * half_stg;
+                r = launch_gpu_reduce_ex(g, i, 0, src_vas, W,
+                                         out_va, 0ULL, (uint32_t)icnt, scale, 1);
+                if (r != 0) return r;
+            }
+            for (uint32_t i = 0; i < W; ++i) {
+                r = kiln_gpu_flush(g->gpus[i]);
+                if (r != 0) return r;
+            }
+        }
+
+        /* Stage 2: AllGather chunk (t - 1) on copy_ch in staggered ring order. */
+        if (t >= 1ULL) {
+            uint64_t c = t - 1ULL;
+            uint64_t slot = c & 1ULL;
+            uint64_t off = c * chunk_elems;
+            uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
+            uint64_t boff = off * elem_bytes;
+            uint64_t sb[KILN_COLL_MAX_RANKS + 1u];
+            coll_partition_shards(n, W, vec_elems, sb);
+
+            for (uint32_t step = 0u; step < W; ++step) {
+                for (uint32_t i = 0; i < W; ++i) {
+                    uint32_t p = (i + step) % W;
+                    uint64_t plo = sb[p];
+                    uint64_t pcnt = sb[p + 1u] - plo;
+                    if (pcnt == 0ULL) continue;
+                    uint64_t src_va = stg_vas[p] + slot * half_stg;
+                    uint64_t dst_va = buf_vas[i] + boff + plo * elem_bytes;
+                    r = kiln_gpu_copy_va_async(g->gpus[i], dst_va, src_va, pcnt * elem_bytes);
+                    if (r != 0) return r;
+                }
+            }
+        }
+
+        r = wait_all_gpu(g);
+        if (r != 0) return r;
+    }
+    return 0;
+}
+
 int kiln_coll_allreduce_f32(kiln_coll_group *g,
                               kiln_gpu_buffer *const *bufs,
                               uint64_t count,
@@ -1065,6 +1285,10 @@ int kiln_coll_allreduce_f32(kiln_coll_group *g,
     float scale = (op == KILN_COLL_MEAN) ? (1.0f / (float)g->world_size) : 1.0f;
 
     if (g->using_gpu_reduce && g->p2p_mapped) {
+        if (g->is_nvidia && g->world_size >= 2u && total_bytes >= (1ULL << 20)) {
+            int pr = coll_nv_allreduce_pipelined(g, bufs, count, 0, scale);
+            if (pr != -EAGAIN) return pr;
+        }
         int r = wait_all_gpu(g);
         if (r != 0) return r;
         const uint32_t W = g->world_size;
@@ -1200,6 +1424,12 @@ int kiln_coll_allreduce_bf16(kiln_coll_group *g,
     }
     float scale = (op == KILN_COLL_MEAN) ? (1.0f / (float)g->world_size) : 1.0f;
 
+    if (g->is_nvidia && g->using_gpu_reduce && g->p2p_mapped &&
+        g->world_size >= 2u && count * sizeof(uint16_t) >= (1ULL << 20)) {
+        int pr = coll_nv_allreduce_pipelined(g, bufs, count, 1, scale);
+        if (pr != -EAGAIN) return pr;
+    }
+
     if (g->using_gpu_reduce && g->p2p_mapped && ((count & 1ULL) == 0)) {
         int r = wait_all_gpu(g);
         if (r != 0) return r;
@@ -1328,6 +1558,10 @@ int kiln_coll_allreduce_f32_p2p(kiln_coll_group *g,
     float scale = (op == KILN_COLL_MEAN) ? (1.0f / (float)g->world_size) : 1.0f;
 
     if (g->using_gpu_reduce && g->p2p_mapped) {
+        if (g->is_nvidia && g->world_size >= 2u && total_bytes >= (1ULL << 20)) {
+            int pr = coll_nv_allreduce_f32_p2p_pipelined(g, bufs, count, scale);
+            if (pr != -EAGAIN) return pr;
+        }
         int r = wait_all_gpu(g);
         if (r != 0) return r;
 
