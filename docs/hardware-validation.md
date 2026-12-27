@@ -1,17 +1,24 @@
 # Hardware Validation
 
-Live hardware validation was performed across two AMD silicon families:
+Live hardware validation was performed across five silicon platforms spanning AMD and NVIDIA:
 
 1. **AMD Ryzen AI Max+ 395 (Strix Halo):**
    - **GPU:** Radeon 8060S (`1002:1586`, `gfx1151`), 40 CUs @ 2900 MHz
    - **NPU:** AMD XDNA2 (`1022:17f0`, AIE2P `8×6` array), firmware `1.1.2.65` and `1.5.5.391`
    - **Memory & OS:** 128 GB unified LPDDR5X-8000, Linux `6.17.0-14-generic` and `7.0.0-30-generic`
-2. **2× AMD Instinct MI325X (CDNA3):**
+2. **AMD Radeon AI PRO R9700 (RDNA4):**
+   - **GPU:** `1002:7551` (`gfx1201`), 64 CUs @ 2350 MHz, 32 GiB VRAM, SDMA 7.0, Linux DRM `3.64`
+3. **2× AMD Instinct MI325X (CDNA3):**
    - **GPUs:** `2×` AMD Instinct MI325X (`1002:74a5`, `gfx942`), 304 CUs / 8 XCCs @ 2100 MHz each, SDMA 4.4.2, 14 XGMI SDMA engines
    - **Memory & Interconnect:** `256 GiB` CPU-visible large-BAR HBM3E per GPU (`512 GiB` total), direct XGMI P2P hive (`64,000 MB/s` topology link)
    - **OS:** Ubuntu 24.04 / Linux DRM `3.64` (zero ROCm/LLVM runtime dependencies)
+4. **NVIDIA DGX Spark (GB10 Grace Blackwell Superchip):**
+   - **GPU:** NVIDIA GB10 (`10de:2e12`, `sm_121` / `sm_121a`), 48 SMs / 4 GPCs, Zero-FB unified memory
+   - **CPU, Memory & OS:** 20-core `aarch64` Grace CPU, 128 GB unified LPDDR5X (`124,608 MiB` usable), Ubuntu 24.04 ARM64 (`7.0.0-1025-nvidia`), Driver `595.99.02` (zero `libcuda.so`, zero CUDA Toolkit)
+5. **1× & 2× NVIDIA RTX PRO 6000 Blackwell (Workstation & Server Edition):**
+   - **GPUs:** Workstation (`10de:2bb1`, Driver `610.43.02`) and 2× Server (`10de:2bb5`, Driver `610.57.04`), `sm_120`, 188 SMs / 12 GPCs, `97,887 MiB` GDDR7 VRAM each, UVM PCIe P2P enabled (zero `libcuda.so`, zero NCCL)
 
-Hardware-dependent tests return CTest's skip code (`77`) when no matching AMD GPU, XGMI pair, or XDNA NPU is present, so the offline compiler, ABI, and driver-logic tests run cleanly in CI on any Linux host.
+Hardware-dependent tests return CTest's skip code (`77`) when no matching GPU, multi-GPU pair, or XDNA NPU is present, so the offline compiler, ABI, and driver-logic tests run cleanly in CI on any Linux host.
 
 ## 1. In-Tree NPU Design Matrix
 
@@ -46,6 +53,7 @@ From-scratch AIE2P assembly kernels under `tests/aie2p/` (`vector_scalar_add3.s`
 | **NPU Execution & Chaining** | `npu-smoke`, `npu-passthrough`, `npu-gemm`, `npu-rmsnorm`, `npu-softmax`, `npu-rope`, `npu-swiglu`, `npu-whole-array*`, `npu-gemm-4096`, `npu-llm-matmul-bf16` | Single- and 8-column execution, DDR patch resolution, ERT state 4 completion, host reference verification |
 | **NPU Pipelining & Fusion** | `npu-pipeline`, `npu-cmd-chain`, `npu-layer-chain`, `npu-attention-chain`, `npu-attention-full`, `npu-parallel`, `npu-debug-buffer` | Multi-command queueing, multi-CU `ERT_CMD_CHAIN` fusion (RMSNorm→Softmax, QK→Softmax→PV), concurrent hardware contexts, debug BO attach/detach |
 | **NPU Hang Recovery (opt-in)** | `npu-recovery` (`-DKILN_ENABLE_HANG_RECOVERY_TEST=ON`) | Deliberate ERT state 8 firmware timeout followed by context teardown and clean recovery on a fresh context |
+| **NVIDIA Blackwell & DGX Spark** | `nv-qmd-abi`, `nv-cubin-parse`, `ir-ptx-validate`, `nv-spark-live`, `coll-live`, `coll-rdma`, `ops-compile`, `gpu-fill`, `smi-cli` | Direct NVRM/UVM/QMDv5 runtime (R580/R595/R610+), `78/78` `libkiln_ops` Blackwell PTX 8.8 kernels compiled cleanly on real `libnvidia-ptxjitcompiler.so.1`, Copy Engine DMA copy/fill, `libkiln_ir`→PTX→CUBIN→QMDv5 dispatch, 16-node hardware-chained `dependent_qmd0` graph replay, Tensor Core BF16 `mma.sync.m16n8k16`, RMSNorm, SwiGLU, `256/256` bit-exact `SplitMix64` AdamW, Python `@kiln.kernel` live execution, and 2× RTX PRO 6000 UVM PCIe P2P collectives (`AllReduce` F32/BF16, `ReduceScatter`, `AllGather`, `EP AllToAll-v`) |
 | **CLIs & Driver Logic** | `smi-cli`, `npu-run-cli`, `drv-gpu-*` | Live `kiln-smi` / `kiln-npu-run` execution; host-shimmed unit tests for `driver/kiln_gpu/` |
 
 ## 3. Silicon & Kernel ABI Invariants
@@ -65,5 +73,13 @@ Findings verified directly against live Strix Halo hardware and Linux kernel sou
   - `DRM_AMDXDNA_QUERY_TELEMETRY` requires `CAP_SYS_ADMIN` in stock 2.23.0; `driver/amdxdna/` makes read-only telemetry configurable via `allow_unpriv_telemetry=1`.
   - `DRM_AMDXDNA_QUERY_AIE_STATUS` reports `cols_filled = 0xffffffff` when an idle context has `num_col = 0` due to `GENMASK` underflow in the kernel driver; callers must not interpret that sentinel as 32 active columns.
   - `DRM_IOCTL_AMDXDNA_SET_STATE` (preemption toggles and firmware log/trace enable) requires `DRM_ROOT_ONLY`.
+
+- **NVIDIA Open GPU Kernel Modules & Blackwell (`sm_120` / `sm_121`) ABI invariants (verified live on GB10 R595 & RTX PRO 6000 R610):**
+  - **`NVA06C_CTRL_CMD_GPFIFO_SCHEDULE` (`0xa06c0101`):** `NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS` is strictly **3 bytes** (`bEnable`, `bSkipSubmit`, `bSkipEnable`); passing 4 bytes returns `NV_ERR_INVALID_ARGUMENT` (`0x1f`).
+  - **`NV_CHANNEL_ALLOC_PARAMS` R580/R595 vs R610+:** R580–R595 expects 368 bytes; R610+ (`610.x`/`615.x`/`620.x`) inserts `uint32_t hHandleVASpace` immediately after `hVASpace` (376 bytes). `src/gpu_nv.c` auto-selects based on `driver_major >= 600` with fallback.
+  - **Active TPC/SM count:** `NV2080_CTRL_GR_INFO_INDEX_SHADER_PIPE_SUB_COUNT` (`0x09`) returns active TPC count (`24 × 2 = 48 SMs` on GB10; `94 × 2 = 188 SMs` on RTX PRO 6000), whereas `SHADER_PIPE_COUNT` (`0x07`) returns GPC count (`4` / `12`).
+  - **Blackwell `QMDV05_00` & `cbuf0`:** 384-byte `QMDV05_00` with `cbuf0` driver parameter block (`dwords 188..191` = shared/local window VAs, `dword 223 = 0xfffdc0`). Barriered launches must use `NVC6C0_INVALIDATE_SHADER_CACHES` (`0x021C`, with hardware WFI + `FLUSH_DATA`) rather than `_NO_WFI` (`0x1698`) so back-to-back async dispatches observe monotonic timeline semaphore writes and prior global stores.
+  - **Container-aware `/dev/nvidia*` discovery:** `NV_ESC_CARD_INFO` on `/dev/nvidiactl` lists all host GPUs even inside multi-tenant containers with only a subset mounted (e.g., `/dev/nvidia2`, `/dev/nvidia3`); `kiln_nv_enumerate()` and `kiln_nv_open(NULL, ...)` filter via `access("/dev/nvidiaN", R_OK | W_OK) == 0`.
+  - **PTX 8.8 Blackwell syntax:** Labels cannot begin with `.` (`$L...`), `mma.sync` A/B fragment registers require `.reg .b32`, and Blackwell `e2m1x2` MXFP4 `cvt.rn.satfinite.e2m1x2.f32` / `cvt.rn.f16x2.e2m1x2` use `.reg .b8` directly.
 
 See [Benchmarks](benchmarks.md) for measured latency, bandwidth, and end-to-end throughput numbers on this platform.

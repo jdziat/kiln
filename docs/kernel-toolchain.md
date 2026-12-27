@@ -1,6 +1,6 @@
 # Kernel Toolchain
 
-`kiln` builds and loads GFX11 (RDNA3/3.5) GPU kernels, Instinct CDNA3 (`gfx942`) GPU kernels, and AIE2P NPU programs without `clang`, `ld.lld`, LLVM-AIE, MLIR-AIE, or any ROCm/XRT component.
+`kiln` builds and loads AMD GFX11/GFX12 (RDNA3/3.5/4), AMD Instinct CDNA3 (`gfx942`), NVIDIA Blackwell (`sm_121`/`sm_121a`/`sm_120` via PTX 8.8), and AIE2P NPU programs without `clang`, `ld.lld`, `nvcc`, LLVM-AIE, MLIR-AIE, CUDA Toolkit, or any ROCm/XRT component.
 
 ## 0. Built-in Kernel Compiler (`libkiln_ir`, `kiln-cc`)
 
@@ -10,6 +10,7 @@ Built directly on top of `libkiln_asm` and `libkiln_npu`, `libkiln_ir` (`include
 | --- | --- | --- |
 | Layer 1: SSA IR + GFX11 Backend | `src/ir.c`, `src/ir_opt.c`, `src/ir_gfx11.c`, `src/ir_gfx11_hazard.c` | Typed SSA IR (`u8`/`i8`/`u64`/`f32x4`/`u32x4`/`f32x8`/`f16x16`, `uniform`/`lane` scopes), constant folding/FMA fusion/CSE/DCE, structured EXEC-mask CF (`if/else`, `for`/`while`, `break`/`continue`), 1/2/4/8-reg tuple allocator, FIFO `vmcnt(N)` scoreboard, 64-bit VADDR, 128-bit `load4`/`store4`, `dot2`/`dot4`, 2D/3D-safe wave reductions, `v_wmma_f32_16x16x16_{f16,bf16}`, and self-checking static GFX11 hazard verifier |
 | Layer 1b: CDNA3 (`gfx942`) Wave64 Backend | `src/ir_gfx9.c`, `src/ir_gfx9_hazard.c` | Wave64 structured 64-bit EXEC CF, unified ArchVGPR + AccVGPR allocators, packed-`v0` 2D/3D workitem IDs, 64-bit VADDR, 128-bit `load4`/`store4`, `v_dot4_i32_i8`/`v_dot2_f32_f16`, 6-stage `ds_bpermute_b32` wave64 reductions, CDNA3 Matrix Core `v_mfma_f32_16x16x16_{f16,bf16_1k}` with direct AccVGPR global stores, and static CDNA3 hazard checker (MFMA, DLOP `s_nop 2`, `VALUTransUseHazard` `s_nop 0`, `VALU→SGPR→MEM`, `vmcnt`/`lgkmcnt`) |
+| Layer 1c: NVIDIA Blackwell PTX 8.8 Backend | `src/ir_ptx.c`, `src/ir_ptx_validate.c` | Cleanroom lowering to PTX 8.8 (`sm_121`/`sm_121a` DGX Spark, `sm_120`/`sm_120a` RTX PRO 6000, `sm_90`/`sm_89`/`sm_80`) with shared memory, `shfl.sync.bfly` warp reductions, `dot2`/`dot4`, 128-bit `vec4`, 16×16×16 Tensor Core WMMA (`2× mma.sync.aligned.m16n8k16`), and offline static PTX validation (headers, balanced blocks, barrier divergence, `sm_120a`/`sm_121a` FP4 gating) |
 | Layer 2: `.kiln.k` DSL + CLI + Python JIT | `src/ir_parse.c`, `tools/kiln_cc.c`, `cmake/kilnKernel.cmake`, `python/kiln/kernel.py` | Cleanroom kernel DSL (`unroll(N)`, `columns(N)`, `kiln-cc`), `kiln_compile_kernel()` CMake macro (GFX11, GFX942, and AIE2P), and zero-dependency stdlib-`ast` `@kiln.kernel` Python decorator (`shared()` LDS, closure constants, CO caching, async/graph replay) |
 | Layer 3: AIE2P NPU Backend | `src/ir_aie2p.c` | Auto-generates 1/2/4/8-column placed `aie.device(npu2_1col|npu2_2col|npu2_4col|npu2)` MLIR with sharded DMA BDs, software-pipelined unroll-by-2 VLIW `matvec_bf16` (11.5 cyc/col, `0` hazards on every column via `kiln_aie2p_check()`), and multi-core PDI + `insts.bin` |
 

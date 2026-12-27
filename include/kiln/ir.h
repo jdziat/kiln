@@ -197,6 +197,23 @@ struct kiln_gfx9_hazard {
     char message[128];
 };
 
+/* NVIDIA PTX static validation finding (Blackwell sm_121 / PTX 8.8+). */
+enum kiln_ptx_finding_kind {
+    KILN_PTX_ERR_HEADER = 1,
+    KILN_PTX_ERR_SYNTAX = 2,
+    KILN_PTX_ERR_REG = 3,
+    KILN_PTX_ERR_BARRIER_DIVERGENCE = 4,
+    KILN_PTX_ERR_TARGET_FEATURE = 5,
+    KILN_PTX_ERR_ENTRY = 6
+};
+
+struct kiln_ptx_finding {
+    enum kiln_ptx_finding_kind kind;
+    unsigned line;
+    char token[32];
+    char message[128];
+};
+
 /* Output bundle for AIE2P compilation (caller releases via kiln_ir_aie2p_output_free). */
 struct kiln_ir_aie2p_output {
     uint8_t *pdi;
@@ -383,8 +400,26 @@ int kiln_ir_compile_source_gfx9(const char *source, const char *target,
                                   unsigned char **out_co, size_t *out_co_size,
                                   char **out_asm, struct kiln_ir_diag *diag);
 
+/* ---- Layer 1 (NVIDIA Blackwell / DGX Spark): PTX 8.8 Backend & Validator ---- */
+
+int kiln_ptx_validate(const char *ptx_source, const char *target,
+                      struct kiln_ptx_finding *out_findings,
+                      size_t max_findings, size_t *out_count);
+
+int kiln_ir_emit_ptx(const kiln_ir_module *mod, const char *target,
+                     char **out_ptx, struct kiln_ir_diag *diag);
+
+int kiln_ir_compile_ptx(const kiln_ir_module *mod, const char *target,
+                        unsigned char **out_co, size_t *out_co_size,
+                        char **out_asm, struct kiln_ir_diag *diag);
+
+int kiln_ir_compile_source_ptx(const char *source, const char *target,
+                               unsigned char **out_co, size_t *out_co_size,
+                               char **out_asm, struct kiln_ir_diag *diag);
+
 /* Unified GPU target dispatch: routes gfx908/gfx90a/gfx942/gfx950 to the
- * wave64 CDNA backend and gfx11* targets to the wave32 RDNA3 backend. */
+ * wave64 CDNA backend, sm_* targets to the NVIDIA Blackwell PTX backend,
+ * and gfx11* / gfx12* targets to the wave32 RDNA backend. */
 int kiln_ir_emit_gpu_asm(const kiln_ir_module *mod, const char *target,
                            char **out_asm, struct kiln_ir_diag *diag);
 

@@ -6,13 +6,13 @@
 [![Docs](https://github.com/jdziat/kiln/actions/workflows/pages.yml/badge.svg)](https://jdziat.github.io/kiln/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/jdziat/kiln/blob/main/LICENSE)
 
-**A lightweight, zero-dependency open-source C11 runtime, standalone GPU/NPU compiler toolchain, and kernel driver suite for AMD GPUs and AMD XDNA NPUs on Linux.**
+**A lightweight, zero-dependency open-source C11 runtime, standalone GPU/NPU compiler toolchain, and kernel driver suite for AMD GPUs, AMD XDNA NPUs, and NVIDIA Blackwell / DGX Spark platforms on Linux.**
 
 Documentation: <https://jdziat.github.io/kiln/>
 
-`kiln` replaces gigabytes of fragmented, distro-locked vendor software (**ROCm/ROCr + XRT + MLIR-AIE + `rocm-smi` + `xrt-smi`**) with a single cohesive C11 stack (~2 MB built) that talks directly to Linux AMDGPU DRM, KFD AQL/SDMA user queues, and AMDXDNA accelerator UAPIs — with **zero LLVM, ROCm, XRT, or MLIR-AIE runtime dependencies**.
+`kiln` replaces gigabytes of fragmented, distro-locked vendor software (**ROCm/ROCr + XRT + MLIR-AIE + CUDA Toolkit/NCCL + `rocm-smi`/`xrt-smi`**) with a single cohesive C11 stack (~2 MB built) that talks directly to Linux AMDGPU DRM, KFD AQL/SDMA user queues, AMDXDNA accelerator UAPIs, and NVIDIA Open GPU Kernel Module NVRM/UVM ioctls — with **zero LLVM, ROCm, XRT, MLIR-AIE, `libcuda.so`, CUDA Toolkit, or NCCL runtime dependencies**.
 
-> **Scope note:** Live hardware validation covers **AMD Ryzen AI Max+ 395 (Strix Halo: `gfx1151` + XDNA2 AIE2P)** on Linux 6.17 and 7.0 and **2× AMD Instinct MI325X (CDNA3 `gfx942` + XGMI)** with zero ROCm/HIP/RCCL dependencies. `kiln` includes low-level GFX11, CDNA3 (`gfx942`), and AIE2P assemblers (`kiln-as`, `kiln-aie2p-as`), a cleanroom typed-SSA kernel compiler (`libkiln_ir`, `kiln-cc`, and Python `@kiln.kernel`), and CDNA3 XGMI collective + training primitive libraries (`libkiln_coll`, `libkiln_ops`) — it is not a general-purpose C/C++/HIP compiler. The `llama.cpp` `KILN0` benchmark below comes from an external integration consuming `libkiln_gpu` and `libkiln_asm`.
+> **Scope note:** Live hardware validation covers **AMD Ryzen AI Max+ 395 (Strix Halo: `gfx1151` + XDNA2 AIE2P)**, **AMD Radeon AI PRO R9700 (RDNA4 `gfx1201`)**, **2× AMD Instinct MI325X (CDNA3 `gfx942` + XGMI)**, **NVIDIA DGX Spark (`GB10`, `sm_121`, `aarch64` Grace + 128 GB unified LPDDR5X)**, and **1×/2× NVIDIA RTX PRO 6000 Blackwell (`sm_120`)** with zero ROCm/HIP/RCCL/`libcuda.so`/NCCL dependencies. `kiln` includes cleanroom assemblers (`kiln-as`, `kiln-aie2p-as`), a multi-target typed-SSA kernel compiler (`libkiln_ir`, `kiln-cc`, and Python `@kiln.kernel` targeting GFX11, GFX12, GFX942, PTX 8.8 `sm_121`/`sm_120`, and AIE2P), and collective + training primitive libraries (`libkiln_coll`, `libkiln_ops`). The `llama.cpp` `KILN0` benchmark below comes from an external integration consuming `libkiln_gpu` and `libkiln_asm`.
 
 ## Why `kiln` vs. AMD's Official Stack?
 
@@ -58,7 +58,16 @@ Measured on **AMD Ryzen AI Max+ 395** (Radeon 8060S `1002:1586`, 40 CUs @ 2900 M
 | Cross-process XGMI IPC `AllGather` / `ReduceScatter` | **95.64 GB/s** (64 MiB) / **82.48 GB/s** (16 MiB) | KFD dma-buf IPC (`libkiln_coll`), zero RCCL |
 | XGMI P2P `AllReduce` (single-process / cross-process) | **47.69 GB/s** / **47.00 GB/s** (64 MiB) | ~97% of link, bit-identical deterministic rank order |
 
-See [Benchmarks](docs/benchmarks.md) for full Strix Halo and MI325X methodology, baselines, and training primitives.
+### NVIDIA DGX Spark (`GB10`, `sm_121`, `aarch64`) & RTX PRO 6000 Blackwell (`sm_120`, Zero `libcuda.so`)
+
+| Platform | Benchmark | Measured Result | Notes |
+| --- | --- | --- | --- |
+| **DGX Spark GB10** (`sm_121`, 48 SMs, 128 GB unified) | Sync QMDv5 doorbell dispatch | **6.21 µs** mean (p50 `6.21 µs`, p99 `6.42 µs`) | Direct NVRM/UVM + BAR0 doorbell, zero `libcuda.so` |
+| **DGX Spark GB10** (`sm_121`, Driver `595.99.02`) | QMDv5 hardware-chained graph (512 kernels) | **1.100 µs / kernel** (`563.40 µs` / graph) | Single BAR0 doorbell via `dependent_qmd0` |
+| **DGX Spark GB10** (`sm_121`, `aarch64`) | Chained async dispatch (512 kernels) / Copy Engine | **2.21 µs/kernel** (452k/s) / **20.42 GB/s** | 127/127 CTests + live `@kiln.kernel` + 78 `libkiln_ops` |
+| **RTX PRO 6000 Blackwell** (`sm_120`, 188 SMs, 96 GB) | Sync QMDv5 / QMDv5 graph (512k) / VRAM Copy | **10.20 µs** / **1.391 µs/k** / **74.15 GB/s** | 78/78 real PTX JIT (`sm_120a`), 2× UVM P2P collectives |
+
+See [Benchmarks](docs/benchmarks.md) for full Strix Halo, MI325X, DGX Spark GB10, and RTX PRO 6000 methodology, baselines, and training primitives.
 
 ## Quick Start
 

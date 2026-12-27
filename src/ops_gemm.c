@@ -1673,6 +1673,67 @@ int kiln_ops_gemm_bf16(kiln_ops_ctx *ctx, const struct kiln_ops_gemm_desc *d) {
                (((uint32_t)d->epilogue & 3u) << 4) |
                (d->bias ? 64u : 0u);
 
+    if (kiln_gpu_vendor(ctx->gpu) == KILN_GPU_VENDOR_NVIDIA && !d->trans_a && d->trans_b) {
+        uint32_t slots = ctx->nv_sm_count ? ctx->nv_sm_count * 2u : 376u;
+        if ((d->m % 128u == 0) && (d->n % 64u == 0) && (d->k % 32u == 0)) {
+            uint32_t gn128 = (d->n + 127u) / 128u;
+            uint32_t gm128 = d->m / 128u;
+            uint64_t t128  = (uint64_t)gn128 * gm128;
+            /* Split-K=3 on 128x128 when tiles suffer a large tail wave & K is large
+             * (e.g. Muse-1.5 FFN Down 1024x6656x19968: 416->1248 CTAs, 55%->83% eff!) */
+            if (t128 >= slots && t128 < (uint64_t)slots * 2u &&
+                d->k >= 8192u && (d->k % 96u == 0u) &&
+                d->beta == 0.0f && !d->bias && d->epilogue == KILN_EPILOGUE_NONE &&
+                (((uint64_t)d->m * d->n) % 8u == 0u)) {
+                uint32_t sk = 3u;
+                uint64_t need = (uint64_t)sk * d->m * d->n * 4u;
+                if (ctx->nv_splitk_cap < need) {
+                    if (ctx->nv_splitk_buf) {
+                        (void)kiln_gpu_wait_idle(ctx->gpu, 30000u);
+                        kiln_gpu_buffer_free(ctx->nv_splitk_buf);
+                    }
+                    ctx->nv_splitk_buf = NULL;
+                    ctx->nv_splitk_cap = 0;
+                    if (kiln_gpu_buffer_alloc(ctx->gpu, need, KILN_GPU_HEAP_VRAM,
+                                              &ctx->nv_splitk_buf) == 0) {
+                        ctx->nv_splitk_cap = need;
+                    }
+                }
+                if (ctx->nv_splitk_buf) {
+                    struct ka_gemm_bf16 ska = ka;
+                    ska.c_va = kiln_gpu_buffer_address(ctx->nv_splitk_buf);
+                    ska.pad[0] = sk;
+                    int r = ops_launch_nv_fast(ctx, NV_FAST_BF16_128x128_SK, 256u, 1u, 1u,
+                                               gn128, gm128, sk, &ska, 1);
+                    if (r != 0) return r;
+                    struct {
+                        uint64_t p_va, c_va;
+                        uint32_t mn, sk, flags;
+                        float alpha;
+                    } rka = {
+                        ska.c_va, ka.c_va,
+                        d->m * d->n, sk, ka.flags, ka.alpha,
+                    };
+                    uint32_t n8 = (d->m * d->n) / 8u;
+                    return ops_launch_nv_fast(ctx, NV_FAST_SPLITK_REDUCE, 256u, 1u, 1u,
+                                              (n8 + 255u) / 256u, 1u, 1u, &rka, 1);
+                }
+            }
+            if (t128 >= 360u) {
+                return ops_launch_nv_fast(ctx, NV_FAST_BF16_128x128, 256u, 1u, 1u,
+                                          gn128, gm128, 1u, &ka, 1);
+            }
+        }
+        if ((d->m % 64u == 0) && (d->n % 64u == 0) && (d->k % 32u == 0)) {
+            return ops_launch_nv_fast(ctx, NV_FAST_BF16_64x128, 256u, 1u, 1u,
+                                      (d->n + 127u) / 128u, d->m / 64u, 1u, &ka, 1);
+        }
+        if (d->m <= 16u && (d->k % 8u == 0)) {
+            return ops_launch_nv_fast(ctx, NV_FAST_BF16_SMALL_M, 128u, 1u, 1u,
+                                      (d->n + 3u) / 4u, 1u, 1u, &ka, 1);
+        }
+    }
+
     if ((d->m % 64u == 0) && (d->n % 64u == 0) && (d->k % 16u == 0)) {
         return ops_launch(ctx, OPS_KID_GEMM_BF16_MFMA, 256u, 1u, 1u,
                           d->n / 64u, d->m / 64u, 1u, &ka, 1);
@@ -1704,6 +1765,61 @@ int kiln_ops_gemm_fp8(kiln_ops_ctx *ctx,
     ka.flags = (out_dtype == KILN_DTYPE_BF16 ? 4u : 0u) |
                (((uint32_t)epilogue & 3u) << 4) |
                (bias_f32 ? 64u : 0u);
+
+    if (kiln_gpu_vendor(ctx->gpu) == KILN_GPU_VENDOR_NVIDIA) {
+        uint32_t slots = ctx->nv_sm_count ? ctx->nv_sm_count * 2u : 376u;
+        if ((m % 128u == 0) && (n % 64u == 0) && (k % 64u == 0)) {
+            uint32_t gn128 = (n + 127u) / 128u;
+            uint32_t gm128 = m / 128u;
+            uint64_t t128  = (uint64_t)gn128 * gm128;
+            if (t128 >= slots && t128 < (uint64_t)slots * 2u &&
+                k >= 8192u && (k % 192u == 0u) &&
+                !bias_f32 && epilogue == KILN_EPILOGUE_NONE &&
+                (((uint64_t)m * n) % 8u == 0u)) {
+                uint32_t sk = 3u;
+                uint64_t need = (uint64_t)sk * m * n * 4u;
+                if (ctx->nv_splitk_cap < need) {
+                    if (ctx->nv_splitk_buf) {
+                        (void)kiln_gpu_wait_idle(ctx->gpu, 30000u);
+                        kiln_gpu_buffer_free(ctx->nv_splitk_buf);
+                    }
+                    ctx->nv_splitk_buf = NULL;
+                    ctx->nv_splitk_cap = 0;
+                    if (kiln_gpu_buffer_alloc(ctx->gpu, need, KILN_GPU_HEAP_VRAM,
+                                              &ctx->nv_splitk_buf) == 0) {
+                        ctx->nv_splitk_cap = need;
+                    }
+                }
+                if (ctx->nv_splitk_buf) {
+                    struct ka_gemm_fp8 ska = ka;
+                    ska.c_va = kiln_gpu_buffer_address(ctx->nv_splitk_buf);
+                    ska.pad[1] = sk;
+                    int r = ops_launch_nv_fast(ctx, NV_FAST_FP8_128x128_SK, 256u, 1u, 1u,
+                                               gn128, gm128, sk, &ska, 1);
+                    if (r != 0) return r;
+                    struct {
+                        uint64_t p_va, c_va;
+                        uint32_t mn, sk, flags;
+                        float alpha;
+                    } rka = {
+                        ska.c_va, ka.c_va,
+                        m * n, sk, ka.flags, ka.scale_ab,
+                    };
+                    uint32_t n8 = (m * n) / 8u;
+                    return ops_launch_nv_fast(ctx, NV_FAST_SPLITK_REDUCE, 256u, 1u, 1u,
+                                              (n8 + 255u) / 256u, 1u, 1u, &rka, 1);
+                }
+            }
+            if (t128 >= 360u) {
+                return ops_launch_nv_fast(ctx, NV_FAST_FP8_128x128, 256u, 1u, 1u,
+                                          gn128, gm128, 1u, &ka, 1);
+            }
+        }
+        if ((m % 64u == 0) && (n % 64u == 0) && (k % 64u == 0)) {
+            return ops_launch_nv_fast(ctx, NV_FAST_FP8_64x128, 256u, 1u, 1u,
+                                      (n + 127u) / 128u, m / 64u, 1u, &ka, 1);
+        }
+    }
 
     if ((m % 256u == 0) && (n % 256u == 0) && (k % 128u == 0)) {
         if (out_dtype == KILN_DTYPE_BF16 && epilogue == KILN_EPILOGUE_NONE && !bias_f32) {
@@ -1861,6 +1977,18 @@ int kiln_ops_grouped_moe_gemm(kiln_ops_ctx *ctx,
     ka.flags = (d->x_dtype == KILN_DTYPE_BF16 ? 1u : 0u) |
                (d->y_dtype == KILN_DTYPE_BF16 ? 2u : 0u) |
                (d->sorted_tokens ? 4u : 0u);
+
+    if (kiln_gpu_vendor(ctx->gpu) == KILN_GPU_VENDOR_NVIDIA &&
+        d->lora_rank == 0u &&
+        d->x_dtype == KILN_DTYPE_BF16 && d->y_dtype == KILN_DTYPE_BF16 &&
+        (d->n % 64u == 0u) && (d->k % 64u == 0u)) {
+        if (d->total_slots > (uint64_t)d->num_experts * 16u) {
+            return ops_launch_nv_fast(ctx, NV_FAST_MOE_BF16_MMA_M64, 256u, 1u, 1u,
+                                      d->n / 64u, d->num_experts, 1u, &ka, 1);
+        }
+        return ops_launch_nv_fast(ctx, NV_FAST_MOE_BF16_MMA, 128u, 1u, 1u,
+                                  d->n / 64u, d->num_experts, 1u, &ka, 1);
+    }
 
     return ops_launch(ctx, OPS_KID_MOE_GROUPED_GEMM, 64u, 1u, 1u,
                       (d->n + 63u) / 64u, d->total_slots, 1u, &ka, 1);

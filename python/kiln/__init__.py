@@ -182,6 +182,12 @@ class _Libs:
         g = self.gpu
         g.kiln_gpu_enumerate.argtypes = [C.c_void_p, C.c_uint32, C.POINTER(C.c_uint32)]
         g.kiln_gpu_enumerate.restype = C.c_int
+        g.kiln_gpu_vendor.argtypes = [C.c_void_p]
+        g.kiln_gpu_vendor.restype = C.c_int
+        g.kiln_gpu_sm_version.argtypes = [C.c_void_p]
+        g.kiln_gpu_sm_version.restype = C.c_uint32
+        g.kiln_gpu_is_unified_memory.argtypes = [C.c_void_p]
+        g.kiln_gpu_is_unified_memory.restype = C.c_int
         g.kiln_gpu_code_object_load.argtypes = [C.c_void_p, C.c_void_p, C.c_uint64, C.POINTER(C.c_void_p)]
         g.kiln_gpu_code_object_load.restype = C.c_int
         g.kiln_gpu_code_object_free.argtypes = [C.c_void_p]
@@ -239,7 +245,7 @@ def assemble_gpu(source: str, lib_dir: Optional[str] = None) -> bytes:
 
 
 def list_gpus(lib_dir: Optional[str] = None) -> List[str]:
-    """Return up to 64 usable amdgpu render-node paths from kiln_gpu_enumerate()."""
+    """Return up to 64 usable AMD (/dev/dri/renderD*) and NVIDIA (/dev/nvidia*) GPU paths."""
     libs = _Libs(lib_dir)
     buf = (C.c_char * 64 * 64)()
     count = C.c_uint32(0)
@@ -253,8 +259,9 @@ def list_gpus(lib_dir: Optional[str] = None) -> List[str]:
 def compile_gpu(
     source: str, target: str = "gfx1151", lib_dir: Optional[str] = None
 ) -> Tuple[bytes, str]:
-    """Compile .kiln.k kernel source into (ELF64 code object bytes, GPU asm text).
-    Supports RDNA3/3.5 (gfx1100..gfx1151) and Instinct CDNA (gfx908/gfx90a/gfx942/gfx950)."""
+    """Compile .kiln.k kernel source into (code object bytes, GPU asm/PTX text).
+    Supports AMD RDNA3/3.5/4 (gfx1100..gfx1201), Instinct CDNA (gfx908..gfx950),
+    and NVIDIA Blackwell / DGX Spark (sm_121, sm_121a, sm_120, sm_90, sm_89, sm_80)."""
     libs = _Libs(lib_dir)
     co = C.c_void_p()
     co_sz = C.c_size_t()

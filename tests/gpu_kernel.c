@@ -35,6 +35,7 @@ int main(int argc, char **argv) {
         free(image);
         return r == -ENOENT || r == -EACCES || r == -ENODEV ? 77 : 1;
     }
+    if (kiln_gpu_vendor(gpu) != KILN_GPU_VENDOR_AMD) { free(image); kiln_gpu_close(gpu); return 77; }
     if ((r = kiln_gpu_code_object_load(gpu, image, (uint64_t)size, &object))) goto fail;
     free(image); image = NULL;
 

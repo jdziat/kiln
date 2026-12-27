@@ -49,6 +49,11 @@ struct kiln_ops_verify_report {
  * and has zero static hazards. */
 int kiln_ops_verify_all_kernels(struct kiln_ops_verify_report *out);
 
+/* Statically validate every NVIDIA Blackwell (sm_121a) PTX 8.8 kernel in
+ * libkiln_ops offline without requiring a GPU or NVIDIA driver. Returns 0 iff
+ * every kernel emits valid PTX 8.8 with zero static validation findings. */
+int kiln_ops_verify_all_nv_kernels(struct kiln_ops_verify_report *out);
+
 int kiln_ops_create(kiln_gpu *gpu, kiln_ops_ctx **out);
 void kiln_ops_destroy(kiln_ops_ctx *ctx);
 kiln_gpu *kiln_ops_gpu(const kiln_ops_ctx *ctx);

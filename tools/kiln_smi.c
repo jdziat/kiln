@@ -17,6 +17,12 @@
 
 struct gpu_snapshot {
     char node[64];
+    char name[64];
+    char driver[64];
+    char uuid_str[40];
+    enum kiln_gpu_vendor vendor;
+    uint32_t sm_version;
+    int unified_mem;
     struct kiln_gpu_identity gid;
     struct kiln_gpu_memory gmem;
     struct kiln_gpu_ip_info gcomp;
@@ -49,7 +55,15 @@ static void print_usage(const char *prog) {
 }
 
 static void print_gpu_json(const struct gpu_snapshot *g, const char *indent) {
+    const char *vstr = (g->vendor == KILN_GPU_VENDOR_NVIDIA) ? "nvidia" :
+                       (g->vendor == KILN_GPU_VENDOR_AMD) ? "amd" : "unknown";
     printf("%s\"node\": \"%s\",\n", indent, g->node);
+    printf("%s\"vendor\": \"%s\",\n", indent, vstr);
+    printf("%s\"name\": \"%s\",\n", indent, g->name);
+    printf("%s\"driver\": \"%s\",\n", indent, g->driver);
+    printf("%s\"sm_version\": %u,\n", indent, g->sm_version);
+    printf("%s\"unified_memory\": %s,\n", indent, g->unified_mem ? "true" : "false");
+    if (g->uuid_str[0]) printf("%s\"uuid\": \"%s\",\n", indent, g->uuid_str);
     printf("%s\"pci_id\": \"%04x:%04x\",\n", indent,
            g->gid.pci_vendor_id & 0xFFFFu, g->gid.pci_device_id & 0xFFFFu);
     printf("%s\"drm_version\": \"%u.%u\",\n", indent, g->gid.drm_major, g->gid.drm_minor);
@@ -136,6 +150,18 @@ int main(int argc, char **argv) {
         struct gpu_snapshot *s = &snaps[ngpu];
         memcpy(s->node, node_paths[i], sizeof(s->node));
         s->node[sizeof(s->node) - 1] = '\0';
+        s->vendor = kiln_gpu_vendor(g);
+        s->sm_version = kiln_gpu_sm_version(g);
+        s->unified_mem = kiln_gpu_is_unified_memory(g);
+        (void)kiln_gpu_name(g, s->name, sizeof(s->name));
+        (void)kiln_gpu_driver_version(g, s->driver, sizeof(s->driver));
+        uint8_t uuid[16];
+        if (kiln_gpu_uuid(g, uuid) == 0) {
+            snprintf(s->uuid_str, sizeof(s->uuid_str),
+                     "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                     uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7],
+                     uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15]);
+        }
         (void)kiln_gpu_get_identity(g, &s->gid);
         (void)kiln_gpu_get_memory(g, &s->gmem);
         (void)kiln_gpu_ip_info(g, AMDGPU_HW_IP_COMPUTE, 0, &s->gcomp);
@@ -148,14 +174,16 @@ int main(int argc, char **argv) {
         s->have_pwr = (kiln_gpu_sensor(g, AMDGPU_INFO_SENSOR_GPU_AVG_POWER, &s->s_pwr) == 0);
         if (!s->have_pwr)
             s->have_pwr = (kiln_gpu_sensor(g, AMDGPU_INFO_SENSOR_GPU_INPUT_POWER, &s->s_pwr) == 0);
-        kiln_kfd *kfd = NULL;
-        if (kiln_kfd_open(NULL, kiln_gpu_fd(g), &kfd) == 0) {
-            s->kfd_gpu_id = kiln_kfd_gpu_id(kfd);
-            s->kfd_gfx_ver = kiln_kfd_gfx_version(kfd);
-            s->kfd_num_xcc = kiln_kfd_num_xcc(kfd);
-            s->kfd_hive_id = kiln_kfd_hive_id(kfd);
-            s->kfd_sdma_xgmi = kiln_kfd_sdma_xgmi_engines(kfd);
-            kfds[ngpu] = kfd;
+        if (s->vendor == KILN_GPU_VENDOR_AMD) {
+            kiln_kfd *kfd = NULL;
+            if (kiln_kfd_open(NULL, kiln_gpu_fd(g), &kfd) == 0) {
+                s->kfd_gpu_id = kiln_kfd_gpu_id(kfd);
+                s->kfd_gfx_ver = kiln_kfd_gfx_version(kfd);
+                s->kfd_num_xcc = kiln_kfd_num_xcc(kfd);
+                s->kfd_hive_id = kiln_kfd_hive_id(kfd);
+                s->kfd_sdma_xgmi = kiln_kfd_sdma_xgmi_engines(kfd);
+                kfds[ngpu] = kfd;
+            }
         }
         gpus[ngpu++] = g;
     }
@@ -231,34 +259,47 @@ int main(int argc, char **argv) {
         printf("}\n");
     } else {
         printf("========================================================================\n");
-        printf("  kiln-smi  |  Unified AMD GPU + XDNA NPU Telemetry\n");
+        printf("  kiln-smi  |  Unified GPU (AMD/NVIDIA) + XDNA NPU Telemetry\n");
         printf("========================================================================\n");
         if (ngpu > 0) {
             for (uint32_t i = 0; i < ngpu; ++i) {
                 const struct gpu_snapshot *g = &snaps[i];
-                printf("GPU%u %s  |  PCI %04x:%04x  |  DRM %u.%u  |  Compute %u.%u  |  SDMA %u.%u\n",
-                       i, g->node, g->gid.pci_vendor_id, g->gid.pci_device_id,
-                       g->gid.drm_major, g->gid.drm_minor,
-                       g->gcomp.major, g->gcomp.minor, g->gdma.major, g->gdma.minor);
-                printf("     CUs: %-3u  SEs: %-2u  XCCs: %-2u  MaxClk: %" PRIu64 " MHz  KFD: id=%u gfx=%u  UserQ: %s\n",
-                       g->gid.compute_units, g->gid.shader_engines,
-                       g->kfd_num_xcc ? g->kfd_num_xcc : 1u,
-                       g->gid.max_engine_clock_hz / UINT64_C(1000000),
-                       g->kfd_gpu_id, g->kfd_gfx_ver, g->userq_compute ? "yes" : "no");
-                printf("     VRAM: %" PRIu64 " / %" PRIu64 " MiB (CPU-vis %" PRIu64 " MiB)   GTT: %" PRIu64 " / %" PRIu64 " MiB\n",
-                       g->gmem.vram_used >> 20, g->gmem.vram_total >> 20, g->gmem.visible_vram_total >> 20,
-                       g->gmem.gtt_used >> 20, g->gmem.gtt_total >> 20);
-                if (g->kfd_hive_id || g->xgmi_peers || g->kfd_sdma_xgmi) {
-                    printf("     XGMI: hive=0x%" PRIx64 "  peers=%u  link=%u MB/s  sdma_xgmi=%u\n",
-                           g->kfd_hive_id, g->xgmi_peers, g->xgmi_bw_mb_s, g->kfd_sdma_xgmi);
+                if (g->vendor == KILN_GPU_VENDOR_NVIDIA) {
+                    printf("GPU%u %s  |  %s  |  PCI %04x:%04x  |  Driver %s\n",
+                           i, g->node, g->name, g->gid.pci_vendor_id, g->gid.pci_device_id,
+                           g->driver[0] ? g->driver : "nvidia-open");
+                    printf("     Arch: sm_%u  SMs: %-3u  GPCs: %-2u  UnifiedMem: %s  UserQ: GPFIFO+QMD\n",
+                           g->sm_version, g->gid.compute_units, g->gid.shader_engines,
+                           g->unified_mem ? "yes" : "no");
+                    printf("     Memory: %" PRIu64 " / %" PRIu64 " MiB   System/Unified: %" PRIu64 " / %" PRIu64 " MiB\n",
+                           g->gmem.vram_used >> 20, g->gmem.vram_total >> 20,
+                           g->gmem.gtt_used >> 20, g->gmem.gtt_total >> 20);
+                    if (g->uuid_str[0]) printf("     UUID: GPU-%s\n", g->uuid_str);
+                } else {
+                    printf("GPU%u %s  |  PCI %04x:%04x  |  DRM %u.%u  |  Compute %u.%u  |  SDMA %u.%u\n",
+                           i, g->node, g->gid.pci_vendor_id, g->gid.pci_device_id,
+                           g->gid.drm_major, g->gid.drm_minor,
+                           g->gcomp.major, g->gcomp.minor, g->gdma.major, g->gdma.minor);
+                    printf("     CUs: %-3u  SEs: %-2u  XCCs: %-2u  MaxClk: %" PRIu64 " MHz  KFD: id=%u gfx=%u  UserQ: %s\n",
+                           g->gid.compute_units, g->gid.shader_engines,
+                           g->kfd_num_xcc ? g->kfd_num_xcc : 1u,
+                           g->gid.max_engine_clock_hz / UINT64_C(1000000),
+                           g->kfd_gpu_id, g->kfd_gfx_ver, g->userq_compute ? "yes" : "no");
+                    printf("     VRAM: %" PRIu64 " / %" PRIu64 " MiB (CPU-vis %" PRIu64 " MiB)   GTT: %" PRIu64 " / %" PRIu64 " MiB\n",
+                           g->gmem.vram_used >> 20, g->gmem.vram_total >> 20, g->gmem.visible_vram_total >> 20,
+                           g->gmem.gtt_used >> 20, g->gmem.gtt_total >> 20);
+                    if (g->kfd_hive_id || g->xgmi_peers || g->kfd_sdma_xgmi) {
+                        printf("     XGMI: hive=0x%" PRIx64 "  peers=%u  link=%u MB/s  sdma_xgmi=%u\n",
+                               g->kfd_hive_id, g->xgmi_peers, g->xgmi_bw_mb_s, g->kfd_sdma_xgmi);
+                    }
+                    printf("     Sensors: ");
+                    if (g->have_sclk) printf("SCLK=%u MHz  ", g->s_sclk.value);
+                    if (g->have_mclk) printf("MCLK=%u MHz  ", g->s_mclk.value);
+                    if (g->have_temp) printf("Temp=%.1f C  ", (double)g->s_temp.value / 1000.0);
+                    if (g->have_load) printf("Load=%u%%  ", g->s_load.value);
+                    if (g->have_pwr) printf("Power=%u W", g->s_pwr.value);
+                    printf("\n");
                 }
-                printf("     Sensors: ");
-                if (g->have_sclk) printf("SCLK=%u MHz  ", g->s_sclk.value);
-                if (g->have_mclk) printf("MCLK=%u MHz  ", g->s_mclk.value);
-                if (g->have_temp) printf("Temp=%.1f C  ", (double)g->s_temp.value / 1000.0);
-                if (g->have_load) printf("Load=%u%%  ", g->s_load.value);
-                if (g->have_pwr) printf("Power=%u W", g->s_pwr.value);
-                printf("\n");
                 if (i + 1 < ngpu)
                     printf("------------------------------------------------------------------------\n");
             }

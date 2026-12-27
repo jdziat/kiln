@@ -23,7 +23,7 @@ target_include_directories(kiln_npu PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOU
 target_compile_features(kiln_npu PUBLIC c_std_11)
 target_compile_options(kiln_npu PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
-add_library(kiln_gpu src/gpu.c)
+add_library(kiln_gpu src/gpu.c src/gpu_nv.c src/nv_qmd.c src/codeobj_nv.c)
 add_library(kiln_asm src/asm.c src/asm_gfx9.c src/asm_gfx12.c src/codeobj.c)
 add_library(kiln::asm ALIAS kiln_asm)
 set_target_properties(kiln_asm PROPERTIES EXPORT_NAME asm)
@@ -38,6 +38,8 @@ add_library(kiln_ir
             src/ir_gfx11.c
             src/ir_gfx9_hazard.c
             src/ir_gfx9.c
+            src/ir_ptx_validate.c
+            src/ir_ptx.c
             src/ir_parse.c
             src/ir_aie2p.c)
 add_library(kiln::ir ALIAS kiln_ir)
@@ -65,6 +67,11 @@ add_executable(kiln-ir-gfx9-hazard-test tests/ir_gfx9_hazard.c)
 target_link_libraries(kiln-ir-gfx9-hazard-test PRIVATE kiln_ir)
 target_compile_options(kiln-ir-gfx9-hazard-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME ir-gfx9-hazard COMMAND kiln-ir-gfx9-hazard-test)
+
+add_executable(kiln-ir-ptx-validate-test tests/ir_ptx_validate.c)
+target_link_libraries(kiln-ir-ptx-validate-test PRIVATE kiln_ir)
+target_compile_options(kiln-ir-ptx-validate-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME ir-ptx-validate COMMAND kiln-ir-ptx-validate-test)
 
 add_executable(kiln-ir-compile-test tests/ir_compile.c)
 target_link_libraries(kiln-ir-compile-test PRIVATE kiln_ir kiln_npu)
@@ -123,7 +130,23 @@ target_compile_options(kiln_kfd PRIVATE -Wall -Wextra -Wpedantic -Werror)
 # KFD AQL queue, so it calls into kiln_kfd. Only that direction exists:
 # src/kfd.c does not call kiln_gpu, so kiln_kfd's `PUBLIC kiln_gpu` edge
 # is dropped to keep the two shared libraries out of a generate-time cycle.
-target_link_libraries(kiln_gpu PRIVATE kiln_kfd)
+target_link_libraries(kiln_gpu PRIVATE kiln_kfd ${CMAKE_DL_LIBS} pthread)
+
+add_executable(kiln-nv-qmd-abi-test tests/nv_qmd_abi.c)
+target_link_libraries(kiln-nv-qmd-abi-test PRIVATE kiln_gpu)
+target_compile_options(kiln-nv-qmd-abi-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME nv-qmd-abi COMMAND kiln-nv-qmd-abi-test)
+
+add_executable(kiln-nv-cubin-parse-test tests/nv_cubin_parse.c)
+target_link_libraries(kiln-nv-cubin-parse-test PRIVATE kiln_gpu)
+target_compile_options(kiln-nv-cubin-parse-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME nv-cubin-parse COMMAND kiln-nv-cubin-parse-test)
+
+add_executable(kiln-nv-spark-live-test tests/nv_spark_live.c)
+target_link_libraries(kiln-nv-spark-live-test PRIVATE kiln_gpu kiln_ir kiln_ops kiln_coll m)
+target_compile_options(kiln-nv-spark-live-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME nv-spark-live COMMAND kiln-nv-spark-live-test)
+set_tests_properties(nv-spark-live PROPERTIES SKIP_RETURN_CODE 77)
 
 add_library(kiln_hetero src/hetero.c)
 add_library(kiln::hetero ALIAS kiln_hetero)
@@ -133,13 +156,13 @@ target_compile_features(kiln_hetero PUBLIC c_std_11)
 target_compile_options(kiln_hetero PRIVATE -Wall -Wextra -Wpedantic -Werror)
 target_link_libraries(kiln_hetero PUBLIC kiln_gpu kiln_npu)
 
-add_library(kiln_coll src/coll.c src/coll_ipc.c)
+add_library(kiln_coll src/coll.c src/coll_ipc.c src/coll_rdma.c)
 add_library(kiln::coll ALIAS kiln_coll)
 set_target_properties(kiln_coll PROPERTIES EXPORT_NAME coll)
 target_include_directories(kiln_coll PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_compile_features(kiln_coll PUBLIC c_std_11)
 target_compile_options(kiln_coll PRIVATE -Wall -Wextra -Wpedantic -Werror)
-target_link_libraries(kiln_coll PUBLIC kiln_gpu kiln_kfd PRIVATE kiln_asm kiln_ir m)
+target_link_libraries(kiln_coll PUBLIC kiln_gpu kiln_kfd PRIVATE kiln_asm kiln_ir ${CMAKE_DL_LIBS} pthread m)
 
 add_library(kiln_ops
             src/ops.c
@@ -148,7 +171,14 @@ add_library(kiln_ops
             src/ops_attn_norm.c
             src/ops_opt.c
             src/ops_qat_rlvr.c
-    src/ops_v3_advanced.c)
+            src/ops_v3_advanced.c
+            src/ops_nv_gemm.c
+            src/ops_nv_loss.c
+            src/ops_nv_attn_norm.c
+            src/ops_nv_opt.c
+            src/ops_nv_qat_rlvr.c
+            src/ops_nv_v3_advanced.c
+  src/ops_nv_fast.c)
 add_library(kiln::ops ALIAS kiln_ops)
 set_target_properties(kiln_ops PROPERTIES EXPORT_NAME ops)
 target_include_directories(kiln_ops PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
@@ -182,6 +212,12 @@ target_link_libraries(kiln-coll-ipc-test PRIVATE kiln_coll kiln_kfd m)
 target_compile_options(kiln-coll-ipc-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME coll-ipc COMMAND kiln-coll-ipc-test)
 set_tests_properties(coll-ipc PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(kiln-coll-rdma-test tests/coll_rdma.c)
+target_link_libraries(kiln-coll-rdma-test PRIVATE kiln_coll kiln_ops pthread m)
+target_compile_options(kiln-coll-rdma-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME coll-rdma COMMAND kiln-coll-rdma-test)
+set_tests_properties(coll-rdma PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(kiln-ops-train-e2e-test tests/ops_train_e2e.c)
 target_link_libraries(kiln-ops-train-e2e-test PRIVATE kiln_ops kiln_coll kiln_kfd m)
@@ -862,8 +898,11 @@ add_test(NAME npu-aie2p-schedule-cli
          COMMAND ${CMAKE_COMMAND} -E env
                  sh -c "$<TARGET_FILE:kiln-aie2p-as> --schedule -o ${CMAKE_CURRENT_BINARY_DIR}/hazard_sched.elf ${CMAKE_CURRENT_SOURCE_DIR}/tests/aie2p/hazard_short.s && $<TARGET_FILE:kiln-aie2p-objdump> --check ${CMAKE_CURRENT_BINARY_DIR}/hazard_sched.elf >/dev/null")
 add_executable(kiln-bench tools/kiln_bench.c)
-target_link_libraries(kiln-bench PRIVATE kiln_hetero kiln_kfd kiln_asm)
+target_link_libraries(kiln-bench PRIVATE kiln_hetero kiln_kfd kiln_asm kiln_ir)
 target_compile_options(kiln-bench PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(kiln-nv-shootout tools/kiln_nv_shootout.c)
+target_link_libraries(kiln-nv-shootout PRIVATE kiln_ops kiln_gpu kiln_ir m)
+target_compile_options(kiln-nv-shootout PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME npu-run-cli
          COMMAND ${CMAKE_COMMAND}
                  -DRUN=$<TARGET_FILE:kiln-npu-run>

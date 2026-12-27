@@ -380,6 +380,7 @@ int main(void) {
         fprintf(stderr, "FAIL: kiln_gpu_open failed: %d\n", r);
         return 1;
     }
+    if (kiln_gpu_vendor(gpu) != KILN_GPU_VENDOR_AMD) { kiln_gpu_close(gpu); return 77; }
     struct kiln_gpu_ip_info ip = {0};
     if (kiln_gpu_ip_info(gpu, AMDGPU_HW_IP_COMPUTE, 0, &ip) != 0 || ip.major != 12u) {
         kiln_gpu_close(gpu);

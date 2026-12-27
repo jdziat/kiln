@@ -3,6 +3,7 @@
 
 /* Small, stable userspace interface over the upstream amdgpu DRM ABI.
  * All functions return zero on success or a negative errno value. */
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -11,6 +12,12 @@ extern "C" {
 
 typedef struct kiln_gpu kiln_gpu;
 typedef struct kiln_gpu_buffer kiln_gpu_buffer;
+
+enum kiln_gpu_vendor {
+    KILN_GPU_VENDOR_UNKNOWN = 0,
+    KILN_GPU_VENDOR_AMD     = 0x1002,
+    KILN_GPU_VENDOR_NVIDIA  = 0x10DE
+};
 
 enum kiln_gpu_heap {
     KILN_GPU_HEAP_GTT = 1,          /* CPU-visible, GPU-accessible system memory */
@@ -57,6 +64,16 @@ void kiln_gpu_close(kiln_gpu *gpu);
 int kiln_gpu_fd(kiln_gpu *gpu);
 int kiln_gpu_get_identity(kiln_gpu *gpu, struct kiln_gpu_identity *out_identity);
 int kiln_gpu_get_memory(kiln_gpu *gpu, struct kiln_gpu_memory *out_memory);
+
+/* Multi-vendor metadata helpers (AMD RDNA/CDNA & NVIDIA Blackwell/DGX Spark). */
+enum kiln_gpu_vendor kiln_gpu_vendor(kiln_gpu *gpu);
+/* NVIDIA SM version as decimal (e.g. 121 for GB10 DGX Spark, 120 for RTX 5090); 0 on AMD. */
+uint32_t kiln_gpu_sm_version(kiln_gpu *gpu);
+int kiln_gpu_name(kiln_gpu *gpu, char *buf, size_t buf_size);
+int kiln_gpu_driver_version(kiln_gpu *gpu, char *buf, size_t buf_size);
+int kiln_gpu_uuid(kiln_gpu *gpu, uint8_t out_uuid[16]);
+/* Returns 1 on unified-memory platforms (e.g. Strix Halo APU, NVIDIA GB10 DGX Spark). */
+int kiln_gpu_is_unified_memory(kiln_gpu *gpu);
 
 /* A firmware block as reported by AMDGPU_INFO_FW_VERSION. version and feature
  * are the raw packed values the kernel returns; name is left empty. */
@@ -146,6 +163,11 @@ int kiln_gpu_sdma_copy(kiln_gpu *gpu, kiln_gpu_buffer *dst, uint64_t dst_offset,
  * packets (SDMA 4.x / 6.0). Synchronous; returns -ENOTSUP for other SDMA versions. */
 int kiln_gpu_copy(kiln_gpu *gpu, kiln_gpu_buffer *dst, uint64_t dst_offset,
                     kiln_gpu_buffer *src, uint64_t src_offset, uint64_t bytes);
+
+/* Multi-GPU peer-to-peer helpers (NVIDIA UVM P2P / unified VA peer mapping). */
+int kiln_gpu_enable_peer_access(kiln_gpu *gpu_a, kiln_gpu *gpu_b);
+int kiln_gpu_buffer_map_peer(kiln_gpu_buffer *buffer, kiln_gpu *peer);
+int kiln_gpu_copy_va_async(kiln_gpu *gpu, uint64_t dst_va, uint64_t src_va, uint64_t bytes);
 
 /* Fill a buffer range with a 32-bit pattern using SDMA constant-fill packets
  * (SDMA 4.x / 6.0), chunked automatically across 4 MiB hardware packets in a

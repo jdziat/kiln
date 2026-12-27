@@ -107,6 +107,68 @@ def main() -> int:
     assert "s_barrier" in py_lds_unroll_gfx9.asm
     print(f"PASS [py-offline] @kiln.kernel GFX942 shared LDS + unroll(4): {len(py_lds_unroll_gfx9.code_object)} B ELF64")
 
+    @kiln.kernel(workgroup=(64, 1, 1), target="sm_121", lib_dir=lib_dir)
+    def py_vadd_nv(
+        a: ConstGlobal[f32],
+        b: ConstGlobal[f32],
+        c: Global[f32],
+        n: Uniform[u32],
+    ):
+        idx: Lane[u32] = workgroup_id.x * block_size + lane_id.x
+        if idx < n:
+            c[idx] = (a[idx] + b[idx]) * GLOBAL_SCALE
+
+    assert py_vadd_nv.code_object is not None and ".version 8.8" in py_vadd_nv.asm
+    assert ".target sm_121" in py_vadd_nv.asm and "add.f32" in py_vadd_nv.asm
+    print(f"PASS [py-offline] @kiln.kernel Blackwell sm_121 vadd: {len(py_vadd_nv.code_object)} B PTX")
+
+    @kiln.kernel(workgroup=(64, 1, 1), target="sm_121", lib_dir=lib_dir)
+    def py_lds_unroll_nv(
+        src: ConstGlobal[f32],
+        dst: Global[f32],
+        iters: Uniform[u32],
+    ):
+        tile = shared(f32, block_size)
+        tid: Lane[u32] = lane_id.x
+        acc: Lane[f32] = 0.0
+        for k in unroll(unroll_n, uniform_range(iters)):
+            tile[tid] = src[k * block_size + tid]
+            barrier()
+            acc += tile[tid]
+            barrier()
+        dst[tid] = acc
+
+    assert py_lds_unroll_nv.code_object is not None and "ld.shared.f32" in py_lds_unroll_nv.asm
+    assert "bar.sync 0;" in py_lds_unroll_nv.asm
+    print(f"PASS [py-offline] @kiln.kernel Blackwell sm_121 shared mem + unroll(4): {len(py_lds_unroll_nv.code_object)} B PTX")
+
+    @kiln.kernel(workgroup=(64, 1, 1), target="gfx1201", lib_dir=lib_dir)
+    def py_vadd_gfx12(
+        a: ConstGlobal[f32],
+        b: ConstGlobal[f32],
+        c: Global[f32],
+        n: Uniform[u32],
+    ):
+        idx: Lane[u32] = workgroup_id.x * block_size + lane_id.x
+        if idx < n:
+            c[idx] = (a[idx] + b[idx]) * GLOBAL_SCALE
+
+    @kiln.kernel(workgroup=(64, 1, 1), target="gfx1201", lib_dir=lib_dir)
+    def py_lds_unroll_gfx12(
+        src: ConstGlobal[f32],
+        dst: Global[f32],
+        iters: Uniform[u32],
+    ):
+        tile = shared(f32, block_size)
+        tid: Lane[u32] = lane_id.x
+        acc: Lane[f32] = 0.0
+        for k in unroll(unroll_n, uniform_range(iters)):
+            tile[tid] = src[k * block_size + tid]
+            barrier()
+            acc += tile[tid]
+            barrier()
+        dst[tid] = acc
+
     @kiln.kernel(target="aie2p", columns=8, lib_dir=lib_dir)
     def py_npu_sq7_8c(
         in_buf: ConstGlobal[i32, 8192, 32, 2],
@@ -145,19 +207,24 @@ def main() -> int:
                     va[i] = float(i) * 0.5
                     vb[i] = float(i % 13) - 6.0
                     vc[i] = 0.0
-                # Select matching GPU target (GFX11 on RDNA3.5 vs GFX942 on CDNA3 Instinct).
-                live_vadd = py_vadd
-                live_lds = py_lds_unroll
-                live_arch = "GFX11"
-                try:
-                    live_vadd.launch(ctx, a, b, c, n, grid=((n + 63) // 64, 1, 1))
-                except kiln.KilnError as exc:
-                    if exc.errno != errno.ENOTSUP:
-                        raise
-                    live_vadd = py_vadd_gfx9
-                    live_lds = py_lds_unroll_gfx9
-                    live_arch = "GFX942"
-                    live_vadd.launch(ctx, a, b, c, n, grid=((n + 63) // 64, 1, 1))
+                # Select matching GPU target (NVIDIA Blackwell sm_12x, AMD GFX11/GFX12/GFX942).
+                live_vadd = None
+                live_lds = None
+                live_arch = None
+                for cand_arch, cand_vadd, cand_lds in [
+                    ("GFX11", py_vadd, py_lds_unroll),
+                    ("GFX12", py_vadd_gfx12, py_lds_unroll_gfx12),
+                    ("GFX942", py_vadd_gfx9, py_lds_unroll_gfx9),
+                    ("Blackwell", py_vadd_nv, py_lds_unroll_nv),
+                ]:
+                    try:
+                        cand_vadd.launch(ctx, a, b, c, n, grid=((n + 63) // 64, 1, 1))
+                        live_vadd, live_lds, live_arch = cand_vadd, cand_lds, cand_arch
+                        break
+                    except kiln.KilnError as exc:
+                        if exc.errno not in (errno.ENOTSUP, errno.ENOEXEC):
+                            raise
+                assert live_vadd is not None, "no matching live GPU target succeeded"
                 # Repeated launches reuse the cached GPU code object (cache size stays 1).
                 assert ctx.cached_code_objects == 1
                 live_vadd.launch(ctx, a, b, c, n, grid=((n + 63) // 64, 1, 1))

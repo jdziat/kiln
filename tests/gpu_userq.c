@@ -28,6 +28,7 @@
 int main(void) {
     kiln_gpu *gpu = NULL;
     if (kiln_gpu_open(NULL, &gpu) != 0) return 77;   /* no GPU here */
+    if (kiln_gpu_vendor(gpu) != KILN_GPU_VENDOR_AMD) { kiln_gpu_close(gpu); return 77; }
 
     /* Argument checking. */
     int supported = -1;

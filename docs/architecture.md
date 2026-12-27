@@ -1,6 +1,6 @@
 # Architecture Overview
 
-`kiln` is organized into six layered pure-C11 libraries, three standalone compiler toolchains (GFX11, GFX942, and AIE2P), and two optional out-of-tree Linux kernel modules. Each library has minimal coupling so applications link only the layers they need.
+`kiln` is organized into eight layered pure-C11 libraries, cleanroom compiler backends (AMD GFX11/GFX12/GFX942, NVIDIA Blackwell PTX 8.8 `sm_121`/`sm_120`, and AMD AIE2P NPU), and two optional out-of-tree Linux kernel modules. Each library has minimal coupling so applications link only the layers they need.
 
 ## 1. Layered System Diagram
 
@@ -34,7 +34,9 @@
 | Library | CMake Target | Public Headers | Responsibilities |
 | --- | --- | --- | --- |
 | `libkiln_kfd` | `kiln::kfd` | `include/kiln/kfd.h` | Direct `/dev/kfd` ABI: shared per-process `/dev/kfd` fd & multi-GPU `ACQUIRE_VM`, topology-derived CWSR & multi-XCC scratch sizing (Linux 6.x & 7.x), partitioned GPUVM VA allocator, `EXT_COHERENT` HBM/VRAM + XGMI peer mapping, user-mode HSA signals, zero-syscall sync/async/batch AQL compute queues, multi-arch scratch SRD (GFX9/10/11/12), and SDMA / `SDMA_XGMI` user queues. |
-| `libkiln_gpu` | `kiln::gpu` | `include/kiln/gpu.h` | Direct AMDGPU DRM render-node ABI: multi-GPU device enumeration, coalescing VA allocator, GTT/VRAM/VRAM-device buffers, DMA-BUF export/import, persistent DRM context + batched SDMA 4.x & 6.0 copy/fill IBs, AMDHSA ELF64 loader (with ISA-major validation & unified CDNA3 AccVGPR decoding) + MessagePack metadata parser, persistent mapped kernarg ring, hybrid KFD AQL / GFX11 PM4 launching, and `kiln_gpu_graph` capture & replay. |
+| `libkiln_gpu` | `kiln::gpu` | `include/kiln/gpu.h`, `nv.h` | Multi-vendor GPU runtime: direct AMDGPU DRM/KFD (GFX11/GFX12/GFX9, SDMA 4.x/6.0/7.0, AMDHSA ELF64, `PM4_IB` graphs) AND direct NVIDIA NVRM/UVM/QMDv5 (`src/gpu_nv.c`, `src/nv_qmd.c`, `src/codeobj_nv.c` for DGX Spark GB10 `sm_121` & Blackwell RTX PRO 6000 `sm_120`, BAR0 usermode doorbells, `dependent_qmd0` QMDv5 graphs, Copy Engine DMA, UVM P2P peer mapping, zero `libcuda.so`). |
+| `libkiln_coll` | `kiln::coll` | `include/kiln/coll.h` | Multi-GPU & multi-node collectives: direct AMD XGMI P2P + cross-process KFD dma-buf IPC, multi-GPU NVIDIA UVM P2P + Blackwell PTX reductions, and multi-node ConnectX-7 RDMA/RoCEv2 RC QP transport via `dlopen("libibverbs.so.1")` with TCP fallback (`kiln_coll_net_*`). |
+| `libkiln_ops` | `kiln::ops` | `include/kiln/ops.h` | 78 cleanroom training, inference, QAT, and RLVR primitives implemented for both AMD Instinct CDNA3 (`gfx942`) and NVIDIA Blackwell (`sm_121a`/`sm_120a` PTX 8.8, including Tensor Core `mma.sync` and native `e2m1x2` MXFP4). |
 | `libkiln_npu` | `kiln::npu` | `include/kiln/npu.h`, `npu_*.h` | Direct `/dev/accel/accel*` AMDXDNA ABI: SHMEM/DEVICE/DEVICE\_HEAP/COMMAND BOs, DMA-BUF export/import, hardware contexts, KMQ CU configuration, `ERT_START_NPU` & `ERT_CMD_CHAIN` packet builders, DDR patch resolution, timeline syncobj waits, telemetry/status queries, plus the full AIE2P compiler pipeline. |
 | `libkiln_hetero` | `kiln::hetero` | `include/kiln/hetero.h` | Unified CPU + GPU + NPU abstraction: single zero-copy DMA-BUF buffer handles mapped into host, GPU VM, and NPU PASID spaces simultaneously, plus asynchronous NPU submission designed to overlap with `kiln_gpu_launch_kernel_async()`. |
 | `libkiln_asm` | `kiln::asm` | `include/kiln/asm.h`, `codeobj.h` | Table-driven GFX11 (RDNA3/3.5) and GFX942 (CDNA3 / Instinct MI300X/MI325X, including MFMA & AccVGPRs) ISA assemblers and AMDHSA ELF64 + MessagePack code-object writer. |
