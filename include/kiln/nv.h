@@ -169,12 +169,18 @@ int kiln_nv_get_uuid(const kiln_nv_gpu *nv, uint8_t out_uuid[16]);
 uint32_t kiln_nv_sm_version(const kiln_nv_gpu *nv);
 int kiln_nv_is_unified_memory(const kiln_nv_gpu *nv);
 
+/* Allocate a GPU buffer; out_cpu may be NULL for discrete VRAM until
+ * kiln_nv_buffer_map() lazily establishes a BAR1 CPU mapping on demand. */
 int kiln_nv_buffer_alloc(kiln_nv_gpu *nv, uint64_t size, enum kiln_gpu_heap heap,
                          kiln_nv_buffer **out_buf, uint64_t *out_va, void **out_cpu);
 int kiln_nv_buffer_map(kiln_nv_buffer *buf, void **out_addr);
 int kiln_nv_buffer_unmap(kiln_nv_buffer *buf);
 void kiln_nv_buffer_free(kiln_nv_buffer *buf);
 int kiln_nv_buffer_export_dmabuf(kiln_nv_buffer *buf, int *out_fd);
+int kiln_nv_buffer_export_ipc_fd(kiln_nv_buffer *buf, int *out_fd);
+int kiln_nv_buffer_import_dmabuf(kiln_nv_gpu *nv, int fd, kiln_nv_buffer **out_buf,
+                                 uint64_t *out_va, uint64_t *out_size, void **out_cpu);
+int kiln_nv_sensor(kiln_nv_gpu *nv, uint32_t sensor, struct kiln_gpu_sensor *out);
 int kiln_nv_enable_peer_access(kiln_nv_gpu *gpu_a, kiln_nv_gpu *gpu_b);
 int kiln_nv_buffer_map_peer(kiln_nv_buffer *buf, kiln_nv_gpu *peer);
 

@@ -99,14 +99,48 @@ extern "C" {
 
 #define KILN_NV0000_CTRL_CMD_SYS_BUILD_VER_V2       0x0000013Eu
 #define KILN_NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2     0x00000205u
+#define KILN_NV0000_CTRL_CMD_OS_UNIX_GET_EXPORT_OBJECT_INFO 0x00003D08u
+#define KILN_NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD   0x00003D0Bu
+#define KILN_NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD 0x00003D0Cu
 #define KILN_NV0080_CTRL_CMD_GPU_GET_CLASSLIST      0x00800201u
 #define KILN_NV2080_CTRL_CMD_GPU_GET_NAME_STRING    0x20800110u
 #define KILN_NV2080_CTRL_CMD_GPU_GET_GID_INFO       0x2080014Au
+#define KILN_NV2080_CTRL_CMD_THERMAL_SYSTEM_EXEC_V2 0x20800513u
+#define KILN_NV2080_CTRL_CMD_CLK_PMUMON_GET_SAMPLES 0x20801037u
 #define KILN_NV2080_CTRL_CMD_GR_GET_INFO            0x20801201u
 #define KILN_NV2080_CTRL_CMD_FB_GET_INFO_V2         0x20801303u
 #define KILN_NV2080_CTRL_CMD_PERF_BOOST             0x2080200Au
+#define KILN_NV2080_CTRL_CMD_PERF_GPUMON_UTIL_V2    0x20802096u
 #define KILN_NVA06C_CTRL_CMD_GPFIFO_SCHEDULE        0xA06C0101u
 #define KILN_NVC36F_CTRL_CMD_GET_WORK_SUBMIT_TOKEN  0xC36F0108u
+
+/* DMA-BUF & UNIX Object Export Constants */
+#define KILN_NV_DMABUF_EXPORT_MAX_HANDLES           128u
+#define KILN_NV_DMABUF_MAPPING_TYPE_DEFAULT         0u
+#define KILN_NV_DMABUF_MAPPING_TYPE_FORCE_PCIE      1u
+#define KILN_NV0000_EXPORT_OBJ_METADATA_BYTES       64u
+#define KILN_NV0000_EXPORT_OBJ_MAX_OBJECTS          512u
+#define KILN_NV0000_IMPORT_OBJ_MAX_OBJECTS          128u
+#define KILN_NV0000_IMPORT_OBJ_TYPE_NONE            0u
+#define KILN_NV0000_IMPORT_OBJ_TYPE_VIDMEM          1u
+#define KILN_NV0000_IMPORT_OBJ_TYPE_SYSMEM          2u
+#define KILN_NV0000_IMPORT_OBJ_TYPE_FABRIC          3u
+
+/* Thermal / Clock / Perfmon Telemetry Constants */
+#define KILN_NV_THERMAL_API_VER                     1u
+#define KILN_NV_THERMAL_API_REV                     0u
+#define KILN_NV_THERMAL_OP_GET_SENSOR_READING       0x00001500u
+#define KILN_NV_THERMAL_INSTR_MAX_COUNT             32u
+#define KILN_NV_PMUMON_RETRIEVAL_LATEST_ONLY        1u
+#define KILN_NV_CLK_PMUMON_SAMPLE_COUNT             250u
+#define KILN_NV_CLK_PMUMON_SAMPLE_INVALID           0xFFFFFFFFu
+#define KILN_NV_GPUMON_SAMPLE_TYPE_PERFMON_UTIL     2u
+#define KILN_NV_GPUMON_PERFMON_SAMPLE_COUNT         72u
+#define KILN_NV_SUBPROC_NAME_MAX_LENGTH             100u
+#define KILN_NV_PERF_BOOST_CMD_CLEAR                0x00000000u
+#define KILN_NV_PERF_BOOST_CMD_BOOST_TO_MAX         0x00000002u
+#define KILN_NV_PERF_BOOST_CUDA_YES                 (1u << 4)
+#define KILN_NV_PERF_BOOST_DURATION_INFINITE        0xFFFFFFFFu
 
 /* GR info indices */
 #define KILN_NV_GR_INFO_SHADER_PIPE_COUNT           0x00000007u
@@ -198,6 +232,118 @@ struct kiln_nv_ioctl_card_info {
 
 struct kiln_nv_ioctl_register_fd {
     int32_t ctl_fd;
+};
+
+struct kiln_nv_ioctl_export_dmabuf_fd {
+    int32_t  fd;
+    uint32_t hClient;
+    uint32_t totalObjects;
+    uint32_t numObjects;
+    uint32_t index;
+    uint32_t _pad0;
+    uint64_t totalSize;
+    uint8_t  mappingType;
+    uint8_t  bAllowMmap;
+    uint8_t  _pad1[2];
+    uint32_t handles[KILN_NV_DMABUF_EXPORT_MAX_HANDLES];
+    uint32_t _pad2;
+    uint64_t offsets[KILN_NV_DMABUF_EXPORT_MAX_HANDLES];
+    uint64_t sizes[KILN_NV_DMABUF_EXPORT_MAX_HANDLES];
+    uint32_t status;
+    uint32_t _pad3;
+};
+
+struct kiln_nv0000_get_export_obj_info_params {
+    int32_t  fd;
+    uint32_t deviceInstance;
+    uint32_t gpuInstanceId;
+    uint16_t maxObjects;
+    uint8_t  metadata[KILN_NV0000_EXPORT_OBJ_METADATA_BYTES];
+    uint8_t  _pad[2];
+};
+
+struct kiln_nv0000_export_objs_to_fd_params {
+    int32_t  fd;
+    uint32_t hDevice;
+    uint16_t maxObjects;
+    uint8_t  metadata[KILN_NV0000_EXPORT_OBJ_METADATA_BYTES];
+    uint8_t  _pad0[2];
+    uint32_t objects[KILN_NV0000_EXPORT_OBJ_MAX_OBJECTS];
+    uint16_t numObjects;
+    uint16_t index;
+};
+
+struct kiln_nv0000_import_objs_from_fd_params {
+    int32_t  fd;
+    uint32_t hParent;
+    uint32_t objects[KILN_NV0000_IMPORT_OBJ_MAX_OBJECTS];
+    uint8_t  objectTypes[KILN_NV0000_IMPORT_OBJ_MAX_OBJECTS];
+    uint16_t numObjects;
+    uint16_t index;
+};
+
+struct kiln_nv2080_thermal_instr {
+    uint32_t result;
+    uint32_t executed;
+    uint32_t opcode;
+    uint32_t operands[8];
+};
+
+struct kiln_nv2080_thermal_execute_v2_params {
+    uint32_t clientAPIVersion;
+    uint32_t clientAPIRevision;
+    uint32_t clientInstructionSizeOf;
+    uint32_t executeFlags;
+    uint32_t successfulInstructions;
+    uint32_t instructionListSize;
+    struct kiln_nv2080_thermal_instr instructionList[KILN_NV_THERMAL_INSTR_MAX_COUNT];
+};
+
+struct kiln_nv2080_clk_pmumon_sample {
+    uint64_t timestamp;
+    uint32_t gpcClkFreqKHz;
+    uint32_t dramClkFreqKHz;
+    uint32_t nvdClkFreqKHz;
+    uint32_t activeGpcClkFreqKHz;
+};
+
+struct kiln_nv2080_clk_pmumon_get_samples_params {
+    uint32_t tailIndex;
+    uint32_t sequenceId;
+    uint32_t headIndex;
+    uint32_t numSamples;
+    uint32_t resetCount;
+    uint32_t retrievalMode;
+    struct kiln_nv2080_clk_pmumon_sample samples[KILN_NV_CLK_PMUMON_SAMPLE_COUNT];
+};
+
+struct kiln_nv2080_perf_gpumon_engine_util_sample {
+    uint32_t util;
+    uint32_t vgpuScale;
+    uint32_t procId;
+    uint32_t subProcessID;
+    char     subProcessName[KILN_NV_SUBPROC_NAME_MAX_LENGTH];
+    uint32_t _pad;
+    uint64_t pOsPidInfo;
+};
+
+struct kiln_nv2080_perf_gpumon_util_sample {
+    uint64_t timeStamp;
+    struct kiln_nv2080_perf_gpumon_engine_util_sample fb;
+    struct kiln_nv2080_perf_gpumon_engine_util_sample gr;
+    struct kiln_nv2080_perf_gpumon_engine_util_sample nvenc;
+    struct kiln_nv2080_perf_gpumon_engine_util_sample nvdec;
+    struct kiln_nv2080_perf_gpumon_engine_util_sample nvjpg;
+    struct kiln_nv2080_perf_gpumon_engine_util_sample nvofa;
+};
+
+struct kiln_nv2080_perf_gpumon_util_samples_v2_params {
+    uint8_t  type;
+    uint8_t  _pad0[3];
+    uint32_t bufSize;
+    uint32_t count;
+    uint32_t tracker;
+    struct kiln_nv2080_perf_gpumon_util_sample samples[KILN_NV_GPUMON_PERFMON_SAMPLE_COUNT];
 };
 
 struct kiln_nvos00_params {
@@ -596,6 +742,22 @@ struct kiln_uvm_free_params {
 struct kiln_uvm_peer_access_params {
     struct kiln_nv_uuid gpuUuidA;
     struct kiln_nv_uuid gpuUuidB;
+    uint32_t            rmStatus;
+};
+
+struct kiln_uvm_unregister_channel_params {
+    uint32_t hClient;
+    uint32_t hChannel;
+    uint32_t rmStatus;
+};
+
+struct kiln_uvm_unregister_gpu_vaspace_params {
+    struct kiln_nv_uuid gpuUuid;
+    uint32_t            rmStatus;
+};
+
+struct kiln_uvm_unregister_gpu_params {
+    struct kiln_nv_uuid gpu_uuid;
     uint32_t            rmStatus;
 };
 

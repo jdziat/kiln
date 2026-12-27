@@ -275,6 +275,15 @@ int main(int argc, char **argv) {
                            g->gmem.vram_used >> 20, g->gmem.vram_total >> 20,
                            g->gmem.gtt_used >> 20, g->gmem.gtt_total >> 20);
                     if (g->uuid_str[0]) printf("     UUID: GPU-%s\n", g->uuid_str);
+                    if (g->have_sclk || g->have_mclk || g->have_temp || g->have_load || g->have_pwr) {
+                        printf("     Sensors: ");
+                        if (g->have_sclk) printf("SCLK=%u MHz  ", g->s_sclk.value);
+                        if (g->have_mclk) printf("MCLK=%u MHz  ", g->s_mclk.value);
+                        if (g->have_temp) printf("Temp=%.1f C  ", (double)g->s_temp.value / 1000.0);
+                        if (g->have_load) printf("Load=%u%%  ", g->s_load.value);
+                        if (g->have_pwr) printf("Power=%u W", g->s_pwr.value);
+                        printf("\n");
+                    }
                 } else {
                     printf("GPU%u %s  |  PCI %04x:%04x  |  DRM %u.%u  |  Compute %u.%u  |  SDMA %u.%u\n",
                            i, g->node, g->gid.pci_vendor_id, g->gid.pci_device_id,
