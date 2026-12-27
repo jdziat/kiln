@@ -45,6 +45,7 @@ int main(int argc, char **argv) {
     int r = kiln_gpu_open(NULL, &gpu);
     if (r == -ENOENT || r == -EACCES || r == -ENODEV) return 77;
     CHECK(r == 0);
+    if (kiln_gpu_vendor(gpu) != KILN_GPU_VENDOR_AMD) { kiln_gpu_close(gpu); return 77; }
     CHECK(read_file(argv[1], &co_bytes, &co_size) == 0);
     r = kiln_gpu_code_object_load(gpu, co_bytes, co_size, &co);
     if (r == -ENOTSUP) { rc = 77; goto fail; }

@@ -1186,6 +1186,12 @@ int kiln_ops_flash_attn_fwd(kiln_ops_ctx *ctx, const struct kiln_ops_flash_attn_
         return -EINVAL;
     struct ka_flash_attn ka;
     fill_flash_ka(d, &ka);
+    if (kiln_gpu_vendor(ctx->gpu) == KILN_GPU_VENDOR_NVIDIA &&
+        d->dtype == KILN_DTYPE_BF16 && d->head_dim == 128u &&
+        (d->seq_len % 64u == 0) && !d->doc_ids) {
+        return ops_launch_nv_fast(ctx, NV_FAST_FA_FWD_MMA_D128, 128u, 1u, 1u,
+                                  d->seq_len / 64u, d->heads_q, d->batch, &ka, 1);
+    }
     return ops_launch(ctx, OPS_KID_FLASH_ATTN_FWD, 64u, 1u, 1u,
                       d->seq_len, d->heads_q, d->batch, &ka, 1);
 }
@@ -1218,6 +1224,11 @@ int kiln_ops_rmsnorm_fwd(kiln_ops_ctx *ctx, const kiln_gpu_buffer *x,
         .rows = rows, .cols = cols, .eps = eps,
         .is_bf16 = (io_dtype == KILN_DTYPE_BF16) ? 1u : 0u,
     };
+    if (kiln_gpu_vendor(ctx->gpu) == KILN_GPU_VENDOR_NVIDIA &&
+        io_dtype == KILN_DTYPE_BF16 && (cols % 8u == 0u) && cols <= 8192u) {
+        return ops_launch_nv_fast(ctx, NV_FAST_RMSNORM_BF16, 256u, 1u, 1u,
+                                  rows, 1u, 1u, &ka, 1);
+    }
     return ops_launch(ctx, OPS_KID_RMSNORM_FWD, 64u, 1u, 1u, rows, 1u, 1u, &ka, 1);
 }
 
@@ -1288,6 +1299,12 @@ int kiln_ops_swiglu_fwd(kiln_ops_ctx *ctx, const kiln_gpu_buffer *gate,
         .p2 = kiln_gpu_buffer_address(out),
         .count = (uint32_t)count, .is_bf16 = (io_dtype == KILN_DTYPE_BF16) ? 1u : 0u,
     };
+    if (kiln_gpu_vendor(ctx->gpu) == KILN_GPU_VENDOR_NVIDIA &&
+        io_dtype == KILN_DTYPE_BF16 && (count % 8u == 0u)) {
+        uint32_t n8 = (uint32_t)(count / 8u);
+        return ops_launch_nv_fast(ctx, NV_FAST_SWIGLU_BF16, 256u, 1u, 1u,
+                                  (n8 + 255u) / 256u, 1u, 1u, &ka, 1);
+    }
     return ops_launch(ctx, OPS_KID_SWIGLU_FWD, 256u, 1u, 1u,
                       ((uint32_t)count + 255u) / 256u, 1u, 1u, &ka, 1);
 }

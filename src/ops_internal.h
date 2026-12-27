@@ -109,9 +109,35 @@ enum kiln_ops_kid {
     OPS_KID_COUNT
 };
 
+/* NVIDIA Blackwell high-performance specialized kernel IDs (kept separate
+ * from OPS_KID_COUNT so AMD CDNA3 kernel registry stays untouched). */
+enum kiln_nv_fast_kid {
+    NV_FAST_BF16_128x128 = 0,
+    NV_FAST_BF16_64x128,
+    NV_FAST_BF16_128x128_SK,
+    NV_FAST_BF16_SMALL_M,
+    NV_FAST_FP8_128x128,
+    NV_FAST_FP8_64x128,
+    NV_FAST_FP8_128x128_SK,
+    NV_FAST_SPLITK_REDUCE,
+    NV_FAST_FA_FWD_MMA_D128,
+    NV_FAST_DECODE_GQA_GRP_S1,
+    NV_FAST_DECODE_GQA_GRP_S2,
+    NV_FAST_RMSNORM_BF16,
+    NV_FAST_SWIGLU_BF16,
+    NV_FAST_MOE_BF16_MMA,
+    NV_FAST_MOE_BF16_MMA_M64,
+    NV_FAST_MOE_MXFP4_MMA,
+    NV_FAST_KID_COUNT
+};
+
 struct kiln_ops_ctx {
     kiln_gpu *gpu;
+    uint32_t nv_sm_count;
+    kiln_gpu_buffer *nv_splitk_buf;
+    uint64_t nv_splitk_cap;
     kiln_gpu_code_object *cache[OPS_KID_COUNT];
+    kiln_gpu_code_object *nv_fast_cache[NV_FAST_KID_COUNT];
 };
 
 /* Dynamic assembly string builder with clean OOM tracking. */
@@ -123,6 +149,7 @@ struct ops_sb {
 };
 
 void ops_sb_add(struct ops_sb *s, const char *fmt, ...);
+void ops_sb_puts(struct ops_sb *s, const char *str);
 void ops_sb_free(struct ops_sb *s);
 
 /* Per-module kernel source generators. Return either a static string literal
@@ -144,6 +171,12 @@ int ops_launch(kiln_ops_ctx *ctx, enum kiln_ops_kid kid,
                uint32_t wg_x, uint32_t wg_y, uint32_t wg_z,
                uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
                const void *kernarg, int barrier);
+
+/* Launch NVIDIA Blackwell specialized fast-path kernel. */
+int ops_launch_nv_fast(kiln_ops_ctx *ctx, enum kiln_nv_fast_kid fkid,
+                       uint32_t wg_x, uint32_t wg_y, uint32_t wg_z,
+                       uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+                       const void *kernarg, int barrier);
 
 /* Common assembly helper: emit wave64 DPP sum reduction on VGPR vreg, leaving
  * full-wave sum in all lanes (uses s_tmp as scratch SGPR). */

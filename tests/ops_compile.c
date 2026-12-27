@@ -120,9 +120,21 @@ int main(void) {
         return 1;
     }
 
+    struct kiln_ops_verify_report nv_rep;
+    memset(&nv_rep, 0, sizeof(nv_rep));
+    rc = kiln_ops_verify_all_nv_kernels(&nv_rep);
+    if (rc != 0 || nv_rep.assembled_ok != nv_rep.total_kernels ||
+        nv_rep.hazard_free != nv_rep.total_kernels) {
+        fprintf(stderr,
+                "FAIL: libkiln_ops NVIDIA Blackwell PTX verification failed (rc=%d, valid=%u/%u, findings=%u): %s\n",
+                rc, nv_rep.assembled_ok, nv_rep.total_kernels, nv_rep.total_hazards,
+                nv_rep.first_error);
+        return 1;
+    }
+
     if (check_optimizer_math_parity() != 0) return 1;
 
-    printf("PASS: offline verification succeeded (coll=%u kernels, ops=%u/%u kernels assembled & 0 hazards, optimizer math parity bit-exact)\n",
-           coll_k, rep.assembled_ok, rep.total_kernels);
+    printf("PASS: offline verification succeeded (coll=%u kernels, ops_cdna3=%u/%u, ops_nv_sm121a=%u/%u, optimizer math parity bit-exact)\n",
+           coll_k, rep.assembled_ok, rep.total_kernels, nv_rep.assembled_ok, nv_rep.total_kernels);
     return 0;
 }

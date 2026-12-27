@@ -27,7 +27,7 @@ int main(void) {
     char nodes[KILN_COLL_MAX_RANKS][64];
     uint32_t ngpu = 0;
     if (kiln_gpu_enumerate(nodes, KILN_COLL_MAX_RANKS, &ngpu) != 0 || ngpu < 2u) {
-        fprintf(stderr, "SKIP: fewer than 2 AMD GPUs present (found %u)\n", ngpu);
+        fprintf(stderr, "SKIP: fewer than 2 GPUs present (found %u)\n", ngpu);
         return 77;
     }
     if (ngpu > KILN_COLL_MAX_RANKS) ngpu = KILN_COLL_MAX_RANKS;

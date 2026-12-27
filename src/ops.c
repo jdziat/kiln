@@ -5,6 +5,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "ops_internal.h"
+#include "ops_nv_common.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -39,6 +40,24 @@ void ops_sb_add(struct ops_sb *s, const char *fmt, ...) {
     vsnprintf(s->buf + s->len, (size_t)n + 1, fmt, ap2);
     va_end(ap2);
     s->len += (size_t)n;
+}
+
+void ops_sb_puts(struct ops_sb *s, const char *str) {
+    if (!s || s->err || !str) return;
+    size_t n = strlen(str);
+    if (s->len + n + 1 > s->cap) {
+        size_t ncap = s->cap ? s->cap * 2 : 16384;
+        while (ncap < s->len + n + 1) ncap *= 2;
+        char *nb = realloc(s->buf, ncap);
+        if (!nb) {
+            s->err = -ENOMEM;
+            return;
+        }
+        s->buf = nb;
+        s->cap = ncap;
+    }
+    memcpy(s->buf + s->len, str, n + 1);
+    s->len += n;
 }
 
 void ops_sb_free(struct ops_sb *s) {
@@ -174,6 +193,65 @@ static const char *lookup_kernel_src(enum kiln_ops_kid kid, char **owned_out) {
     return ops_v3_advanced_kernel_src(kid, owned_out);
 }
 
+static const char *lookup_nv_kernel_src(enum kiln_ops_kid kid, char **owned_out) {
+    *owned_out = NULL;
+    const char *src = ops_nv_gemm_kernel_src(kid, owned_out);
+    if (src) return src;
+    src = ops_nv_loss_kernel_src(kid, owned_out);
+    if (src) return src;
+    src = ops_nv_attn_norm_kernel_src(kid, owned_out);
+    if (src) return src;
+    src = ops_nv_opt_kernel_src(kid, owned_out);
+    if (src) return src;
+    src = ops_nv_qat_rlvr_kernel_src(kid, owned_out);
+    if (src) return src;
+    return ops_nv_v3_advanced_kernel_src(kid, owned_out);
+}
+
+int kiln_ops_verify_all_nv_kernels(struct kiln_ops_verify_report *out) {
+    struct kiln_ops_verify_report rep;
+    memset(&rep, 0, sizeof(rep));
+    rep.total_kernels = (uint32_t)OPS_KID_COUNT;
+    int first_rc = 0;
+
+    for (int i = 0; i < (int)OPS_KID_COUNT; ++i) {
+        char *owned = NULL;
+        const char *src = lookup_nv_kernel_src((enum kiln_ops_kid)i, &owned);
+        if (!src) {
+            if (!first_rc) {
+                first_rc = -ENOENT;
+                snprintf(rep.first_error, sizeof(rep.first_error),
+                         "nv kid %d: missing PTX kernel source", i);
+            }
+            continue;
+        }
+
+        struct kiln_ptx_finding findings[16];
+        size_t nf = 0;
+        int vr = kiln_ptx_validate(src, "sm_121a", findings, 16, &nf);
+        free(owned);
+        if (vr == 0 && nf == 0) {
+            rep.assembled_ok++;
+            rep.hazard_free++;
+        } else {
+            rep.total_hazards += (uint32_t)(nf ? nf : 1u);
+            if (!first_rc) {
+                first_rc = vr ? vr : -EINVAL;
+                if (nf > 0) {
+                    snprintf(rep.first_error, sizeof(rep.first_error),
+                             "nv kid %d line %u: %.96s", i, findings[0].line, findings[0].message);
+                } else {
+                    snprintf(rep.first_error, sizeof(rep.first_error),
+                             "nv kid %d validator error %d", i, vr);
+                }
+            }
+        }
+    }
+
+    if (out) *out = rep;
+    return first_rc;
+}
+
 int kiln_ops_verify_all_kernels(struct kiln_ops_verify_report *out) {
     struct kiln_ops_verify_report rep;
     memset(&rep, 0, sizeof(rep));
@@ -237,14 +315,25 @@ int kiln_ops_create(kiln_gpu *gpu, kiln_ops_ctx **out) {
     kiln_ops_ctx *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) return -ENOMEM;
     ctx->gpu = gpu;
+    if (kiln_gpu_vendor(gpu) == KILN_GPU_VENDOR_NVIDIA) {
+        struct kiln_gpu_identity id;
+        memset(&id, 0, sizeof(id));
+        if (kiln_gpu_get_identity(gpu, &id) == 0 && id.compute_units > 0) {
+            ctx->nv_sm_count = id.compute_units;
+        }
+    }
     *out = ctx;
     return 0;
 }
 
 void kiln_ops_destroy(kiln_ops_ctx *ctx) {
     if (!ctx) return;
+    if (ctx->nv_splitk_buf) kiln_gpu_buffer_free(ctx->nv_splitk_buf);
     for (int i = 0; i < (int)OPS_KID_COUNT; ++i) {
         if (ctx->cache[i]) kiln_gpu_code_object_free(ctx->cache[i]);
+    }
+    for (int i = 0; i < (int)NV_FAST_KID_COUNT; ++i) {
+        if (ctx->nv_fast_cache[i]) kiln_gpu_code_object_free(ctx->nv_fast_cache[i]);
     }
     free(ctx);
 }
@@ -267,6 +356,28 @@ int ops_get_co(kiln_ops_ctx *ctx, enum kiln_ops_kid kid,
         *out_co = ctx->cache[kid];
         return 0;
     }
+
+    if (kiln_gpu_vendor(ctx->gpu) == KILN_GPU_VENDOR_NVIDIA) {
+        char *owned = NULL;
+        const char *src = lookup_nv_kernel_src(kid, &owned);
+        if (!src) return -ENOENT;
+
+        struct kiln_ptx_finding findings[4];
+        size_t nf = 0;
+        int vr = kiln_ptx_validate(src, "sm_121a", findings, 4, &nf);
+        if (vr != 0 || nf != 0) {
+            free(owned);
+            return vr ? vr : -EINVAL;
+        }
+        kiln_gpu_code_object *co = NULL;
+        int r = kiln_gpu_code_object_load(ctx->gpu, src, (uint64_t)strlen(src), &co);
+        free(owned);
+        if (r != 0) return r;
+        ctx->cache[kid] = co;
+        *out_co = co;
+        return 0;
+    }
+
     char *owned = NULL;
     const char *src = lookup_kernel_src(kid, &owned);
     if (!src) return -ENOENT;
@@ -299,6 +410,44 @@ int ops_launch(kiln_ops_ctx *ctx, enum kiln_ops_kid kid,
     kiln_gpu_code_object *co = NULL;
     int r = ops_get_co(ctx, kid, &co);
     if (r != 0) return r;
+    struct kiln_gpu_kernel k = {
+        .kernel_index = 0,
+        .workgroup_size = { wg_x, wg_y, wg_z },
+        .grid_workgroups = { grid_x, grid_y, grid_z },
+        .kernarg = kernarg,
+        .buffers = NULL,
+        .buffer_count = 0,
+    };
+    return kiln_gpu_launch_kernel_async(ctx->gpu, co, &k, barrier);
+}
+
+int ops_launch_nv_fast(kiln_ops_ctx *ctx, enum kiln_nv_fast_kid fkid,
+                       uint32_t wg_x, uint32_t wg_y, uint32_t wg_z,
+                       uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+                       const void *kernarg, int barrier) {
+    if (!ctx || !kernarg || !wg_x || !wg_y || !wg_z || !grid_x || !grid_y || !grid_z)
+        return -EINVAL;
+    if ((unsigned)fkid >= (unsigned)NV_FAST_KID_COUNT) return -EINVAL;
+    if (kiln_gpu_vendor(ctx->gpu) != KILN_GPU_VENDOR_NVIDIA) return -ENOTSUP;
+
+    kiln_gpu_code_object *co = ctx->nv_fast_cache[fkid];
+    if (!co) {
+        char *owned = NULL;
+        const char *src = ops_nv_fast_kernel_src(fkid, &owned);
+        if (!src) return -ENOENT;
+        struct kiln_ptx_finding findings[4];
+        size_t nf = 0;
+        int vr = kiln_ptx_validate(src, "sm_121a", findings, 4, &nf);
+        if (vr != 0 || nf != 0) {
+            free(owned);
+            return vr ? vr : -EINVAL;
+        }
+        int r = kiln_gpu_code_object_load(ctx->gpu, src, (uint64_t)strlen(src), &co);
+        free(owned);
+        if (r != 0) return r;
+        ctx->nv_fast_cache[fkid] = co;
+    }
+
     struct kiln_gpu_kernel k = {
         .kernel_index = 0,
         .workgroup_size = { wg_x, wg_y, wg_z },

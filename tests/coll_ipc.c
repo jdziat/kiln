@@ -244,14 +244,23 @@ int main(void) {
 
     char paths[16][64];
     uint32_t ngpus = 0;
-    if (kiln_gpu_enumerate(paths, 16u, &ngpus) == 0 && ngpus >= 2u) {
-        uint32_t w = ngpus > KILN_COLL_MAX_RANKS ? KILN_COLL_MAX_RANKS : ngpus;
+    uint32_t namd = 0;
+    if (kiln_gpu_enumerate(paths, 16u, &ngpus) == 0) {
+        for (uint32_t i = 0; i < ngpus; ++i) {
+            if (strncmp(paths[i], "/dev/dri/", 9) == 0) {
+                if (namd != i) memcpy(paths[namd], paths[i], sizeof(paths[0]));
+                ++namd;
+            }
+        }
+    }
+    if (namd >= 2u) {
+        uint32_t w = namd > KILN_COLL_MAX_RANKS ? KILN_COLL_MAX_RANKS : namd;
         printf("Detected %u AMD GPUs — running live multi-process GPU IPC test (world=%u)...\n",
-               ngpus, w);
-        if (run_world_test(2u, paths, ngpus) != 0) return 1;
-        if (w > 2u && run_world_test(w, paths, ngpus) != 0) return 1;
+               namd, w);
+        if (run_world_test(2u, paths, namd) != 0) return 1;
+        if (w > 2u && run_world_test(w, paths, namd) != 0) return 1;
     } else {
-        printf("Fewer than 2 AMD GPUs locally (%u) — CPU/SHM IPC tests passed.\n", ngpus);
+        printf("Fewer than 2 AMD GPUs locally (%u) — CPU/SHM IPC tests passed.\n", namd);
         printf("SKIP: coll-ipc\n");
         return 77;
     }

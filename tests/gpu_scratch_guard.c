@@ -64,6 +64,7 @@ int main(int argc, char **argv) {
     r = kiln_gpu_open(NULL, &gpu);
     if (r == -ENOENT || r == -EACCES || r == -ENODEV) { result = 77; goto out; }
     if (r) goto out;
+    if (kiln_gpu_vendor(gpu) != KILN_GPU_VENDOR_AMD) { result = 77; goto out; }
     if ((r = kiln_gpu_code_object_load(gpu, image, image_size, &object))) {
         if (r == -ENOTSUP) result = 77;
         goto out;

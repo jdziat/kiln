@@ -1505,8 +1505,14 @@ static int target_is_gfx9(const char *target) {
     return target && strncmp(target, "gfx9", 4) == 0;
 }
 
+static int target_is_nv_ptx(const char *target) {
+    return target && strncmp(target, "sm_", 3) == 0;
+}
+
 int kiln_ir_emit_gpu_asm(const kiln_ir_module *mod, const char *target,
                            char **out_asm, struct kiln_ir_diag *diag) {
+    if (target_is_nv_ptx(target))
+        return kiln_ir_emit_ptx(mod, target, out_asm, diag);
     if (target_is_gfx9(target))
         return kiln_ir_emit_gfx9_asm(mod, target, out_asm, diag);
     return kiln_ir_emit_gfx11_asm(mod, target, out_asm, diag);
@@ -1515,6 +1521,8 @@ int kiln_ir_emit_gpu_asm(const kiln_ir_module *mod, const char *target,
 int kiln_ir_compile_gpu(const kiln_ir_module *mod, const char *target,
                           unsigned char **out_co, size_t *out_co_size,
                           char **out_asm, struct kiln_ir_diag *diag) {
+    if (target_is_nv_ptx(target))
+        return kiln_ir_compile_ptx(mod, target, out_co, out_co_size, out_asm, diag);
     if (target_is_gfx9(target))
         return kiln_ir_compile_gfx9(mod, target, out_co, out_co_size, out_asm, diag);
     return kiln_ir_compile_gfx11(mod, target, out_co, out_co_size, out_asm, diag);
@@ -1523,6 +1531,8 @@ int kiln_ir_compile_gpu(const kiln_ir_module *mod, const char *target,
 int kiln_ir_compile_source_gpu(const char *source, const char *target,
                                  unsigned char **out_co, size_t *out_co_size,
                                  char **out_asm, struct kiln_ir_diag *diag) {
+    if (target_is_nv_ptx(target))
+        return kiln_ir_compile_source_ptx(source, target, out_co, out_co_size, out_asm, diag);
     if (target_is_gfx9(target))
         return kiln_ir_compile_source_gfx9(source, target, out_co, out_co_size, out_asm, diag);
     return kiln_ir_compile_source_gfx11(source, target, out_co, out_co_size, out_asm, diag);

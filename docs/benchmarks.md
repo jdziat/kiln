@@ -1,9 +1,11 @@
 # Benchmarks
 
-All numbers on this page were measured directly on AMD hardware:
+All numbers on this page were measured directly on live silicon:
 
 - **AMD Ryzen AI Max+ 395 (Strix Halo):** Radeon 8060S (`1002:1586`, `gfx1151`, 40 CUs @ 2900 MHz, 32 MiB MALL), AMD XDNA2 (`1022:17f0`, 8×6 AIE2P array, 50 TOPS), 16C/32T Zen 5, 128 GB unified LPDDR5X-8000, Linux `6.17.0-14-generic`
 - **2× AMD Instinct MI325X (CDNA3):** `2× 1002:74a5` (`gfx942`, 304 CUs / 8 XCCs @ 2100 MHz each), `512 GiB` total HBM3E (`256 GiB` CPU-visible large-BAR per GPU), `64 GB/s` direct XGMI P2P interconnect, Linux DRM `3.64`
+- **NVIDIA DGX Spark (GB10 Grace Blackwell):** `10de:2e12` (`sm_121`, 48 SMs / 4 GPCs), 20-core `aarch64` Grace CPU, 128 GB unified LPDDR5X, Driver `595.99.02` (zero `libcuda.so`, zero CUDA Toolkit)
+- **1× & 2× NVIDIA RTX PRO 6000 Blackwell:** Workstation (`10de:2bb1`, Driver `610.43.02`) & 2× Server (`10de:2bb5`, Driver `610.57.04`), `sm_120`, 188 SMs / 12 GPCs, `96 GiB` GDDR7 VRAM each, UVM PCIe P2P (zero `libcuda.so`, zero NCCL)
 
 ## 1. Runtime & Compiler Microbenchmarks (`kiln-bench`)
 
@@ -32,6 +34,87 @@ Measured with `./build/kiln-bench` and `./build/kiln-gpu-xgmi-p2p-test`:
 | GPU chained async dispatch (512 kernels) | **2.33 µs / kernel** (**429,000 dispatches/s**) | Hardware AQL barrier ordering + single `wait_idle` |
 | GPU SDMA 4.4.2 64 MiB HBM3E copy (batched IB) | **56.67 GB/s** (`1.18 ms`) | Single-engine SDMA linear copy |
 | 2× GPU XGMI SDMA P2P 64 MiB HBM3E→HBM3E copy | **49.03 GB/s** | Direct GPU0→GPU1 peer-mapped HBM over `KFD_IOC_QUEUE_TYPE_SDMA_XGMI` |
+
+### NVIDIA DGX Spark (`GB10`, `sm_121`, `aarch64`) & RTX PRO 6000 Blackwell (`sm_120`)
+
+Measured with `./build/kiln-bench --iters 1000` and `./build/kiln-coll-live-test` (zero `libcuda.so`, zero CUDA Toolkit, zero NCCL):
+
+| Benchmark | DGX Spark GB10 (`sm_121`, R595) | RTX PRO 6000 WS (`sm_120`, R610) | 2× RTX PRO 6000 Server (`sm_120`, R610) |
+| --- | ---: | ---: | ---: |
+| Cleanroom IR → PTX (`806 B`, 0 external tools) | **157.58–161.08 µs** | **30.87 µs** | **102.03 µs** |
+| GPU sync dispatch (QMDv5 BAR0 doorbell) | **6.21 µs** (`p50 6.21`, `p99 6.42`) | **5.01 µs** (BAR1 WC VRAM) | **20.90 µs** (`p50 20.74`, `p99 22.86`) |
+| GPU chained async dispatch (512 kernels) | **2.21 µs/k** (**452k/s**) | **1.16 µs/k** (**862k/s**) | **16.00 µs/k** (63k/s) |
+| GPU QMDv5 hardware-chained graph (512 kernels) | **1.100 µs/k** (`563.40 µs`) | **0.438 µs/k** (`224.2 µs` noop / `288.8 µs` add1) | **2.324 µs/k** (`1189.71 µs`) |
+| Copy Engine 64 MiB copy | **17.78–20.42 GB/s** (unified) | **74.15 GB/s** (VRAM) | **67.73 GB/s** (VRAM) |
+| 2× UVM PCIe P2P 16 MiB AllReduce (`coll-live`) | — (single GB10) | — (1× GPU) | **2.20 GB/s** (`xgmi_mesh=1`, `gpu_reduce=1`) |
+
+### Head-to-Head NVIDIA Blackwell Shootout: `kiln` (Zero `libcuda.so`) vs PyTorch `2.10.0+cu128` (RTX PRO 6000 `sm_120`)
+
+Measured back-to-back on the same **NVIDIA RTX PRO 6000 Blackwell Workstation Edition** (`sm_120`, 188 SMs, 96 GiB GDDR7 @ `~1.79 TB/s`, 128 MB L2, Driver `610.43.02`) using `./build/kiln-nv-shootout` vs stock **PyTorch `2.10.0+cu128`** (`cuBLASLt`, `F.scaled_dot_product_attention`, `torch.bmm`, `CUDA Graphs`). All fast kernels are numerically verified against CPU references (`verify` mode: `max_err = 0.00000` on GQA Decode, BF16 MoE, and MXFP4 MoE; `0.00113` on BF16 FlashAttention).
+
+#### `pp1024` & `tg128` Shootout — Without vs With MTP-3 / MTP-4 Speculative Decoding (`kiln` QMDv5 Graph vs PyTorch CUDA Graph)
+
+Measured back-to-back with `./build/kiln-nv-shootout mtp` vs PyTorch `2.10.0+cu128` CUDA Graphs (`S_kv = 1024` causal for `pp1024`; `S_kv = 1088` midpoint of `1024..1152` for `tg128`; birthday-problem active experts `E_act = round(E · (1 - ((E - k)/E)^T))`; MTP-3 verifies `M=4` tokens + 3 draft layers with `α = 0.80 → 2.952 tok/step`; MTP-4 verifies `M=5` tokens + 4 draft layers with `α = 0.80 → 3.362 tok/step`):
+
+| Model | Mode | PyTorch 2.10 CUDA Graph | `kiln` QMDv5 Graph (Zero CUDA) | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| **Muse-1.5-30B** (52L Dense, BF16) | `pp1024` | `149.31 ms` (`6,858.0 tok/s`) | **`117.80 ms`** (**`8,692.8 tok/s`**) | **1.27×** |
+| **Muse-1.5-30B** (52L Dense, BF16) | `tg128` (no MTP) | `4,619.59 ms` (`27.7 tok/s`) | **`3,816.54 ms`** (**`33.5 tok/s`**) | **1.21×** |
+| **Muse-1.5-30B** (52L Dense, BF16) | `tg128` (MTP-3, `M=4`) | `1,615.55 ms` (`79.2 tok/s`) | **`1,417.52 ms`** (**`90.3 tok/s`**) | **1.14×** |
+| **Muse-1.5-30B** (52L Dense, BF16) | `tg128` (MTP-4, `M=5`) | `1,462.82 ms` (`87.5 tok/s`) | **`1,278.85 ms`** (**`100.1 tok/s`**) | **1.14×** |
+| **Qwen4-35B-A3B** (40L, 256E k=8, BF16) | `pp1024` (`E_act=256`) | `32.81 ms` (`31,207.2 tok/s`) | **`31.97 ms`** (**`32,034.9 tok/s`**) | **1.03×** |
+| **Qwen4-35B-A3B** (40L, 256E k=8, BF16) | `tg128` (no MTP, `E_act=8`) | `377.64 ms` (`338.9 tok/s`) | **`188.03 ms`** (**`680.7 tok/s`**) | **2.01×** |
+| **Qwen4-35B-A3B** (40L, 256E k=8, BF16) | `tg128` (MTP-3, `E_act=31`) | `346.38 ms` (`369.5 tok/s`) | **`127.17 ms`** (**`1,006.6 tok/s`**) | **2.72×** |
+| **Qwen4-35B-A3B** (40L, 256E k=8, BF16) | `tg128` (MTP-4, `E_act=38`) | `339.53 ms` (`377.0 tok/s`) | **`238.42 ms`** (**`536.9 tok/s`**) | **1.42×** |
+| **NemoChonk-95B-A7B** (40L, 512E k=10, BF16) | `pp1024` (`E_act=512`) | `178.56 ms` (`5,734.8 tok/s`) | **`172.32 ms`** (**`5,942.6 tok/s`**) | **1.04×** |
+| **NemoChonk-95B-A7B** (40L, 512E k=10, BF16) | `tg128` (no MTP, `E_act=10`) | `614.61 ms` (`208.3 tok/s`) | **`354.66 ms`** (**`360.9 tok/s`**) | **1.73×** |
+| **NemoChonk-95B-A7B** (40L, 512E k=10, BF16) | `tg128` (MTP-3, `E_act=39`) | `760.66 ms` (`168.3 tok/s`) | **`649.57 ms`** (**`197.1 tok/s`**) | **1.17×** |
+| **NemoChonk-95B-A7B** (40L, 512E k=10, BF16) | `tg128` (MTP-4, `E_act=48`) | `811.80 ms` (`157.7 tok/s`) | **`715.34 ms`** (**`178.9 tok/s`**) | **1.13×** |
+| **NemoChonk-95B-A7B** (Native Blackwell **MXFP4**) | `pp1024` (`E_act=512`) | `178.56 ms` (`5,734.8 tok/s`, BF16) | **`120.55 ms`** (**`8,494.2 tok/s`**) | **1.48×** |
+| **NemoChonk-95B-A7B** (Native Blackwell **MXFP4**) | `tg128` (no MTP, `E_act=10`) | `614.61 ms` (`208.3 tok/s`, BF16) | **`446.98 ms`** (**`286.4 tok/s`**) | **1.37×** |
+| **NemoChonk-95B-A7B** (Native Blackwell **MXFP4**) | `tg128` (MTP-3, `E_act=39`) | `760.66 ms` (`168.3 tok/s`, BF16) | **`378.06 ms`** (**`338.6 tok/s`**) | **2.01×** |
+| **NemoChonk-95B-A7B** (Native Blackwell **MXFP4**) | `tg128` (MTP-4, `E_act=48`) | `811.80 ms` (`157.7 tok/s`, BF16) | **`424.35 ms`** (**`301.6 tok/s`**) | **1.91×** |
+| **Inkling-2-Mini** (48L, 128E k=8, BF16) | `pp1024` (`E_act=128`) | `38.31 ms` (`26,730.7 tok/s`) | **`34.46 ms`** (**`29,719.2 tok/s`**) | **1.11×** |
+| **Inkling-2-Mini** (48L, 128E k=8, BF16) | `tg128` (no MTP, `E_act=8`) | `617.87 ms` (`207.2 tok/s`) | **`250.02 ms`** (**`512.0 tok/s`**) | **2.47×** |
+| **Inkling-2-Mini** (48L, 128E k=8, BF16) | `tg128` (MTP-3, `E_act=29`) | `526.17 ms` (`243.3 tok/s`) | **`374.53 ms`** (**`341.8 tok/s`**) | **1.40×** |
+| **Inkling-2-Mini** (48L, 128E k=8, BF16) | `tg128` (MTP-4, `E_act=35`) | `542.23 ms` (`236.1 tok/s`) | **`386.93 ms`** (**`330.8 tok/s`**) | **1.40×** |
+
+*Key MTP/Spec architectural insights on RTX PRO 6000 Blackwell (`128 MB` L2, `~1.65 TB/s` sustained GDDR7):*
+- **Dense models (Muse-1.5-30B)** scale almost linearly with MTP: verifying 4–5 tokens reads the exact same weight bytes as 1 token, lifting `kiln` from **`33.5 → 100.1 tok/s`** (`2.99×` MTP-4 gain, **1.14×** faster than PyTorch CUDA Graphs).
+- **L2 cache cliff on fine-grained MoE (Qwen4-35B-A3B):** At MTP-3 (`E_act = 31`, `124 MB` active expert weights), Qwen4 stays inside Blackwell's `128 MB` L2 cache and hits **`1,006.6 tok/s`** (**2.72×** faster than PyTorch!). At MTP-4 (`E_act = 38`, `152 MB`), active weights spill to GDDR7, dropping to `536.9 tok/s` — proving MTP-3 is the sweet spot for Qwen4 on 128 MB L2 GPUs.
+- **Large-expert MoE (NemoChonk-95B-A7B, 512E k=10):** In BF16, verifying 4–5 tokens activates `39–48` unique `12.6 MB` experts (`490–604 MB`/layer, `3.9–4.8×` more bytes than `tg1`), causing naive BF16 MTP to *regress* vs no-MTP in both PyTorch (`208 → 158 tok/s`) and Kiln (`361 → 179 tok/s`). Switching to **`kiln` Native Blackwell MXFP4** cuts expert weights `4×` and flips MTP-3 into a **net speedup** (`286.4 → 338.6 tok/s`, **2.01×** faster than PyTorch BF16 MTP-3) while pushing `pp1024` to **`8,494.2 tok/s`** (**1.48×** PyTorch BF16).
+
+#### End-to-End 4-Model Layer Shootout (`S_kv = 8192` Long-Context Decode & `pp256`/`pp1024` Prefill)
+
+| Model & Mode (Full Transformer/MoE Layer) | PyTorch 2.10 CUDA Graph | `kiln` QMDv5 Graph (Zero CUDA) | Speedup |
+| --- | ---: | ---: | ---: |
+| **Muse-Glimmer-1.5-30B** Prefill (`pp1024`, 52L) | `2,847.1 µs/L` (`148.1 ms`) | **`2,267.7 µs/L`** (`117.9 ms`) | **1.26×** |
+| **Muse-Glimmer-1.5-30B** Decode (`tg1, S=8192`) | `705.4 µs/L` (`27.3 tok/s`) | **`581.5 µs/L`** (**`33.1 tok/s`**) | **1.21×** |
+| **Qwen4-35B-A3B** Prefill (`pp256`, 256E k=8) | `739.9 µs/L` (`29.6 ms/40L`) | **`725.6 µs/L`** (`29.0 ms/40L`) | **1.02×** |
+| **Qwen4-35B-A3B** Decode (`tg1, S=8192`, 40L) | `81.9 µs/L` (`305.2 tok/s`) | **`40.6 µs/L`** (**`615.1 tok/s`**) | **2.02×** |
+| **NemoChonk-Nano-95B-A7B** Prefill (`pp256`, 512E k=10) | `4,085.6 µs/L` (`163.4 ms/40L`) | **`4,058.0 µs/L`** (`162.3 ms/40L`) | **1.01×** |
+| **NemoChonk-Nano-95B-A7B** Decode (`tg1, S=8192`, 40L) | `132.9 µs/L` (`188.1 tok/s`) | **`91.4 µs/L`** (**`273.7 tok/s`**) | **1.46×** |
+| **Inkling-2-Mini** Prefill (`pp256`, 128E k=8, 18Q:2KV) | `660.5 µs/L` (`31.7 ms/48L`) | **`635.3 µs/L`** (`30.5 ms/48L`) | **1.04×** |
+| **Inkling-2-Mini** Decode (`tg1, S=8192`, 48 looped L) | `108.8 µs/L` (`191.6 tok/s`) | **`48.8 µs/L`** (**`427.1 tok/s`**) | **2.23×** |
+
+#### Per-Operator Microbenchmarks (`kiln-nv-shootout` vs PyTorch `2.10.0+cu128`)
+
+| Workload (`sm_120`, RTX PRO 6000) | PyTorch 2.10 / CUDA | `kiln` (Zero `libcuda.so`) | Speedup |
+| --- | ---: | ---: | ---: |
+| **Graph 512× tiny kernel** | `363.4 µs` (`0.710 µs/k`, CUDA Graph) | **`288.8 µs`** (`0.564 µs/k`, QMDv5) | **1.26×** |
+| **BF16 GEMM — Muse-1.5 FFN Up (`1024×19968×6656`)** | `726.1 µs` (`374.9 TF/s`, cuBLASLt) | **`581.3 µs`** (**`468.3 TF/s`**) | **1.25×** |
+| **BF16 GEMM — Muse-1.5 FFN Down (`1024×6656×19968`)** | `703.1 µs` (`387.2 TF/s`, cuBLASLt) | **`633.4 µs`** (**`429.7 TF/s`**, Split-K=3) | **1.11×** |
+| **BF16 GEMM — Muse-1.5 LM Head (`512×202048×6656`)** | `3,910.1 µs` (`352.2 TF/s`, cuBLASLt) | **`3,447.1 µs`** (**`399.5 TF/s`**) | **1.13×** |
+| **BF16 GEMM — NemoChonk / Qwen4 / Inkling2 (`pp1024`)** | `291.7` / `106.9` / `129.2 µs` | **`200.1`** / **`84.5`** / **`95.1 µs`** | **1.27×–1.46×** |
+| **BF16 Decode GEMM (`tg1`/`tg8`: Muse, Nemo, Inkling2)** | `164.9` / `171.4` / `21.4` / `12.3 µs` | **`163.7`** / **`166.5`** / **`11.6`** / **`6.6 µs`** | **1.01×–1.85×** |
+| **FP8 E4M3 GEMM — Muse Up / Down (`pp1024`)** | `419.4` / `461.8 µs` (`_scaled_mm`) | **`304.1`** (**`895.0 TF/s`**) / **`342.0 µs`** (**`795.9 TF/s`**) | **1.35×–1.38×** |
+| **FP8 E4M3 GEMM — Nemo / Qwen4 / Inkling2 (`pp1024`)** | `146.9` / `49.1` / `67.1 µs` | **`105.5`** / **`45.6`** / **`51.2 µs`** | **1.08×–1.39×** |
+| **FlashAttention Prefill (`pp2048`, D=128, all 4 models)** | `154.2` / `99.4` / `92.0` / `102.0 µs` | **`116.3`** / **`73.8`** / **`70.1`** / **`75.9 µs`** (`295 TF/s`) | **1.31×–1.35×** |
+| **Split-K GQA FlashDecoding (`tg1, S=8192`, Muse/Nemo/Qwen4)** | `16.1` / `15.2` / `15.3 µs` (BF16 SDPA) | **`14.6`** / **`10.2`** / **`10.2 µs`** (F32 KV!) | **1.10×–1.50×** |
+| **RMSNorm BF16 (Muse / Inkling2 / NemoChonk)** | `6.88` / `4.00` / `4.01 µs` | **`6.54`** / **`3.47`** / **`3.90 µs`** (`4.17 TB/s`) | **1.03×–1.15×** |
+| **SwiGLU BF16 (Muse `1024×19968` / Nemo `1024×12288`)** | `71.53` / `15.26 µs` | **`12.29`** / **`8.20 µs`** (**`9.98 TB/s` L2**) | **1.86×–5.82×** |
+| **Grouped MoE BF16 (`pp256`, Qwen4 / Nemo / Inkling2)** | `336.0` / `1,979.1` / `290.6 µs` (`bmm`) | **`331.8`** / **`1,979.0`** / **`282.4 µs`** (`16×64×64` MMA) | **1.00×–1.03×** |
+| **Native Blackwell MXFP4 MoE (`NemoChonk 512E k=10`)** | `1,979.1 µs` (BF16 `bmm`) | **`554.7 µs`** (`64×64×64` `cvt.rn.f16x2.e2m1x2` + MMA) | **3.57×** |
 
 ## 2. Head-to-Head CDNA3 Benchmark: `kiln` vs Stock ROCm 7.14 / PyTorch 2.12 (MI325X)
 

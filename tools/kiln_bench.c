@@ -7,6 +7,7 @@
 #include <kiln/codeobj.h>
 #include <kiln/gpu.h>
 #include <kiln/hetero.h>
+#include <kiln/ir.h>
 #include <kiln/kfd.h>
 #include <kiln/npu.h>
 #include <kiln/uapi/amdgpu_drm.h>
@@ -64,10 +65,15 @@ static const char NOOP_GFX12_SRC[] =
     "  s_endpgm\n"
     ".end_kernel\n";
 
+static const char NOOP_IR_SRC[] =
+    "kernel noop(global u32* out) workgroup(32) {\n"
+    "  if (lane_id.x == 0u) { out[0u] = 1u; }\n"
+    "}\n";
+
 static void bench_gpu(int iters) {
     kiln_gpu *gpu = NULL;
     if (kiln_gpu_open(NULL, &gpu) != 0) {
-        printf("GPU benchmark: skipped (no AMD GPU found)\n");
+        printf("GPU benchmark: skipped (no AMD or NVIDIA GPU found)\n");
         return;
     }
 
@@ -75,6 +81,126 @@ static void bench_gpu(int iters) {
     struct kiln_gpu_memory gmem = {0};
     (void)kiln_gpu_get_identity(gpu, &id);
     (void)kiln_gpu_get_memory(gpu, &gmem);
+
+    if (kiln_gpu_vendor(gpu) == KILN_GPU_VENDOR_NVIDIA) {
+        char gname[64] = {0};
+        (void)kiln_gpu_name(gpu, gname, sizeof(gname));
+        uint32_t sm = kiln_gpu_sm_version(gpu);
+        char tgt[16];
+        snprintf(tgt, sizeof(tgt), "sm_%u", sm ? sm : 121u);
+        printf("\n--- NVIDIA GPU Benchmarks (%s, PCI %04x:%04x, %s, %u SMs) ---\n",
+               gname, id.pci_vendor_id, id.pci_device_id, tgt, id.compute_units);
+
+        uint64_t t0 = now_ns();
+        unsigned char *ptx_img = NULL;
+        size_t ptx_sz = 0;
+        struct kiln_ir_diag idiag = {0};
+        int ir_rc = kiln_ir_compile_source_gpu(NOOP_IR_SRC, tgt, &ptx_img, &ptx_sz, NULL, &idiag);
+        uint64_t ptx_ns = now_ns() - t0;
+        if (ir_rc) {
+            fprintf(stderr, "IR->PTX compile failed: %d (%s)\n", ir_rc, idiag.message);
+            kiln_gpu_close(gpu);
+            return;
+        }
+        printf("  Cleanroom IR -> PTX (%s):       %7.2f us  (%zu bytes, 0 external tools)\n",
+               tgt, (double)ptx_ns / 1e3, ptx_sz);
+
+        kiln_gpu_code_object *co = NULL;
+        kiln_gpu_buffer *dummy = NULL;
+        if (kiln_gpu_code_object_load(gpu, ptx_img, ptx_sz, &co) == 0 &&
+            kiln_gpu_buffer_alloc(gpu, 4096, KILN_GPU_HEAP_GTT, &dummy) == 0) {
+            uint64_t ka = kiln_gpu_buffer_address(dummy);
+            kiln_gpu_buffer *bufs[1] = { dummy };
+            struct kiln_gpu_kernel k = {
+                .kernel_index = 0,
+                .workgroup_size = {32, 1, 1},
+                .grid_workgroups = {1, 1, 1},
+                .kernarg = &ka,
+                .buffers = bufs,
+                .buffer_count = 1,
+            };
+            for (int i = 0; i < 16; ++i) (void)kiln_gpu_launch_kernel(gpu, co, &k);
+
+            uint64_t *samples = calloc((size_t)iters, sizeof(uint64_t));
+            if (samples) {
+                uint64_t total = 0;
+                for (int i = 0; i < iters; ++i) {
+                    uint64_t s0 = now_ns();
+                    if (kiln_gpu_launch_kernel(gpu, co, &k) != 0) break;
+                    samples[i] = now_ns() - s0;
+                    total += samples[i];
+                }
+                qsort(samples, (size_t)iters, sizeof(uint64_t), cmp_u64);
+                printf("  GPU sync dispatch (QMDv5 doorbell): %7.2f us mean  (p50=%5.2f us, p99=%6.2f us)\n",
+                       (double)total / (double)iters / 1e3,
+                       (double)samples[iters / 2] / 1e3,
+                       (double)samples[(iters * 99) / 100] / 1e3);
+                free(samples);
+            }
+
+            const int batch = 512;
+            uint64_t b0 = now_ns();
+            int ok = 1;
+            for (int i = 0; i < batch; ++i) {
+                if (kiln_gpu_launch_kernel_async(gpu, co, &k, 1) != 0) { ok = 0; break; }
+            }
+            if (ok && kiln_gpu_wait_idle(gpu, 10000u) == 0) {
+                uint64_t dt = now_ns() - b0;
+                printf("  GPU async chained (%d kernels):    %7.2f us/kernel  (%.0f k dispatches/sec)\n",
+                       batch, (double)dt / (double)batch / 1e3, (double)batch * 1e6 / (double)dt);
+            }
+
+            /* Hardware-chained QMDv5 single-doorbell graph replay */
+            kiln_gpu_graph *gr = NULL;
+            if (kiln_gpu_graph_begin(gpu, &gr) == 0) {
+                for (int i = 0; i < batch; ++i) (void)kiln_gpu_launch_kernel_async(gpu, co, &k, 1);
+                if (kiln_gpu_graph_end(gpu, gr) == 0 && kiln_gpu_wait_idle(gpu, 10000u) == 0) {
+                    (void)kiln_gpu_graph_replay(gpu, gr);
+                    (void)kiln_gpu_wait_idle(gpu, 10000u);
+                    const int g_iters = 20;
+                    uint64_t g0 = now_ns();
+                    for (int i = 0; i < g_iters; ++i) {
+                        (void)kiln_gpu_graph_replay(gpu, gr);
+                        (void)kiln_gpu_wait_idle(gpu, 10000u);
+                    }
+                    uint64_t gdt = now_ns() - g0;
+                    printf("  GPU QMD-chain graph (%d kernels):  %7.3f us/kernel  (%.2f us/graph)\n",
+                           batch, (double)gdt / (double)(g_iters * batch) / 1e3,
+                           (double)gdt / (double)g_iters / 1e3);
+                }
+                kiln_gpu_graph_destroy(gr);
+            }
+        }
+        const uint64_t copy_bytes = 64ULL << 20;
+        enum kiln_gpu_heap copy_heap = kiln_gpu_is_unified_memory(gpu)
+                                           ? KILN_GPU_HEAP_GTT
+                                           : KILN_GPU_HEAP_VRAM;
+        kiln_gpu_buffer *src = NULL, *dst = NULL;
+        if (kiln_gpu_buffer_alloc(gpu, copy_bytes, copy_heap, &src) == 0 &&
+            kiln_gpu_buffer_alloc(gpu, copy_bytes, copy_heap, &dst) == 0) {
+            (void)kiln_gpu_fill(gpu, src, 0, copy_bytes, 0x12345678u);
+            (void)kiln_gpu_copy(gpu, dst, 0, src, 0, copy_bytes);
+            const int copy_iters = 10;
+            uint64_t c0 = now_ns();
+            int cok = 1;
+            for (int i = 0; i < copy_iters; ++i) {
+                if (kiln_gpu_copy(gpu, dst, 0, src, 0, copy_bytes) != 0) { cok = 0; break; }
+            }
+            uint64_t dt = now_ns() - c0;
+            if (cok && dt > 0) {
+                double gb_s = ((double)copy_bytes * (double)copy_iters) / (double)dt;
+                printf("  GPU Copy Engine 64 MiB copy:        %7.2f GB/s  (%.2f ms/copy)\n",
+                       gb_s, (double)dt / (double)copy_iters / 1e6);
+            }
+        }
+        if (dst) kiln_gpu_buffer_free(dst);
+        if (src) kiln_gpu_buffer_free(src);
+        if (dummy) kiln_gpu_buffer_free(dummy);
+        if (co) kiln_gpu_code_object_free(co);
+        kiln_ir_free(ptx_img);
+        kiln_gpu_close(gpu);
+        return;
+    }
     struct kiln_gpu_ip_info comp_ip = {0};
     (void)kiln_gpu_ip_info(gpu, AMDGPU_HW_IP_COMPUTE, 0, &comp_ip);
     int is_gfx9 = (comp_ip.major == 9);
@@ -369,7 +495,7 @@ int main(int argc, char **argv) {
         }
     }
     printf("========================================================================\n");
-    printf("  kiln-bench  |  Zero-Overhead AMD GPU + XDNA NPU Benchmark Suite\n");
+    printf("  kiln-bench  |  Zero-Overhead Multi-Vendor GPU (AMD/NVIDIA) + XDNA NPU Suite\n");
     printf("========================================================================\n");
     bench_gpu(iters);
     bench_npu_and_hetero(fixture_dir);

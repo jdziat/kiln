@@ -1013,6 +1013,8 @@ static int wait_signal_value(volatile int64_t *ptr, int64_t expected,
     if ((spins & 0x3ffu) != 0) {
 #if defined(__x86_64__) || defined(__i386__)
       __asm__ __volatile__("pause");
+#elif defined(__aarch64__)
+      __asm__ __volatile__("yield");
 #endif
       continue;
     }
@@ -1399,6 +1401,8 @@ static void kfd_ring_doorbell(kiln_kfd_queue *queue, uint64_t dispatch_id) {
   __atomic_store_n(&queue->amd_queue->write_dispatch_id, dispatch_id + 1, __ATOMIC_RELEASE);
 #if defined(__x86_64__) || defined(__i386__)
   __asm__ __volatile__("sfence" ::: "memory");
+#elif defined(__aarch64__)
+  __asm__ __volatile__("dsb st" ::: "memory");
 #else
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
@@ -1821,6 +1825,8 @@ int kiln_kfd_sdma_wait_idle(kiln_kfd_queue *queue, uint32_t timeout_ms) {
       ++spins;
 #if defined(__x86_64__) || defined(__i386__)
       __asm__ __volatile__("pause");
+#elif defined(__aarch64__)
+      __asm__ __volatile__("yield");
 #endif
       if ((spins & 0xfffu) == 0 && deadline != UINT64_MAX && monotonic_ns() >= deadline) {
         queue->timed_out = 1;

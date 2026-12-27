@@ -48,6 +48,12 @@ int main(void) {
         rc = 77;
         goto out;
     }
+    if (kiln_gpu_vendor(gpu0) != KILN_GPU_VENDOR_AMD ||
+        kiln_gpu_vendor(gpu1) != KILN_GPU_VENDOR_AMD) {
+        fprintf(stderr, "SKIP: XGMI KFD P2P test requires AMD GPUs\n");
+        rc = 77;
+        goto out;
+    }
     if (kiln_kfd_open(NULL, kiln_gpu_fd(gpu0), &kfd0) != 0 ||
         kiln_kfd_open(NULL, kiln_gpu_fd(gpu1), &kfd1) != 0) {
         fprintf(stderr, "FAIL: multi-GPU kiln_kfd_open failed\n");

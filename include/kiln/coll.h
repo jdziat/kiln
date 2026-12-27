@@ -205,6 +205,80 @@ int kiln_coll_ipc_alltoall_v(kiln_coll_ipc *ipc,
                                const uint64_t *recv_bytes,
                                uint32_t timeout_ms);
 
+/* ---- Multi-node ConnectX-7 RDMA (RoCEv2/IB) + TCP Collectives ---------- */
+
+#define KILN_COLL_NET_MAX_RANKS 64u
+
+typedef struct kiln_coll_net kiln_coll_net;
+
+struct kiln_coll_net_hca {
+    char name[64];         /* e.g. "mlx5_0", "mlx5_1" on DGX Spark */
+    uint8_t port_num;      /* 1-based active port */
+    uint8_t link_layer;    /* 1 = InfiniBand, 2 = Ethernet (RoCEv2) */
+    uint8_t state;         /* 4 = ACTIVE */
+    uint8_t gid_index;     /* preferred RoCEv2 GID index */
+    uint32_t rate_gbps;    /* link speed in Gb/s (e.g. 200 on ConnectX-7) */
+};
+
+struct kiln_coll_net_config {
+    const char *master_addr;  /* rank 0 IPv4/hostname (e.g. "127.0.0.1" or "10.0.0.1") */
+    uint16_t master_port;     /* TCP bootstrap port (e.g. 29500) */
+    uint32_t world_size;      /* 1..KILN_COLL_NET_MAX_RANKS */
+    uint32_t rank;            /* 0..world_size-1 */
+    const char *hca_name;     /* optional RDMA HCA name (NULL = auto-select first active mlx5/RDMA HCA) */
+    uint64_t staging_bytes;   /* optional RDMA staging buffer size (0 = 16 MiB default) */
+    uint32_t timeout_ms;      /* bootstrap / transport timeout (0 = 30000 ms default) */
+    int force_tcp;            /* 1 = force TCP socket transport even if RDMA HCA is present */
+    kiln_gpu *gpu;            /* optional GPU handle for DGX Spark unified-memory GPU collectives */
+};
+
+struct kiln_coll_net_info {
+    uint32_t world_size;
+    uint32_t rank;
+    uint32_t using_rdma;      /* 1 if ConnectX-7 / libibverbs RDMA transport is active */
+    uint32_t rate_gbps;       /* RDMA link speed in Gb/s, or 0 for TCP */
+    uint64_t staging_bytes;
+    char transport[32];       /* "rdma-rc" or "tcp" */
+    char hca_name[64];        /* active HCA name (empty on TCP) */
+};
+
+/* Probe local RDMA HCAs (ConnectX-7 mlx5_*, etc.) via sysfs + optional
+ * dlopen("libibverbs.so.1"). Never fails when no RDMA hardware is present
+ * (sets *out_count = 0 and returns 0). */
+int kiln_coll_net_probe(struct kiln_coll_net_hca *out, uint32_t max_hcas,
+                        uint32_t *out_count);
+
+/* Join a multi-node collective group over TCP bootstrap, upgrading peer links
+ * to zero-copy ConnectX-7 RDMA RC QPs when available (or TCP fallback). */
+int kiln_coll_net_init(const struct kiln_coll_net_config *cfg,
+                       kiln_coll_net **out);
+void kiln_coll_net_destroy(kiln_coll_net *net);
+int kiln_coll_net_info(const kiln_coll_net *net, struct kiln_coll_net_info *out);
+
+int kiln_coll_net_barrier(kiln_coll_net *net);
+
+/* Deterministic rank-order (0 + 1 + ... + W-1) multi-node collectives over
+ * host or DGX Spark coherent unified-memory pointers. */
+int kiln_coll_net_allreduce_f32(kiln_coll_net *net, void *buf,
+                                uint64_t count, enum kiln_coll_op op);
+int kiln_coll_net_allreduce_bf16(kiln_coll_net *net, void *buf,
+                                 uint64_t count, enum kiln_coll_op op);
+int kiln_coll_net_reduce_scatter_f32(kiln_coll_net *net,
+                                     const void *sendbuf, void *recvbuf,
+                                     uint64_t recv_count, enum kiln_coll_op op);
+int kiln_coll_net_allgather(kiln_coll_net *net,
+                            const void *sendbuf, void *recvbuf,
+                            uint64_t send_bytes);
+int kiln_coll_net_ep_alltoall_v(kiln_coll_net *net,
+                                const void *sendbuf, const uint64_t *send_bytes,
+                                void *recvbuf, const uint64_t *recv_bytes);
+
+/* GPU buffer convenience wrappers (zero-copy direct map on DGX Spark unified memory). */
+int kiln_coll_net_allreduce_f32_gpu(kiln_coll_net *net, kiln_gpu_buffer *buf,
+                                    uint64_t count, enum kiln_coll_op op);
+int kiln_coll_net_allreduce_bf16_gpu(kiln_coll_net *net, kiln_gpu_buffer *buf,
+                                     uint64_t count, enum kiln_coll_op op);
+
 #ifdef __cplusplus
 }
 #endif

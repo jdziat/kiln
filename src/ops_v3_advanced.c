@@ -1804,6 +1804,11 @@ int kiln_ops_mxfp4_moe_gemm(kiln_ops_ctx *ctx,
         .k_in = k_in,
         .pad = 0u,
     };
+    if (kiln_gpu_vendor(ctx->gpu) == KILN_GPU_VENDOR_NVIDIA &&
+        (n_out % 64u == 0u) && (k_in % 64u == 0u)) {
+        return ops_launch_nv_fast(ctx, NV_FAST_MOE_MXFP4_MMA, 256u, 1u, 1u,
+                                  n_out / 64u, num_experts, 1u, &ka, 1);
+    }
     return ops_launch(ctx, OPS_KID_V3_MXFP4_MOE_GEMM, 64u, 1u, 1u,
                       (n_out + 63u) / 64u, num_experts, 1u, &ka, 1);
 }

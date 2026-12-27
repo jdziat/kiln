@@ -389,12 +389,162 @@ static const char k_coll_reduce_bf16_src[] =
     "  s_endpgm\n"
     ".end_kernel\n";
 
+/* NVIDIA Blackwell (sm_121a) PTX 8.8 deterministic rank-order F32 reduction.
+ * Uses the exact same 112-byte struct coll_reduce_ka layout as CDNA3. */
+static const char k_coll_nv_reduce_f32_ptx[] =
+    ".version 8.8\n"
+    ".target sm_121a\n"
+    ".address_size 64\n\n"
+    ".visible .entry coll_reduce_f32(.param .align 8 .b8 ka[112])\n"
+    ".maxntid 256, 1, 1\n"
+    "{\n"
+    "    .reg .pred %p<4>;\n"
+    "    .reg .u32 %r<8>;\n"
+    "    .reg .u64 %rd<10>;\n"
+    "    .reg .f32 %f<4>;\n"
+    "    ld.param.u64 %rd0, [ka+64];\n"   /* dst_va */
+    "    ld.param.u32 %r0,  [ka+72];\n"   /* count */
+    "    ld.param.u32 %r1,  [ka+76];\n"   /* world_size */
+    "    ld.param.f32 %f0,  [ka+80];\n"   /* scale */
+    "    ld.param.u64 %rd1, [ka+88];\n"   /* dst2_va */
+    "    mov.u32 %r2, %ctaid.x; shl.b32 %r2, %r2, 8;\n"
+    "    mov.u32 %r3, %tid.x; add.u32 %r2, %r2, %r3;\n"
+    "    setp.ge.u32 %p0, %r2, %r0; @%p0 bra $Ldone;\n"
+    "    mul.wide.u32 %rd2, %r2, 4;\n"
+    "    mov.f32 %f1, 0F00000000;\n"
+    "    ld.param.u64 %rd3, [ka+0];\n"
+    "    setp.gt.u32 %p1, %r1, 0; @!%p1 bra $Lscale;\n"
+    "    add.u64 %rd4, %rd3, %rd2; ld.global.f32 %f2, [%rd4]; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 1; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+8];  add.u64 %rd4, %rd3, %rd2; ld.global.f32 %f2, [%rd4]; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 2; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+16]; add.u64 %rd4, %rd3, %rd2; ld.global.f32 %f2, [%rd4]; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 3; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+24]; add.u64 %rd4, %rd3, %rd2; ld.global.f32 %f2, [%rd4]; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 4; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+32]; add.u64 %rd4, %rd3, %rd2; ld.global.f32 %f2, [%rd4]; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 5; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+40]; add.u64 %rd4, %rd3, %rd2; ld.global.f32 %f2, [%rd4]; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 6; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+48]; add.u64 %rd4, %rd3, %rd2; ld.global.f32 %f2, [%rd4]; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 7; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+56]; add.u64 %rd4, %rd3, %rd2; ld.global.f32 %f2, [%rd4]; add.f32 %f1, %f1, %f2;\n"
+    "$Lscale:\n"
+    "    mul.f32 %f1, %f1, %f0;\n"
+    "    add.u64 %rd5, %rd0, %rd2; st.global.f32 [%rd5], %f1;\n"
+    "    setp.eq.u64 %p2, %rd1, 0; @%p2 bra $Ldone;\n"
+    "    add.u64 %rd6, %rd1, %rd2; st.global.f32 [%rd6], %f1;\n"
+    "$Ldone:\n"
+    "    ret;\n"
+    "}\n";
+
+/* NVIDIA Blackwell (sm_121a) PTX 8.8 128-bit vectorized (4x f32/lane) reduction
+ * for full PCIe Gen5 / NVLink P2P burst efficiency across multi-GPU Blackwell. */
+static const char k_coll_nv_reduce_f32_vec4_ptx[] =
+    ".version 8.8\n"
+    ".target sm_121a\n"
+    ".address_size 64\n\n"
+    ".visible .entry coll_reduce_f32_vec4(.param .align 8 .b8 ka[112])\n"
+    ".maxntid 256, 1, 1\n"
+    "{\n"
+    "    .reg .pred %p<4>;\n"
+    "    .reg .u32 %r<8>;\n"
+    "    .reg .u64 %rd<10>;\n"
+    "    .reg .f32 %f<10>;\n"
+    "    ld.param.u64 %rd0, [ka+64];\n"   /* dst_va */
+    "    ld.param.u32 %r0,  [ka+72];\n"   /* count (in vec4 items) */
+    "    ld.param.u32 %r1,  [ka+76];\n"   /* world_size */
+    "    ld.param.f32 %f0,  [ka+80];\n"   /* scale */
+    "    ld.param.u64 %rd1, [ka+88];\n"   /* dst2_va */
+    "    mov.u32 %r2, %ctaid.x; shl.b32 %r2, %r2, 8;\n"
+    "    mov.u32 %r3, %tid.x; add.u32 %r2, %r2, %r3;\n"
+    "    setp.ge.u32 %p0, %r2, %r0; @%p0 bra $Ldone;\n"
+    "    mul.wide.u32 %rd2, %r2, 16;\n"
+    "    mov.f32 %f1, 0F00000000; mov.f32 %f2, 0F00000000;\n"
+    "    mov.f32 %f3, 0F00000000; mov.f32 %f4, 0F00000000;\n"
+    "    setp.gt.u32 %p1, %r1, 0; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+0];  add.u64 %rd4, %rd3, %rd2; ld.global.cs.v4.f32 {%f5,%f6,%f7,%f8}, [%rd4]; add.f32 %f1,%f1,%f5; add.f32 %f2,%f2,%f6; add.f32 %f3,%f3,%f7; add.f32 %f4,%f4,%f8;\n"
+    "    setp.gt.u32 %p1, %r1, 1; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+8];  add.u64 %rd4, %rd3, %rd2; ld.global.cs.v4.f32 {%f5,%f6,%f7,%f8}, [%rd4]; add.f32 %f1,%f1,%f5; add.f32 %f2,%f2,%f6; add.f32 %f3,%f3,%f7; add.f32 %f4,%f4,%f8;\n"
+    "    setp.gt.u32 %p1, %r1, 2; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+16]; add.u64 %rd4, %rd3, %rd2; ld.global.cs.v4.f32 {%f5,%f6,%f7,%f8}, [%rd4]; add.f32 %f1,%f1,%f5; add.f32 %f2,%f2,%f6; add.f32 %f3,%f3,%f7; add.f32 %f4,%f4,%f8;\n"
+    "    setp.gt.u32 %p1, %r1, 3; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+24]; add.u64 %rd4, %rd3, %rd2; ld.global.cs.v4.f32 {%f5,%f6,%f7,%f8}, [%rd4]; add.f32 %f1,%f1,%f5; add.f32 %f2,%f2,%f6; add.f32 %f3,%f3,%f7; add.f32 %f4,%f4,%f8;\n"
+    "    setp.gt.u32 %p1, %r1, 4; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+32]; add.u64 %rd4, %rd3, %rd2; ld.global.cs.v4.f32 {%f5,%f6,%f7,%f8}, [%rd4]; add.f32 %f1,%f1,%f5; add.f32 %f2,%f2,%f6; add.f32 %f3,%f3,%f7; add.f32 %f4,%f4,%f8;\n"
+    "    setp.gt.u32 %p1, %r1, 5; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+40]; add.u64 %rd4, %rd3, %rd2; ld.global.cs.v4.f32 {%f5,%f6,%f7,%f8}, [%rd4]; add.f32 %f1,%f1,%f5; add.f32 %f2,%f2,%f6; add.f32 %f3,%f3,%f7; add.f32 %f4,%f4,%f8;\n"
+    "    setp.gt.u32 %p1, %r1, 6; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+48]; add.u64 %rd4, %rd3, %rd2; ld.global.cs.v4.f32 {%f5,%f6,%f7,%f8}, [%rd4]; add.f32 %f1,%f1,%f5; add.f32 %f2,%f2,%f6; add.f32 %f3,%f3,%f7; add.f32 %f4,%f4,%f8;\n"
+    "    setp.gt.u32 %p1, %r1, 7; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+56]; add.u64 %rd4, %rd3, %rd2; ld.global.cs.v4.f32 {%f5,%f6,%f7,%f8}, [%rd4]; add.f32 %f1,%f1,%f5; add.f32 %f2,%f2,%f6; add.f32 %f3,%f3,%f7; add.f32 %f4,%f4,%f8;\n"
+    "$Lscale:\n"
+    "    mul.f32 %f1, %f1, %f0; mul.f32 %f2, %f2, %f0;\n"
+    "    mul.f32 %f3, %f3, %f0; mul.f32 %f4, %f4, %f0;\n"
+    "    add.u64 %rd5, %rd0, %rd2; st.global.cs.v4.f32 [%rd5], {%f1,%f2,%f3,%f4};\n"
+    "    setp.eq.u64 %p2, %rd1, 0; @%p2 bra $Ldone;\n"
+    "    add.u64 %rd6, %rd1, %rd2; st.global.cs.v4.f32 [%rd6], {%f1,%f2,%f3,%f4};\n"
+    "$Ldone:\n"
+    "    ret;\n"
+    "}\n";
+
+/* NVIDIA Blackwell (sm_121a) PTX 8.8 deterministic rank-order BF16 reduction. */
+static const char k_coll_nv_reduce_bf16_ptx[] =
+    ".version 8.8\n"
+    ".target sm_121a\n"
+    ".address_size 64\n\n"
+    ".visible .entry coll_reduce_bf16(.param .align 8 .b8 ka[112])\n"
+    ".maxntid 256, 1, 1\n"
+    "{\n"
+    "    .reg .pred %p<4>;\n"
+    "    .reg .b16 %h<2>;\n"
+    "    .reg .u32 %r<8>;\n"
+    "    .reg .u64 %rd<10>;\n"
+    "    .reg .f32 %f<4>;\n"
+    "    ld.param.u64 %rd0, [ka+64];\n"
+    "    ld.param.u32 %r0,  [ka+72];\n"
+    "    ld.param.u32 %r1,  [ka+76];\n"
+    "    ld.param.f32 %f0,  [ka+80];\n"
+    "    ld.param.u64 %rd1, [ka+88];\n"
+    "    mov.u32 %r2, %ctaid.x; shl.b32 %r2, %r2, 8;\n"
+    "    mov.u32 %r3, %tid.x; add.u32 %r2, %r2, %r3;\n"
+    "    setp.ge.u32 %p0, %r2, %r0; @%p0 bra $Ldone;\n"
+    "    mul.wide.u32 %rd2, %r2, 2;\n"
+    "    mov.f32 %f1, 0F00000000;\n"
+    "    setp.gt.u32 %p1, %r1, 0; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+0];  add.u64 %rd4, %rd3, %rd2; ld.global.u16 %h0, [%rd4]; cvt.u32.u16 %r4, %h0; shl.b32 %r4, %r4, 16; mov.b32 %f2, %r4; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 1; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+8];  add.u64 %rd4, %rd3, %rd2; ld.global.u16 %h0, [%rd4]; cvt.u32.u16 %r4, %h0; shl.b32 %r4, %r4, 16; mov.b32 %f2, %r4; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 2; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+16]; add.u64 %rd4, %rd3, %rd2; ld.global.u16 %h0, [%rd4]; cvt.u32.u16 %r4, %h0; shl.b32 %r4, %r4, 16; mov.b32 %f2, %r4; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 3; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+24]; add.u64 %rd4, %rd3, %rd2; ld.global.u16 %h0, [%rd4]; cvt.u32.u16 %r4, %h0; shl.b32 %r4, %r4, 16; mov.b32 %f2, %r4; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 4; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+32]; add.u64 %rd4, %rd3, %rd2; ld.global.u16 %h0, [%rd4]; cvt.u32.u16 %r4, %h0; shl.b32 %r4, %r4, 16; mov.b32 %f2, %r4; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 5; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+40]; add.u64 %rd4, %rd3, %rd2; ld.global.u16 %h0, [%rd4]; cvt.u32.u16 %r4, %h0; shl.b32 %r4, %r4, 16; mov.b32 %f2, %r4; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 6; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+48]; add.u64 %rd4, %rd3, %rd2; ld.global.u16 %h0, [%rd4]; cvt.u32.u16 %r4, %h0; shl.b32 %r4, %r4, 16; mov.b32 %f2, %r4; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 7; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+56]; add.u64 %rd4, %rd3, %rd2; ld.global.u16 %h0, [%rd4]; cvt.u32.u16 %r4, %h0; shl.b32 %r4, %r4, 16; mov.b32 %f2, %r4; add.f32 %f1, %f1, %f2;\n"
+    "$Lscale:\n"
+    "    mul.f32 %f1, %f1, %f0;\n"
+    "    cvt.rn.bf16.f32 %h1, %f1;\n"
+    "    add.u64 %rd5, %rd0, %rd2; st.global.u16 [%rd5], %h1;\n"
+    "    setp.eq.u64 %p2, %rd1, 0; @%p2 bra $Ldone;\n"
+    "    add.u64 %rd6, %rd1, %rd2; st.global.u16 [%rd6], %h1;\n"
+    "$Ldone:\n"
+    "    ret;\n"
+    "}\n";
+
 struct kiln_coll_group {
     uint32_t world_size;
+    int is_nvidia;
     kiln_gpu *gpus[KILN_COLL_MAX_RANKS];
     kiln_kfd *kfds[KILN_COLL_MAX_RANKS];
     kiln_kfd_queue *sdma_q[KILN_COLL_MAX_RANKS];
     kiln_kfd_buffer *staging[KILN_COLL_MAX_RANKS];
+    kiln_gpu_buffer *nv_staging[KILN_COLL_MAX_RANKS];
     kiln_gpu_code_object *co_f32[KILN_COLL_MAX_RANKS];
     kiln_gpu_code_object *co_f32_vec4[KILN_COLL_MAX_RANKS];
     kiln_gpu_code_object *co_bf16[KILN_COLL_MAX_RANKS];
@@ -412,7 +562,17 @@ struct kiln_coll_buffer {
     kiln_coll_group *group;
     uint32_t owner_rank;
     kiln_kfd_buffer *bo;
+    kiln_gpu_buffer *nv_bo;
 };
+
+static int verify_one_ptx_kernel(const char *src, uint32_t *hazards_out) {
+    struct kiln_ptx_finding findings[16];
+    size_t nf = 0;
+    int vr = kiln_ptx_validate(src, "sm_121a", findings, 16, &nf);
+    if (vr != 0) return vr;
+    if (hazards_out) *hazards_out += (uint32_t)nf;
+    return nf == 0 ? 0 : -EINVAL;
+}
 
 static int verify_one_kernel(const char *src, uint32_t *hazards_out) {
     struct kiln_gfx9_hazard hz[16];
@@ -443,14 +603,20 @@ int kiln_coll_verify_kernels(uint32_t *out_kernel_count, uint32_t *out_hazard_co
     int r3 = bf16_v8_src ? verify_one_kernel(bf16_v8_src, &hz) : -ENOMEM;
     free(bf16_v8_src);
     int r4 = kiln_coll_ipc_verify_kernels_internal(&ipc_k, &ipc_hz);
+    int r5 = verify_one_ptx_kernel(k_coll_nv_reduce_f32_ptx, &hz);
+    int r6 = verify_one_ptx_kernel(k_coll_nv_reduce_f32_vec4_ptx, &hz);
+    int r7 = verify_one_ptx_kernel(k_coll_nv_reduce_bf16_ptx, &hz);
     hz += ipc_hz;
-    if (out_kernel_count) *out_kernel_count = 4u + ipc_k;
+    if (out_kernel_count) *out_kernel_count = 7u + ipc_k;
     if (out_hazard_count) *out_hazard_count = hz;
     if (r0 != 0) return r0;
     if (r1 != 0) return r1;
     if (r2 != 0) return r2;
     if (r3 != 0) return r3;
     if (r4 != 0) return r4;
+    if (r5 != 0) return r5;
+    if (r6 != 0) return r6;
+    if (r7 != 0) return r7;
     return hz == 0 ? 0 : -EINVAL;
 }
 
@@ -485,8 +651,97 @@ int kiln_coll_group_create(kiln_gpu *const *gpus, uint32_t world_size,
     g->world_size = world_size;
     g->staging_bytes = staging_bytes;
 
+    int all_nvidia = 1;
     for (uint32_t i = 0; i < world_size; ++i) {
         g->gpus[i] = gpus[i];
+        if (kiln_gpu_vendor(gpus[i]) != KILN_GPU_VENDOR_NVIDIA) all_nvidia = 0;
+    }
+
+    if (all_nvidia) {
+        g->is_nvidia = 1;
+
+        /* Enable pairwise UVM PCIe/NVLink P2P access across all NVIDIA GPUs. */
+        int p2p_mesh = (world_size > 1u) ? 1 : 0;
+        for (uint32_t i = 0; i < world_size; ++i) {
+            for (uint32_t j = i + 1u; j < world_size; ++j) {
+                if (kiln_gpu_enable_peer_access(gpus[i], gpus[j]) != 0) {
+                    p2p_mesh = 0;
+                }
+            }
+        }
+        g->xgmi_full_mesh = p2p_mesh;
+
+        /* Allocate per-rank staging buffers in VRAM (if P2P mesh active) and
+         * peer-map across all peer GPUs at the same unified 64-bit VA. If VRAM
+         * P2P is blocked by PCIe ACS/IOMMU, fall back transparently to pinned
+         * coherent system-memory staging mapped into ALL GPUs' VASpaces! */
+        int mapped_all = 1;
+        enum kiln_gpu_heap stg_heap = (world_size == 1u || p2p_mesh)
+                                          ? KILN_GPU_HEAP_VRAM
+                                          : KILN_GPU_HEAP_GTT;
+        for (uint32_t i = 0; i < world_size; ++i) {
+            int r = kiln_gpu_buffer_alloc(gpus[i], staging_bytes, stg_heap, &g->nv_staging[i]);
+            if (r != 0 && stg_heap == KILN_GPU_HEAP_VRAM) {
+                stg_heap = KILN_GPU_HEAP_GTT;
+                r = kiln_gpu_buffer_alloc(gpus[i], staging_bytes, stg_heap, &g->nv_staging[i]);
+            }
+            if (r != 0) {
+                kiln_coll_group_destroy(g);
+                return r;
+            }
+        }
+        for (uint32_t i = 0; i < world_size && mapped_all; ++i) {
+            for (uint32_t j = 0; j < world_size; ++j) {
+                if (i == j) continue;
+                if (kiln_gpu_buffer_map_peer(g->nv_staging[i], gpus[j]) != 0) {
+                    mapped_all = 0;
+                    break;
+                }
+            }
+        }
+        if (!mapped_all && stg_heap == KILN_GPU_HEAP_VRAM) {
+            /* Retry with coherent GTT staging mapped across all peer GPUs */
+            g->xgmi_full_mesh = 0;
+            for (uint32_t i = 0; i < world_size; ++i) {
+                if (g->nv_staging[i]) { kiln_gpu_buffer_free(g->nv_staging[i]); g->nv_staging[i] = NULL; }
+                int r = kiln_gpu_buffer_alloc(gpus[i], staging_bytes, KILN_GPU_HEAP_GTT, &g->nv_staging[i]);
+                if (r != 0) { kiln_coll_group_destroy(g); return r; }
+            }
+            mapped_all = 1;
+            for (uint32_t i = 0; i < world_size && mapped_all; ++i) {
+                for (uint32_t j = 0; j < world_size; ++j) {
+                    if (i == j) continue;
+                    if (kiln_gpu_buffer_map_peer(g->nv_staging[i], gpus[j]) != 0) {
+                        mapped_all = 0;
+                        break;
+                    }
+                }
+            }
+        }
+
+        /* Load Blackwell PTX reduction kernels onto every GPU in the group. */
+        int loaded = 1;
+        for (uint32_t i = 0; i < world_size; ++i) {
+            if (kiln_gpu_code_object_load(gpus[i], k_coll_nv_reduce_f32_ptx,
+                                          (uint64_t)strlen(k_coll_nv_reduce_f32_ptx),
+                                          &g->co_f32[i]) != 0 ||
+                kiln_gpu_code_object_load(gpus[i], k_coll_nv_reduce_f32_vec4_ptx,
+                                          (uint64_t)strlen(k_coll_nv_reduce_f32_vec4_ptx),
+                                          &g->co_f32_vec4[i]) != 0 ||
+                kiln_gpu_code_object_load(gpus[i], k_coll_nv_reduce_bf16_ptx,
+                                          (uint64_t)strlen(k_coll_nv_reduce_bf16_ptx),
+                                          &g->co_bf16[i]) != 0) {
+                loaded = 0;
+                break;
+            }
+        }
+        g->p2p_mapped = mapped_all;
+        g->using_gpu_reduce = (loaded && mapped_all) ? 1 : 0;
+        *out = g;
+        return 0;
+    }
+
+    for (uint32_t i = 0; i < world_size; ++i) {
         int r = kiln_kfd_open(NULL, kiln_gpu_fd(gpus[i]), &g->kfds[i]);
         if (r != 0) {
             kiln_coll_group_destroy(g);
@@ -590,6 +845,7 @@ void kiln_coll_group_destroy(kiln_coll_group *g) {
         if (g->co_bf16_vec8[i]) kiln_gpu_code_object_free(g->co_bf16_vec8[i]);
         if (g->sdma_q[i]) kiln_kfd_queue_destroy(g->sdma_q[i]);
         if (g->staging[i]) kiln_kfd_buffer_free(g->staging[i]);
+        if (g->nv_staging[i]) kiln_gpu_buffer_free(g->nv_staging[i]);
         if (g->kfds[i]) kiln_kfd_close(g->kfds[i]);
     }
     free(g);
@@ -614,6 +870,37 @@ int kiln_coll_buffer_alloc(kiln_coll_group *g, uint32_t rank,
     *out = NULL;
     kiln_coll_buffer *b = calloc(1, sizeof(*b));
     if (!b) return -ENOMEM;
+    if (g->is_nvidia) {
+        enum kiln_gpu_heap h = g->xgmi_full_mesh ? KILN_GPU_HEAP_VRAM : KILN_GPU_HEAP_GTT;
+        int r = kiln_gpu_buffer_alloc(g->gpus[rank], bytes, h, &b->nv_bo);
+        if (r != 0 && h == KILN_GPU_HEAP_VRAM) {
+            h = KILN_GPU_HEAP_GTT;
+            r = kiln_gpu_buffer_alloc(g->gpus[rank], bytes, h, &b->nv_bo);
+        }
+        if (r != 0) { free(b); return r; }
+        for (uint32_t peer = 0; peer < g->world_size; ++peer) {
+            if (peer == rank) continue;
+            r = kiln_gpu_buffer_map_peer(b->nv_bo, g->gpus[peer]);
+            if (r != 0 && h == KILN_GPU_HEAP_VRAM) {
+                /* Retry in coherent GTT so peer mapping succeeds even under PCIe ACS */
+                kiln_gpu_buffer_free(b->nv_bo);
+                h = KILN_GPU_HEAP_GTT;
+                r = kiln_gpu_buffer_alloc(g->gpus[rank], bytes, h, &b->nv_bo);
+                if (r != 0) { free(b); return r; }
+                peer = UINT32_MAX; /* restart loop from 0 */
+                continue;
+            }
+            if (r != 0) {
+                kiln_gpu_buffer_free(b->nv_bo);
+                free(b);
+                return r;
+            }
+        }
+        b->group = g;
+        b->owner_rank = rank;
+        *out = b;
+        return 0;
+    }
     int r = kiln_kfd_buffer_alloc_vram(g->kfds[rank], bytes, &b->bo);
     if (r != 0) r = kiln_kfd_buffer_alloc(g->kfds[rank], bytes, &b->bo);
     if (r != 0) {
@@ -638,22 +925,51 @@ int kiln_coll_buffer_alloc(kiln_coll_group *g, uint32_t rank,
 void kiln_coll_buffer_free(kiln_coll_buffer *b) {
     if (!b) return;
     if (b->bo) kiln_kfd_buffer_free(b->bo);
+    if (b->nv_bo) kiln_gpu_buffer_free(b->nv_bo);
     free(b);
 }
 
 uint64_t kiln_coll_buffer_address(const kiln_coll_buffer *b) {
-    return (b && b->bo) ? kiln_kfd_buffer_address(b->bo) : 0ULL;
+    if (!b) return 0ULL;
+    if (b->bo) return kiln_kfd_buffer_address(b->bo);
+    return b->nv_bo ? kiln_gpu_buffer_address(b->nv_bo) : 0ULL;
 }
 
 void *kiln_coll_buffer_map(kiln_coll_buffer *b) {
-    return (b && b->bo) ? kiln_kfd_buffer_map(b->bo) : NULL;
+    if (!b) return NULL;
+    if (b->bo) return kiln_kfd_buffer_map(b->bo);
+    if (b->nv_bo) {
+        void *p = NULL;
+        return (kiln_gpu_buffer_map(b->nv_bo, &p) == 0) ? p : NULL;
+    }
+    return NULL;
 }
 
 uint64_t kiln_coll_buffer_size(const kiln_coll_buffer *b) {
-    return (b && b->bo) ? kiln_kfd_buffer_size(b->bo) : 0ULL;
+    if (!b) return 0ULL;
+    if (b->bo) return kiln_kfd_buffer_size(b->bo);
+    return b->nv_bo ? kiln_gpu_buffer_size(b->nv_bo) : 0ULL;
+}
+
+static uint64_t coll_staging_va(const kiln_coll_group *g, uint32_t rank) {
+    if (g->is_nvidia) return kiln_gpu_buffer_address(g->nv_staging[rank]);
+    return kiln_kfd_buffer_address(g->staging[rank]);
+}
+
+static int coll_dma_copy_async(kiln_coll_group *g, uint32_t rank,
+                               uint64_t src_va, uint64_t dst_va, uint32_t bytes) {
+    if (g->is_nvidia) return kiln_gpu_copy_va_async(g->gpus[rank], dst_va, src_va, bytes);
+    return kiln_kfd_sdma_copy_async(g->sdma_q[rank], src_va, dst_va, bytes);
 }
 
 static int wait_all_sdma(kiln_coll_group *g) {
+    if (g->is_nvidia) {
+        for (uint32_t i = 0; i < g->world_size; ++i) {
+            int r = kiln_gpu_wait_idle(g->gpus[i], KILN_COLL_TIMEOUT_MS);
+            if (r != 0) return r;
+        }
+        return 0;
+    }
     for (uint32_t i = 0; i < g->world_size; ++i) {
         int r = kiln_kfd_sdma_wait_idle(g->sdma_q[i], KILN_COLL_TIMEOUT_MS);
         if (r != 0) return r;
@@ -701,7 +1017,7 @@ static int launch_gpu_reduce_ex(kiln_coll_group *g, uint32_t rank, int is_bf16,
             if ((src_vas[i] & 15ULL) != 0ULL) { aligned16 = 0; break; }
         }
     }
-    int use_vec4 = (!is_bf16 && aligned16 && ((count & 3u) == 0u));
+    int use_vec4 = (!is_bf16 && aligned16 && ((count & 3u) == 0u) && g->co_f32_vec4[rank] != NULL);
     int use_vec8 = ( is_bf16 && aligned16 && ((count & 7u) == 0u) && g->co_bf16_vec8[rank] != NULL);
     uint32_t items = use_vec4 ? (count >> 2) : (use_vec8 ? (count >> 3) : count);
     ka.count = items;
@@ -759,7 +1075,7 @@ int kiln_coll_allreduce_f32(kiln_coll_group *g,
             uint64_t chunk_elems = in_bytes / sizeof(float);
             uint64_t red_off = in_bytes;
             uint64_t stg_vas[KILN_COLL_MAX_RANKS] = {0};
-            for (uint32_t i = 0; i < W; ++i) stg_vas[i] = kiln_kfd_buffer_address(g->staging[i]);
+            for (uint32_t i = 0; i < W; ++i) stg_vas[i] = coll_staging_va(g, i);
 
             for (uint64_t off = 0; off < count; off += chunk_elems) {
                 uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
@@ -812,7 +1128,7 @@ int kiln_coll_allreduce_f32(kiln_coll_group *g,
         uint64_t chunk_elems = g->staging_bytes / sizeof(float);
         uint64_t src_vas[KILN_COLL_MAX_RANKS] = {0};
         for (uint32_t i = 0; i < g->world_size; ++i)
-            src_vas[i] = kiln_kfd_buffer_address(g->staging[i]);
+            src_vas[i] = coll_staging_va(g, i);
 
         for (uint64_t off = 0; off < count; off += chunk_elems) {
             uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
@@ -894,7 +1210,7 @@ int kiln_coll_allreduce_bf16(kiln_coll_group *g,
             uint64_t chunk_elems = in_bytes / sizeof(uint16_t);
             uint64_t red_off = in_bytes;
             uint64_t stg_vas[KILN_COLL_MAX_RANKS] = {0};
-            for (uint32_t i = 0; i < W; ++i) stg_vas[i] = kiln_kfd_buffer_address(g->staging[i]);
+            for (uint32_t i = 0; i < W; ++i) stg_vas[i] = coll_staging_va(g, i);
 
             for (uint64_t off = 0; off < count; off += chunk_elems) {
                 uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
@@ -946,7 +1262,7 @@ int kiln_coll_allreduce_bf16(kiln_coll_group *g,
         uint64_t chunk_elems = (g->staging_bytes / sizeof(uint16_t)) & ~1ULL;
         uint64_t src_vas[KILN_COLL_MAX_RANKS] = {0};
         for (uint32_t i = 0; i < g->world_size; ++i)
-            src_vas[i] = kiln_kfd_buffer_address(g->staging[i]);
+            src_vas[i] = coll_staging_va(g, i);
 
         for (uint64_t off = 0; off < count; off += chunk_elems) {
             uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
@@ -1026,7 +1342,7 @@ int kiln_coll_allreduce_f32_p2p(kiln_coll_group *g,
             /* Read directly from peer HBM buffers into local staging (zero input copy!). */
             for (uint32_t i = 0; i < g->world_size; ++i) {
                 r = launch_gpu_reduce(g, i, 0, src_vas,
-                                      kiln_kfd_buffer_address(g->staging[i]),
+                                      coll_staging_va(g, i),
                                       (uint32_t)n, scale);
                 if (r != 0) return r;
             }
@@ -1040,7 +1356,7 @@ int kiln_coll_allreduce_f32_p2p(kiln_coll_group *g,
             /* Local 5 TB/s HBM3E writeback on all ranks in parallel. */
             for (uint32_t i = 0; i < g->world_size; ++i) {
                 r = launch_gpu_copy_dwords(g, i,
-                                           kiln_kfd_buffer_address(g->staging[i]),
+                                           coll_staging_va(g, i),
                                            src_vas[i], (uint32_t)n);
                 if (r != 0) return r;
             }
@@ -1107,10 +1423,10 @@ int kiln_coll_reduce_scatter_f32(kiln_coll_group *g,
                 uint64_t src_off = ((uint64_t)s * recv_count + off) * sizeof(float);
                 uint64_t stg_off = (uint64_t)s * nb;
                 for (uint32_t i = 0; i < g->world_size; ++i) {
-                    r = kiln_kfd_sdma_copy_async(
-                        g->sdma_q[i],
+                    r = coll_dma_copy_async(
+                        g, i,
                         kiln_gpu_buffer_address(send_bufs[i]) + src_off,
-                        kiln_kfd_buffer_address(g->staging[i]) + stg_off, nb);
+                        coll_staging_va(g, i) + stg_off, nb);
                     if (r != 0) return r;
                 }
                 r = wait_all_sdma(g);
@@ -1122,7 +1438,7 @@ int kiln_coll_reduce_scatter_f32(kiln_coll_group *g,
                 uint64_t src_vas[KILN_COLL_MAX_RANKS] = {0};
                 uint64_t stg_off = (uint64_t)d * nb;
                 for (uint32_t i = 0; i < g->world_size; ++i)
-                    src_vas[i] = kiln_kfd_buffer_address(g->staging[i]) + stg_off;
+                    src_vas[i] = coll_staging_va(g, i) + stg_off;
                 r = launch_gpu_reduce(g, d, 0, src_vas,
                                       kiln_gpu_buffer_address(recv_bufs[d]) + off * sizeof(float),
                                       (uint32_t)n, scale);
@@ -1185,9 +1501,9 @@ int kiln_coll_allgather(kiln_coll_group *g,
             uint32_t nb = (uint32_t)((send_bytes - off < chunk) ? (send_bytes - off) : chunk);
             /* Stage each rank's send slice into its peer-mapped HBM staging buffer. */
             for (uint32_t i = 0; i < g->world_size; ++i) {
-                r = kiln_kfd_sdma_copy_async(g->sdma_q[i],
-                                               kiln_gpu_buffer_address(send_bufs[i]) + off,
-                                               kiln_kfd_buffer_address(g->staging[i]), nb);
+                r = coll_dma_copy_async(g, i,
+                                        kiln_gpu_buffer_address(send_bufs[i]) + off,
+                                        coll_staging_va(g, i), nb);
                 if (r != 0) return r;
             }
             r = wait_all_sdma(g);
@@ -1200,9 +1516,9 @@ int kiln_coll_allgather(kiln_coll_group *g,
                     uint32_t src = (dst + step) % g->world_size;
                     uint64_t dst_va = kiln_gpu_buffer_address(recv_bufs[dst]) +
                                       (uint64_t)src * send_bytes + off;
-                    r = kiln_kfd_sdma_copy_async(g->sdma_q[dst],
-                                                   kiln_kfd_buffer_address(g->staging[src]),
-                                                   dst_va, nb);
+                    r = coll_dma_copy_async(g, dst,
+                                            coll_staging_va(g, src),
+                                            dst_va, nb);
                     if (r != 0) return r;
                 }
                 r = wait_all_sdma(g);
@@ -1287,10 +1603,10 @@ int kiln_coll_ep_alltoall_v(kiln_coll_group *g,
                     if (src == dst) {
                         uint64_t dva = kiln_gpu_buffer_address(recv_bufs[dst]) +
                                        recv_displs_bytes[dst * W + src] + off;
-                        r = kiln_kfd_sdma_copy_async(g->sdma_q[src], sva, dva, nb);
+                        r = coll_dma_copy_async(g, src, sva, dva, nb);
                     } else {
-                        r = kiln_kfd_sdma_copy_async(g->sdma_q[src], sva,
-                                                       kiln_kfd_buffer_address(g->staging[src]), nb);
+                        r = coll_dma_copy_async(g, src, sva,
+                                                coll_staging_va(g, src), nb);
                     }
                     if (r != 0) return r;
                 }
@@ -1307,9 +1623,9 @@ int kiln_coll_ep_alltoall_v(kiln_coll_group *g,
                     uint32_t nb = (uint32_t)((len - off < chunk) ? (len - off) : chunk);
                     uint64_t dva = kiln_gpu_buffer_address(recv_bufs[dst]) +
                                    recv_displs_bytes[dst * W + src] + off;
-                    r = kiln_kfd_sdma_copy_async(g->sdma_q[dst],
-                                                   kiln_kfd_buffer_address(g->staging[src]),
-                                                   dva, nb);
+                    r = coll_dma_copy_async(g, dst,
+                                            coll_staging_va(g, src),
+                                            dva, nb);
                     if (r != 0) return r;
                 }
                 r = wait_all_sdma(g);

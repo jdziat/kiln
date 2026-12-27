@@ -31,6 +31,7 @@ int main(int argc, char **argv) {
     void *map = NULL;
     int r = kiln_gpu_open(NULL, &gpu);
     if (r) { free(image); return r == -ENOENT || r == -EACCES || r == -ENODEV ? 77 : 1; }
+    if (kiln_gpu_vendor(gpu) != KILN_GPU_VENDOR_AMD) { free(image); kiln_gpu_close(gpu); return 77; }
     if ((r = kiln_gpu_code_object_load(gpu, image, (uint64_t)size, &object))) goto fail;
     int index = kiln_gpu_code_object_find_kernel(object, "local_sum");
     if (index < 0) { r = index; goto fail; }

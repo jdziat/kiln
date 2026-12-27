@@ -3,6 +3,7 @@
 #endif
 #include <kiln/gpu.h>
 #include <kiln/kfd.h>
+#include <kiln/nv.h>
 
 #include <kiln/uapi/amdgpu_drm.h>
 #include <kiln/uapi/drm.h>
@@ -32,6 +33,7 @@ struct gpu_va_range {
 #define KILN_GPU_KERNARG_ALIGN     64u
 
 struct kiln_gpu {
+    kiln_nv_gpu *nv; /* non-NULL when backed by direct NVIDIA NVRM/UVM runtime */
     int fd;
     struct kiln_gpu_identity identity;
     uint64_t vm_base;
@@ -79,6 +81,7 @@ struct gpu_graph_pm4_node {
 };
 
 struct kiln_gpu_graph {
+    kiln_nv_graph *nv_graph;
     kiln_gpu *gpu;
     struct kiln_kfd_batch_item *items;
     struct gpu_graph_pm4_node *pm4_nodes;
@@ -102,7 +105,7 @@ struct gpu_va_mapping {
     uint32_t bo_handle;
     int mapped;
 };
-struct kiln_gpu_buffer { kiln_gpu *gpu; uint32_t handle; uint64_t size; void *mapping; struct gpu_va_mapping va; };
+struct kiln_gpu_buffer { kiln_gpu *gpu; kiln_nv_buffer *nv_buf; uint32_t handle; uint64_t size; void *mapping; struct gpu_va_mapping va; };
 
 /* SDMA 6.0 COPY_LINEAR packet, from the open amdgpu SDMA 6.0 packet ABI.
  * The packet is seven dwords: header, byte count minus one, parameters,
@@ -172,7 +175,7 @@ struct kiln_gpu_buffer { kiln_gpu *gpu; uint32_t handle; uint64_t size; void *ma
 #define GFX11_DISPATCH_CS_W32_EN (1u << 15)
 #define GFX11_LDS_GRANULE 512u
 
-static int check_gpu(const kiln_gpu *gpu) { return gpu && gpu->fd >= 0 ? 0 : -EINVAL; }
+static int check_gpu(const kiln_gpu *gpu) { return gpu && (gpu->fd >= 0 || gpu->nv != NULL) ? 0 : -EINVAL; }
 
 static int drm_ioctl_arg(int fd, unsigned long request, void *arg) {
     int rc;
@@ -355,39 +358,67 @@ static int cmp_render_path(const void *a, const void *b) {
 int kiln_gpu_enumerate(char (*paths)[64], uint32_t max_count, uint32_t *out_count) {
     if (!out_count) return -EINVAL;
     *out_count = 0;
-    DIR *dir = opendir("/dev/dri");
-    if (!dir) return -errno;
     char found[64][64];
     uint32_t stored = 0;
-    for (struct dirent *entry; (entry = readdir(dir)) != NULL;) {
-        if (strncmp(entry->d_name, "renderD", 7) != 0) continue;
-        char node[64];
-        if (snprintf(node, sizeof(node), "/dev/dri/%s", entry->d_name) >= (int)sizeof(node))
-            continue;
-        int fd = open(node, O_RDWR | O_CLOEXEC);
-        if (fd < 0) continue;
-        int is_amd = (drm_driver_is_amdgpu(fd, NULL, NULL) == 0);
-        close(fd);
-        if (is_amd && stored < 64u) {
-            memcpy(found[stored], node, sizeof(found[stored]));
+    DIR *dir = opendir("/dev/dri");
+    if (dir) {
+        for (struct dirent *entry; (entry = readdir(dir)) != NULL;) {
+            if (strncmp(entry->d_name, "renderD", 7) != 0) continue;
+            char node[64];
+            if (snprintf(node, sizeof(node), "/dev/dri/%s", entry->d_name) >= (int)sizeof(node))
+                continue;
+            int fd = open(node, O_RDWR | O_CLOEXEC);
+            if (fd < 0) continue;
+            int is_amd = (drm_driver_is_amdgpu(fd, NULL, NULL) == 0);
+            close(fd);
+            if (is_amd && stored < 64u) {
+                memcpy(found[stored], node, sizeof(found[stored]));
+                ++stored;
+            }
+        }
+        closedir(dir);
+        if (stored > 1u) qsort(found, stored, sizeof(found[0]), cmp_render_path);
+    }
+    /* Also discover NVIDIA GPUs via direct NVRM (/dev/nvidiactl). */
+    char nv_paths[64][64];
+    uint32_t nv_count = 0;
+    if (kiln_nv_enumerate(nv_paths, 64u, &nv_count) == 0 && nv_count > 0u) {
+        for (uint32_t i = 0; i < nv_count && stored < 64u; ++i) {
+            memcpy(found[stored], nv_paths[i], sizeof(found[stored]));
             ++stored;
         }
     }
-    closedir(dir);
-    if (stored > 1u) qsort(found, stored, sizeof(found[0]), cmp_render_path);
     *out_count = stored;
     if (paths && max_count > 0) {
         uint32_t copy = stored < max_count ? stored : max_count;
         for (uint32_t i = 0; i < copy; ++i)
             memcpy(paths[i], found[i], sizeof(paths[i]));
     }
+    return stored > 0u ? 0 : (dir ? 0 : -ENOENT);
+}
+
+static int open_nv_gpu_node(const char *path, kiln_gpu **out_gpu) {
+    kiln_nv_gpu *nv = NULL;
+    int rc = kiln_nv_open(path, &nv);
+    if (rc) return rc;
+    kiln_gpu *gpu = calloc(1, sizeof(*gpu));
+    if (!gpu) { kiln_nv_close(nv); return -ENOMEM; }
+    gpu->fd = -1;
+    gpu->nv = nv;
+    (void)kiln_nv_get_identity(nv, &gpu->identity);
+    *out_gpu = gpu;
     return 0;
 }
 
 int kiln_gpu_open(const char *path, kiln_gpu **out_gpu) {
     if (!out_gpu) return -EINVAL;
     *out_gpu = NULL;
-    if (path) return open_gpu_node(path, out_gpu);
+    if (path) {
+        if (strncmp(path, "/dev/nvidia", 11) == 0 || strncmp(path, "nv:", 3) == 0) {
+            return open_nv_gpu_node(path, out_gpu);
+        }
+        return open_gpu_node(path, out_gpu);
+    }
 
     char nodes[64][64];
     uint32_t count = 0;
@@ -395,7 +426,9 @@ int kiln_gpu_open(const char *path, kiln_gpu **out_gpu) {
         if (count > 64u) count = 64u;
         int rc = -ENODEV;
         for (uint32_t i = 0; i < count; ++i) {
-            int candidate = open_gpu_node(nodes[i], out_gpu);
+            int candidate = (strncmp(nodes[i], "/dev/nvidia", 11) == 0)
+                                ? open_nv_gpu_node(nodes[i], out_gpu)
+                                : open_gpu_node(nodes[i], out_gpu);
             if (!candidate) return 0;
             if (candidate != -ENODEV && candidate != -ENOTTY) rc = candidate;
         }
@@ -406,7 +439,7 @@ int kiln_gpu_open(const char *path, kiln_gpu **out_gpu) {
     int rc = -ENODEV;
     DIR *dir = opendir(render_dir);
     if (!dir) { render_dir = "/dev/dri"; dir = opendir(render_dir); }
-    if (!dir) return -errno;
+    if (!dir) return open_nv_gpu_node(NULL, out_gpu);
     for (struct dirent *entry; (entry = readdir(dir));) {
         size_t name_len = strlen(entry->d_name);
         if (strcmp(render_dir, "/dev/dri") == 0) {
@@ -423,11 +456,20 @@ int kiln_gpu_open(const char *path, kiln_gpu **out_gpu) {
         if (candidate != -ENODEV && candidate != -ENOTTY) rc = candidate;
     }
     closedir(dir);
+    if (rc != 0) {
+        int nvrc = open_nv_gpu_node(NULL, out_gpu);
+        if (nvrc == 0) return 0;
+    }
     return rc;
 }
 
 void kiln_gpu_close(kiln_gpu *gpu) {
     if (!gpu) return;
+    if (gpu->nv) {
+        kiln_nv_close(gpu->nv);
+        free(gpu);
+        return;
+    }
     if (gpu->kfd_queue) kiln_kfd_queue_destroy(gpu->kfd_queue);
     if (gpu->kfd) kiln_kfd_close(gpu->kfd);
     if (gpu->kernarg_ring) { kiln_gpu_buffer_free(gpu->kernarg_ring); gpu->kernarg_ring = NULL; }
@@ -450,6 +492,7 @@ void kiln_gpu_close(kiln_gpu *gpu) {
 
 int kiln_gpu_fd(kiln_gpu *gpu) {
     if (check_gpu(gpu)) return -EINVAL;
+    if (gpu->nv) return kiln_nv_fd(gpu->nv);
     return gpu->fd;
 }
 
@@ -458,8 +501,51 @@ int kiln_gpu_get_identity(kiln_gpu *gpu, struct kiln_gpu_identity *out) {
     *out = gpu->identity; return 0;
 }
 
+enum kiln_gpu_vendor kiln_gpu_vendor(kiln_gpu *gpu) {
+    if (check_gpu(gpu)) return KILN_GPU_VENDOR_UNKNOWN;
+    if (gpu->nv || gpu->identity.pci_vendor_id == KILN_GPU_VENDOR_NVIDIA)
+        return KILN_GPU_VENDOR_NVIDIA;
+    if (gpu->identity.pci_vendor_id == KILN_GPU_VENDOR_AMD || gpu->fd >= 0)
+        return KILN_GPU_VENDOR_AMD;
+    return KILN_GPU_VENDOR_UNKNOWN;
+}
+
+uint32_t kiln_gpu_sm_version(kiln_gpu *gpu) {
+    if (check_gpu(gpu) || !gpu->nv) return 0u;
+    return kiln_nv_sm_version(gpu->nv);
+}
+
+int kiln_gpu_name(kiln_gpu *gpu, char *buf, size_t buf_size) {
+    if (check_gpu(gpu) || !buf || buf_size == 0u) return -EINVAL;
+    if (gpu->nv) return kiln_nv_get_name(gpu->nv, buf, buf_size);
+    snprintf(buf, buf_size, "AMD GPU %04x:%04x",
+             gpu->identity.pci_vendor_id & 0xFFFFu, gpu->identity.pci_device_id & 0xFFFFu);
+    return 0;
+}
+
+int kiln_gpu_driver_version(kiln_gpu *gpu, char *buf, size_t buf_size) {
+    if (check_gpu(gpu) || !buf || buf_size == 0u) return -EINVAL;
+    if (gpu->nv) return kiln_nv_get_driver_version(gpu->nv, buf, buf_size);
+    snprintf(buf, buf_size, "amdgpu %u.%u", gpu->identity.drm_major, gpu->identity.drm_minor);
+    return 0;
+}
+
+int kiln_gpu_uuid(kiln_gpu *gpu, uint8_t out_uuid[16]) {
+    if (check_gpu(gpu) || !out_uuid) return -EINVAL;
+    if (gpu->nv) return kiln_nv_get_uuid(gpu->nv, out_uuid);
+    memset(out_uuid, 0, 16u);
+    return -ENOTSUP;
+}
+
+int kiln_gpu_is_unified_memory(kiln_gpu *gpu) {
+    if (check_gpu(gpu)) return 0;
+    if (gpu->nv) return kiln_nv_is_unified_memory(gpu->nv);
+    return (gpu->identity.pci_device_id == 0x1586u) ? 1 : 0; /* Strix Halo APU */
+}
+
 int kiln_gpu_get_memory(kiln_gpu *gpu, struct kiln_gpu_memory *out) {
     if (!out || check_gpu(gpu)) return -EINVAL;
+    if (gpu->nv) return kiln_nv_get_memory(gpu->nv, out);
     struct drm_amdgpu_memory_info info;
     memset(&info, 0, sizeof(info));
     int r = gpu_query(gpu, AMDGPU_INFO_MEMORY, &info, sizeof(info));
@@ -474,6 +560,7 @@ int kiln_gpu_firmware_version(kiln_gpu *gpu, uint32_t fw_type,
                                 uint32_t ip_instance, uint32_t index,
                                 struct kiln_gpu_firmware *out) {
     if (!out || check_gpu(gpu)) return -EINVAL;
+    if (gpu->nv) return -ENOTSUP;
     memset(out, 0, sizeof(*out));
     out->fw_type = fw_type;
     out->ip_instance = ip_instance;
@@ -497,6 +584,14 @@ int kiln_gpu_firmware_version(kiln_gpu *gpu, uint32_t fw_type,
 
 int kiln_gpu_ip_count(kiln_gpu *gpu, uint32_t ip_type, uint32_t *out) {
     if (!out || check_gpu(gpu)) return -EINVAL;
+    if (gpu->nv) {
+        if (ip_type == AMDGPU_HW_IP_COMPUTE || ip_type == AMDGPU_HW_IP_DMA) {
+            *out = 1u;
+            return 0;
+        }
+        *out = 0u;
+        return 0;
+    }
     uint32_t count = 0;
     struct drm_amdgpu_info request;
     memset(&request, 0, sizeof(request));
@@ -513,6 +608,27 @@ int kiln_gpu_ip_count(kiln_gpu *gpu, uint32_t ip_type, uint32_t *out) {
 int kiln_gpu_ip_info(kiln_gpu *gpu, uint32_t ip_type, uint32_t instance,
                        struct kiln_gpu_ip_info *out) {
     if (!out || check_gpu(gpu)) return -EINVAL;
+    if (gpu->nv) {
+        memset(out, 0, sizeof(*out));
+        out->type = ip_type;
+        out->instance = instance;
+        uint32_t sm = kiln_nv_sm_version(gpu->nv);
+        if (ip_type == AMDGPU_HW_IP_COMPUTE) {
+            out->major = sm / 10u;
+            out->minor = sm % 10u;
+            out->num_rings = 1u;
+            out->ring_count = 1u;
+            return 0;
+        }
+        if (ip_type == AMDGPU_HW_IP_DMA) {
+            out->major = sm / 10u;
+            out->minor = sm % 10u;
+            out->num_rings = 1u;
+            out->ring_count = 1u;
+            return 0;
+        }
+        return -ENOTSUP;
+    }
     struct drm_amdgpu_info_hw_ip info;
     memset(&info, 0, sizeof(info));
     struct drm_amdgpu_info request;
@@ -536,6 +652,10 @@ int kiln_gpu_ip_info(kiln_gpu *gpu, uint32_t ip_type, uint32_t instance,
 int kiln_gpu_user_queue_supported(kiln_gpu *gpu, uint32_t ip_type,
                                     int *out_supported) {
     if (!out_supported || check_gpu(gpu)) return -EINVAL;
+    if (gpu->nv) {
+        *out_supported = (ip_type == AMDGPU_HW_IP_COMPUTE || ip_type == AMDGPU_HW_IP_DMA) ? 1 : 0;
+        return 0;
+    }
     if (ip_type >= 32) return -EINVAL;
     struct drm_amdgpu_info_device dev;
     memset(&dev, 0, sizeof(dev));
@@ -557,6 +677,7 @@ int kiln_gpu_user_queue_supported(kiln_gpu *gpu, uint32_t ip_type,
 int kiln_gpu_sensor(kiln_gpu *gpu, uint32_t sensor,
                       struct kiln_gpu_sensor *out) {
     if (!out || check_gpu(gpu)) return -EINVAL;
+    if (gpu->nv) return -ENOTSUP;
     uint32_t value = 0;
     struct drm_amdgpu_info request;
     memset(&request, 0, sizeof(request));
@@ -573,6 +694,7 @@ int kiln_gpu_sensor(kiln_gpu *gpu, uint32_t sensor,
 
 int kiln_gpu_max_ibs(kiln_gpu *gpu, uint32_t *out) {
     if (!out || check_gpu(gpu)) return -EINVAL;
+    if (gpu->nv) { *out = 1u; return 0; }
     uint32_t value = 0;
     int r = gpu_query(gpu, AMDGPU_INFO_MAX_IBS, &value, sizeof(value));
     if (r) return r;
@@ -803,11 +925,30 @@ static int gpu_buffer_alloc_mtype(kiln_gpu *gpu, uint64_t size, enum kiln_gpu_he
 
 int kiln_gpu_buffer_alloc(kiln_gpu *gpu, uint64_t size, enum kiln_gpu_heap heap,
                             kiln_gpu_buffer **out) {
+    if (!out || !size || check_gpu(gpu)) return -EINVAL;
+    if (gpu->nv) {
+        *out = NULL;
+        kiln_gpu_buffer *b = calloc(1, sizeof(*b));
+        if (!b) return -ENOMEM;
+        uint64_t va = 0;
+        void *cpu = NULL;
+        int rc = kiln_nv_buffer_alloc(gpu->nv, size, heap, &b->nv_buf, &va, &cpu);
+        if (rc) { free(b); return rc; }
+        b->gpu = gpu;
+        b->size = size;
+        b->mapping = cpu;
+        b->va.address = va;
+        b->va.size = size;
+        b->va.mapped = 1;
+        *out = b;
+        return 0;
+    }
     return gpu_buffer_alloc_mtype(gpu, size, heap, gpu_default_vm_mtype(), out);
 }
 
 int kiln_gpu_buffer_import_dmabuf(kiln_gpu *gpu, int fd, kiln_gpu_buffer **out) {
     if (!out || fd < 0 || check_gpu(gpu)) return -EINVAL;
+    if (gpu->nv) return -ENOTSUP;
     *out = NULL;
     kiln_gpu_buffer *buffer = calloc(1, sizeof(*buffer));
     if (!buffer) return -ENOMEM;
@@ -844,7 +985,9 @@ int kiln_gpu_buffer_import_dmabuf(kiln_gpu *gpu, int fd, kiln_gpu_buffer **out) 
 }
 
 int kiln_gpu_buffer_export_dmabuf(kiln_gpu_buffer *buffer, int *out_fd) {
-    if (!buffer || !buffer->handle || !out_fd) return -EINVAL;
+    if (!buffer || !out_fd) return -EINVAL;
+    if (buffer->nv_buf) return kiln_nv_buffer_export_dmabuf(buffer->nv_buf, out_fd);
+    if (!buffer->handle) return -EINVAL;
     struct drm_prime_handle request = {.handle = buffer->handle, .fd = -1,
                                        .flags = DRM_CLOEXEC | DRM_RDWR};
     int r = drm_ioctl_arg(buffer->gpu->fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &request);
@@ -854,7 +997,13 @@ int kiln_gpu_buffer_export_dmabuf(kiln_gpu_buffer *buffer, int *out_fd) {
 }
 
 int kiln_gpu_buffer_map(kiln_gpu_buffer *buffer, void **out) {
-    if (!buffer || !out || !buffer->handle) return -EINVAL;
+    if (!buffer || !out) return -EINVAL;
+    if (buffer->nv_buf) {
+        int rc = kiln_nv_buffer_map(buffer->nv_buf, out);
+        if (rc == 0) buffer->mapping = *out;
+        return rc;
+    }
+    if (!buffer->handle) return -EINVAL;
     if (!buffer->mapping) {
         union drm_amdgpu_gem_mmap request;
         memset(&request, 0, sizeof(request));
@@ -872,7 +1021,9 @@ int kiln_gpu_buffer_map(kiln_gpu_buffer *buffer, void **out) {
 }
 
 int kiln_gpu_buffer_unmap(kiln_gpu_buffer *buffer) {
-    if (!buffer || !buffer->handle) return -EINVAL;
+    if (!buffer) return -EINVAL;
+    if (buffer->nv_buf) return kiln_nv_buffer_unmap(buffer->nv_buf);
+    if (!buffer->handle) return -EINVAL;
     if (!buffer->mapping) return 0;
     int r = munmap(buffer->mapping, buffer->size) ? -errno : 0;
     if (!r) buffer->mapping = NULL;
@@ -881,6 +1032,11 @@ int kiln_gpu_buffer_unmap(kiln_gpu_buffer *buffer) {
 
 void kiln_gpu_buffer_free(kiln_gpu_buffer *buffer) {
     if (!buffer) return;
+    if (buffer->nv_buf) {
+        kiln_nv_buffer_free(buffer->nv_buf);
+        free(buffer);
+        return;
+    }
     gpu_unmark_vm_dirty(buffer->gpu, buffer);
     if (buffer->mapping) (void)munmap(buffer->mapping, buffer->size);
     unmap_gpu_va(buffer->gpu, &buffer->va);
@@ -1068,6 +1224,12 @@ int kiln_gpu_sdma_copy(kiln_gpu *gpu, kiln_gpu_buffer *dst, uint64_t dst_offset,
         dst_offset > dst->size || src_offset > src->size || bytes > dst->size - dst_offset ||
         bytes > src->size - src_offset) return -EINVAL;
     if (!bytes) return 0;
+    if (gpu->nv) {
+        if (src == dst && src_offset < dst_offset + bytes && dst_offset < src_offset + bytes)
+            return -EINVAL;
+        return kiln_nv_copy(gpu->nv, dst->va.address + dst_offset,
+                            src->va.address + src_offset, bytes);
+    }
     /* Match SDMA 4.x/6.0 copy_max_bytes per packet (4 MiB). */
     if (bytes > 0x400000) return -E2BIG;
     if (src == dst && src_offset < dst_offset + bytes &&
@@ -1098,6 +1260,7 @@ int kiln_gpu_fill(kiln_gpu *gpu, kiln_gpu_buffer *dst, uint64_t dst_offset,
         dst_offset > dst->size || bytes > dst->size - dst_offset) return -EINVAL;
     if (dst_offset % 4 || bytes % 4) return -EINVAL;
     if (!bytes) return 0;
+    if (gpu->nv) return kiln_nv_fill(gpu->nv, dst->va.address + dst_offset, bytes, pattern);
     struct drm_amdgpu_info_hw_ip ip = {0};
     int query = gpu_get_cached_ip(gpu, AMDGPU_HW_IP_DMA, &ip);
     if (query) return query;
@@ -1136,6 +1299,10 @@ int kiln_gpu_copy(kiln_gpu *gpu, kiln_gpu_buffer *dst, uint64_t dst_offset,
     if (src == dst && src_offset < dst_offset + bytes && dst_offset < src_offset + bytes)
         return -EINVAL;
     if (!bytes) return 0;
+    if (gpu->nv) {
+        return kiln_nv_copy(gpu->nv, dst->va.address + dst_offset,
+                            src->va.address + src_offset, bytes);
+    }
     struct drm_amdgpu_info_hw_ip ip = {0};
     int query = gpu_get_cached_ip(gpu, AMDGPU_HW_IP_DMA, &ip);
     if (query) return query;
@@ -1260,6 +1427,7 @@ struct kiln_gpu_kernel_impl {
 };
 
 struct kiln_gpu_code_object {
+    kiln_nv_code_object *nv_co;
     kiln_gpu *gpu;
     kiln_gpu_buffer *buffer;   /* holds every allocated section */
     uint32_t mach;               /* EF_AMDGPU_MACH_AMDGCN_* */
@@ -1564,7 +1732,21 @@ next_kernel:
 int kiln_gpu_code_object_load(kiln_gpu *gpu, const void *image, uint64_t size,
                                 kiln_gpu_code_object **out_object) {
     if (out_object) *out_object = NULL;
-    if (check_gpu(gpu) || !image || !out_object || size < sizeof(struct elf64_header))
+    if (check_gpu(gpu) || !image || !out_object || size == 0u)
+        return -EINVAL;
+    if (gpu->nv) {
+        kiln_nv_code_object *nv_co = NULL;
+        int rc = kiln_nv_code_object_load(gpu->nv, image, size, &nv_co);
+        if (rc) return rc;
+        kiln_gpu_code_object *obj = calloc(1, sizeof(*obj));
+        if (!obj) { kiln_nv_code_object_free(nv_co); return -ENOMEM; }
+        obj->gpu = gpu;
+        obj->nv_co = nv_co;
+        obj->kernel_count = (uint32_t)kiln_nv_code_object_kernel_count(nv_co);
+        *out_object = obj;
+        return 0;
+    }
+    if (size < sizeof(struct elf64_header))
         return -EINVAL;
     const unsigned char *base = image;
     const struct elf64_header *eh = (const struct elf64_header *)image;
@@ -1801,6 +1983,11 @@ fail:
 
 void kiln_gpu_code_object_free(kiln_gpu_code_object *object) {
     if (!object) return;
+    if (object->nv_co) {
+        kiln_nv_code_object_free(object->nv_co);
+        free(object);
+        return;
+    }
     kiln_gpu_buffer_free(object->buffer);
     for (uint32_t i = 0; i < object->kernel_count; ++i)
         free(object->kernels[i].args);
@@ -1809,12 +1996,16 @@ void kiln_gpu_code_object_free(kiln_gpu_code_object *object) {
 }
 
 int kiln_gpu_code_object_kernel_count(const kiln_gpu_code_object *object) {
-    return object ? (int)object->kernel_count : -EINVAL;
+    if (!object) return -EINVAL;
+    if (object->nv_co) return kiln_nv_code_object_kernel_count(object->nv_co);
+    return (int)object->kernel_count;
 }
 
 int kiln_gpu_code_object_kernel_info(const kiln_gpu_code_object *object, int index,
                                        struct kiln_gpu_kernel_info *out_info) {
-    if (!object || !out_info || index < 0 || (uint32_t)index >= object->kernel_count)
+    if (!object || !out_info) return -EINVAL;
+    if (object->nv_co) return kiln_nv_code_object_kernel_info(object->nv_co, index, out_info);
+    if (index < 0 || (uint32_t)index >= object->kernel_count)
         return -EINVAL;
     const struct kiln_gpu_kernel_impl *k = &object->kernels[index];
     memset(out_info, 0, sizeof(*out_info));
@@ -1832,13 +2023,14 @@ int kiln_gpu_code_object_kernel_info(const kiln_gpu_code_object *object, int ind
 
 int kiln_gpu_code_object_find_kernel(const kiln_gpu_code_object *object, const char *name) {
     if (!object || !name) return -EINVAL;
+    if (object->nv_co) return kiln_nv_code_object_find_kernel(object->nv_co, name);
     for (uint32_t i = 0; i < object->kernel_count; ++i)
         if (!strcmp(object->kernels[i].name, name)) return (int)i;
     return -ENOENT;
 }
 
 uint64_t kiln_gpu_code_object_kernel_descriptor(const kiln_gpu_code_object *object, int index) {
-    if (!object || index < 0 || (uint32_t)index >= object->kernel_count) return 0;
+    if (!object || object->nv_co || index < 0 || (uint32_t)index >= object->kernel_count) return 0;
     return object->buffer->va.address + object->kernels[index].descriptor_offset;
 }
 
@@ -1847,13 +2039,17 @@ kiln_gpu_buffer *kiln_gpu_code_object_buffer(const kiln_gpu_code_object *object)
 }
 
 int kiln_gpu_code_object_kernel_arg_count(const kiln_gpu_code_object *object, int index) {
-    if (!object || index < 0 || (uint32_t)index >= object->kernel_count) return -EINVAL;
+    if (!object) return -EINVAL;
+    if (object->nv_co) return kiln_nv_code_object_kernel_arg_count(object->nv_co, index);
+    if (index < 0 || (uint32_t)index >= object->kernel_count) return -EINVAL;
     return (int)object->kernels[index].arg_count;
 }
 
 int kiln_gpu_code_object_kernel_arg_info(const kiln_gpu_code_object *object, int index,
                                            int arg_index, struct kiln_gpu_kernel_arg *out_info) {
-    if (!object || !out_info || index < 0 || (uint32_t)index >= object->kernel_count)
+    if (!object || !out_info) return -EINVAL;
+    if (object->nv_co) return kiln_nv_code_object_kernel_arg_info(object->nv_co, index, arg_index, out_info);
+    if (index < 0 || (uint32_t)index >= object->kernel_count)
         return -EINVAL;
     const struct kiln_gpu_kernel_impl *k = &object->kernels[index];
     if (arg_index < 0 || (uint32_t)arg_index >= k->arg_count) return -EINVAL;
@@ -1864,7 +2060,9 @@ int kiln_gpu_code_object_kernel_arg_info(const kiln_gpu_code_object *object, int
 int kiln_gpu_kernel_pack_kernarg(const kiln_gpu_code_object *object, int index,
                                    const struct kiln_gpu_kernel_arg_value *values,
                                    uint32_t value_count, void *out, uint64_t out_size) {
-    if (!object || !out || index < 0 || (uint32_t)index >= object->kernel_count ||
+    if (!object || !out) return -EINVAL;
+    if (object->nv_co) return kiln_nv_kernel_pack_kernarg(object->nv_co, index, values, value_count, out, out_size);
+    if (index < 0 || (uint32_t)index >= object->kernel_count ||
         (!values && value_count))
         return -EINVAL;
     const struct kiln_gpu_kernel_impl *k = &object->kernels[index];
@@ -2243,22 +2441,34 @@ static int launch_kernel_impl(kiln_gpu *gpu, const kiln_gpu_code_object *object,
 
 int kiln_gpu_launch_kernel(kiln_gpu *gpu, const kiln_gpu_code_object *object,
                              const struct kiln_gpu_kernel *kernel) {
+    if (!gpu || !object || !kernel) return -EINVAL;
+    if (gpu->nv) {
+        if (!object->nv_co) return -EINVAL;
+        return kiln_nv_launch_kernel(gpu->nv, object->nv_co, kernel);
+    }
     return launch_kernel_impl(gpu, object, kernel, 0, 0);
 }
 
 int kiln_gpu_launch_kernel_async(kiln_gpu *gpu, const kiln_gpu_code_object *object,
                                    const struct kiln_gpu_kernel *kernel, int barrier) {
+    if (!gpu || !object || !kernel) return -EINVAL;
+    if (gpu->nv) {
+        if (!object->nv_co) return -EINVAL;
+        return kiln_nv_launch_kernel_async(gpu->nv, object->nv_co, kernel, barrier);
+    }
     return launch_kernel_impl(gpu, object, kernel, 1, barrier);
 }
 
 int kiln_gpu_flush(kiln_gpu *gpu) {
     if (check_gpu(gpu)) return -EINVAL;
+    if (gpu->nv) return kiln_nv_flush(gpu->nv);
     if (!gpu->kfd_queue) return 0;
     return kiln_kfd_queue_flush(gpu->kfd_queue);
 }
 
 int kiln_gpu_wait_idle(kiln_gpu *gpu, uint32_t timeout_ms) {
     if (check_gpu(gpu)) return -EINVAL;
+    if (gpu->nv) return kiln_nv_wait_idle(gpu->nv, timeout_ms);
     if (!gpu->kfd_queue) return 0;
     int r = kiln_kfd_queue_wait_idle(gpu->kfd_queue, timeout_ms);
     if (r == 0) gpu->kernarg_offset = 0;
@@ -2268,6 +2478,17 @@ int kiln_gpu_wait_idle(kiln_gpu *gpu, uint32_t timeout_ms) {
 int kiln_gpu_graph_begin(kiln_gpu *gpu, kiln_gpu_graph **out) {
     if (check_gpu(gpu) || !out) return -EINVAL;
     *out = NULL;
+    if (gpu->nv) {
+        kiln_nv_graph *nvg = NULL;
+        int rc = kiln_nv_graph_begin(gpu->nv, &nvg);
+        if (rc) return rc;
+        kiln_gpu_graph *g = calloc(1, sizeof(*g));
+        if (!g) { kiln_nv_graph_destroy(nvg); return -ENOMEM; }
+        g->gpu = gpu;
+        g->nv_graph = nvg;
+        *out = g;
+        return 0;
+    }
     if (gpu->capturing_graph) return -EBUSY;
     kiln_kfd_queue *kfd_q = NULL;
     int r = gpu_kfd_queue_get(gpu, &kfd_q);
@@ -2613,6 +2834,15 @@ static void gpu_graph_compile_pm4_ib(kiln_gpu *gpu, kiln_gpu_graph *graph) {
 
 int kiln_gpu_graph_end(kiln_gpu *gpu, kiln_gpu_graph *graph) {
     if (check_gpu(gpu) || !graph || graph->gpu != gpu) return -EINVAL;
+    if (gpu->nv) {
+        if (!graph->nv_graph) return -EINVAL;
+        int rc = kiln_nv_graph_end(gpu->nv, graph->nv_graph);
+        if (rc == 0) {
+            graph->count = kiln_nv_graph_count(graph->nv_graph);
+            graph->finalized = 1;
+        }
+        return rc;
+    }
     if (gpu->capturing_graph != graph) return -EINVAL;
     gpu->capturing_graph = NULL;
     if (graph->failed) return graph->failed;
@@ -2658,6 +2888,7 @@ int kiln_gpu_graph_end(kiln_gpu *gpu, kiln_gpu_graph *graph) {
 
 int kiln_gpu_graph_replay(kiln_gpu *gpu, const kiln_gpu_graph *graph) {
     if (check_gpu(gpu) || !graph || graph->gpu != gpu || !graph->finalized) return -EINVAL;
+    if (gpu->nv) return kiln_nv_graph_replay(gpu->nv, graph->nv_graph);
     if (graph->count == 0) return 0;
     kiln_kfd_queue *kfd_q = NULL;
     int r = gpu_kfd_queue_get(gpu, &kfd_q);
@@ -2674,11 +2905,18 @@ int kiln_gpu_graph_replay(kiln_gpu *gpu, const kiln_gpu_graph *graph) {
 }
 
 uint32_t kiln_gpu_graph_count(const kiln_gpu_graph *graph) {
-    return graph ? graph->count : 0u;
+    if (!graph) return 0u;
+    if (graph->nv_graph) return kiln_nv_graph_count(graph->nv_graph);
+    return graph->count;
 }
 
 void kiln_gpu_graph_destroy(kiln_gpu_graph *graph) {
     if (!graph) return;
+    if (graph->nv_graph) {
+        kiln_nv_graph_destroy(graph->nv_graph);
+        free(graph);
+        return;
+    }
     if (graph->gpu && graph->gpu->capturing_graph == graph) {
         graph->gpu->capturing_graph = NULL;
     }
@@ -2691,7 +2929,9 @@ void kiln_gpu_graph_destroy(kiln_gpu_graph *graph) {
 }
 
 int kiln_gpu_dispatch(kiln_gpu *gpu, const struct kiln_gpu_dispatch *d) {
-    if (check_gpu(gpu) || !d || !d->code || d->code->gpu != gpu || d->code_offset % 256 ||
+    if (check_gpu(gpu) || !d) return -EINVAL;
+    if (gpu->nv) return -ENOTSUP;
+    if (!d->code || d->code->gpu != gpu || d->code_offset % 256 ||
         d->code_offset >= d->code->size || !d->vgpr_count || d->vgpr_count > 256 ||
         d->lds_bytes > 65536 || d->user_data_count > 16 ||
         (d->user_data_count && !d->user_data) || d->buffer_count > 65 ||
@@ -2731,4 +2971,22 @@ int kiln_gpu_dispatch(kiln_gpu *gpu, const struct kiln_gpu_dispatch *d) {
     }
     return submit_ib(gpu, AMDGPU_HW_IP_COMPUTE, &ip, PM4_TYPE3(PM4_NOP, 0x4000), words, n,
                      AMDGPU_IB_FLAG_EMIT_MEM_SYNC, resources, count);
+}
+
+int kiln_gpu_enable_peer_access(kiln_gpu *gpu_a, kiln_gpu *gpu_b) {
+    if (!gpu_a || !gpu_b) return -EINVAL;
+    if (gpu_a->nv && gpu_b->nv) return kiln_nv_enable_peer_access(gpu_a->nv, gpu_b->nv);
+    return -ENOTSUP;
+}
+
+int kiln_gpu_buffer_map_peer(kiln_gpu_buffer *buffer, kiln_gpu *peer) {
+    if (!buffer || !peer) return -EINVAL;
+    if (buffer->nv_buf && peer->nv) return kiln_nv_buffer_map_peer(buffer->nv_buf, peer->nv);
+    return -ENOTSUP;
+}
+
+int kiln_gpu_copy_va_async(kiln_gpu *gpu, uint64_t dst_va, uint64_t src_va, uint64_t bytes) {
+    if (!gpu) return -EINVAL;
+    if (gpu->nv) return kiln_nv_copy_async(gpu->nv, dst_va, src_va, bytes);
+    return -ENOTSUP;
 }

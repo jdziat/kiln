@@ -1003,6 +1003,15 @@ int kiln_ops_decode_gqa_flash(kiln_ops_ctx *ctx, const kiln_gpu_buffer *q_f32,
         .seq_len = seq_len, .head_dim = head_dim, .split_k = split_k,
         .sm_scale = 1.0f / sqrtf((float)head_dim),
     };
+    if (kiln_gpu_vendor(ctx->gpu) == KILN_GPU_VENDOR_NVIDIA && head_dim == 128u) {
+        uint32_t g = heads_q / heads_kv;
+        uint32_t cpkv = (g + 3u) / 4u;
+        int r = ops_launch_nv_fast(ctx, NV_FAST_DECODE_GQA_GRP_S1, 256u, 1u, 1u,
+                                   split_k, heads_kv * cpkv, 1u, &ka, 1);
+        if (r != 0) return r;
+        return ops_launch_nv_fast(ctx, NV_FAST_DECODE_GQA_GRP_S2, 32u, 1u, 1u,
+                                  heads_q, 1u, 1u, &ka, 1);
+    }
     int r = ops_launch(ctx, OPS_KID_DECODE_GQA_S1, 64u, 1u, 1u, split_k, heads_q, 1u, &ka, 1);
     if (r != 0) return r;
     return ops_launch(ctx, OPS_KID_DECODE_GQA_S2, 64u, 1u, 1u, heads_q, 1u, 1u, &ka, 1);
