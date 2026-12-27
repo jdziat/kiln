@@ -106,6 +106,14 @@ enum kiln_ops_kid {
     OPS_KID_V3_GDN_HH_FWD,
     OPS_KID_V3_GDN_HH_BWD,
 
+    /* Module 7: Extreme Compressed KV-Cache Kernels (src/ops_kv_compress.c) */
+    OPS_KID_KV_TQ_QJL_PACK,
+    OPS_KID_KV_TQ_QJL_DECODE,
+    OPS_KID_KV_OSCAR_PACK,
+    OPS_KID_KV_OSCAR_DECODE,
+    OPS_KID_KV_2KB_ENCODE,
+    OPS_KID_KV_2KB_DECODE,
+
     OPS_KID_COUNT
 };
 
@@ -167,6 +175,7 @@ const char *ops_attn_norm_kernel_src(enum kiln_ops_kid kid, char **owned_out);
 const char *ops_opt_kernel_src(enum kiln_ops_kid kid, char **owned_out);
 const char *ops_qat_rlvr_kernel_src(enum kiln_ops_kid kid, char **owned_out);
 const char *ops_v3_advanced_kernel_src(enum kiln_ops_kid kid, char **owned_out);
+const char *ops_kv_compress_kernel_src(enum kiln_ops_kid kid, char **owned_out);
 
 /* Resolve, lazily compile + hazard-check + cache a kernel code object. */
 int ops_get_co(kiln_ops_ctx *ctx, enum kiln_ops_kid kid,

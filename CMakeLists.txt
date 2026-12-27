@@ -172,13 +172,15 @@ add_library(kiln_ops
             src/ops_opt.c
             src/ops_qat_rlvr.c
             src/ops_v3_advanced.c
+            src/ops_kv_compress.c
             src/ops_nv_gemm.c
             src/ops_nv_loss.c
             src/ops_nv_attn_norm.c
             src/ops_nv_opt.c
             src/ops_nv_qat_rlvr.c
             src/ops_nv_v3_advanced.c
-  src/ops_nv_fast.c)
+            src/ops_nv_kv_compress.c
+            src/ops_nv_fast.c)
 add_library(kiln::ops ALIAS kiln_ops)
 set_target_properties(kiln_ops PROPERTIES EXPORT_NAME ops)
 target_include_directories(kiln_ops PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)

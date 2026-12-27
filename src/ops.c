@@ -190,7 +190,9 @@ static const char *lookup_kernel_src(enum kiln_ops_kid kid, char **owned_out) {
     if (src) return src;
     src = ops_qat_rlvr_kernel_src(kid, owned_out);
     if (src) return src;
-    return ops_v3_advanced_kernel_src(kid, owned_out);
+    src = ops_v3_advanced_kernel_src(kid, owned_out);
+    if (src) return src;
+    return ops_kv_compress_kernel_src(kid, owned_out);
 }
 
 static const char *lookup_nv_kernel_src(enum kiln_ops_kid kid, char **owned_out) {
@@ -205,7 +207,9 @@ static const char *lookup_nv_kernel_src(enum kiln_ops_kid kid, char **owned_out)
     if (src) return src;
     src = ops_nv_qat_rlvr_kernel_src(kid, owned_out);
     if (src) return src;
-    return ops_nv_v3_advanced_kernel_src(kid, owned_out);
+    src = ops_nv_v3_advanced_kernel_src(kid, owned_out);
+    if (src) return src;
+    return ops_nv_kv_compress_kernel_src(kid, owned_out);
 }
 
 int kiln_ops_verify_all_nv_kernels(struct kiln_ops_verify_report *out) {

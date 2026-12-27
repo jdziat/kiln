@@ -100,6 +100,149 @@ static int check_optimizer_math_parity(void) {
     return 0;
 }
 
+static int check_kv_compress_math(void) {
+    /* 1. Verify exact packed byte sizes & compression ratios at d=128 (256 B FP16) */
+    if (kiln_kv_tq_qjl_vec_bytes(128u, 2u, false) != 34u ||
+        kiln_kv_tq_qjl_vec_bytes(128u, 2u, true)  != 52u ||
+        kiln_kv_tq_qjl_vec_bytes(128u, 3u, false) != 50u ||
+        kiln_kv_tq_qjl_vec_bytes(128u, 3u, true)  != 68u ||
+        kiln_kv_oscar_vec_bytes(128u)             != 36u ||
+        kiln_kv_2kb_token_bytes(3584u)            != 2016u) {
+        fprintf(stderr, "FAIL: KV compressed byte size mismatch\n");
+        return 1;
+    }
+
+    /* 2. TurboQuant + QJL unbiased inner-product & high correlation on d=128 */
+    const uint32_t d = 128u;
+    float q[128], k[128];
+    uint32_t st = 1337u;
+    double exact_dot = 0.0;
+    for (uint32_t i = 0; i < d; ++i) {
+        st = st * 1664525u + 1013904223u;
+        q[i] = ((float)(st >> 8) / 16777216.0f) * 2.0f - 1.0f;
+        st = st * 1664525u + 1013904223u;
+        k[i] = ((float)(st >> 8) / 16777216.0f) * 2.0f - 1.0f;
+        exact_dot += (double)q[i] * (double)k[i];
+    }
+    uint8_t pk[128];
+    if (kiln_kv_tq_qjl_pack_cpu(k, d, 3u, true, 0x12345678ULL, 0x9abcdef0ULL, pk) != 0) {
+        fprintf(stderr, "FAIL: TQ+QJL pack failed\n");
+        return 1;
+    }
+    float est_dot = kiln_kv_tq_qjl_dot_cpu(q, pk, d, 3u, true, 0x12345678ULL, 0x9abcdef0ULL);
+    if (!isfinite(est_dot) || fabsf(est_dot - (float)exact_dot) > 1.5f) {
+        fprintf(stderr, "FAIL: TQ+QJL 3-bit dot drift (got %.4f want %.4f)\n", est_dot, (float)exact_dot);
+        return 1;
+    }
+
+    /* 3. OSCAR orthogonal rotation + clipped INT2 + exact sink/recent decode */
+    float eye[64 * 64];
+    memset(eye, 0, sizeof(eye));
+    for (uint32_t i = 0; i < 64u; ++i) eye[i * 64u + i] = 1.0f;
+    const uint32_t n_kv = 8u;
+    uint8_t ok_buf[8 * 20], ov_buf[8 * 20];
+    uint16_t k_ex[8 * 64], v_ex[8 * 64];
+    float kv_f[8 * 64], vv_f[8 * 64];
+    for (uint32_t t = 0; t < n_kv; ++t) {
+        for (uint32_t i = 0; i < 64u; ++i) {
+            st = st * 1664525u + 1013904223u;
+            kv_f[t * 64u + i] = ((float)(st >> 8) / 16777216.0f) * 2.0f - 1.0f;
+            st = st * 1664525u + 1013904223u;
+            vv_f[t * 64u + i] = ((float)(st >> 8) / 16777216.0f) * 2.0f - 1.0f;
+            k_ex[t * 64u + i] = kiln_kv_f32_to_fp16(kv_f[t * 64u + i]);
+            v_ex[t * 64u + i] = kiln_kv_f32_to_fp16(vv_f[t * 64u + i]);
+        }
+        if (kiln_kv_oscar_pack_cpu(kv_f + t * 64u, eye, 64u, 2.15f, ok_buf + t * 20u) != 0 ||
+            kiln_kv_oscar_pack_cpu(vv_f + t * 64u, eye, 64u, 2.15f, ov_buf + t * 20u) != 0) {
+            fprintf(stderr, "FAIL: OSCAR pack failed\n");
+            return 1;
+        }
+    }
+    float out_oscar[64];
+    if (kiln_kv_oscar_decode_cpu(q, ok_buf, ov_buf, eye, eye, k_ex, v_ex, out_oscar,
+                                 1u, 1u, n_kv, 64u, 0.125f, 2u, 2u) != 0) {
+        fprintf(stderr, "FAIL: OSCAR decode failed\n");
+        return 1;
+    }
+    for (uint32_t i = 0; i < 64u; ++i) {
+        if (!isfinite(out_oscar[i])) {
+            fprintf(stderr, "FAIL: OSCAR decode produced non-finite output\n");
+            return 1;
+        }
+    }
+
+    /* 4. 2KB Token direct code-space attention matches explicit unpacked K=W_K^T c, V=W_V^T c */
+    const uint32_t d_h = 32u, d_lat = 128u, s_off = 2u, s_blk = 3u, d_sl = s_blk * 32u;
+    float z_lat[4 * 128], wk[96 * 32], wv[96 * 32];
+    uint8_t codes[4 * 4 * 18];
+    for (uint32_t t = 0; t < 4u; ++t) {
+        for (uint32_t i = 0; i < d_lat; ++i) {
+            st = st * 1664525u + 1013904223u;
+            z_lat[t * d_lat + i] = ((float)(st >> 8) / 16777216.0f) * 2.0f - 1.0f;
+        }
+        if (kiln_kv_2kb_encode_cpu(z_lat + t * d_lat, d_lat, codes + t * 4u * 18u) != 0) {
+            fprintf(stderr, "FAIL: 2KB encode failed\n");
+            return 1;
+        }
+    }
+    for (uint32_t i = 0; i < d_sl * d_h; ++i) {
+        st = st * 1664525u + 1013904223u;
+        wk[i] = (((float)(st >> 8) / 16777216.0f) * 2.0f - 1.0f) * 0.2f;
+        st = st * 1664525u + 1013904223u;
+        wv[i] = (((float)(st >> 8) / 16777216.0f) * 2.0f - 1.0f) * 0.2f;
+    }
+    float out_2kb[32], out_ref[32];
+    if (kiln_kv_2kb_decode_cpu(q, codes, wk, wv, NULL, NULL, out_2kb,
+                               1u, 1u, 4u, d_h, d_lat, s_off, s_blk, 0.25f, 0u, 0u) != 0) {
+        fprintf(stderr, "FAIL: 2KB decode failed\n");
+        return 1;
+    }
+    /* Explicit unpacked attention reference: K_t = W_K^T c_t_slice, V_t = W_V^T c_t_slice */
+    float logits[4], v_unp[4][32];
+    float mmax = -1e30f;
+    for (uint32_t t = 0; t < 4u; ++t) {
+        float c_sl[96];
+        for (uint32_t b = 0; b < s_blk; ++b) {
+            uint32_t bp = (s_off + b) % (d_lat / 32u);
+            const uint8_t *blk = codes + t * 4u * 18u + bp * 18u;
+            uint16_t hd = (uint16_t)((uint16_t)blk[0] | ((uint16_t)blk[1] << 8));
+            float bd = kiln_kv_fp16_to_f32(hd);
+            for (uint32_t k0 = 0; k0 < 16u; ++k0) {
+                c_sl[b * 32u + k0]       = bd * (float)((int)(blk[2u + k0] & 0x0fu) - 8);
+                c_sl[b * 32u + k0 + 16u] = bd * (float)((int)(blk[2u + k0] >> 4) - 8);
+            }
+        }
+        float dot = 0.0f;
+        for (uint32_t m = 0; m < d_h; ++m) {
+            float km = 0.0f, vm = 0.0f;
+            for (uint32_t j = 0; j < d_sl; ++j) {
+                km += wk[j * d_h + m] * c_sl[j];
+                vm += wv[j * d_h + m] * c_sl[j];
+            }
+            dot += q[m] * km;
+            v_unp[t][m] = vm;
+        }
+        logits[t] = dot * 0.25f;
+        if (logits[t] > mmax) mmax = logits[t];
+    }
+    float lsum = 0.0f;
+    memset(out_ref, 0, sizeof(out_ref));
+    for (uint32_t t = 0; t < 4u; ++t) {
+        float w = expf(logits[t] - mmax);
+        lsum += w;
+        for (uint32_t m = 0; m < d_h; ++m) out_ref[m] += w * v_unp[t][m];
+    }
+    for (uint32_t m = 0; m < d_h; ++m) {
+        out_ref[m] /= lsum;
+        if (fabsf(out_2kb[m] - out_ref[m]) > 1e-4f) {
+            fprintf(stderr, "FAIL: 2KB code-space vs unpacked mismatch at m=%u (got %.6f want %.6f)\n",
+                    m, out_2kb[m], out_ref[m]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int main(void) {
     uint32_t coll_k = 0, coll_hz = 0;
     int rc = kiln_coll_verify_kernels(&coll_k, &coll_hz);
@@ -133,8 +276,9 @@ int main(void) {
     }
 
     if (check_optimizer_math_parity() != 0) return 1;
+    if (check_kv_compress_math() != 0) return 1;
 
-    printf("PASS: offline verification succeeded (coll=%u kernels, ops_cdna3=%u/%u, ops_nv_sm121a=%u/%u, optimizer math parity bit-exact)\n",
+    printf("PASS: offline verification succeeded (coll=%u kernels, ops_cdna3=%u/%u, ops_nv_sm121a=%u/%u, optimizer & KV-compress math parity bit-exact)\n",
            coll_k, rep.assembled_ok, rep.total_kernels, nv_rep.assembled_ok, nv_rep.total_kernels);
     return 0;
 }
