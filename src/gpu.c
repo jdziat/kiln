@@ -677,7 +677,7 @@ int kiln_gpu_user_queue_supported(kiln_gpu *gpu, uint32_t ip_type,
 int kiln_gpu_sensor(kiln_gpu *gpu, uint32_t sensor,
                       struct kiln_gpu_sensor *out) {
     if (!out || check_gpu(gpu)) return -EINVAL;
-    if (gpu->nv) return -ENOTSUP;
+    if (gpu->nv) return kiln_nv_sensor(gpu->nv, sensor, out);
     uint32_t value = 0;
     struct drm_amdgpu_info request;
     memset(&request, 0, sizeof(request));
@@ -948,7 +948,23 @@ int kiln_gpu_buffer_alloc(kiln_gpu *gpu, uint64_t size, enum kiln_gpu_heap heap,
 
 int kiln_gpu_buffer_import_dmabuf(kiln_gpu *gpu, int fd, kiln_gpu_buffer **out) {
     if (!out || fd < 0 || check_gpu(gpu)) return -EINVAL;
-    if (gpu->nv) return -ENOTSUP;
+    if (gpu->nv) {
+        *out = NULL;
+        kiln_gpu_buffer *b = calloc(1, sizeof(*b));
+        if (!b) return -ENOMEM;
+        uint64_t va = 0, sz = 0;
+        void *cpu = NULL;
+        int rc = kiln_nv_buffer_import_dmabuf(gpu->nv, fd, &b->nv_buf, &va, &sz, &cpu);
+        if (rc) { free(b); return rc; }
+        b->gpu = gpu;
+        b->size = sz;
+        b->mapping = cpu;
+        b->va.address = va;
+        b->va.size = sz;
+        b->va.mapped = 1;
+        *out = b;
+        return 0;
+    }
     *out = NULL;
     kiln_gpu_buffer *buffer = calloc(1, sizeof(*buffer));
     if (!buffer) return -ENOMEM;
@@ -994,6 +1010,16 @@ int kiln_gpu_buffer_export_dmabuf(kiln_gpu_buffer *buffer, int *out_fd) {
     if (r) return r;
     *out_fd = request.fd;
     return 0;
+}
+
+int kiln_gpu_buffer_export_ipc_fd(kiln_gpu_buffer *buffer, int *out_fd) {
+    if (!buffer || !out_fd) return -EINVAL;
+    if (buffer->nv_buf) {
+        int rc = kiln_nv_buffer_export_ipc_fd(buffer->nv_buf, out_fd);
+        if (rc == 0) return 0;
+        return kiln_nv_buffer_export_dmabuf(buffer->nv_buf, out_fd);
+    }
+    return kiln_gpu_buffer_export_dmabuf(buffer, out_fd);
 }
 
 int kiln_gpu_buffer_map(kiln_gpu_buffer *buffer, void **out) {

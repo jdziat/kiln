@@ -7,6 +7,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <kiln/coll.h>
+#include <kiln/gpu.h>
 #include <kiln/ops.h>
 
 #include <arpa/inet.h>
@@ -15,11 +16,13 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define CHECK(cond) do { \
@@ -204,6 +207,212 @@ static int run_workers_with_retry(uint32_t world_size, const char *master_addr,
     return 1;
 }
 
+static int gpu_stage_copy_in(kiln_gpu *gpu, kiln_gpu_buffer *dst,
+                             const void *src, uint64_t bytes) {
+    void *p = NULL;
+    if (kiln_gpu_buffer_map(dst, &p) == 0 && p != NULL) {
+        memcpy(p, src, (size_t)bytes);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        return 0;
+    }
+    kiln_gpu_buffer *stg = NULL;
+    int r = kiln_gpu_buffer_alloc(gpu, bytes, KILN_GPU_HEAP_GTT, &stg);
+    if (r != 0) return r;
+    r = kiln_gpu_buffer_map(stg, &p);
+    if (r == 0 && p != NULL) {
+        memcpy(p, src, (size_t)bytes);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        r = kiln_gpu_copy(gpu, dst, 0ULL, stg, 0ULL, bytes);
+    }
+    kiln_gpu_buffer_free(stg);
+    return r;
+}
+
+static int gpu_stage_copy_out(kiln_gpu *gpu, kiln_gpu_buffer *src,
+                              void *dst, uint64_t bytes) {
+    void *p = NULL;
+    if (kiln_gpu_buffer_map(src, &p) == 0 && p != NULL) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        memcpy(dst, p, (size_t)bytes);
+        return 0;
+    }
+    kiln_gpu_buffer *stg = NULL;
+    int r = kiln_gpu_buffer_alloc(gpu, bytes, KILN_GPU_HEAP_GTT, &stg);
+    if (r != 0) return r;
+    r = kiln_gpu_buffer_map(stg, &p);
+    if (r == 0 && p != NULL) {
+        r = kiln_gpu_copy(gpu, stg, 0ULL, src, 0ULL, bytes);
+        if (r == 0) {
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            memcpy(dst, p, (size_t)bytes);
+        }
+    }
+    kiln_gpu_buffer_free(stg);
+    return r;
+}
+
+static void run_gpu_rank(uint32_t rank, uint16_t port, const char *gpu_path,
+                         int force_tcp) {
+    kiln_gpu *gpu = NULL;
+    if (kiln_gpu_open(gpu_path, &gpu) != 0 || !gpu) {
+        fprintf(stderr, "FAIL: kiln_gpu_open(%s) on rank %u\n", gpu_path, rank);
+        _exit(1);
+    }
+
+    struct kiln_coll_net_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.master_addr = "127.0.0.1";
+    cfg.master_port = port;
+    cfg.world_size = 2u;
+    cfg.rank = rank;
+    cfg.staging_bytes = 65536u;
+    cfg.timeout_ms = 10000u;
+    cfg.force_tcp = force_tcp;
+    cfg.gpu = gpu;
+
+    kiln_coll_net *net = NULL;
+    int rc = kiln_coll_net_init(&cfg, &net);
+    if (rc != 0 || !net) {
+        fprintf(stderr, "FAIL: kiln_coll_net_init(gpu) rank %u rc=%d\n", rank, rc);
+        kiln_gpu_close(gpu);
+        _exit(rc == -EADDRINUSE ? 2 : 1);
+    }
+
+    struct kiln_coll_net_info info;
+    if (kiln_coll_net_info(net, &info) != 0) _exit(1);
+
+    /* 1. Mapped GPU buffer (GTT / unified memory) F32 SUM/MEAN + BF16 MEAN + dmabuf probe. */
+    const uint64_t NF = 1027u;
+    const uint64_t NB = 515u;
+    const uint64_t BUF_BYTES = 16384ULL;
+    kiln_gpu_buffer *gbuf = NULL;
+    if (kiln_gpu_buffer_alloc(gpu, BUF_BYTES, KILN_GPU_HEAP_GTT, &gbuf) != 0) _exit(1);
+
+    int dmabuf_fd = -1;
+    int dmabuf_rc = kiln_gpu_buffer_export_dmabuf(gbuf, &dmabuf_fd);
+    if (dmabuf_rc == 0 && dmabuf_fd >= 0) close(dmabuf_fd);
+    if (rank == 0u) {
+        printf("  gpu loopback (%s, transport=%s, dmabuf_rdma=%d, gpu_dmabuf_export=%s)\n",
+               (kiln_gpu_vendor(gpu) == KILN_GPU_VENDOR_NVIDIA) ? "nvidia" : "amd",
+               info.transport, kiln_coll_net_has_dmabuf_rdma(net),
+               (dmabuf_rc == 0) ? "ok" : "unsupported");
+        fflush(stdout);
+    }
+
+    /* Undersized buffer check */
+    if (kiln_coll_net_allreduce_f32_gpu(net, gbuf, BUF_BYTES, KILN_COLL_SUM) != -EINVAL) _exit(1);
+    if (kiln_coll_net_allreduce_bf16_gpu(net, gbuf, BUF_BYTES, KILN_COLL_SUM) != -EINVAL) _exit(1);
+
+    float host_f[1027];
+    for (uint64_t i = 0; i < NF; ++i) {
+        host_f[i] = (float)(rank + 1u) * 0.5f + (float)(i % 29u) * 0.125f;
+    }
+    if (gpu_stage_copy_in(gpu, gbuf, host_f, NF * sizeof(float)) != 0) _exit(1);
+    if (kiln_coll_net_allreduce_f32_gpu(net, gbuf, NF, KILN_COLL_SUM) != 0) _exit(1);
+    if (gpu_stage_copy_out(gpu, gbuf, host_f, NF * sizeof(float)) != 0) _exit(1);
+    for (uint64_t i = 0; i < NF; ++i) {
+        float want = 1.5f + 2.0f * (float)(i % 29u) * 0.125f;
+        if (fabsf(host_f[i] - want) > 1e-5f) {
+            fprintf(stderr, "FAIL: gpu F32 SUM mismatch at %llu: got=%f want=%f\n",
+                    (unsigned long long)i, host_f[i], want);
+            _exit(1);
+        }
+    }
+
+    uint16_t host_bf[515];
+    for (uint64_t i = 0; i < NB; ++i) {
+        float v = (float)(rank + 1u) * 1.0f + (float)(i & 15u) * 0.25f;
+        host_bf[i] = kiln_opt_f32_to_bf16_rn(v);
+    }
+    if (gpu_stage_copy_in(gpu, gbuf, host_bf, NB * sizeof(uint16_t)) != 0) _exit(1);
+    if (kiln_coll_net_allreduce_bf16_gpu(net, gbuf, NB, KILN_COLL_MEAN) != 0) _exit(1);
+    if (gpu_stage_copy_out(gpu, gbuf, host_bf, NB * sizeof(uint16_t)) != 0) _exit(1);
+    for (uint64_t i = 0; i < NB; ++i) {
+        float want = 1.5f + (float)(i & 15u) * 0.25f;
+        float got = kiln_opt_bf16_to_f32(host_bf[i]);
+        if (fabsf(got - want) > 0.02f) {
+            fprintf(stderr, "FAIL: gpu BF16 MEAN mismatch at %llu: got=%f want=%f\n",
+                    (unsigned long long)i, got, want);
+            _exit(1);
+        }
+    }
+    kiln_gpu_buffer_free(gbuf);
+
+    /* 2. Device-local VRAM_DEVICE buffer test (exercises kiln_gpu_copy fallback
+     *    when CPU map is unavailable, or direct dmabuf RDMA when RDMA active). */
+    kiln_gpu_buffer *vbuf = NULL;
+    if (kiln_gpu_buffer_alloc(gpu, BUF_BYTES, KILN_GPU_HEAP_VRAM_DEVICE, &vbuf) == 0 && vbuf) {
+        int vdma_fd = -1;
+        int vdma_rc = kiln_gpu_buffer_export_dmabuf(vbuf, &vdma_fd);
+        if (vdma_rc == 0 && vdma_fd >= 0) close(vdma_fd);
+        if (rank == 0u) {
+            printf("  gpu VRAM_DEVICE dmabuf_export=%s\n",
+                   (vdma_rc == 0) ? "ok" : "unsupported");
+            fflush(stdout);
+        }
+        for (uint64_t i = 0; i < NF; ++i) {
+            host_f[i] = (float)(rank * 3u + 1u) + (float)(i % 13u) * 0.25f;
+        }
+        if (gpu_stage_copy_in(gpu, vbuf, host_f, NF * sizeof(float)) == 0) {
+            if (kiln_coll_net_allreduce_f32_gpu(net, vbuf, NF, KILN_COLL_MEAN) != 0) _exit(1);
+            if (gpu_stage_copy_out(gpu, vbuf, host_f, NF * sizeof(float)) != 0) _exit(1);
+            for (uint64_t i = 0; i < NF; ++i) {
+                float want = 2.5f + (float)(i % 13u) * 0.25f;
+                if (fabsf(host_f[i] - want) > 1e-4f) {
+                    fprintf(stderr, "FAIL: gpu VRAM_DEVICE F32 MEAN mismatch at %llu\n",
+                            (unsigned long long)i);
+                    _exit(1);
+                }
+            }
+        }
+        kiln_gpu_buffer_free(vbuf);
+    }
+
+    kiln_coll_net_destroy(net);
+    kiln_gpu_close(gpu);
+    fflush(stdout);
+    _exit(0);
+}
+
+static int run_gpu_loopback_test(const char *path0, const char *path1, int force_tcp) {
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        uint16_t port = pick_free_port();
+        if (port == 0) return 1;
+        pid_t pids[2];
+        const char *paths[2] = { path0, path1 };
+        fflush(stdout);
+        for (uint32_t r = 0; r < 2u; ++r) {
+            pid_t pid = fork();
+            if (pid < 0) {
+                if (r == 1u) {
+                    kill(pids[0], SIGTERM);
+                    (void)waitpid(pids[0], NULL, 0);
+                }
+                return 1;
+            }
+            if (pid == 0) run_gpu_rank(r, port, paths[r], force_tcp);
+            pids[r] = pid;
+        }
+        int fail = 0;
+        int retry = 0;
+        fflush(stdout);
+        for (uint32_t r = 0; r < 2u; ++r) {
+            int st = 0;
+            if (waitpid(pids[r], &st, 0) < 0 || !WIFEXITED(st)) {
+                fail = 1;
+            } else if (WEXITSTATUS(st) == 2) {
+                retry = 1;
+            } else if (WEXITSTATUS(st) != 0) {
+                fail = 1;
+            }
+        }
+        if (!fail && !retry) return 0;
+        if (retry && attempt + 1 < 8) continue;
+        return 1;
+    }
+    return 1;
+}
+
 int main(void) {
     /* Probe RDMA HCAs (must succeed cleanly even with 0 HCAs). */
     struct kiln_coll_net_hca hcas[8];
@@ -214,6 +423,11 @@ int main(void) {
     }
     if (kiln_coll_net_has_dmabuf_rdma(NULL) != 0) {
         fprintf(stderr, "FAIL: kiln_coll_net_has_dmabuf_rdma(NULL) != 0\n");
+        return 1;
+    }
+    if (kiln_coll_net_allreduce_f32_gpu(NULL, NULL, 16u, KILN_COLL_SUM) != -EINVAL ||
+        kiln_coll_net_allreduce_bf16_gpu(NULL, NULL, 16u, KILN_COLL_SUM) != -EINVAL) {
+        fprintf(stderr, "FAIL: NULL guard on gpu allreduce\n");
         return 1;
     }
 
@@ -243,7 +457,25 @@ int main(void) {
         if (run_workers_with_retry(2u, "localhost", 1, hargs) != 0) return 1;
     }
 
-    printf("PASS: coll-rdma verified (rdma_hcas=%u, %ux loopback Barrier/AllReduce F32+BF16/ReduceScatter/AllGather/EP AllToAll-v bit-exact)\n",
-           nhca, W_TEST);
+    /* Live GPU buffer AllReduce F32/BF16 + dma-buf export probe when GPU(s) exist. */
+    char gpu_paths[16][64];
+    uint32_t ngpus = 0u;
+    if (kiln_gpu_enumerate(gpu_paths, 16u, &ngpus) == 0 && ngpus > 0u) {
+        const char *p0 = gpu_paths[0];
+        const char *p1 = (ngpus >= 2u) ? gpu_paths[1] : gpu_paths[0];
+        if (run_gpu_loopback_test(p0, p1, 1) != 0) {
+            fprintf(stderr, "FAIL: coll-rdma live GPU loopback TCP test failed\n");
+            return 1;
+        }
+        if (nhca > 0u) {
+            if (run_gpu_loopback_test(p0, p1, 0) != 0) {
+                fprintf(stderr, "FAIL: coll-rdma live GPU loopback RDMA test failed\n");
+                return 1;
+            }
+        }
+    }
+
+    printf("PASS: coll-rdma verified (rdma_hcas=%u, gpus=%u, %ux loopback Barrier/AllReduce F32+BF16/ReduceScatter/AllGather/EP AllToAll-v bit-exact)\n",
+           nhca, ngpus, W_TEST);
     return 0;
 }

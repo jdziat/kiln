@@ -93,6 +93,12 @@ static uint8_t f32_to_fp8_cpu(float x) {
     return (uint8_t)(sign | (uint8_t)q);
 }
 
+static int bf16_ulp_diff(uint16_t a, uint16_t b) {
+    int oa = (a & 0x8000u) ? (0x8000 - (int)(a & 0x7fffu)) : (0x8000 + (int)(a & 0x7fffu));
+    int ob = (b & 0x8000u) ? (0x8000 - (int)(b & 0x7fffu)) : (0x8000 + (int)(b & 0x7fffu));
+    return abs(oa - ob);
+}
+
 static int check_max_err(const char *name, const float *got, const float *ref,
                          size_t n, float tol) {
     float mx = 0.0f;
@@ -472,6 +478,95 @@ static int test_attn_norm_mod(kiln_gpu *gpu, kiln_ops_ctx *ctx) {
     free(gO); free(gDQ); free(gDK); free(gDV); free(rO); free(rDQ); free(rDK); free(rDV);
     if (fail) return 1;
 
+    /* 3a-ii. Non-causal sliding-window FlashAttention Fwd+Bwd (causal=0, win=16, S=64, D=64) */
+    {
+        const uint32_t nwB = 1, nwHq = 4, nwHkv = 4, nwS = 64, nwD = 64, nwWin = 16;
+        const size_t nwN = (size_t)nwB * nwHq * nwS * nwD;
+        float *nQ = xmalloc(nwN * 4), *nK = xmalloc(nwN * 4), *nV = xmalloc(nwN * 4), *nDO = xmalloc(nwN * 4);
+        for (size_t i = 0; i < nwN; ++i) {
+            nQ[i]  = ((int)((i * 3u) % 11u) - 5) * 0.08f;
+            nK[i]  = ((int)((i * 5u) % 9u)  - 4) * 0.08f;
+            nV[i]  = ((int)((i * 7u) % 13u) - 6) * 0.07f;
+            nDO[i] = ((int)((i * 11u) % 7u) - 3) * 0.09f;
+        }
+        kiln_gpu_buffer *bnQ   = alloc_upload(gpu, nQ, nwN * 4);
+        kiln_gpu_buffer *bnK   = alloc_upload(gpu, nK, nwN * 4);
+        kiln_gpu_buffer *bnV   = alloc_upload(gpu, nV, nwN * 4);
+        kiln_gpu_buffer *bnO   = alloc_upload(gpu, NULL, nwN * 4);
+        kiln_gpu_buffer *bnLse = alloc_upload(gpu, NULL, (size_t)nwB * nwHq * nwS * 4);
+        kiln_gpu_buffer *bnDO  = alloc_upload(gpu, nDO, nwN * 4);
+        kiln_gpu_buffer *bnDQ  = alloc_upload(gpu, NULL, nwN * 4);
+        kiln_gpu_buffer *bnDK  = alloc_upload(gpu, NULL, nwN * 4);
+        kiln_gpu_buffer *bnDV  = alloc_upload(gpu, NULL, nwN * 4);
+
+        struct kiln_ops_flash_attn_desc nfd = {
+            .q = bnQ, .k = bnK, .v = bnV, .doc_ids = NULL, .o = bnO, .lse = bnLse,
+            .d_o = bnDO, .d_q = bnDQ, .d_k = bnDK, .d_v = bnDV,
+            .batch = nwB, .heads_q = nwHq, .heads_kv = nwHkv, .seq_len = nwS, .head_dim = nwD,
+            .window_size = nwWin, .causal = 0, .sm_scale = 0.0f, .dtype = KILN_DTYPE_F32,
+        };
+        r = kiln_ops_flash_attn_fwd(ctx, &nfd);
+        r |= kiln_ops_flash_attn_bwd(ctx, &nfd);
+        if (r || kiln_ops_sync(ctx, 10000u)) return 1;
+
+        float *gnO = xmalloc(nwN * 4), *gnDQ = xmalloc(nwN * 4), *gnDK = xmalloc(nwN * 4), *gnDV = xmalloc(nwN * 4);
+        float *rnO = xcalloc(nwN, 4), *rnDQ = xcalloc(nwN, 4), *rnDK = xcalloc(nwN, 4), *rnDV = xcalloc(nwN, 4);
+        download_buf(bnO, gnO, nwN * 4); download_buf(bnDQ, gnDQ, nwN * 4);
+        download_buf(bnDK, gnDK, nwN * 4); download_buf(bnDV, gnDV, nwN * 4);
+
+        float nscale = 1.0f / sqrtf((float)nwD);
+        for (uint32_t hq = 0; hq < nwHq; ++hq) {
+            uint32_t hkv = (hq * nwHkv) / nwHq;
+            for (uint32_t qi = 0; qi < nwS; ++qi) {
+                /* Exact left-only non-causal sliding window: [max(0, qi - win + 1), S) */
+                uint32_t ks = (qi >= nwWin) ? (qi - nwWin + 1u) : 0u;
+                float sc[64], mx = -1e30f;
+                for (uint32_t kj = ks; kj < nwS; ++kj) {
+                    float s = 0.0f;
+                    for (uint32_t d = 0; d < nwD; ++d)
+                        s += nQ[(hq * nwS + qi) * nwD + d] * nK[(hkv * nwS + kj) * nwD + d];
+                    sc[kj] = s * nscale;
+                    if (sc[kj] > mx) mx = sc[kj];
+                }
+                float se = 0.0f;
+                for (uint32_t kj = ks; kj < nwS; ++kj) se += expf(sc[kj] - mx);
+                float p[64] = {0};
+                for (uint32_t kj = ks; kj < nwS; ++kj) p[kj] = expf(sc[kj] - mx) / se;
+                for (uint32_t d = 0; d < nwD; ++d) {
+                    float acc = 0.0f;
+                    for (uint32_t kj = ks; kj < nwS; ++kj) acc += p[kj] * nV[(hkv * nwS + kj) * nwD + d];
+                    rnO[(hq * nwS + qi) * nwD + d] = acc;
+                }
+                float Di = 0.0f;
+                for (uint32_t d = 0; d < nwD; ++d)
+                    Di += nDO[(hq * nwS + qi) * nwD + d] * rnO[(hq * nwS + qi) * nwD + d];
+                for (uint32_t kj = ks; kj < nwS; ++kj) {
+                    float dp = 0.0f;
+                    for (uint32_t d = 0; d < nwD; ++d)
+                        dp += nDO[(hq * nwS + qi) * nwD + d] * nV[(hkv * nwS + kj) * nwD + d];
+                    float ds = p[kj] * (dp - Di) * nscale;
+                    for (uint32_t d = 0; d < nwD; ++d) {
+                        rnDQ[(hq * nwS + qi) * nwD + d] += ds * nK[(hkv * nwS + kj) * nwD + d];
+                        rnDK[(hkv * nwS + kj) * nwD + d] += ds * nQ[(hq * nwS + qi) * nwD + d];
+                        rnDV[(hkv * nwS + kj) * nwD + d] += p[kj] * nDO[(hq * nwS + qi) * nwD + d];
+                    }
+                }
+            }
+        }
+        fail = check_max_err("flash_attn_noncausal_win_fwd", gnO, rnO, nwN, 1e-3f) |
+               check_max_err("flash_attn_noncausal_win_dq",  gnDQ, rnDQ, nwN, 1e-3f) |
+               check_max_err("flash_attn_noncausal_win_dk",  gnDK, rnDK, nwN, 1e-3f) |
+               check_max_err("flash_attn_noncausal_win_dv",  gnDV, rnDV, nwN, 1e-3f);
+
+        kiln_gpu_buffer_free(bnQ); kiln_gpu_buffer_free(bnK); kiln_gpu_buffer_free(bnV);
+        kiln_gpu_buffer_free(bnO); kiln_gpu_buffer_free(bnLse); kiln_gpu_buffer_free(bnDO);
+        kiln_gpu_buffer_free(bnDQ); kiln_gpu_buffer_free(bnDK); kiln_gpu_buffer_free(bnDV);
+        free(nQ); free(nK); free(nV); free(nDO);
+        free(gnO); free(gnDQ); free(gnDK); free(gnDV);
+        free(rnO); free(rnDQ); free(rnDK); free(rnDV);
+        if (fail) return 1;
+    }
+
     /* 3b. RMSNorm Fwd+Bwd, RoPE Fwd+Bwd, SwiGLU Fwd+Bwd, ReLU^2 Fwd+Bwd, MoD Compact+Scatter */
     const uint32_t R = 8, C = 128;
     float *hx = xmalloc(R * C * 4), *hw = xmalloc(C * 4), *hdy = xmalloc(R * C * 4);
@@ -611,26 +706,310 @@ static int test_optimizers(kiln_gpu *gpu, kiln_ops_ctx *ctx) {
     kiln_gpu_buffer_free(bP); kiln_gpu_buffer_free(bG);
     kiln_gpu_buffer_free(bM); kiln_gpu_buffer_free(bV);
 
-    /* 4b. Smoke + numerical sanity for 8-bit AdamW, 4-bit ZIP-SR AdamW, Lion4bit, Polar Express Dion3 */
-    bP = alloc_upload(gpu, hP, N * 2);
-    bG = alloc_upload(gpu, hG, N * 4);
-    kiln_gpu_buffer *bMq = alloc_upload(gpu, NULL, N);
-    kiln_gpu_buffer *bVq = alloc_upload(gpu, NULL, N);
-    kiln_gpu_buffer *bMs = alloc_upload(gpu, NULL, (N / 256) * 4);
-    kiln_gpu_buffer *bVs = alloc_upload(gpu, NULL, (N / 256) * 4);
-    od.param = bP; od.grad = bG; od.state_m = bMq; od.state_v = bVq;
-    od.state_ms = bMs; od.state_vs = bVs; od.cautious = 1;
-    od.rule = KILN_OPT_ADAMW8BIT;
-    r = kiln_ops_opt_step_ex(ctx, &od);
-    od.rule = KILN_OPT_ADAMW4BIT;
-    r |= kiln_ops_opt_step_ex(ctx, &od);
-    od.rule = KILN_OPT_LION4BIT;
-    r |= kiln_ops_opt_step_ex(ctx, &od);
-    if (r || kiln_ops_sync(ctx, 10000u)) return 1;
-    printf("  OK   %-32s (8-bit + 4-bit ZIP-SR + Lion4bit Cautious+CWD+SR)\n", "opt_quantized_suite");
-    kiln_gpu_buffer_free(bP); kiln_gpu_buffer_free(bG);
-    kiln_gpu_buffer_free(bMq); kiln_gpu_buffer_free(bVq);
-    kiln_gpu_buffer_free(bMs); kiln_gpu_buffer_free(bVs);
+    /* 4b. Exact CPU-referenced verification for 8-bit AdamW, 4-bit NF4+ZIP-SR AdamW,
+     * and 4-bit NF4 Lion (all with Cautious + CWD + BF16+SR + non-zero initial states). */
+    {
+        const uint32_t NB = N / 256u;
+        uint16_t *qP0 = xmalloc(N * 2);
+        float *qG = xmalloc(N * 4);
+        for (uint32_t i = 0; i < N; ++i) {
+            float w = (((int)(i % 13) - 6) * 0.15f) + ((i & 1u) ? 0.35f : -0.35f);
+            qP0[i] = kiln_opt_f32_to_bf16_rn(w);
+            qG[i] = ((int)((i * 7u) % 15u) - 7) * 0.04f;
+        }
+
+        /* 4b-i. ADAMW8BIT (sqrt-companded 8-bit SR + Cautious + CWD + BF16+SR) */
+        {
+            int8_t *m8_init = xmalloc(N), *m8_got = xmalloc(N), *m8_ref = xmalloc(N);
+            uint8_t *v8_init = xmalloc(N), *v8_got = xmalloc(N), *v8_ref = xmalloc(N);
+            float *ms_init = xmalloc(NB * 4), *vs_init = xmalloc(NB * 4);
+            float *ms_got = xmalloc(NB * 4), *vs_got = xmalloc(NB * 4);
+            float *ms_ref = xmalloc(NB * 4), *vs_ref = xmalloc(NB * 4);
+            uint16_t *p_got = xmalloc(N * 2), *p_ref = xmalloc(N * 2);
+            for (uint32_t b = 0; b < NB; ++b) {
+                ms_init[b] = 0.05f * (float)(b + 1u);
+                vs_init[b] = 0.01f * (float)(b + 1u);
+            }
+            for (uint32_t i = 0; i < N; ++i) {
+                m8_init[i] = (int8_t)(((int)((i * 19u) % 251u)) - 125);
+                v8_init[i] = (uint8_t)((i * 29u) % 256u);
+            }
+            for (uint32_t b = 0; b < NB; ++b) {
+                float m_new[256], v_new[256], upd[256];
+                float absmax_m = 0.0f, max_v = 0.0f, caut_sum = 0.0f;
+                for (uint32_t j = 0; j < 256u; ++j) {
+                    uint32_t i = b * 256u + j;
+                    float g = qG[i];
+                    float mo = kiln_opt_q8_decode(m8_init[i], ms_init[b], 127.0f);
+                    float vf = (float)v8_init[i] / 255.0f;
+                    float vf2 = vf * vf;
+                    if (vf2 < KILN_OPT_Q8_V_FLOOR) vf2 = KILN_OPT_Q8_V_FLOOR;
+                    float vo = vf2 * vs_init[b];
+                    m_new[j] = b1 * mo + (1.0f - b1) * g;
+                    v_new[j] = b2 * vo + (1.0f - b2) * g * g;
+                    upd[j] = (m_new[j] * b1h) / (sqrtf(v_new[j] * b2h) + eps);
+                    if (fabsf(m_new[j]) > absmax_m) absmax_m = fabsf(m_new[j]);
+                    if (v_new[j] > max_v) max_v = v_new[j];
+                    if (upd[j] * g > 0.0f) caut_sum += 1.0f;
+                }
+                ms_ref[b] = absmax_m;
+                vs_ref[b] = max_v;
+                float mean_m = caut_sum / 256.0f;
+                if (mean_m < 1e-8f) mean_m = 1e-8f;
+                float cscale = 1.0f / mean_m;
+                for (uint32_t j = 0; j < 256u; ++j) {
+                    uint32_t i = b * 256u + j;
+                    float w = kiln_opt_bf16_to_f32(qP0[i]), g = qG[i];
+                    float u_eff = (upd[j] * g > 0.0f) ? (upd[j] * cscale) : 0.0f;
+                    float wnew = kiln_opt_apply_update(w, lr, wd, true, u_eff, lr * u_eff);
+                    p_ref[i] = kiln_opt_f32_to_bf16_sr(wnew, kiln_opt_sr_rand(seed, salt, step, 0u, off + i));
+                    m8_ref[i] = (int8_t)kiln_opt_q8_encode(m_new[j], absmax_m, 127.0f, true,
+                                                           kiln_opt_sr_rand(seed, salt, step, 1u, off + i));
+                    v8_ref[i] = (uint8_t)kiln_opt_q8_encode(v_new[j], max_v, 255.0f, false,
+                                                            kiln_opt_sr_rand(seed, salt, step, 2u, off + i));
+                }
+            }
+            bP = alloc_upload(gpu, qP0, N * 2);
+            bG = alloc_upload(gpu, qG, N * 4);
+            kiln_gpu_buffer *bMq = alloc_upload(gpu, m8_init, N);
+            kiln_gpu_buffer *bVq = alloc_upload(gpu, v8_init, N);
+            kiln_gpu_buffer *bMs = alloc_upload(gpu, ms_init, NB * 4);
+            kiln_gpu_buffer *bVs = alloc_upload(gpu, vs_init, NB * 4);
+            od.rule = KILN_OPT_ADAMW8BIT;
+            od.param = bP; od.grad = bG; od.state_m = bMq; od.state_v = bVq;
+            od.state_ms = bMs; od.state_vs = bVs; od.cautious = 1; od.cwd = 1;
+            r = kiln_ops_opt_step_ex(ctx, &od);
+            if (r || kiln_ops_sync(ctx, 10000u)) return 1;
+            download_buf(bP, p_got, N * 2);
+            download_buf(bMq, m8_got, N);
+            download_buf(bVq, v8_got, N);
+            download_buf(bMs, ms_got, NB * 4);
+            download_buf(bVs, vs_got, NB * 4);
+            int fail8 = check_max_err("opt_adamw8bit_ms", ms_got, ms_ref, NB, 1e-5f) |
+                        check_max_err("opt_adamw8bit_vs", vs_got, vs_ref, NB, 1e-5f);
+            int p_mis = 0, m_mis = 0, v_mis = 0, bad_diff = 0;
+            for (uint32_t i = 0; i < N; ++i) {
+                if (p_got[i] != p_ref[i]) {
+                    ++p_mis;
+                    if (bf16_ulp_diff(p_got[i], p_ref[i]) > 1) bad_diff = 1;
+                }
+                if (m8_got[i] != m8_ref[i]) {
+                    ++m_mis;
+                    if (abs((int)m8_got[i] - (int)m8_ref[i]) > 1) bad_diff = 1;
+                }
+                if (v8_got[i] != v8_ref[i]) {
+                    ++v_mis;
+                    if (abs((int)v8_got[i] - (int)v8_ref[i]) > 1) bad_diff = 1;
+                }
+            }
+            if (fail8 || bad_diff || p_mis > 4 || m_mis > 4 || v_mis > 4) {
+                fprintf(stderr, "FAIL [opt_adamw8bit_caut_cwd_sr]: p_mis=%d m_mis=%d v_mis=%d bad_diff=%d\n",
+                        p_mis, m_mis, v_mis, bad_diff);
+                return 1;
+            }
+            printf("  OK   %-32s p_mis=%d m_mis=%d v_mis=%d (out of %u)\n",
+                   "opt_adamw8bit_caut_cwd_sr", p_mis, m_mis, v_mis, N);
+            kiln_gpu_buffer_free(bP); kiln_gpu_buffer_free(bG);
+            kiln_gpu_buffer_free(bMq); kiln_gpu_buffer_free(bVq);
+            kiln_gpu_buffer_free(bMs); kiln_gpu_buffer_free(bVs);
+            free(m8_init); free(m8_got); free(m8_ref);
+            free(v8_init); free(v8_got); free(v8_ref);
+            free(ms_init); free(vs_init); free(ms_got); free(vs_got); free(ms_ref); free(vs_ref);
+            free(p_got); free(p_ref);
+        }
+
+        /* 4b-ii. ADAMW4BIT (NF4 m + ZIP-SR v + Cautious + CWD + BF16+SR) */
+        {
+            const uint32_t Q4B = N / 2u;
+            uint8_t *m4_init = xmalloc(Q4B), *m4_got = xmalloc(Q4B), *m4_ref = xmalloc(Q4B);
+            uint8_t *v4_init = xmalloc(Q4B), *v4_got = xmalloc(Q4B), *v4_ref = xmalloc(Q4B);
+            float *ms_init = xmalloc(NB * 4), *vs_init = xmalloc(NB * 4);
+            float *ms_got = xmalloc(NB * 4), *vs_got = xmalloc(NB * 4);
+            float *ms_ref = xmalloc(NB * 4), *vs_ref = xmalloc(NB * 4);
+            uint16_t *p_got = xmalloc(N * 2), *p_ref = xmalloc(N * 2);
+            for (uint32_t b = 0; b < NB; ++b) {
+                ms_init[b] = 0.06f * (float)(b + 1u);
+                vs_init[b] = 0.012f * (float)(b + 1u);
+            }
+            for (uint32_t i = 0; i < Q4B; ++i) {
+                uint32_t lo_m = (i * 3u) & 15u, hi_m = (i * 5u + 7u) & 15u;
+                uint32_t lo_v = (i * 7u + 1u) & 15u, hi_v = (i * 11u + 3u) & 15u;
+                m4_init[i] = (uint8_t)(lo_m | (hi_m << 4));
+                v4_init[i] = (uint8_t)(lo_v | (hi_v << 4));
+            }
+            float inv_sqrt_bc2 = sqrtf(b2h);
+            for (uint32_t b = 0; b < NB; ++b) {
+                float m_new[256], v_new[256], upd[256];
+                float absmax_m = 0.0f, max_v = 0.0f, caut_sum = 0.0f;
+                for (uint32_t j = 0; j < 256u; ++j) {
+                    uint32_t i = b * 256u + j;
+                    float g = qG[i];
+                    int mc = (int)((m4_init[i >> 1] >> ((i & 1u) * 4u)) & 15u);
+                    int vc = (int)((v4_init[i >> 1] >> ((i & 1u) * 4u)) & 15u);
+                    float mo = kiln_opt_nf4_decode(mc, ms_init[b]);
+                    float vo = kiln_opt_v4_decode(vc, vs_init[b]);
+                    m_new[j] = b1 * mo + (1.0f - b1) * g;
+                    v_new[j] = b2 * vo + (1.0f - b2) * g * g;
+                    upd[j] = (m_new[j] * b1h) / (sqrtf(v_new[j] * b2h) + eps);
+                    if (fabsf(m_new[j]) > absmax_m) absmax_m = fabsf(m_new[j]);
+                    if (v_new[j] > max_v) max_v = v_new[j];
+                    if (upd[j] * g > 0.0f) caut_sum += 1.0f;
+                }
+                ms_ref[b] = absmax_m;
+                vs_ref[b] = max_v;
+                float mean_m = caut_sum / 256.0f;
+                if (mean_m < 1e-8f) mean_m = 1e-8f;
+                float cscale = 1.0f / mean_m;
+                for (uint32_t j = 0; j < 256u; j += 2u) {
+                    uint8_t mb = 0, vb = 0;
+                    for (uint32_t s = 0; s < 2u; ++s) {
+                        uint32_t jj = j + s, i = b * 256u + jj;
+                        float w = kiln_opt_bf16_to_f32(qP0[i]), g = qG[i];
+                        float u_eff = (upd[jj] * g > 0.0f) ? (upd[jj] * cscale) : 0.0f;
+                        float wnew = kiln_opt_apply_update(w, lr, wd, true, u_eff, lr * u_eff);
+                        p_ref[i] = kiln_opt_f32_to_bf16_sr(wnew, kiln_opt_sr_rand(seed, salt, step, 0u, off + i));
+                        int mc = kiln_opt_nf4_encode(m_new[jj], absmax_m);
+                        int vc = kiln_opt_v4_encode_zipsr(v_new[jj], max_v, inv_sqrt_bc2, eps,
+                                                          kiln_opt_sr_rand(seed, salt, step, 2u, off + i));
+                        mb |= (uint8_t)((mc & 15) << (s * 4u));
+                        vb |= (uint8_t)((vc & 15) << (s * 4u));
+                    }
+                    m4_ref[(b * 256u + j) >> 1] = mb;
+                    v4_ref[(b * 256u + j) >> 1] = vb;
+                }
+            }
+            bP = alloc_upload(gpu, qP0, N * 2);
+            bG = alloc_upload(gpu, qG, N * 4);
+            kiln_gpu_buffer *bMq = alloc_upload(gpu, m4_init, Q4B);
+            kiln_gpu_buffer *bVq = alloc_upload(gpu, v4_init, Q4B);
+            kiln_gpu_buffer *bMs = alloc_upload(gpu, ms_init, NB * 4);
+            kiln_gpu_buffer *bVs = alloc_upload(gpu, vs_init, NB * 4);
+            od.rule = KILN_OPT_ADAMW4BIT;
+            od.param = bP; od.grad = bG; od.state_m = bMq; od.state_v = bVq;
+            od.state_ms = bMs; od.state_vs = bVs; od.cautious = 1; od.cwd = 1;
+            r = kiln_ops_opt_step_ex(ctx, &od);
+            if (r || kiln_ops_sync(ctx, 10000u)) return 1;
+            download_buf(bP, p_got, N * 2);
+            download_buf(bMq, m4_got, Q4B);
+            download_buf(bVq, v4_got, Q4B);
+            download_buf(bMs, ms_got, NB * 4);
+            download_buf(bVs, vs_got, NB * 4);
+            int fail4 = check_max_err("opt_adamw4bit_ms", ms_got, ms_ref, NB, 1e-5f) |
+                        check_max_err("opt_adamw4bit_vs", vs_got, vs_ref, NB, 1e-5f);
+            int p_mis = 0, m_mis = 0, v_mis = 0, bad_diff = 0;
+            for (uint32_t i = 0; i < N; ++i) {
+                if (p_got[i] != p_ref[i]) {
+                    ++p_mis;
+                    if (bf16_ulp_diff(p_got[i], p_ref[i]) > 1) bad_diff = 1;
+                }
+                int mg = (int)((m4_got[i >> 1] >> ((i & 1u) * 4u)) & 15u);
+                int mr = (int)((m4_ref[i >> 1] >> ((i & 1u) * 4u)) & 15u);
+                if (mg != mr) { ++m_mis; if (abs(mg - mr) > 1) bad_diff = 1; }
+                int vg = (int)((v4_got[i >> 1] >> ((i & 1u) * 4u)) & 15u);
+                int vr = (int)((v4_ref[i >> 1] >> ((i & 1u) * 4u)) & 15u);
+                if (vg != vr) { ++v_mis; if (abs(vg - vr) > 1) bad_diff = 1; }
+            }
+            if (fail4 || bad_diff || p_mis > 4 || m_mis > 4 || v_mis > 4) {
+                fprintf(stderr, "FAIL [opt_adamw4bit_nf4_zipsr]: p_mis=%d m_mis=%d v_mis=%d bad_diff=%d\n",
+                        p_mis, m_mis, v_mis, bad_diff);
+                return 1;
+            }
+            printf("  OK   %-32s p_mis=%d m_mis=%d v_mis=%d (out of %u)\n",
+                   "opt_adamw4bit_nf4_zipsr", p_mis, m_mis, v_mis, N);
+            kiln_gpu_buffer_free(bP); kiln_gpu_buffer_free(bG);
+            kiln_gpu_buffer_free(bMq); kiln_gpu_buffer_free(bVq);
+            kiln_gpu_buffer_free(bMs); kiln_gpu_buffer_free(bVs);
+            free(m4_init); free(m4_got); free(m4_ref);
+            free(v4_init); free(v4_got); free(v4_ref);
+            free(ms_init); free(vs_init); free(ms_got); free(vs_got); free(ms_ref); free(vs_ref);
+            free(p_got); free(p_ref);
+        }
+
+        /* 4b-iii. LION4BIT (NF4 m + Cautious + CWD + BF16+SR) */
+        {
+            const uint32_t Q4B = N / 2u;
+            const float lb1 = 0.9f, lb2 = 0.99f;
+            uint8_t *m4_init = xmalloc(Q4B), *m4_got = xmalloc(Q4B), *m4_ref = xmalloc(Q4B);
+            float *ms_init = xmalloc(NB * 4), *ms_got = xmalloc(NB * 4), *ms_ref = xmalloc(NB * 4);
+            uint16_t *p_got = xmalloc(N * 2), *p_ref = xmalloc(N * 2);
+            for (uint32_t b = 0; b < NB; ++b) ms_init[b] = 0.08f * (float)(b + 1u);
+            for (uint32_t i = 0; i < Q4B; ++i) {
+                uint32_t lo_m = (i * 5u + 1u) & 15u, hi_m = (i * 7u + 3u) & 15u;
+                m4_init[i] = (uint8_t)(lo_m | (hi_m << 4));
+            }
+            for (uint32_t b = 0; b < NB; ++b) {
+                float m_new[256], upd[256];
+                float absmax_m = 0.0f, caut_sum = 0.0f;
+                for (uint32_t j = 0; j < 256u; ++j) {
+                    uint32_t i = b * 256u + j;
+                    float g = qG[i];
+                    int mc = (int)((m4_init[i >> 1] >> ((i & 1u) * 4u)) & 15u);
+                    float mo = kiln_opt_nf4_decode(mc, ms_init[b]);
+                    float interp = lb1 * mo + (1.0f - lb1) * g;
+                    upd[j] = (interp > 0.0f) ? 1.0f : ((interp < 0.0f) ? -1.0f : 0.0f);
+                    m_new[j] = lb2 * mo + (1.0f - lb2) * g;
+                    if (fabsf(m_new[j]) > absmax_m) absmax_m = fabsf(m_new[j]);
+                    if (upd[j] * g > 0.0f) caut_sum += 1.0f;
+                }
+                ms_ref[b] = absmax_m;
+                float mean_m = caut_sum / 256.0f;
+                if (mean_m < 1e-8f) mean_m = 1e-8f;
+                float cscale = 1.0f / mean_m;
+                for (uint32_t j = 0; j < 256u; j += 2u) {
+                    uint8_t mb = 0;
+                    for (uint32_t s = 0; s < 2u; ++s) {
+                        uint32_t jj = j + s, i = b * 256u + jj;
+                        float w = kiln_opt_bf16_to_f32(qP0[i]), g = qG[i];
+                        float u_eff = (upd[jj] * g > 0.0f) ? (upd[jj] * cscale) : 0.0f;
+                        float wnew = kiln_opt_apply_update(w, lr, wd, true, u_eff, lr * u_eff);
+                        p_ref[i] = kiln_opt_f32_to_bf16_sr(wnew, kiln_opt_sr_rand(seed, salt, step, 0u, off + i));
+                        int mc = kiln_opt_nf4_encode(m_new[jj], absmax_m);
+                        mb |= (uint8_t)((mc & 15) << (s * 4u));
+                    }
+                    m4_ref[(b * 256u + j) >> 1] = mb;
+                }
+            }
+            bP = alloc_upload(gpu, qP0, N * 2);
+            bG = alloc_upload(gpu, qG, N * 4);
+            kiln_gpu_buffer *bMq = alloc_upload(gpu, m4_init, Q4B);
+            kiln_gpu_buffer *bMs = alloc_upload(gpu, ms_init, NB * 4);
+            struct kiln_ops_opt_desc ld = od;
+            ld.rule = KILN_OPT_LION4BIT;
+            ld.param = bP; ld.grad = bG; ld.state_m = bMq; ld.state_v = NULL;
+            ld.state_ms = bMs; ld.state_vs = NULL;
+            ld.beta1 = lb1; ld.beta2 = lb2; ld.cautious = 1; ld.cwd = 1;
+            r = kiln_ops_opt_step_ex(ctx, &ld);
+            if (r || kiln_ops_sync(ctx, 10000u)) return 1;
+            download_buf(bP, p_got, N * 2);
+            download_buf(bMq, m4_got, Q4B);
+            download_buf(bMs, ms_got, NB * 4);
+            int faill = check_max_err("opt_lion4bit_ms", ms_got, ms_ref, NB, 1e-5f);
+            int p_mis = 0, m_mis = 0, bad_diff = 0;
+            for (uint32_t i = 0; i < N; ++i) {
+                if (p_got[i] != p_ref[i]) {
+                    ++p_mis;
+                    if (bf16_ulp_diff(p_got[i], p_ref[i]) > 1) bad_diff = 1;
+                }
+                int mg = (int)((m4_got[i >> 1] >> ((i & 1u) * 4u)) & 15u);
+                int mr = (int)((m4_ref[i >> 1] >> ((i & 1u) * 4u)) & 15u);
+                if (mg != mr) { ++m_mis; if (abs(mg - mr) > 1) bad_diff = 1; }
+            }
+            if (faill || bad_diff || p_mis > 4 || m_mis > 4) {
+                fprintf(stderr, "FAIL [opt_lion4bit_nf4_caut_cwd]: p_mis=%d m_mis=%d bad_diff=%d\n",
+                        p_mis, m_mis, bad_diff);
+                return 1;
+            }
+            printf("  OK   %-32s p_mis=%d m_mis=%d (out of %u)\n",
+                   "opt_lion4bit_nf4_caut_cwd", p_mis, m_mis, N);
+            kiln_gpu_buffer_free(bP); kiln_gpu_buffer_free(bG);
+            kiln_gpu_buffer_free(bMq); kiln_gpu_buffer_free(bMs);
+            free(m4_init); free(m4_got); free(m4_ref);
+            free(ms_init); free(ms_got); free(ms_ref);
+            free(p_got); free(p_ref);
+        }
+
+        free(qP0); free(qG);
+    }
 
     /* 4c. Polar Express Gram-NS Dion3 on 32x32 matrix -> verify orthogonality! */
     const uint32_t R = 32, C = 32;

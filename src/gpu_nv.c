@@ -10,7 +10,9 @@
 #define _GNU_SOURCE
 #endif
 #include <kiln/nv.h>
+#include <kiln/uapi/amdgpu_drm.h>
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -19,6 +21,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -80,6 +83,16 @@ static int uvm_ioctl(int fd, uint32_t cmd, void *arg) {
 
 /* ---- Process-wide shared NVRM/UVM state -------------------------------- */
 
+struct nv_peer_device {
+    int                 valid;
+    uint32_t            device_instance;
+    uint32_t            minor_number;
+    int                 fd_dev;
+    uint32_t            hDevice;
+    uint32_t            hSubdevice;
+    struct kiln_nv_uuid uuid;
+};
+
 struct nv_global_state {
     pthread_mutex_t mu;
     int initialized;
@@ -92,6 +105,7 @@ struct nv_global_state {
     uint32_t driver_major;
     struct kiln_nv_ioctl_card_info cards[KILN_NV_MAX_CARDS];
     uint32_t card_count;
+    struct nv_peer_device peers[KILN_NV_MAX_DEVICES];
     uint64_t low_va_cursor;
     uint64_t high_va_cursor;
     uint32_t host_obj_enum;
@@ -219,6 +233,13 @@ static int nv_global_init(void) {
         if (g_nv.fd_ctl >= 0) close(g_nv.fd_ctl);
         if (g_nv.fd_uvm >= 0) close(g_nv.fd_uvm);
         if (g_nv.fd_uvm_mm >= 0) close(g_nv.fd_uvm_mm);
+        for (uint32_t i = 0; i < KILN_NV_MAX_DEVICES; ++i) {
+            if (g_nv.peers[i].valid && g_nv.peers[i].fd_dev >= 0) {
+                close(g_nv.peers[i].fd_dev);
+            }
+            memset(&g_nv.peers[i], 0, sizeof(g_nv.peers[i]));
+            g_nv.peers[i].fd_dev = -1;
+        }
         g_nv.fd_ctl = -1;
         g_nv.fd_uvm = -1;
         g_nv.fd_uvm_mm = -1;
@@ -316,6 +337,7 @@ static int nv_global_init(void) {
 
 struct kiln_nv_buffer {
     kiln_nv_gpu *nv;
+    uint32_t     hParent;
     uint32_t     hMemory;
     uint64_t     va;
     uint64_t     size;
@@ -328,6 +350,7 @@ struct nv_channel {
     uint32_t          hChannel;
     uint32_t          hEngine;
     uint32_t          work_submit_token;
+    int               uvm_registered;
     kiln_nv_buffer   *notifier;
     uint64_t         *ring_cpu;
     volatile uint32_t *gpput_cpu;
@@ -423,6 +446,10 @@ struct kiln_nv_gpu {
     struct nv_channel     compute_ch;
     struct nv_channel     copy_ch;
     int                   channels_ready;
+    int                   perf_boosted;
+    int                   compute_needs_wfi_sem;
+    int                   uvm_gpu_registered;
+    int                   uvm_vaspace_registered;
     kiln_nv_graph        *capturing_graph;
 };
 
@@ -625,6 +652,7 @@ static int nv_alloc_internal(kiln_nv_gpu *nv, uint64_t size, int host_os_desc,
         return -ENOMEM;
     }
     buf->nv = nv;
+    buf->hParent = nv->hDevice;
     buf->hMemory = hMemory;
     buf->va = va;
     buf->size = alloc_sz;
@@ -641,7 +669,10 @@ void kiln_nv_buffer_free(kiln_nv_buffer *buf) {
     memset(&uf, 0, sizeof(uf));
     uf.base = buf->va;
     if (g_nv.fd_uvm >= 0) (void)uvm_ioctl(g_nv.fd_uvm, KILN_UVM_FREE, &uf);
-    if (buf->nv) rm_free(buf->nv->hDevice, buf->hMemory);
+    if (buf->nv) {
+        uint32_t parent = buf->hParent ? buf->hParent : buf->nv->hDevice;
+        rm_free(parent, buf->hMemory);
+    }
     if (buf->cpu_addr) munmap(buf->cpu_addr, (size_t)buf->size);
     free(buf);
 }
@@ -651,7 +682,9 @@ int kiln_nv_buffer_alloc(kiln_nv_gpu *nv, uint64_t size, enum kiln_gpu_heap heap
     if (!nv || !size || !out_buf) return -EINVAL;
     int host_os = (heap == KILN_GPU_HEAP_GTT || heap == KILN_GPU_HEAP_GTT_COHERENT ||
                    nv->is_unified_mem);
-    int cpu_vis = (heap != KILN_GPU_HEAP_VRAM_DEVICE) || nv->is_unified_mem;
+    /* Lazy BAR1-map discrete VRAM on demand in kiln_nv_buffer_map() so pure
+     * GPU/P2P VRAM allocations never consume BAR1 aperture unless CPU-mapped. */
+    int cpu_vis = host_os;
     kiln_nv_buffer *buf = NULL;
     int rc = nv_alloc_internal(nv, size, host_os, 0, cpu_vis, 0, 0, &buf);
     if (rc && !host_os) {
@@ -668,6 +701,11 @@ int kiln_nv_buffer_alloc(kiln_nv_gpu *nv, uint64_t size, enum kiln_gpu_heap heap
 int kiln_nv_buffer_map(kiln_nv_buffer *buf, void **out_addr) {
     if (!buf || !out_addr) return -EINVAL;
     if (!buf->cpu_addr) {
+        if (buf->hParent && buf->nv && buf->hParent != buf->nv->hDevice) {
+            /* Cross-GPU imported peer VRAM is accessed zero-copy by GPU CE/SMs,
+             * not BAR1-mmapped via the local GPU device handle. */
+            return -ENOTSUP;
+        }
         int rc = gpu_mmap_object(buf->nv, buf->hMemory, buf->size, 0, 0, 0, &buf->cpu_addr);
         if (rc) return rc;
         buf->has_cpu_map = 1;
@@ -681,10 +719,586 @@ int kiln_nv_buffer_unmap(kiln_nv_buffer *buf) {
     return 0; /* keep persistent mapping alive until buffer_free */
 }
 
+#define KILN_NV_IPC_META_MAGIC 0x4B4E5649u /* "KNVI" */
+
+struct kiln_nv_ipc_meta {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t size;
+    uint8_t  owner_uuid[16];
+    uint32_t owner_minor;
+    uint32_t is_sysmem;
+};
+
 int kiln_nv_buffer_export_dmabuf(kiln_nv_buffer *buf, int *out_fd) {
-    (void)buf;
-    (void)out_fd;
-    return -ENOTSUP;
+    if (!buf || !buf->nv || !out_fd) return -EINVAL;
+    *out_fd = -1;
+
+    struct kiln_nv_ioctl_export_dmabuf_fd *ep = calloc(1, sizeof(*ep));
+    if (!ep) return -ENOMEM;
+
+    /* Try bAllowMmap=1 first (enables CPU mmap + generic import); if the driver
+     * rejects mmap for non-mappable VIDMEM, retry with bAllowMmap=0 (GPUDirect RDMA). */
+    int rc = -ENOTSUP;
+    for (uint8_t allow_mmap = 1u; ; ) {
+        memset(ep, 0, sizeof(*ep));
+        ep->fd = -1;
+        ep->hClient = g_nv.root;
+        ep->totalObjects = 1u;
+        ep->numObjects = 1u;
+        ep->index = 0u;
+        ep->totalSize = buf->size;
+        ep->mappingType = KILN_NV_DMABUF_MAPPING_TYPE_DEFAULT;
+        ep->bAllowMmap = allow_mmap;
+        ep->handles[0] = buf->hMemory;
+        ep->offsets[0] = 0ULL;
+        ep->sizes[0] = buf->size;
+        rc = nv_ioctl_iowr(buf->nv->fd_dev, KILN_NV_ESC_EXPORT_DMABUF_FD, ep, sizeof(*ep));
+        if (rc == 0 && ep->status == KILN_NV_OK && ep->fd >= 0) {
+            *out_fd = ep->fd;
+            free(ep);
+            return 0;
+        }
+        if (nv_debug_enabled()) {
+            fprintf(stderr, "[kiln-nv] EXPORT_DMABUF_FD(allow_mmap=%u) rc=%d status=0x%x fd=%d\n",
+                    (unsigned)allow_mmap, rc, ep->status, ep->fd);
+        }
+        if (ep->fd >= 0) close(ep->fd);
+        if (allow_mmap == 0u) break;
+        allow_mmap = 0u;
+    }
+    uint32_t st = ep->status;
+    free(ep);
+    return rc ? rc : (st == KILN_NV_ERR_NO_MEMORY ? -ENOMEM : -ENOTSUP);
+}
+
+int kiln_nv_buffer_export_ipc_fd(kiln_nv_buffer *buf, int *out_fd) {
+    if (!buf || !buf->nv || !out_fd) return -EINVAL;
+    *out_fd = -1;
+
+    /* NVRM requires the caller to supply a fresh /dev/nvidiactl control fd;
+     * the kernel attaches the exported RM object handles & metadata to it. */
+    int efd = open("/dev/nvidiactl", O_RDWR | O_CLOEXEC);
+    if (efd < 0) return -errno;
+
+    struct kiln_nv0000_export_objs_to_fd_params *ep = calloc(1, sizeof(*ep));
+    if (!ep) { close(efd); return -ENOMEM; }
+
+    struct kiln_nv_ipc_meta meta;
+    memset(&meta, 0, sizeof(meta));
+    meta.magic = KILN_NV_IPC_META_MAGIC;
+    meta.version = 1u;
+    meta.size = buf->size;
+    memcpy(meta.owner_uuid, buf->nv->uuid.uuid, 16u);
+    meta.owner_minor = buf->nv->minor_number;
+    meta.is_sysmem = (uint32_t)(buf->is_host_mmap ? 1u : 0u);
+
+    ep->fd = efd;
+    ep->hDevice = buf->hParent ? buf->hParent : buf->nv->hDevice;
+    ep->maxObjects = 1u;
+    memcpy(ep->metadata, &meta, sizeof(meta));
+    ep->objects[0] = buf->hMemory;
+    ep->numObjects = 1u;
+    ep->index = 0u;
+
+    int rc = rm_control(g_nv.root, KILN_NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD,
+                        ep, sizeof(*ep));
+    free(ep);
+    if (rc) {
+        close(efd);
+        return rc;
+    }
+    *out_fd = efd;
+    return 0;
+}
+
+static int nv_ensure_peer_device(uint32_t dev_inst, uint32_t minor_hint,
+                                 const uint8_t uuid_hint[16],
+                                 uint32_t *out_hDevice, struct kiln_nv_uuid *out_uuid) {
+    if (dev_inst >= KILN_NV_MAX_DEVICES) return -EINVAL;
+    pthread_mutex_lock(&g_nv.mu);
+    struct nv_peer_device *pd = &g_nv.peers[dev_inst];
+    if (pd->valid) {
+        if (out_hDevice) *out_hDevice = pd->hDevice;
+        if (out_uuid) *out_uuid = pd->uuid;
+        pthread_mutex_unlock(&g_nv.mu);
+        return 0;
+    }
+    pthread_mutex_unlock(&g_nv.mu);
+
+    uint32_t minor = minor_hint;
+    int fd_dev = open_gpu_fd(minor);
+    if (fd_dev < 0) {
+        /* Scan cards to find the minor matching dev_inst if hint wasn't accessible */
+        for (uint32_t i = 0; i < KILN_NV_MAX_CARDS; ++i) {
+            if (!g_nv.cards[i].valid) continue;
+            struct kiln_nv0000_gpu_id_info_v2_params idp;
+            memset(&idp, 0, sizeof(idp));
+            idp.gpuId = g_nv.cards[i].gpu_id;
+            if (rm_control(g_nv.root, KILN_NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2,
+                           &idp, sizeof(idp)) == 0 && idp.deviceInstance == dev_inst) {
+                minor = g_nv.cards[i].minor_number;
+                fd_dev = open_gpu_fd(minor);
+                break;
+            }
+        }
+    }
+    if (fd_dev < 0) return fd_dev;
+
+    struct kiln_nv0080_alloc_params dp;
+    memset(&dp, 0, sizeof(dp));
+    dp.deviceId = dev_inst;
+    dp.hClientShare = g_nv.root;
+    uint32_t hDev = 0;
+    int rc = rm_alloc(g_nv.root, KILN_NV01_DEVICE_0, &dp, sizeof(dp), 0, &hDev);
+    if (rc) { close(fd_dev); return rc; }
+
+    struct kiln_nv2080_alloc_params sdp;
+    memset(&sdp, 0, sizeof(sdp));
+    uint32_t hSub = 0;
+    rc = rm_alloc(hDev, KILN_NV20_SUBDEVICE_0, &sdp, sizeof(sdp), 0, &hSub);
+    if (rc) { rm_free(g_nv.root, hDev); close(fd_dev); return rc; }
+
+    struct kiln_nv_uuid uuid;
+    memset(&uuid, 0, sizeof(uuid));
+    struct kiln_nv2080_gid_info_params gid;
+    memset(&gid, 0, sizeof(gid));
+    gid.flags = KILN_NV2080_GID_FORMAT_BINARY;
+    gid.length = 16u;
+    if (rm_control(hSub, KILN_NV2080_CTRL_CMD_GPU_GET_GID_INFO, &gid, sizeof(gid)) == 0) {
+        memcpy(uuid.uuid, gid.data, 16u);
+    } else if (uuid_hint) {
+        memcpy(uuid.uuid, uuid_hint, 16u);
+    }
+
+    struct kiln_uvm_register_gpu_params rgpu;
+    memset(&rgpu, 0, sizeof(rgpu));
+    rgpu.gpu_uuid = uuid;
+    rgpu.rmCtrlFd = -1;
+    (void)uvm_ioctl(g_nv.fd_uvm, KILN_UVM_REGISTER_GPU, &rgpu);
+
+    pthread_mutex_lock(&g_nv.mu);
+    if (pd->valid) {
+        /* Raced with another thread: use existing cached peer device */
+        uint32_t existing_dev = pd->hDevice;
+        struct kiln_nv_uuid existing_uuid = pd->uuid;
+        pthread_mutex_unlock(&g_nv.mu);
+        rm_free(hDev, hSub);
+        rm_free(g_nv.root, hDev);
+        close(fd_dev);
+        if (out_hDevice) *out_hDevice = existing_dev;
+        if (out_uuid) *out_uuid = existing_uuid;
+        return 0;
+    }
+    pd->valid = 1;
+    pd->device_instance = dev_inst;
+    pd->minor_number = minor;
+    pd->fd_dev = fd_dev;
+    pd->hDevice = hDev;
+    pd->hSubdevice = hSub;
+    pd->uuid = uuid;
+    pthread_mutex_unlock(&g_nv.mu);
+
+    if (out_hDevice) *out_hDevice = hDev;
+    if (out_uuid) *out_uuid = uuid;
+    return 0;
+}
+
+static int nv_import_rm_ipc_fd(kiln_nv_gpu *nv, int fd, kiln_nv_buffer **out_buf,
+                               uint64_t *out_va, uint64_t *out_size, void **out_cpu) {
+    struct kiln_nv0000_get_export_obj_info_params info;
+    memset(&info, 0, sizeof(info));
+    info.fd = fd;
+    int rc = rm_control(g_nv.root, KILN_NV0000_CTRL_CMD_OS_UNIX_GET_EXPORT_OBJECT_INFO,
+                        &info, sizeof(info));
+    if (rc) return rc;
+
+    struct kiln_nv_ipc_meta meta;
+    memcpy(&meta, info.metadata, sizeof(meta));
+    if (meta.magic != KILN_NV_IPC_META_MAGIC || meta.size == 0ULL) return -EINVAL;
+
+    uint32_t hParent = nv->hDevice;
+    int is_peer_gpu = (info.deviceInstance != nv->device_instance &&
+                       info.deviceInstance < KILN_NV_MAX_DEVICES);
+    if (is_peer_gpu) {
+        struct kiln_nv_uuid peer_uuid;
+        memset(&peer_uuid, 0, sizeof(peer_uuid));
+        rc = nv_ensure_peer_device(info.deviceInstance, meta.owner_minor,
+                                   meta.owner_uuid, &hParent, &peer_uuid);
+        if (rc) return rc;
+        struct kiln_uvm_peer_access_params pap;
+        memset(&pap, 0, sizeof(pap));
+        pap.gpuUuidA = peer_uuid;
+        pap.gpuUuidB = nv->uuid;
+        (void)uvm_ioctl(g_nv.fd_uvm, KILN_UVM_ENABLE_PEER_ACCESS, &pap);
+    }
+
+    pthread_mutex_lock(&g_nv.mu);
+    uint32_t hNew = 0x50000000u + (++g_nv.host_obj_enum);
+    pthread_mutex_unlock(&g_nv.mu);
+
+    struct kiln_nv0000_import_objs_from_fd_params *ip = calloc(1, sizeof(*ip));
+    if (!ip) return -ENOMEM;
+    ip->fd = fd;
+    ip->hParent = hParent;
+    ip->objects[0] = hNew;
+    ip->numObjects = 1u;
+    ip->index = 0u;
+    rc = rm_control(g_nv.root, KILN_NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD,
+                    ip, sizeof(*ip));
+    uint32_t hImported = ip->objects[0];
+    uint8_t obj_type = ip->objectTypes[0];
+    free(ip);
+    if (rc || obj_type == KILN_NV0000_IMPORT_OBJ_TYPE_NONE || !hImported) {
+        return rc ? rc : -EIO;
+    }
+    hNew = hImported;
+
+    uint64_t alloc_sz = align_up_u64(meta.size, 4096ULL);
+    uint64_t va = alloc_uvm_va(alloc_sz, 4096ULL, 0);
+
+    if (!is_peer_gpu) {
+        rc = nv_uvm_map_buffer(nv, va, alloc_sz, hNew);
+    } else {
+        struct kiln_uvm_create_ext_range_params er;
+        memset(&er, 0, sizeof(er));
+        er.base = va;
+        er.length = alloc_sz;
+        rc = uvm_ioctl(g_nv.fd_uvm, KILN_UVM_CREATE_EXTERNAL_RANGE, &er);
+        if (rc == 0 && er.rmStatus != KILN_NV_OK) rc = -EIO;
+        if (rc == 0) {
+            struct kiln_uvm_map_ext_alloc_params *mp = calloc(1, sizeof(*mp));
+            if (!mp) {
+                rc = -ENOMEM;
+            } else {
+                mp->base = va;
+                mp->length = alloc_sz;
+                mp->rmCtrlFd = g_nv.fd_ctl;
+                mp->hClient = g_nv.root;
+                mp->hMemory = hNew;
+                mp->gpuAttributesCount = 1u;
+                mp->perGpuAttributes[0].gpuUuid = nv->uuid;
+                mp->perGpuAttributes[0].gpuMappingType = 1u;
+                rc = uvm_ioctl(g_nv.fd_uvm, KILN_UVM_MAP_EXTERNAL_ALLOCATION, mp);
+                if (rc == 0 && mp->rmStatus != KILN_NV_OK) rc = -EIO;
+                free(mp);
+            }
+            if (rc) {
+                struct kiln_uvm_free_params uf = { .base = va, .rmStatus = 0, ._pad = 0 };
+                (void)uvm_ioctl(g_nv.fd_uvm, KILN_UVM_FREE, &uf);
+            }
+        }
+    }
+    if (rc) {
+        rm_free(hParent, hNew);
+        return rc;
+    }
+
+    kiln_nv_buffer *buf = calloc(1, sizeof(*buf));
+    if (!buf) {
+        struct kiln_uvm_free_params uf = { .base = va, .rmStatus = 0, ._pad = 0 };
+        (void)uvm_ioctl(g_nv.fd_uvm, KILN_UVM_FREE, &uf);
+        rm_free(hParent, hNew);
+        return -ENOMEM;
+    }
+    buf->nv = nv;
+    buf->hParent = hParent;
+    buf->hMemory = hNew;
+    buf->va = va;
+    buf->size = alloc_sz;
+    buf->cpu_addr = NULL;
+    buf->is_host_mmap = (obj_type == KILN_NV0000_IMPORT_OBJ_TYPE_SYSMEM);
+    buf->has_cpu_map = 0;
+
+    *out_buf = buf;
+    if (out_va) *out_va = buf->va;
+    if (out_size) *out_size = buf->size;
+    if (out_cpu) *out_cpu = NULL;
+    return 0;
+}
+
+static int nv_import_linux_dmabuf_fd(kiln_nv_gpu *nv, int fd, kiln_nv_buffer **out_buf,
+                                     uint64_t *out_va, uint64_t *out_size, void **out_cpu) {
+    off_t end = lseek(fd, 0, SEEK_END);
+    uint64_t raw_sz = 0;
+    if (end > 0) {
+        raw_sz = (uint64_t)end;
+        (void)lseek(fd, 0, SEEK_SET);
+    } else {
+        struct stat st;
+        if (fstat(fd, &st) < 0 || st.st_size <= 0) return -EINVAL;
+        raw_sz = (uint64_t)st.st_size;
+    }
+    uint64_t alloc_sz = align_up_u64(raw_sz, 4096ULL);
+
+    void *cpu_ptr = mmap(NULL, (size_t)alloc_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (cpu_ptr == MAP_FAILED) return -errno;
+    uint64_t va = (uint64_t)(uintptr_t)cpu_ptr;
+
+    pthread_mutex_lock(&g_nv.mu);
+    uint32_t hNew = ++g_nv.host_obj_enum;
+    pthread_mutex_unlock(&g_nv.mu);
+
+    struct kiln_nvos02_params_with_fd mp;
+    memset(&mp, 0, sizeof(mp));
+    mp.fd = -1;
+    mp.params.hRoot = g_nv.root;
+    mp.params.hObjectParent = nv->hDevice;
+    mp.params.hObjectNew = hNew;
+    mp.params.hClass = KILN_NV01_MEMORY_SYSTEM_OS_DESC;
+    mp.params.flags = KILN_NVOS02_FLAGS_PHYS_NONCONTIG |
+                      KILN_NVOS02_FLAGS_COH_CACHED |
+                      KILN_NVOS02_FLAGS_MAP_NO_MAP;
+    mp.params.pMemory = (uint64_t)(uintptr_t)cpu_ptr;
+    mp.params.limit = alloc_sz - 1ULL;
+    int rc = nv_ioctl_iowr(nv->fd_dev, KILN_NV_ESC_RM_ALLOC_MEMORY, &mp, sizeof(mp));
+    if (rc || mp.params.status != KILN_NV_OK) {
+        munmap(cpu_ptr, (size_t)alloc_sz);
+        return rc ? rc : -EIO;
+    }
+    uint32_t hMemory = mp.params.hObjectNew;
+
+    rc = nv_uvm_map_buffer(nv, va, alloc_sz, hMemory);
+    if (rc) {
+        rm_free(nv->hDevice, hMemory);
+        munmap(cpu_ptr, (size_t)alloc_sz);
+        return rc;
+    }
+
+    kiln_nv_buffer *buf = calloc(1, sizeof(*buf));
+    if (!buf) {
+        struct kiln_uvm_free_params uf = { .base = va, .rmStatus = 0, ._pad = 0 };
+        (void)uvm_ioctl(g_nv.fd_uvm, KILN_UVM_FREE, &uf);
+        rm_free(nv->hDevice, hMemory);
+        munmap(cpu_ptr, (size_t)alloc_sz);
+        return -ENOMEM;
+    }
+    buf->nv = nv;
+    buf->hParent = nv->hDevice;
+    buf->hMemory = hMemory;
+    buf->va = va;
+    buf->size = alloc_sz;
+    buf->cpu_addr = cpu_ptr;
+    buf->is_host_mmap = 1;
+    buf->has_cpu_map = 1;
+
+    *out_buf = buf;
+    if (out_va) *out_va = buf->va;
+    if (out_size) *out_size = buf->size;
+    if (out_cpu) *out_cpu = cpu_ptr;
+    return 0;
+}
+
+int kiln_nv_buffer_import_dmabuf(kiln_nv_gpu *nv, int fd, kiln_nv_buffer **out_buf,
+                                 uint64_t *out_va, uint64_t *out_size, void **out_cpu) {
+    if (!nv || fd < 0 || !out_buf) return -EINVAL;
+    *out_buf = NULL;
+    /* Path A: zero-copy NVRM exported object fd (same-GPU or cross-GPU P2P). */
+    int rc = nv_import_rm_ipc_fd(nv, fd, out_buf, out_va, out_size, out_cpu);
+    if (rc == 0) return 0;
+    /* Path B: standard mappable Linux dma-buf fd (NV_ESC_EXPORT_TO_DMABUF_FD / DRM / NPU). */
+    return nv_import_linux_dmabuf_fd(nv, fd, out_buf, out_va, out_size, out_cpu);
+}
+
+/* ---- Direct NVRM + Optional dlopen(libnvidia-ml.so.1) Telemetry -------- */
+
+struct nv_nvml_api {
+    int   probed;
+    int   available;
+    pid_t pid;
+    void *handle;
+    int (*init_v2)(void);
+    int (*get_handle_by_uuid)(const char *uuid, void **device);
+    int (*get_temp)(void *device, uint32_t sensor_type, uint32_t *temp);
+    int (*get_clock)(void *device, uint32_t clock_type, uint32_t *mhz);
+    int (*get_power)(void *device, uint32_t *milliwatts);
+    int (*get_util)(void *device, uint32_t util_pair[2]);
+};
+
+static struct nv_nvml_api g_nvml;
+static pthread_mutex_t g_nvml_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int nv_nvml_ensure(void) {
+    pid_t pid = getpid();
+    pthread_mutex_lock(&g_nvml_mu);
+    if (g_nvml.probed && g_nvml.pid == pid) {
+        int ok = g_nvml.available;
+        pthread_mutex_unlock(&g_nvml_mu);
+        return ok;
+    }
+    if (g_nvml.probed && g_nvml.pid != pid) {
+        g_nvml.available = 0;
+        g_nvml.probed = 0;
+    }
+    g_nvml.probed = 1;
+    g_nvml.pid = pid;
+    void *h = dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libnvidia-ml.so", RTLD_LAZY | RTLD_LOCAL);
+    if (h) {
+        void *sym;
+        sym = dlsym(h, "nvmlInit_v2");
+        if (!sym) sym = dlsym(h, "nvmlInit");
+        memcpy(&g_nvml.init_v2, &sym, sizeof(sym));
+        sym = dlsym(h, "nvmlDeviceGetHandleByUUID");
+        memcpy(&g_nvml.get_handle_by_uuid, &sym, sizeof(sym));
+        sym = dlsym(h, "nvmlDeviceGetTemperature");
+        memcpy(&g_nvml.get_temp, &sym, sizeof(sym));
+        sym = dlsym(h, "nvmlDeviceGetClockInfo");
+        memcpy(&g_nvml.get_clock, &sym, sizeof(sym));
+        sym = dlsym(h, "nvmlDeviceGetPowerUsage");
+        memcpy(&g_nvml.get_power, &sym, sizeof(sym));
+        sym = dlsym(h, "nvmlDeviceGetUtilizationRates");
+        memcpy(&g_nvml.get_util, &sym, sizeof(sym));
+        if (g_nvml.init_v2 && g_nvml.get_handle_by_uuid && g_nvml.init_v2() == 0) {
+            g_nvml.handle = h;
+            g_nvml.available = 1;
+        } else {
+            dlclose(h);
+        }
+    }
+    int ok = g_nvml.available;
+    pthread_mutex_unlock(&g_nvml_mu);
+    return ok;
+}
+
+static int nv_nvml_sensor_fallback(const kiln_nv_gpu *nv, uint32_t sensor, uint32_t *out_val) {
+    if (!nv_nvml_ensure()) return -ENOTSUP;
+    char uuid_str[64];
+    const uint8_t *u = nv->uuid.uuid;
+    snprintf(uuid_str, sizeof(uuid_str),
+             "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+             u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+    void *dev = NULL;
+    if (g_nvml.get_handle_by_uuid(uuid_str, &dev) != 0 || !dev) return -ENODEV;
+
+    switch (sensor) {
+    case AMDGPU_INFO_SENSOR_GFX_SCLK: {
+        uint32_t mhz = 0;
+        if (!g_nvml.get_clock || g_nvml.get_clock(dev, 0u /* GRAPHICS */, &mhz) != 0)
+            return -ENOTSUP;
+        *out_val = mhz;
+        return 0;
+    }
+    case AMDGPU_INFO_SENSOR_GFX_MCLK: {
+        uint32_t mhz = 0;
+        if (!g_nvml.get_clock || g_nvml.get_clock(dev, 2u /* MEM */, &mhz) != 0)
+            return -ENOTSUP;
+        *out_val = mhz;
+        return 0;
+    }
+    case AMDGPU_INFO_SENSOR_GPU_TEMP: {
+        uint32_t temp_c = 0;
+        if (!g_nvml.get_temp || g_nvml.get_temp(dev, 0u /* GPU */, &temp_c) != 0)
+            return -ENOTSUP;
+        *out_val = temp_c * 1000u;
+        return 0;
+    }
+    case AMDGPU_INFO_SENSOR_GPU_LOAD: {
+        uint32_t util[2] = {0, 0};
+        if (!g_nvml.get_util || g_nvml.get_util(dev, util) != 0)
+            return -ENOTSUP;
+        *out_val = util[0];
+        return 0;
+    }
+    case AMDGPU_INFO_SENSOR_GPU_AVG_POWER:
+    case AMDGPU_INFO_SENSOR_GPU_INPUT_POWER: {
+        uint32_t mw = 0;
+        if (!g_nvml.get_power || g_nvml.get_power(dev, &mw) != 0)
+            return -ENOTSUP;
+        *out_val = (mw + 500u) / 1000u; /* Watts, matching kiln-smi */
+        return 0;
+    }
+    default:
+        return -ENOTSUP;
+    }
+}
+
+int kiln_nv_sensor(kiln_nv_gpu *nv, uint32_t sensor, struct kiln_gpu_sensor *out) {
+    if (!nv || !out) return -EINVAL;
+    memset(out, 0, sizeof(*out));
+    out->sensor = sensor;
+
+    switch (sensor) {
+    case AMDGPU_INFO_SENSOR_GPU_TEMP: {
+        struct kiln_nv2080_thermal_execute_v2_params tp;
+        memset(&tp, 0, sizeof(tp));
+        tp.clientAPIVersion = KILN_NV_THERMAL_API_VER;
+        tp.clientAPIRevision = KILN_NV_THERMAL_API_REV;
+        tp.clientInstructionSizeOf = (uint32_t)sizeof(struct kiln_nv2080_thermal_instr);
+        tp.instructionListSize = 1u;
+        tp.instructionList[0].opcode = KILN_NV_THERMAL_OP_GET_SENSOR_READING;
+        tp.instructionList[0].operands[0] = 0u; /* GPU core sensor */
+        if (rm_control(nv->hSubdevice, KILN_NV2080_CTRL_CMD_THERMAL_SYSTEM_EXEC_V2,
+                       &tp, sizeof(tp)) == 0 &&
+            tp.instructionList[0].executed &&
+            tp.instructionList[0].result == KILN_NV_OK) {
+            int32_t raw = (int32_t)tp.instructionList[0].operands[1];
+            if (raw > 0) {
+                /* Handle either 24.8 fixed-point degC or integer degC */
+                uint32_t mdeg = (raw > 256)
+                                    ? (uint32_t)(((int64_t)raw * 1000LL) / 256LL)
+                                    : (uint32_t)raw * 1000u;
+                out->value = mdeg;
+                return 0;
+            }
+        }
+        return nv_nvml_sensor_fallback(nv, sensor, &out->value);
+    }
+    case AMDGPU_INFO_SENSOR_GFX_SCLK:
+    case AMDGPU_INFO_SENSOR_GFX_MCLK: {
+        struct kiln_nv2080_clk_pmumon_get_samples_params *cp = calloc(1, sizeof(*cp));
+        if (cp) {
+            cp->retrievalMode = KILN_NV_PMUMON_RETRIEVAL_LATEST_ONLY;
+            int rc = rm_control(nv->hSubdevice, KILN_NV2080_CTRL_CMD_CLK_PMUMON_GET_SAMPLES,
+                                cp, sizeof(*cp));
+            if (rc == 0 && cp->numSamples > 0u) {
+                uint32_t khz = (sensor == AMDGPU_INFO_SENSOR_GFX_SCLK)
+                                   ? ((cp->samples[0].gpcClkFreqKHz != KILN_NV_CLK_PMUMON_SAMPLE_INVALID &&
+                                       cp->samples[0].gpcClkFreqKHz != 0u)
+                                          ? cp->samples[0].gpcClkFreqKHz
+                                          : cp->samples[0].activeGpcClkFreqKHz)
+                                   : cp->samples[0].dramClkFreqKHz;
+                free(cp);
+                if (khz != KILN_NV_CLK_PMUMON_SAMPLE_INVALID && khz > 0u) {
+                    out->value = khz / 1000u;
+                    return 0;
+                }
+                return nv_nvml_sensor_fallback(nv, sensor, &out->value);
+            }
+            free(cp);
+        }
+        return nv_nvml_sensor_fallback(nv, sensor, &out->value);
+    }
+    case AMDGPU_INFO_SENSOR_GPU_LOAD: {
+        struct kiln_nv2080_perf_gpumon_util_samples_v2_params *up = calloc(1, sizeof(*up));
+        if (up) {
+            up->type = KILN_NV_GPUMON_SAMPLE_TYPE_PERFMON_UTIL;
+            up->bufSize = (uint32_t)(KILN_NV_GPUMON_PERFMON_SAMPLE_COUNT *
+                                     sizeof(struct kiln_nv2080_perf_gpumon_util_sample));
+            int rc = rm_control(nv->hSubdevice, KILN_NV2080_CTRL_CMD_PERF_GPUMON_UTIL_V2,
+                                up, sizeof(*up));
+            if (rc == 0 && up->count > 0u) {
+                uint32_t cnt = up->count < KILN_NV_GPUMON_PERFMON_SAMPLE_COUNT
+                                   ? up->count : KILN_NV_GPUMON_PERFMON_SAMPLE_COUNT;
+                uint32_t idx = (up->tracker > 0u && up->tracker <= cnt)
+                                   ? (up->tracker - 1u) : (cnt - 1u);
+                uint32_t pct = up->samples[idx].gr.util / 100u;
+                free(up);
+                if (pct > 100u) pct = 100u;
+                out->value = pct;
+                return 0;
+            }
+            free(up);
+        }
+        return nv_nvml_sensor_fallback(nv, sensor, &out->value);
+    }
+    case AMDGPU_INFO_SENSOR_GPU_AVG_POWER:
+    case AMDGPU_INFO_SENSOR_GPU_INPUT_POWER:
+        return nv_nvml_sensor_fallback(nv, sensor, &out->value);
+    default:
+        return -ENOTSUP;
+    }
 }
 
 int kiln_nv_enable_peer_access(kiln_nv_gpu *gpu_a, kiln_nv_gpu *gpu_b) {
@@ -933,6 +1547,7 @@ static int nv_create_channel(kiln_nv_gpu *nv, uint64_t gpfifo_off,
     uint8_t *base_cpu = (uint8_t *)nv->gpfifo_bo->cpu_addr + gpfifo_off;
     ch->ring_cpu = (uint64_t *)base_cpu;
     ch->gpput_cpu = (volatile uint32_t *)(base_cpu + NV_GPFIFO_RING_BYTES + KILN_NV_USERD_GPPUT_OFF);
+    ch->uvm_registered = 1;
     return 0;
 }
 
@@ -1013,6 +1628,16 @@ static int nv_ensure_channels(kiln_nv_gpu *nv) {
     if (rc) return rc;
 
     nv->channels_ready = 1;
+    /* Boost GPU clocks & PCIe link from idle P8/Gen1 to P0/Gen5 on first active
+     * compute/DMA channel creation (keeps passive telemetry like kiln-smi idle). */
+    struct kiln_nv2080_perf_boost_params pb_boost;
+    memset(&pb_boost, 0, sizeof(pb_boost));
+    pb_boost.flags = KILN_NV_PERF_BOOST_CMD_BOOST_TO_MAX | KILN_NV_PERF_BOOST_CUDA_YES;
+    pb_boost.duration = KILN_NV_PERF_BOOST_DURATION_INFINITE;
+    if (rm_control(nv->hSubdevice, KILN_NV2080_CTRL_CMD_PERF_BOOST,
+                   &pb_boost, sizeof(pb_boost)) == 0) {
+        nv->perf_boosted = 1;
+    }
     return 0;
 }
 
@@ -1256,6 +1881,7 @@ int kiln_nv_open(const char *path, kiln_nv_gpu **out_gpu) {
     rgpu.rmCtrlFd = -1;
     rc = uvm_ioctl(g_nv.fd_uvm, KILN_UVM_REGISTER_GPU, &rgpu);
     if (rc || rgpu.rmStatus != KILN_NV_OK) { rc = rc ? rc : -EIO; goto fail; }
+    nv->uvm_gpu_registered = 1;
 
     struct kiln_uvm_register_gpu_vaspace_params rvas;
     memset(&rvas, 0, sizeof(rvas));
@@ -1265,6 +1891,7 @@ int kiln_nv_open(const char *path, kiln_nv_gpu **out_gpu) {
     rvas.hVaSpace = nv->hVaSpace;
     rc = uvm_ioctl(g_nv.fd_uvm, KILN_UVM_REGISTER_GPU_VASPACE, &rvas);
     if (rc || rvas.rmStatus != KILN_NV_OK) { rc = rc ? rc : -EIO; goto fail; }
+    nv->uvm_vaspace_registered = 1;
 
     /* Channel group + async context share */
     struct kiln_nv_chan_group_alloc_params cgp;
@@ -1347,6 +1974,27 @@ void kiln_nv_close(kiln_nv_gpu *nv) {
     if (nv->channels_ready) {
         (void)kiln_nv_wait_idle(nv, 2000u);
     }
+    if (nv->perf_boosted && nv->hSubdevice) {
+        struct kiln_nv2080_perf_boost_params pb_clear;
+        memset(&pb_clear, 0, sizeof(pb_clear));
+        pb_clear.flags = KILN_NV_PERF_BOOST_CMD_CLEAR | KILN_NV_PERF_BOOST_CUDA_YES;
+        pb_clear.duration = 0u;
+        (void)rm_control(nv->hSubdevice, KILN_NV2080_CTRL_CMD_PERF_BOOST,
+                         &pb_clear, sizeof(pb_clear));
+        nv->perf_boosted = 0;
+    }
+    if (nv->compute_ch.uvm_registered && g_nv.fd_uvm >= 0) {
+        struct kiln_uvm_unregister_channel_params uc = {
+            .hClient = g_nv.root, .hChannel = nv->compute_ch.hChannel, .rmStatus = 0
+        };
+        (void)uvm_ioctl(g_nv.fd_uvm, KILN_UVM_UNREGISTER_CHANNEL, &uc);
+    }
+    if (nv->copy_ch.uvm_registered && g_nv.fd_uvm >= 0) {
+        struct kiln_uvm_unregister_channel_params uc = {
+            .hClient = g_nv.root, .hChannel = nv->copy_ch.hChannel, .rmStatus = 0
+        };
+        (void)uvm_ioctl(g_nv.fd_uvm, KILN_UVM_UNREGISTER_CHANNEL, &uc);
+    }
     if (nv->compute_ch.hEngine) rm_free(nv->compute_ch.hChannel, nv->compute_ch.hEngine);
     if (nv->compute_ch.hChannel) rm_free(nv->hChannelGroup, nv->compute_ch.hChannel);
     if (nv->compute_ch.notifier) kiln_nv_buffer_free(nv->compute_ch.notifier);
@@ -1363,6 +2011,18 @@ void kiln_nv_close(kiln_nv_gpu *nv) {
     if (nv->hChannelGroup) rm_free(nv->hDevice, nv->hChannelGroup);
     if (nv->usermode_mmio) munmap((void *)nv->usermode_mmio, nv->usermode_mmio_sz);
     if (nv->hUsermode) rm_free(nv->hSubdevice, nv->hUsermode);
+    if (nv->uvm_vaspace_registered && g_nv.fd_uvm >= 0) {
+        struct kiln_uvm_unregister_gpu_vaspace_params uvas;
+        memset(&uvas, 0, sizeof(uvas));
+        uvas.gpuUuid = nv->uuid;
+        (void)uvm_ioctl(g_nv.fd_uvm, KILN_UVM_UNREGISTER_GPU_VASPACE, &uvas);
+    }
+    if (nv->uvm_gpu_registered && g_nv.fd_uvm >= 0) {
+        struct kiln_uvm_unregister_gpu_params ugpu;
+        memset(&ugpu, 0, sizeof(ugpu));
+        ugpu.gpu_uuid = nv->uuid;
+        (void)uvm_ioctl(g_nv.fd_uvm, KILN_UVM_UNREGISTER_GPU, &ugpu);
+    }
     if (nv->hVaSpace) rm_free(nv->hDevice, nv->hVaSpace);
     if (nv->hVirtMem) rm_free(nv->hDevice, nv->hVirtMem);
     if (nv->hSubdevice) rm_free(nv->hDevice, nv->hSubdevice);
@@ -1755,11 +2415,16 @@ int kiln_nv_launch_kernel_async(kiln_nv_gpu *nv, const kiln_nv_code_object *co,
     uint64_t pb_va = qmd_va + NV_QMD_SLOT_STRIDE;
     void *pb_cpu = (uint8_t *)qmd_cpu + NV_QMD_SLOT_STRIDE;
 
-    uint64_t next_sem = nv->compute_timeline + 1u;
+    uint64_t next_sem = 0;
+    uint64_t sem_va = 0;
+    if (barrier != 0) {
+        next_sem = nv->compute_timeline + 1u;
+        sem_va = nv->sem_bo->va;
+    }
     rc = nv_populate_qmd_and_cbuf0(nv, co, kernel->kernel_index,
                                    kernel->grid_workgroups, kernel->workgroup_size,
                                    kernel->kernarg, cbuf0_va, cbuf0_cpu, cbuf0_bytes,
-                                   qmd_cpu, nv->sem_bo->va, next_sem);
+                                   qmd_cpu, sem_va, next_sem);
     if (rc) return rc;
 
     uint32_t pb_stack[64];
@@ -1767,7 +2432,32 @@ int kiln_nv_launch_kernel_async(kiln_nv_gpu *nv, const kiln_nv_code_object *co,
     int pb_dw = kiln_nv_pb_compute_launch(pb_stack, 64u, qmd_va, barrier != 0);
     if (pb_dw < 0) return pb_dw;
     memcpy(pb_cpu, pb_stack, (size_t)pb_dw * 4u);
+    if (barrier != 0) {
+        nv->compute_timeline = next_sem;
+        nv->compute_needs_wfi_sem = 0;
+        nv_scratch_record_compute(nv, next_sem);
+    } else {
+        nv->compute_needs_wfi_sem = 1;
+        nv_scratch_record_compute(nv, nv->compute_timeline + 1u);
+    }
+    nv_ring_enqueue(nv, &nv->compute_ch, pb_va, (uint32_t)pb_dw);
+    return 0;
+}
+
+static int nv_emit_compute_wfi_sem(kiln_nv_gpu *nv) {
+    if (!nv->compute_needs_wfi_sem) return 0;
+    uint64_t pb_va = 0;
+    void *pb_cpu = NULL;
+    int rc = nv_scratch_alloc(nv, 256u, 256u, &pb_va, &pb_cpu);
+    if (rc) return rc;
+    uint32_t pb_stack[32];
+    memset(pb_stack, 0, sizeof(pb_stack));
+    uint64_t next_sem = nv->compute_timeline + 1u;
+    int pb_dw = kiln_nv_pb_host_sem_release(pb_stack, 32u, nv->sem_bo->va, next_sem);
+    if (pb_dw < 0) return pb_dw;
+    memcpy(pb_cpu, pb_stack, (size_t)pb_dw * 4u);
     nv->compute_timeline = next_sem;
+    nv->compute_needs_wfi_sem = 0;
     nv_scratch_record_compute(nv, next_sem);
     nv_ring_enqueue(nv, &nv->compute_ch, pb_va, (uint32_t)pb_dw);
     return 0;
@@ -1784,6 +2474,10 @@ int kiln_nv_launch_kernel(kiln_nv_gpu *nv, const kiln_nv_code_object *co,
 int kiln_nv_flush(kiln_nv_gpu *nv) {
     if (!nv) return -EINVAL;
     if (nv->channels_ready) {
+        if (nv->compute_needs_wfi_sem) {
+            int rc = nv_emit_compute_wfi_sem(nv);
+            if (rc) return rc;
+        }
         nv_ring_kick(nv, &nv->compute_ch);
         nv_ring_kick(nv, &nv->copy_ch);
     }
@@ -1793,6 +2487,10 @@ int kiln_nv_flush(kiln_nv_gpu *nv) {
 int kiln_nv_wait_idle(kiln_nv_gpu *nv, uint32_t timeout_ms) {
     if (!nv) return -EINVAL;
     if (!nv->channels_ready) return 0;
+    if (nv->compute_needs_wfi_sem) {
+        int rc = nv_emit_compute_wfi_sem(nv);
+        if (rc) return rc;
+    }
     nv_ring_kick(nv, &nv->compute_ch);
     nv_ring_kick(nv, &nv->copy_ch);
     int rc = nv_sem_wait64((volatile uint64_t *)nv->sem_bo->cpu_addr,

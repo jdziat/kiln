@@ -67,6 +67,21 @@ struct coll_ipc_gather_ka {
     uint32_t pad[3];                       /* 0xA4..0xAF */
 };
 
+_Static_assert(sizeof(struct coll_ipc_reduce_ka) == 176u, "coll_ipc_reduce_ka size");
+_Static_assert(offsetof(struct coll_ipc_reduce_ka, dst_va) == 64u, "dst_va offset");
+_Static_assert(offsetof(struct coll_ipc_reduce_ka, count) == 72u, "count offset");
+_Static_assert(offsetof(struct coll_ipc_reduce_ka, world_size) == 76u, "world_size offset");
+_Static_assert(offsetof(struct coll_ipc_reduce_ka, scale) == 80u, "scale offset");
+_Static_assert(offsetof(struct coll_ipc_reduce_ka, n_bcast) == 84u, "n_bcast offset");
+_Static_assert(offsetof(struct coll_ipc_reduce_ka, dst2_va) == 88u, "dst2_va offset");
+_Static_assert(offsetof(struct coll_ipc_reduce_ka, bcast_vas) == 96u, "bcast_vas offset");
+_Static_assert(sizeof(struct coll_ipc_copy_u8_ka) == 32u, "coll_ipc_copy_u8_ka size");
+_Static_assert(offsetof(struct coll_ipc_copy_u8_ka, bytes) == 16u, "bytes offset");
+_Static_assert(sizeof(struct coll_ipc_gather_ka) == 176u, "coll_ipc_gather_ka size");
+_Static_assert(offsetof(struct coll_ipc_gather_ka, dst_vas) == 64u, "dst_vas offset");
+_Static_assert(offsetof(struct coll_ipc_gather_ka, vec4_cnt) == 128u, "vec4_cnt offset");
+_Static_assert(offsetof(struct coll_ipc_gather_ka, n_peers) == 160u, "n_peers offset");
+
 static const char k_ipc_gather_multi_vec4_src[] =
     ".target gfx942\n"
     ".kernel coll_ipc_gather_multi_vec4\n"
@@ -568,6 +583,443 @@ static const char k_ipc_copy_u8_src[] =
     "  s_endpgm\n"
     ".end_kernel\n";
 
+/* ---- NVIDIA PTX 8.8 cross-process P2P IPC kernels (all 6 coll_ipc ABIs) - */
+/* Uses ld.global.cv (bypass L1/L2) + st.global.wt (write-through) so peer GPUs
+ * across PCIe/NVLink P2P never observe stale L2 cache lines across IPC barriers.
+ * Split into <= 4095 B string literals for strict ISO C11 -Wpedantic -Werror. */
+
+static const char *const k_nv_ipc_reduce_f32_parts[] = {
+    ".visible .entry coll_ipc_reduce_f32(.param .align 8 .b8 ka[176])\n"
+    ".maxntid 256, 1, 1\n"
+    "{\n"
+    "    .reg .pred %p<5>;\n"
+    "    .reg .u32 %r<8>;\n"
+    "    .reg .u64 %rd<10>;\n"
+    "    .reg .f32 %f<4>;\n"
+    "    ld.param.u64 %rd0, [ka+64];\n"
+    "    ld.param.u32 %r0,  [ka+72];\n"
+    "    ld.param.u32 %r1,  [ka+76];\n"
+    "    ld.param.f32 %f0,  [ka+80];\n"
+    "    ld.param.u32 %r4,  [ka+84];\n"
+    "    ld.param.u64 %rd1, [ka+88];\n"
+    "    mov.u32 %r2, %ctaid.x; shl.b32 %r2, %r2, 8;\n"
+    "    mov.u32 %r3, %tid.x; add.u32 %r2, %r2, %r3;\n"
+    "    setp.ge.u32 %p0, %r2, %r0; @%p0 bra $Ldone;\n"
+    "    mul.wide.u32 %rd2, %r2, 4;\n"
+    "    mov.b32 %r6, %f0;\n"
+    "    setp.eq.u32 %p1, %r1, 1;\n"
+    "    setp.eq.u32 %p2, %r6, 0x3f800000;\n"
+    "    and.pred %p1, %p1, %p2;\n"
+    "    @!%p1 bra $Lred;\n"
+    "    ld.param.u64 %rd3, [ka+0]; add.u64 %rd4, %rd3, %rd2;\n"
+    "    ld.global.cv.u32 %r5, [%rd4]; bra $Lstore;\n"
+    "$Lred:\n"
+    "    mov.f32 %f1, 0F00000000;\n"
+    "    setp.gt.u32 %p1, %r1, 0; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+0];  add.u64 %rd4, %rd3, %rd2; ld.global.cv.f32 %f2, [%rd4]; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 1; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+8];  add.u64 %rd4, %rd3, %rd2; ld.global.cv.f32 %f2, [%rd4]; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 2; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+16]; add.u64 %rd4, %rd3, %rd2; ld.global.cv.f32 %f2, [%rd4]; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 3; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+24]; add.u64 %rd4, %rd3, %rd2; ld.global.cv.f32 %f2, [%rd4]; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 4; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+32]; add.u64 %rd4, %rd3, %rd2; ld.global.cv.f32 %f2, [%rd4]; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 5; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+40]; add.u64 %rd4, %rd3, %rd2; ld.global.cv.f32 %f2, [%rd4]; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 6; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+48]; add.u64 %rd4, %rd3, %rd2; ld.global.cv.f32 %f2, [%rd4]; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 7; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+56]; add.u64 %rd4, %rd3, %rd2; ld.global.cv.f32 %f2, [%rd4]; add.f32 %f1, %f1, %f2;\n",
+    "$Lscale:\n"
+    "    mul.f32 %f1, %f1, %f0;\n"
+    "    mov.b32 %r5, %f1;\n"
+    "$Lstore:\n"
+    "    add.u64 %rd5, %rd0, %rd2; st.global.wt.u32 [%rd5], %r5;\n"
+    "    setp.gt.u32 %p3, %r4, 0; @%p3 bra $Lbcast;\n"
+    "    setp.eq.u64 %p2, %rd1, 0; @%p2 bra $Ldone;\n"
+    "    add.u64 %rd6, %rd1, %rd2; st.global.wt.u32 [%rd6], %r5;\n"
+    "    bra $Ldone;\n"
+    "$Lbcast:\n"
+    "    ld.param.u64 %rd7, [ka+96];  add.u64 %rd8, %rd7, %rd2; st.global.wt.u32 [%rd8], %r5;\n"
+    "    setp.gt.u32 %p3, %r4, 1; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+104]; add.u64 %rd8, %rd7, %rd2; st.global.wt.u32 [%rd8], %r5;\n"
+    "    setp.gt.u32 %p3, %r4, 2; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+112]; add.u64 %rd8, %rd7, %rd2; st.global.wt.u32 [%rd8], %r5;\n"
+    "    setp.gt.u32 %p3, %r4, 3; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+120]; add.u64 %rd8, %rd7, %rd2; st.global.wt.u32 [%rd8], %r5;\n"
+    "    setp.gt.u32 %p3, %r4, 4; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+128]; add.u64 %rd8, %rd7, %rd2; st.global.wt.u32 [%rd8], %r5;\n"
+    "    setp.gt.u32 %p3, %r4, 5; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+136]; add.u64 %rd8, %rd7, %rd2; st.global.wt.u32 [%rd8], %r5;\n"
+    "    setp.gt.u32 %p3, %r4, 6; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+144]; add.u64 %rd8, %rd7, %rd2; st.global.wt.u32 [%rd8], %r5;\n"
+    "    setp.gt.u32 %p3, %r4, 7; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+152]; add.u64 %rd8, %rd7, %rd2; st.global.wt.u32 [%rd8], %r5;\n"
+    "$Ldone:\n"
+    "    ret;\n"
+    "}\n",
+    NULL
+};
+
+static const char *const k_nv_ipc_reduce_f32_vec4_parts[] = {
+    ".visible .entry coll_ipc_reduce_f32_vec4(.param .align 8 .b8 ka[176])\n"
+    ".maxntid 256, 1, 1\n"
+    "{\n"
+    "    .reg .pred %p<5>;\n"
+    "    .reg .u32 %r<10>;\n"
+    "    .reg .u64 %rd<10>;\n"
+    "    .reg .f32 %f<10>;\n"
+    "    ld.param.u64 %rd0, [ka+64];\n"
+    "    ld.param.u32 %r0,  [ka+72];\n"
+    "    ld.param.u32 %r1,  [ka+76];\n"
+    "    ld.param.f32 %f0,  [ka+80];\n"
+    "    ld.param.u32 %r4,  [ka+84];\n"
+    "    ld.param.u64 %rd1, [ka+88];\n"
+    "    mov.u32 %r2, %ctaid.x; shl.b32 %r2, %r2, 8;\n"
+    "    mov.u32 %r3, %tid.x; add.u32 %r2, %r2, %r3;\n"
+    "    setp.ge.u32 %p0, %r2, %r0; @%p0 bra $Ldone;\n"
+    "    mul.wide.u32 %rd2, %r2, 16;\n"
+    "    mov.b32 %r9, %f0;\n"
+    "    setp.eq.u32 %p1, %r1, 1;\n"
+    "    setp.eq.u32 %p2, %r9, 0x3f800000;\n"
+    "    and.pred %p1, %p1, %p2;\n"
+    "    @!%p1 bra $Lred;\n"
+    "    ld.param.u64 %rd3, [ka+0]; add.u64 %rd4, %rd3, %rd2;\n"
+    "    ld.global.cv.v4.u32 {%r5,%r6,%r7,%r8}, [%rd4]; bra $Lstore;\n"
+    "$Lred:\n"
+    "    mov.f32 %f1, 0F00000000; mov.f32 %f2, 0F00000000;\n"
+    "    mov.f32 %f3, 0F00000000; mov.f32 %f4, 0F00000000;\n"
+    "    setp.gt.u32 %p1, %r1, 0; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+0];  add.u64 %rd4, %rd3, %rd2; ld.global.cv.v4.f32 {%f5,%f6,%f7,%f8}, [%rd4]; add.f32 %f1,%f1,%f5; add.f32 %f2,%f2,%f6; add.f32 %f3,%f3,%f7; add.f32 %f4,%f4,%f8;\n"
+    "    setp.gt.u32 %p1, %r1, 1; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+8];  add.u64 %rd4, %rd3, %rd2; ld.global.cv.v4.f32 {%f5,%f6,%f7,%f8}, [%rd4]; add.f32 %f1,%f1,%f5; add.f32 %f2,%f2,%f6; add.f32 %f3,%f3,%f7; add.f32 %f4,%f4,%f8;\n"
+    "    setp.gt.u32 %p1, %r1, 2; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+16]; add.u64 %rd4, %rd3, %rd2; ld.global.cv.v4.f32 {%f5,%f6,%f7,%f8}, [%rd4]; add.f32 %f1,%f1,%f5; add.f32 %f2,%f2,%f6; add.f32 %f3,%f3,%f7; add.f32 %f4,%f4,%f8;\n"
+    "    setp.gt.u32 %p1, %r1, 3; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+24]; add.u64 %rd4, %rd3, %rd2; ld.global.cv.v4.f32 {%f5,%f6,%f7,%f8}, [%rd4]; add.f32 %f1,%f1,%f5; add.f32 %f2,%f2,%f6; add.f32 %f3,%f3,%f7; add.f32 %f4,%f4,%f8;\n",
+    "    setp.gt.u32 %p1, %r1, 4; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+32]; add.u64 %rd4, %rd3, %rd2; ld.global.cv.v4.f32 {%f5,%f6,%f7,%f8}, [%rd4]; add.f32 %f1,%f1,%f5; add.f32 %f2,%f2,%f6; add.f32 %f3,%f3,%f7; add.f32 %f4,%f4,%f8;\n"
+    "    setp.gt.u32 %p1, %r1, 5; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+40]; add.u64 %rd4, %rd3, %rd2; ld.global.cv.v4.f32 {%f5,%f6,%f7,%f8}, [%rd4]; add.f32 %f1,%f1,%f5; add.f32 %f2,%f2,%f6; add.f32 %f3,%f3,%f7; add.f32 %f4,%f4,%f8;\n"
+    "    setp.gt.u32 %p1, %r1, 6; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+48]; add.u64 %rd4, %rd3, %rd2; ld.global.cv.v4.f32 {%f5,%f6,%f7,%f8}, [%rd4]; add.f32 %f1,%f1,%f5; add.f32 %f2,%f2,%f6; add.f32 %f3,%f3,%f7; add.f32 %f4,%f4,%f8;\n"
+    "    setp.gt.u32 %p1, %r1, 7; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+56]; add.u64 %rd4, %rd3, %rd2; ld.global.cv.v4.f32 {%f5,%f6,%f7,%f8}, [%rd4]; add.f32 %f1,%f1,%f5; add.f32 %f2,%f2,%f6; add.f32 %f3,%f3,%f7; add.f32 %f4,%f4,%f8;\n"
+    "$Lscale:\n"
+    "    mul.f32 %f1, %f1, %f0; mul.f32 %f2, %f2, %f0;\n"
+    "    mul.f32 %f3, %f3, %f0; mul.f32 %f4, %f4, %f0;\n"
+    "    mov.b32 %r5, %f1; mov.b32 %r6, %f2; mov.b32 %r7, %f3; mov.b32 %r8, %f4;\n"
+    "$Lstore:\n"
+    "    add.u64 %rd5, %rd0, %rd2; st.global.wt.v4.u32 [%rd5], {%r5,%r6,%r7,%r8};\n"
+    "    setp.gt.u32 %p3, %r4, 0; @%p3 bra $Lbcast;\n"
+    "    setp.eq.u64 %p2, %rd1, 0; @%p2 bra $Ldone;\n"
+    "    add.u64 %rd6, %rd1, %rd2; st.global.wt.v4.u32 [%rd6], {%r5,%r6,%r7,%r8};\n"
+    "    bra $Ldone;\n"
+    "$Lbcast:\n"
+    "    ld.param.u64 %rd7, [ka+96];  add.u64 %rd8, %rd7, %rd2; st.global.wt.v4.u32 [%rd8], {%r5,%r6,%r7,%r8};\n"
+    "    setp.gt.u32 %p3, %r4, 1; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+104]; add.u64 %rd8, %rd7, %rd2; st.global.wt.v4.u32 [%rd8], {%r5,%r6,%r7,%r8};\n"
+    "    setp.gt.u32 %p3, %r4, 2; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+112]; add.u64 %rd8, %rd7, %rd2; st.global.wt.v4.u32 [%rd8], {%r5,%r6,%r7,%r8};\n"
+    "    setp.gt.u32 %p3, %r4, 3; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+120]; add.u64 %rd8, %rd7, %rd2; st.global.wt.v4.u32 [%rd8], {%r5,%r6,%r7,%r8};\n"
+    "    setp.gt.u32 %p3, %r4, 4; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+128]; add.u64 %rd8, %rd7, %rd2; st.global.wt.v4.u32 [%rd8], {%r5,%r6,%r7,%r8};\n"
+    "    setp.gt.u32 %p3, %r4, 5; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+136]; add.u64 %rd8, %rd7, %rd2; st.global.wt.v4.u32 [%rd8], {%r5,%r6,%r7,%r8};\n"
+    "    setp.gt.u32 %p3, %r4, 6; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+144]; add.u64 %rd8, %rd7, %rd2; st.global.wt.v4.u32 [%rd8], {%r5,%r6,%r7,%r8};\n"
+    "    setp.gt.u32 %p3, %r4, 7; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+152]; add.u64 %rd8, %rd7, %rd2; st.global.wt.v4.u32 [%rd8], {%r5,%r6,%r7,%r8};\n"
+    "$Ldone:\n"
+    "    ret;\n"
+    "}\n",
+    NULL
+};
+
+static const char *const k_nv_ipc_reduce_bf16_parts[] = {
+    ".visible .entry coll_ipc_reduce_bf16(.param .align 8 .b8 ka[176])\n"
+    ".maxntid 256, 1, 1\n"
+    "{\n"
+    "    .reg .pred %p<5>;\n"
+    "    .reg .b16 %h<2>;\n"
+    "    .reg .u32 %r<8>;\n"
+    "    .reg .u64 %rd<10>;\n"
+    "    .reg .f32 %f<4>;\n"
+    "    ld.param.u64 %rd0, [ka+64];\n"
+    "    ld.param.u32 %r0,  [ka+72];\n"
+    "    ld.param.u32 %r1,  [ka+76];\n"
+    "    ld.param.f32 %f0,  [ka+80];\n"
+    "    ld.param.u32 %r4,  [ka+84];\n"
+    "    ld.param.u64 %rd1, [ka+88];\n"
+    "    mov.u32 %r2, %ctaid.x; shl.b32 %r2, %r2, 8;\n"
+    "    mov.u32 %r3, %tid.x; add.u32 %r2, %r2, %r3;\n"
+    "    setp.ge.u32 %p0, %r2, %r0; @%p0 bra $Ldone;\n"
+    "    mul.wide.u32 %rd2, %r2, 2;\n"
+    "    mov.f32 %f1, 0F00000000;\n"
+    "    setp.gt.u32 %p1, %r1, 0; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+0];  add.u64 %rd4, %rd3, %rd2; ld.global.cv.u16 %h0, [%rd4]; cvt.u32.u16 %r5, %h0; shl.b32 %r5, %r5, 16; mov.b32 %f2, %r5; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 1; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+8];  add.u64 %rd4, %rd3, %rd2; ld.global.cv.u16 %h0, [%rd4]; cvt.u32.u16 %r5, %h0; shl.b32 %r5, %r5, 16; mov.b32 %f2, %r5; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 2; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+16]; add.u64 %rd4, %rd3, %rd2; ld.global.cv.u16 %h0, [%rd4]; cvt.u32.u16 %r5, %h0; shl.b32 %r5, %r5, 16; mov.b32 %f2, %r5; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 3; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+24]; add.u64 %rd4, %rd3, %rd2; ld.global.cv.u16 %h0, [%rd4]; cvt.u32.u16 %r5, %h0; shl.b32 %r5, %r5, 16; mov.b32 %f2, %r5; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 4; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+32]; add.u64 %rd4, %rd3, %rd2; ld.global.cv.u16 %h0, [%rd4]; cvt.u32.u16 %r5, %h0; shl.b32 %r5, %r5, 16; mov.b32 %f2, %r5; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 5; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+40]; add.u64 %rd4, %rd3, %rd2; ld.global.cv.u16 %h0, [%rd4]; cvt.u32.u16 %r5, %h0; shl.b32 %r5, %r5, 16; mov.b32 %f2, %r5; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 6; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+48]; add.u64 %rd4, %rd3, %rd2; ld.global.cv.u16 %h0, [%rd4]; cvt.u32.u16 %r5, %h0; shl.b32 %r5, %r5, 16; mov.b32 %f2, %r5; add.f32 %f1, %f1, %f2;\n"
+    "    setp.gt.u32 %p1, %r1, 7; @!%p1 bra $Lscale;\n"
+    "    ld.param.u64 %rd3, [ka+56]; add.u64 %rd4, %rd3, %rd2; ld.global.cv.u16 %h0, [%rd4]; cvt.u32.u16 %r5, %h0; shl.b32 %r5, %r5, 16; mov.b32 %f2, %r5; add.f32 %f1, %f1, %f2;\n",
+    "$Lscale:\n"
+    "    mul.f32 %f1, %f1, %f0;\n"
+    "    cvt.rn.bf16.f32 %h1, %f1;\n"
+    "    add.u64 %rd5, %rd0, %rd2; st.global.wt.u16 [%rd5], %h1;\n"
+    "    setp.gt.u32 %p3, %r4, 0; @%p3 bra $Lbcast;\n"
+    "    setp.eq.u64 %p2, %rd1, 0; @%p2 bra $Ldone;\n"
+    "    add.u64 %rd6, %rd1, %rd2; st.global.wt.u16 [%rd6], %h1;\n"
+    "    bra $Ldone;\n"
+    "$Lbcast:\n"
+    "    ld.param.u64 %rd7, [ka+96];  add.u64 %rd8, %rd7, %rd2; st.global.wt.u16 [%rd8], %h1;\n"
+    "    setp.gt.u32 %p3, %r4, 1; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+104]; add.u64 %rd8, %rd7, %rd2; st.global.wt.u16 [%rd8], %h1;\n"
+    "    setp.gt.u32 %p3, %r4, 2; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+112]; add.u64 %rd8, %rd7, %rd2; st.global.wt.u16 [%rd8], %h1;\n"
+    "    setp.gt.u32 %p3, %r4, 3; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+120]; add.u64 %rd8, %rd7, %rd2; st.global.wt.u16 [%rd8], %h1;\n"
+    "    setp.gt.u32 %p3, %r4, 4; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+128]; add.u64 %rd8, %rd7, %rd2; st.global.wt.u16 [%rd8], %h1;\n"
+    "    setp.gt.u32 %p3, %r4, 5; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+136]; add.u64 %rd8, %rd7, %rd2; st.global.wt.u16 [%rd8], %h1;\n"
+    "    setp.gt.u32 %p3, %r4, 6; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+144]; add.u64 %rd8, %rd7, %rd2; st.global.wt.u16 [%rd8], %h1;\n"
+    "    setp.gt.u32 %p3, %r4, 7; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+152]; add.u64 %rd8, %rd7, %rd2; st.global.wt.u16 [%rd8], %h1;\n"
+    "$Ldone:\n"
+    "    ret;\n"
+    "}\n",
+    NULL
+};
+
+#define NV_BF16_V8_RANK(rk, off) \
+    "    setp.gt.u32 %p1, %r1, " #rk "; @!%p1 bra $Lpack;\n" \
+    "    ld.param.u64 %rd3, [ka+" #off "]; add.u64 %rd4, %rd3, %rd2;\n" \
+    "    ld.global.cv.v4.b32 {%b0,%b1,%b2,%b3}, [%rd4];\n" \
+    "    shl.b32 %r5, %b0, 16; mov.b32 %f9, %r5; add.f32 %f1, %f1, %f9;\n" \
+    "    and.b32 %r6, %b0, 0xffff0000; mov.b32 %f10, %r6; add.f32 %f2, %f2, %f10;\n" \
+    "    shl.b32 %r5, %b1, 16; mov.b32 %f9, %r5; add.f32 %f3, %f3, %f9;\n" \
+    "    and.b32 %r6, %b1, 0xffff0000; mov.b32 %f10, %r6; add.f32 %f4, %f4, %f10;\n" \
+    "    shl.b32 %r5, %b2, 16; mov.b32 %f9, %r5; add.f32 %f5, %f5, %f9;\n" \
+    "    and.b32 %r6, %b2, 0xffff0000; mov.b32 %f10, %r6; add.f32 %f6, %f6, %f10;\n" \
+    "    shl.b32 %r5, %b3, 16; mov.b32 %f9, %r5; add.f32 %f7, %f7, %f9;\n" \
+    "    and.b32 %r6, %b3, 0xffff0000; mov.b32 %f10, %r6; add.f32 %f8, %f8, %f10;\n"
+
+static const char *const k_nv_ipc_reduce_bf16_vec8_parts[] = {
+    ".visible .entry coll_ipc_reduce_bf16_vec8(.param .align 8 .b8 ka[176])\n"
+    ".maxntid 256, 1, 1\n"
+    "{\n"
+    "    .reg .pred %p<5>;\n"
+    "    .reg .b32 %b<4>;\n"
+    "    .reg .u32 %r<8>;\n"
+    "    .reg .u64 %rd<10>;\n"
+    "    .reg .f32 %f<12>;\n"
+    "    ld.param.u64 %rd0, [ka+64];\n"
+    "    ld.param.u32 %r0,  [ka+72];\n"
+    "    ld.param.u32 %r1,  [ka+76];\n"
+    "    ld.param.f32 %f0,  [ka+80];\n"
+    "    ld.param.u32 %r4,  [ka+84];\n"
+    "    ld.param.u64 %rd1, [ka+88];\n"
+    "    mov.u32 %r2, %ctaid.x; shl.b32 %r2, %r2, 8;\n"
+    "    mov.u32 %r3, %tid.x; add.u32 %r2, %r2, %r3;\n"
+    "    setp.ge.u32 %p0, %r2, %r0; @%p0 bra $Ldone;\n"
+    "    mul.wide.u32 %rd2, %r2, 16;\n"
+    "    mov.f32 %f1, 0F00000000; mov.f32 %f2, 0F00000000;\n"
+    "    mov.f32 %f3, 0F00000000; mov.f32 %f4, 0F00000000;\n"
+    "    mov.f32 %f5, 0F00000000; mov.f32 %f6, 0F00000000;\n"
+    "    mov.f32 %f7, 0F00000000; mov.f32 %f8, 0F00000000;\n"
+    NV_BF16_V8_RANK(0, 0)
+    NV_BF16_V8_RANK(1, 8),
+    NV_BF16_V8_RANK(2, 16)
+    NV_BF16_V8_RANK(3, 24)
+    NV_BF16_V8_RANK(4, 32),
+    NV_BF16_V8_RANK(5, 40)
+    NV_BF16_V8_RANK(6, 48)
+    NV_BF16_V8_RANK(7, 56),
+    "$Lpack:\n"
+    "    mul.f32 %f1, %f1, %f0; mul.f32 %f2, %f2, %f0;\n"
+    "    mul.f32 %f3, %f3, %f0; mul.f32 %f4, %f4, %f0;\n"
+    "    mul.f32 %f5, %f5, %f0; mul.f32 %f6, %f6, %f0;\n"
+    "    mul.f32 %f7, %f7, %f0; mul.f32 %f8, %f8, %f0;\n"
+    "    cvt.rn.bf16x2.f32 %b0, %f2, %f1;\n"
+    "    cvt.rn.bf16x2.f32 %b1, %f4, %f3;\n"
+    "    cvt.rn.bf16x2.f32 %b2, %f6, %f5;\n"
+    "    cvt.rn.bf16x2.f32 %b3, %f8, %f7;\n"
+    "    add.u64 %rd5, %rd0, %rd2; st.global.wt.v4.b32 [%rd5], {%b0,%b1,%b2,%b3};\n"
+    "    setp.gt.u32 %p3, %r4, 0; @%p3 bra $Lbcast;\n"
+    "    setp.eq.u64 %p2, %rd1, 0; @%p2 bra $Ldone;\n"
+    "    add.u64 %rd6, %rd1, %rd2; st.global.wt.v4.b32 [%rd6], {%b0,%b1,%b2,%b3};\n"
+    "    bra $Ldone;\n"
+    "$Lbcast:\n"
+    "    ld.param.u64 %rd7, [ka+96];  add.u64 %rd8, %rd7, %rd2; st.global.wt.v4.b32 [%rd8], {%b0,%b1,%b2,%b3};\n"
+    "    setp.gt.u32 %p3, %r4, 1; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+104]; add.u64 %rd8, %rd7, %rd2; st.global.wt.v4.b32 [%rd8], {%b0,%b1,%b2,%b3};\n"
+    "    setp.gt.u32 %p3, %r4, 2; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+112]; add.u64 %rd8, %rd7, %rd2; st.global.wt.v4.b32 [%rd8], {%b0,%b1,%b2,%b3};\n"
+    "    setp.gt.u32 %p3, %r4, 3; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+120]; add.u64 %rd8, %rd7, %rd2; st.global.wt.v4.b32 [%rd8], {%b0,%b1,%b2,%b3};\n"
+    "    setp.gt.u32 %p3, %r4, 4; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+128]; add.u64 %rd8, %rd7, %rd2; st.global.wt.v4.b32 [%rd8], {%b0,%b1,%b2,%b3};\n"
+    "    setp.gt.u32 %p3, %r4, 5; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+136]; add.u64 %rd8, %rd7, %rd2; st.global.wt.v4.b32 [%rd8], {%b0,%b1,%b2,%b3};\n"
+    "    setp.gt.u32 %p3, %r4, 6; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+144]; add.u64 %rd8, %rd7, %rd2; st.global.wt.v4.b32 [%rd8], {%b0,%b1,%b2,%b3};\n"
+    "    setp.gt.u32 %p3, %r4, 7; @!%p3 bra $Ldone;\n"
+    "    ld.param.u64 %rd7, [ka+152]; add.u64 %rd8, %rd7, %rd2; st.global.wt.v4.b32 [%rd8], {%b0,%b1,%b2,%b3};\n"
+    "$Ldone:\n"
+    "    ret;\n"
+    "}\n",
+    NULL
+};
+#undef NV_BF16_V8_RANK
+
+static const char *const k_nv_ipc_copy_u8_parts[] = {
+    ".visible .entry coll_ipc_copy_u8(.param .align 8 .b8 ka[32])\n"
+    ".maxntid 256, 1, 1\n"
+    "{\n"
+    "    .reg .pred %p<2>;\n"
+    "    .reg .u32 %r<4>;\n"
+    "    .reg .u64 %rd<6>;\n"
+    "    ld.param.u64 %rd0, [ka+0];\n"
+    "    ld.param.u64 %rd1, [ka+8];\n"
+    "    ld.param.u32 %r0,  [ka+16];\n"
+    "    mov.u32 %r1, %ctaid.x; shl.b32 %r1, %r1, 8;\n"
+    "    mov.u32 %r2, %tid.x; add.u32 %r1, %r1, %r2;\n"
+    "    setp.ge.u32 %p0, %r1, %r0; @%p0 bra $Ldone;\n"
+    "    cvt.u64.u32 %rd2, %r1;\n"
+    "    add.u64 %rd3, %rd0, %rd2;\n"
+    "    add.u64 %rd4, %rd1, %rd2;\n"
+    "    ld.global.cv.u8 %r3, [%rd3];\n"
+    "    st.global.wt.u8 [%rd4], %r3;\n"
+    "$Ldone:\n"
+    "    ret;\n"
+    "}\n",
+    NULL
+};
+
+static const char *const k_nv_ipc_gather_multi_vec4_parts[] = {
+    ".visible .entry coll_ipc_gather_multi_vec4(.param .align 8 .b8 ka[176])\n"
+    ".maxntid 256, 1, 1\n"
+    "{\n"
+    "    .reg .pred %p<2>;\n"
+    "    .reg .u32 %r<24>;\n"
+    "    .reg .u64 %rd<12>;\n"
+    "    mov.u32 %r0, %ctaid.x;\n"
+    "    ld.param.u32 %r1, [ka+160];\n"
+    "    setp.ge.u32 %p0, %r0, %r1; @%p0 bra $Ldone;\n"
+    "    setp.eq.u32 %p0, %r0, 0; @%p0 bra $Lp0;\n"
+    "    setp.eq.u32 %p0, %r0, 1; @%p0 bra $Lp1;\n"
+    "    setp.eq.u32 %p0, %r0, 2; @%p0 bra $Lp2;\n"
+    "    setp.eq.u32 %p0, %r0, 3; @%p0 bra $Lp3;\n"
+    "    setp.eq.u32 %p0, %r0, 4; @%p0 bra $Lp4;\n"
+    "    setp.eq.u32 %p0, %r0, 5; @%p0 bra $Lp5;\n"
+    "    setp.eq.u32 %p0, %r0, 6; @%p0 bra $Lp6;\n"
+    "    ld.param.u64 %rd0, [ka+56]; ld.param.u64 %rd1, [ka+120]; ld.param.u32 %r2, [ka+156]; bra $Lgo;\n"
+    "$Lp0:\n"
+    "    ld.param.u64 %rd0, [ka+0];  ld.param.u64 %rd1, [ka+64];  ld.param.u32 %r2, [ka+128]; bra $Lgo;\n"
+    "$Lp1:\n"
+    "    ld.param.u64 %rd0, [ka+8];  ld.param.u64 %rd1, [ka+72];  ld.param.u32 %r2, [ka+132]; bra $Lgo;\n"
+    "$Lp2:\n"
+    "    ld.param.u64 %rd0, [ka+16]; ld.param.u64 %rd1, [ka+80];  ld.param.u32 %r2, [ka+136]; bra $Lgo;\n"
+    "$Lp3:\n"
+    "    ld.param.u64 %rd0, [ka+24]; ld.param.u64 %rd1, [ka+88];  ld.param.u32 %r2, [ka+140]; bra $Lgo;\n"
+    "$Lp4:\n"
+    "    ld.param.u64 %rd0, [ka+32]; ld.param.u64 %rd1, [ka+96];  ld.param.u32 %r2, [ka+144]; bra $Lgo;\n"
+    "$Lp5:\n"
+    "    ld.param.u64 %rd0, [ka+40]; ld.param.u64 %rd1, [ka+104]; ld.param.u32 %r2, [ka+148]; bra $Lgo;\n"
+    "$Lp6:\n"
+    "    ld.param.u64 %rd0, [ka+48]; ld.param.u64 %rd1, [ka+112]; ld.param.u32 %r2, [ka+152];\n",
+    "$Lgo:\n"
+    "    mov.u32 %r3, %ctaid.y; shl.b32 %r3, %r3, 10;\n"
+    "    mov.u32 %r4, %tid.x; add.u32 %r4, %r3, %r4;\n"
+    "    add.u32 %r5, %r3, 1024;\n"
+    "    setp.gt.u32 %p0, %r5, %r2; @%p0 bra $Ltail;\n"
+    "    mul.wide.u32 %rd2, %r4, 16;\n"
+    "    add.u64 %rd3, %rd0, %rd2; add.u64 %rd4, %rd3, 4096; add.u64 %rd5, %rd3, 8192; add.u64 %rd6, %rd3, 12288;\n"
+    "    ld.global.cv.v4.u32 {%r8,%r9,%r10,%r11},   [%rd3];\n"
+    "    ld.global.cv.v4.u32 {%r12,%r13,%r14,%r15}, [%rd4];\n"
+    "    ld.global.cv.v4.u32 {%r16,%r17,%r18,%r19}, [%rd5];\n"
+    "    ld.global.cv.v4.u32 {%r20,%r21,%r22,%r23}, [%rd6];\n"
+    "    add.u64 %rd7, %rd1, %rd2; add.u64 %rd8, %rd7, 4096; add.u64 %rd9, %rd7, 8192; add.u64 %rd10, %rd7, 12288;\n"
+    "    st.global.wt.v4.u32 [%rd7],  {%r8,%r9,%r10,%r11};\n"
+    "    st.global.wt.v4.u32 [%rd8],  {%r12,%r13,%r14,%r15};\n"
+    "    st.global.wt.v4.u32 [%rd9],  {%r16,%r17,%r18,%r19};\n"
+    "    st.global.wt.v4.u32 [%rd10], {%r20,%r21,%r22,%r23};\n"
+    "    ret;\n"
+    "$Ltail:\n"
+    "    setp.ge.u32 %p0, %r4, %r2; @%p0 bra $Ldone;\n"
+    "    mul.wide.u32 %rd2, %r4, 16; add.u64 %rd3, %rd0, %rd2; add.u64 %rd7, %rd1, %rd2;\n"
+    "    ld.global.cv.v4.u32 {%r8,%r9,%r10,%r11}, [%rd3]; st.global.wt.v4.u32 [%rd7], {%r8,%r9,%r10,%r11};\n"
+    "    add.u32 %r4, %r4, 256; setp.ge.u32 %p0, %r4, %r2; @%p0 bra $Ldone;\n"
+    "    mul.wide.u32 %rd2, %r4, 16; add.u64 %rd3, %rd0, %rd2; add.u64 %rd7, %rd1, %rd2;\n"
+    "    ld.global.cv.v4.u32 {%r8,%r9,%r10,%r11}, [%rd3]; st.global.wt.v4.u32 [%rd7], {%r8,%r9,%r10,%r11};\n"
+    "    add.u32 %r4, %r4, 256; setp.ge.u32 %p0, %r4, %r2; @%p0 bra $Ldone;\n"
+    "    mul.wide.u32 %rd2, %r4, 16; add.u64 %rd3, %rd0, %rd2; add.u64 %rd7, %rd1, %rd2;\n"
+    "    ld.global.cv.v4.u32 {%r8,%r9,%r10,%r11}, [%rd3]; st.global.wt.v4.u32 [%rd7], {%r8,%r9,%r10,%r11};\n"
+    "    add.u32 %r4, %r4, 256; setp.ge.u32 %p0, %r4, %r2; @%p0 bra $Ldone;\n"
+    "    mul.wide.u32 %rd2, %r4, 16; add.u64 %rd3, %rd0, %rd2; add.u64 %rd7, %rd1, %rd2;\n"
+    "    ld.global.cv.v4.u32 {%r8,%r9,%r10,%r11}, [%rd3]; st.global.wt.v4.u32 [%rd7], {%r8,%r9,%r10,%r11};\n"
+    "$Ldone:\n"
+    "    ret;\n"
+    "}\n",
+    NULL
+};
+
+static char *ipc_nv_format_ptx(uint32_t sm_ver, const char *const *parts) {
+    char hdr[96];
+    uint32_t sm = sm_ver ? sm_ver : 120u;
+    int hlen = snprintf(hdr, sizeof(hdr),
+                        ".version 8.8\n.target sm_%u\n.address_size 64\n\n", sm);
+    if (hlen <= 0 || (size_t)hlen >= sizeof(hdr)) return NULL;
+    size_t body_len = 0;
+    for (size_t i = 0; parts[i]; ++i) body_len += strlen(parts[i]);
+    char *buf = malloc((size_t)hlen + body_len + 1u);
+    if (!buf) return NULL;
+    memcpy(buf, hdr, (size_t)hlen);
+    char *p = buf + hlen;
+    for (size_t i = 0; parts[i]; ++i) {
+        size_t n = strlen(parts[i]);
+        memcpy(p, parts[i], n);
+        p += n;
+    }
+    *p = '\0';
+    return buf;
+}
+
+static int ipc_nv_verify_one(const char *const *parts, uint32_t *hazards_out) {
+    char *src = ipc_nv_format_ptx(120u, parts);
+    if (!src) return -ENOMEM;
+    struct kiln_ptx_finding findings[16];
+    size_t nf = 0;
+    int vr = kiln_ptx_validate(src, "sm_120", findings, 16, &nf);
+    free(src);
+    if (vr != 0) return vr;
+    if (hazards_out) *hazards_out += (uint32_t)nf;
+    return nf == 0 ? 0 : -EINVAL;
+}
+
+static int ipc_nv_load_ptx(kiln_gpu *gpu, const char *const *parts,
+                           kiln_gpu_code_object **out_co) {
+    uint32_t sm = kiln_gpu_sm_version(gpu);
+    char *src = ipc_nv_format_ptx(sm, parts);
+    if (!src) return -ENOMEM;
+    int r = kiln_gpu_code_object_load(gpu, src, (uint64_t)strlen(src), out_co);
+    free(src);
+    return r;
+}
+
 static int ipc_verify_one(const char *src, uint32_t *hazards_out) {
     struct kiln_gfx9_hazard hz[16];
     size_t nhz = 0;
@@ -587,7 +1039,7 @@ static int ipc_verify_one(const char *src, uint32_t *hazards_out) {
 int kiln_coll_ipc_verify_kernels_internal(uint32_t *out_count, uint32_t *out_hazards);
 int kiln_coll_ipc_verify_kernels_internal(uint32_t *out_count, uint32_t *out_hazards) {
     uint32_t hz = 0;
-    if (out_count) *out_count = 6u;
+    if (out_count) *out_count = 12u;
     char *f32_v4_src = ipc_join_parts(k_ipc_reduce_f32_vec4_parts);
     char *bf16_v8_src = ipc_join_parts(k_ipc_reduce_bf16_vec8_parts);
     int r0 = ipc_verify_one(k_ipc_reduce_f32_src, &hz);
@@ -596,6 +1048,12 @@ int kiln_coll_ipc_verify_kernels_internal(uint32_t *out_count, uint32_t *out_haz
     int r3 = bf16_v8_src ? ipc_verify_one(bf16_v8_src, &hz) : -ENOMEM;
     int r4 = ipc_verify_one(k_ipc_copy_u8_src, &hz);
     int r5 = ipc_verify_one(k_ipc_gather_multi_vec4_src, &hz);
+    int r6 = ipc_nv_verify_one(k_nv_ipc_reduce_f32_parts, &hz);
+    int r7 = ipc_nv_verify_one(k_nv_ipc_reduce_f32_vec4_parts, &hz);
+    int r8 = ipc_nv_verify_one(k_nv_ipc_reduce_bf16_parts, &hz);
+    int r9 = ipc_nv_verify_one(k_nv_ipc_reduce_bf16_vec8_parts, &hz);
+    int r10 = ipc_nv_verify_one(k_nv_ipc_copy_u8_parts, &hz);
+    int r11 = ipc_nv_verify_one(k_nv_ipc_gather_multi_vec4_parts, &hz);
     free(f32_v4_src);
     free(bf16_v8_src);
     if (out_hazards) *out_hazards = hz;
@@ -605,6 +1063,12 @@ int kiln_coll_ipc_verify_kernels_internal(uint32_t *out_count, uint32_t *out_haz
     if (r3 != 0) return r3;
     if (r4 != 0) return r4;
     if (r5 != 0) return r5;
+    if (r6 != 0) return r6;
+    if (r7 != 0) return r7;
+    if (r8 != 0) return r8;
+    if (r9 != 0) return r9;
+    if (r10 != 0) return r10;
+    if (r11 != 0) return r11;
     return hz == 0 ? 0 : -EINVAL;
 }
 
@@ -647,6 +1111,7 @@ struct kiln_coll_ipc {
     kiln_gpu_buffer *nv_bounce;
     uint64_t nv_bounce_va;
     void *nv_bounce_cpu;
+    kiln_gpu_buffer *nv_peer_staging[KILN_COLL_MAX_RANKS]; /* [rank] is owned */
     kiln_kfd *kfd;
     kiln_kfd_queue *sdma_q;
     kiln_kfd_buffer *peer_staging[KILN_COLL_MAX_RANKS]; /* [rank] is owned */
@@ -956,6 +1421,7 @@ void kiln_coll_ipc_destroy(kiln_coll_ipc *ipc) {
     if (ipc->nv_bounce) kiln_gpu_buffer_free(ipc->nv_bounce);
     if (ipc->sdma_q) kiln_kfd_queue_destroy(ipc->sdma_q);
     for (uint32_t i = 0; i < KILN_COLL_MAX_RANKS; ++i) {
+        if (ipc->nv_peer_staging[i]) kiln_gpu_buffer_free(ipc->nv_peer_staging[i]);
         if (ipc->peer_staging[i]) kiln_kfd_buffer_free(ipc->peer_staging[i]);
     }
     if (ipc->kfd) kiln_kfd_close(ipc->kfd);
@@ -990,7 +1456,40 @@ int kiln_coll_ipc_init(kiln_gpu *gpu, uint32_t world_size, uint32_t rank,
     c->is_nvidia = (gpu && kiln_gpu_vendor(gpu) == KILN_GPU_VENDOR_NVIDIA) ? 1 : 0;
 
     int local_dmabuf_fd = -1;
-    if (gpu && !c->is_nvidia) {
+    if (gpu && c->is_nvidia) {
+        enum kiln_gpu_heap stg_heap = kiln_gpu_is_unified_memory(gpu)
+                                          ? KILN_GPU_HEAP_GTT
+                                          : KILN_GPU_HEAP_VRAM;
+        int ar = kiln_gpu_buffer_alloc(gpu, staging_bytes, stg_heap,
+                                       &c->nv_peer_staging[rank]);
+        if (ar != 0 && stg_heap == KILN_GPU_HEAP_VRAM) {
+            stg_heap = KILN_GPU_HEAP_GTT;
+            ar = kiln_gpu_buffer_alloc(gpu, staging_bytes, stg_heap,
+                                       &c->nv_peer_staging[rank]);
+        }
+        if (ar == 0) {
+            c->peer_vas[rank] = kiln_gpu_buffer_address(c->nv_peer_staging[rank]);
+            if (world_size > 1u) {
+                if (kiln_gpu_buffer_export_ipc_fd(c->nv_peer_staging[rank],
+                                                  &local_dmabuf_fd) != 0) {
+                    local_dmabuf_fd = -1;
+                    if (stg_heap == KILN_GPU_HEAP_VRAM) {
+                        kiln_gpu_buffer_free(c->nv_peer_staging[rank]);
+                        c->nv_peer_staging[rank] = NULL;
+                        c->peer_vas[rank] = 0ULL;
+                        if (kiln_gpu_buffer_alloc(gpu, staging_bytes, KILN_GPU_HEAP_GTT,
+                                                  &c->nv_peer_staging[rank]) == 0) {
+                            c->peer_vas[rank] = kiln_gpu_buffer_address(c->nv_peer_staging[rank]);
+                            if (kiln_gpu_buffer_export_ipc_fd(c->nv_peer_staging[rank],
+                                                              &local_dmabuf_fd) != 0) {
+                                local_dmabuf_fd = -1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if (gpu && !c->is_nvidia) {
         if (kiln_kfd_open(NULL, kiln_gpu_fd(gpu), &c->kfd) == 0) {
             if (kiln_kfd_buffer_alloc_vram(c->kfd, staging_bytes, &c->peer_staging[rank]) == 0) {
                 c->peer_vas[rank] = kiln_kfd_buffer_address(c->peer_staging[rank]);
@@ -1023,7 +1522,7 @@ int kiln_coll_ipc_init(kiln_gpu *gpu, uint32_t world_size, uint32_t rank,
         c->shm->magic = COLL_IPC_MAGIC;
         c->shm->version = COLL_IPC_VERSION;
         c->shm->world_size = 1u;
-        c->use_p2p = (c->peer_staging[0] != NULL) ? 1u : 0u;
+        c->use_p2p = (c->peer_staging[0] != NULL || c->nv_peer_staging[0] != NULL) ? 1u : 0u;
         if (c->is_nvidia) (void)ipc_nv_init_bounce(c);
         *out = c;
         return 0;
@@ -1208,17 +1707,43 @@ int kiln_coll_ipc_init(kiln_gpu *gpu, uint32_t world_size, uint32_t rank,
         (void)ipc_nv_init_bounce(c);
     }
 
-    /* Import all peers' HBM staging buffers via KFD DMABUF when available (AMD). */
-    uint32_t my_p2p = (!c->is_nvidia && c->kfd != NULL && c->peer_staging[rank] != NULL) ? 1u : 0u;
-    if (my_p2p) {
-        for (uint32_t p = 0u; p < world_size; ++p) {
-            if (p == rank) continue;
-            if (peer_dmabuf_fds[p] < 0) { my_p2p = 0u; break; }
-            if (kiln_kfd_buffer_import_dmabuf(c->kfd, peer_dmabuf_fds[p], &c->peer_staging[p]) != 0) {
-                my_p2p = 0u;
-                break;
+    /* Import all peers' staging buffers via NVRM/DMABUF (NVIDIA) or KFD DMABUF (AMD). */
+    uint32_t my_p2p = 0u;
+    if (c->is_nvidia) {
+        my_p2p = (c->gpu != NULL && c->nv_peer_staging[rank] != NULL) ? 1u : 0u;
+        if (my_p2p) {
+            for (uint32_t p = 0u; p < world_size; ++p) {
+                if (p == rank) continue;
+                if (peer_dmabuf_fds[p] < 0) { my_p2p = 0u; break; }
+                if (kiln_gpu_buffer_import_dmabuf(c->gpu, peer_dmabuf_fds[p],
+                                                  &c->nv_peer_staging[p]) != 0) {
+                    my_p2p = 0u;
+                    break;
+                }
+                c->peer_vas[p] = kiln_gpu_buffer_address(c->nv_peer_staging[p]);
             }
-            c->peer_vas[p] = kiln_kfd_buffer_address(c->peer_staging[p]);
+            if (!my_p2p) {
+                for (uint32_t p = 0u; p < world_size; ++p) {
+                    if (p != rank && c->nv_peer_staging[p]) {
+                        kiln_gpu_buffer_free(c->nv_peer_staging[p]);
+                        c->nv_peer_staging[p] = NULL;
+                        c->peer_vas[p] = 0ULL;
+                    }
+                }
+            }
+        }
+    } else {
+        my_p2p = (c->kfd != NULL && c->peer_staging[rank] != NULL) ? 1u : 0u;
+        if (my_p2p) {
+            for (uint32_t p = 0u; p < world_size; ++p) {
+                if (p == rank) continue;
+                if (peer_dmabuf_fds[p] < 0) { my_p2p = 0u; break; }
+                if (kiln_kfd_buffer_import_dmabuf(c->kfd, peer_dmabuf_fds[p], &c->peer_staging[p]) != 0) {
+                    my_p2p = 0u;
+                    break;
+                }
+                c->peer_vas[p] = kiln_kfd_buffer_address(c->peer_staging[p]);
+            }
         }
     }
     for (uint32_t p = 0u; p < world_size; ++p) {
@@ -1226,7 +1751,16 @@ int kiln_coll_ipc_init(kiln_gpu *gpu, uint32_t world_size, uint32_t rank,
     }
 
     uint32_t my_gpu_reduce = 0u;
-    if (my_p2p && !c->is_nvidia && c->gpu && kiln_kfd_gfx_version(c->kfd) == 90402u) {
+    if (my_p2p && c->is_nvidia && c->gpu) {
+        if (ipc_nv_load_ptx(c->gpu, k_nv_ipc_reduce_f32_parts, &c->co_f32) == 0 &&
+            ipc_nv_load_ptx(c->gpu, k_nv_ipc_reduce_f32_vec4_parts, &c->co_f32_vec4) == 0 &&
+            ipc_nv_load_ptx(c->gpu, k_nv_ipc_reduce_bf16_parts, &c->co_bf16) == 0 &&
+            ipc_nv_load_ptx(c->gpu, k_nv_ipc_reduce_bf16_vec8_parts, &c->co_bf16_vec8) == 0 &&
+            ipc_nv_load_ptx(c->gpu, k_nv_ipc_copy_u8_parts, &c->co_copy_u8) == 0 &&
+            ipc_nv_load_ptx(c->gpu, k_nv_ipc_gather_multi_vec4_parts, &c->co_gather_multi) == 0) {
+            my_gpu_reduce = 1u;
+        }
+    } else if (my_p2p && !c->is_nvidia && c->gpu && kiln_kfd_gfx_version(c->kfd) == 90402u) {
         char *f32_v4_src = ipc_join_parts(k_ipc_reduce_f32_vec4_parts);
         char *bf16_v8_src = ipc_join_parts(k_ipc_reduce_bf16_vec8_parts);
         if (f32_v4_src && bf16_v8_src &&
@@ -1394,6 +1928,8 @@ static int ipc_gpu_copy_bytes_ex(kiln_coll_ipc *c, uint64_t src_va,
                 };
                 rc = kiln_gpu_launch_kernel_async(c->gpu, c->co_copy_u8, &k, barrier);
             }
+        } else if (c->is_nvidia && c->gpu) {
+            rc = kiln_gpu_copy_va_async(c->gpu, dst_va, src_va, step);
         } else if (c->sdma_q && (step & 3ULL) == 0ULL && (src_va & 3ULL) == 0ULL && (dst_va & 3ULL) == 0ULL) {
             rc = kiln_kfd_sdma_copy_async(c->sdma_q, src_va, dst_va, (uint32_t)step);
         } else {
@@ -1457,10 +1993,12 @@ static int ipc_gpu_gather_multi_async(kiln_coll_ipc *c, uint32_t n_peers,
 
 static int ipc_gpu_sync(kiln_coll_ipc *c, uint32_t timeout_ms) {
     uint32_t tmo = timeout_ms ? timeout_ms : 10000u;
-    if (c->use_gpu_reduce) {
+    if (c->use_gpu_reduce || c->is_nvidia) {
         int r = kiln_gpu_flush(c->gpu);
         if (r != 0) return r;
-        return kiln_gpu_wait_idle(c->gpu, tmo);
+        r = kiln_gpu_wait_idle(c->gpu, tmo);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        return r;
     }
     if (c->sdma_q) return kiln_kfd_sdma_wait_idle(c->sdma_q, tmo);
     return 0;
@@ -1477,6 +2015,7 @@ int kiln_coll_ipc_allreduce_f32(kiln_coll_ipc *ipc,
     float scale = (op == KILN_COLL_MEAN) ? (1.0f / (float)ipc->world_size) : 1.0f;
 
     if (ipc->use_p2p && ipc->use_gpu_reduce && gpu_va != 0ULL) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         int r = kiln_gpu_wait_idle(ipc->gpu, timeout_ms ? timeout_ms : 10000u);
         if (r != 0) return r;
         const uint32_t W = ipc->world_size;
@@ -1641,6 +2180,7 @@ int kiln_coll_ipc_allreduce_bf16(kiln_coll_ipc *ipc,
     float scale = (op == KILN_COLL_MEAN) ? (1.0f / (float)ipc->world_size) : 1.0f;
 
     if (ipc->use_p2p && ipc->use_gpu_reduce && gpu_va != 0ULL) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         int r = kiln_gpu_wait_idle(ipc->gpu, timeout_ms ? timeout_ms : 10000u);
         if (r != 0) return r;
         const uint32_t W = ipc->world_size;
@@ -1833,6 +2373,7 @@ int kiln_coll_ipc_reduce_scatter_f32(kiln_coll_ipc *ipc,
     }
 
     if (ipc->use_p2p && ipc->use_gpu_reduce && in_va != 0ULL && (my_cnt == 0ULL || out_va != 0ULL)) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         int r = kiln_gpu_wait_idle(ipc->gpu, timeout_ms ? timeout_ms : 10000u);
         if (r != 0) return r;
         uint64_t chunk_elems = ipc->staging_bytes / sizeof(float);
@@ -1940,6 +2481,7 @@ int kiln_coll_ipc_allgather(kiln_coll_ipc *ipc,
     uint64_t my_len = byte_bounds[ipc->rank + 1u] - my_off;
 
     if (ipc->use_p2p && ipc->use_gpu_reduce && buf_va != 0ULL) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         int r = kiln_gpu_wait_idle(ipc->gpu, timeout_ms ? timeout_ms : 10000u);
         if (r != 0) return r;
         uint64_t chunk = ipc->staging_bytes;
@@ -2089,6 +2631,7 @@ int kiln_coll_ipc_alltoall_v(kiln_coll_ipc *ipc,
                    (so[W] == 0ULL || send_va != 0ULL) &&
                    (ro[W] == 0ULL || recv_va != 0ULL));
     if (use_gpu) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         r = kiln_gpu_wait_idle(ipc->gpu, timeout_ms ? timeout_ms : 10000u);
         if (r != 0) return r;
 

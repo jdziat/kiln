@@ -142,10 +142,14 @@ int kiln_gpu_buffer_alloc(kiln_gpu *gpu, uint64_t size,
  * the caller still closes the fd. */
 int kiln_gpu_buffer_import_dmabuf(kiln_gpu *gpu, int fd, kiln_gpu_buffer **out_buffer);
 /* Export a GPU buffer as a dma-buf file descriptor so another DRM device (or
- * process) can import it, for example with kiln_npu_buffer_import_fd. The
- * caller owns the returned fd and must close it. The buffer must outlive any
- * importer using the fd. */
+ * process) can import it, for example with kiln_npu_buffer_import_fd or
+ * GPUDirect RDMA (ibv_reg_dmabuf_mr). The caller owns the returned fd and
+ * must close it. The buffer must outlive any importer using the fd. */
 int kiln_gpu_buffer_export_dmabuf(kiln_gpu_buffer *buffer, int *out_fd);
+/* Export a GPU buffer as the optimal zero-copy cross-process GPU-to-GPU IPC
+ * file descriptor (DRM PRIME dma-buf on AMD; NVRM UNIX export fd on NVIDIA)
+ * importable by kiln_gpu_buffer_import_dmabuf() in a peer process. */
+int kiln_gpu_buffer_export_ipc_fd(kiln_gpu_buffer *buffer, int *out_fd);
 int kiln_gpu_buffer_map(kiln_gpu_buffer *buffer, void **out_address);
 int kiln_gpu_buffer_unmap(kiln_gpu_buffer *buffer);
 void kiln_gpu_buffer_free(kiln_gpu_buffer *buffer);

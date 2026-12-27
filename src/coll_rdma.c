@@ -1385,34 +1385,460 @@ int kiln_coll_net_ep_alltoall_v(kiln_coll_net *net,
     return 0;
 }
 
-int kiln_coll_net_allreduce_f32_gpu(kiln_coll_net *net, kiln_gpu_buffer *buf,
-                                    uint64_t count, enum kiln_coll_op op) {
+/* ---- GPUDirect RDMA (dma-buf MR) & VRAM_DEVICE Staging Helpers ---------- */
+
+struct rdma_gpu_mr_desc {
+    uint32_t valid;
+    uint32_t rkey;
+    uint64_t iova;
+};
+
+static int net_ctrl_allgather_descs(kiln_coll_net *net,
+                                    const struct rdma_gpu_mr_desc *local,
+                                    struct rdma_gpu_mr_desc *table) {
+    uint64_t deadline = net_now_ms() + net->timeout_ms;
+    table[net->rank] = *local;
+    for (uint32_t peer = 0; peer < net->world_size; ++peer) {
+        if (peer == net->rank) continue;
+        int fd = net->peer_fd[peer];
+        int r;
+        if (net->rank < peer) {
+            r = sock_send_all(fd, local, sizeof(*local), deadline);
+            if (r == 0) r = sock_recv_all(fd, &table[peer], sizeof(*local), deadline);
+        } else {
+            r = sock_recv_all(fd, &table[peer], sizeof(*local), deadline);
+            if (r == 0) r = sock_send_all(fd, local, sizeof(*local), deadline);
+        }
+        if (r != 0) return r;
+    }
+    return 0;
+}
+
+static int net_gpu_read_to_host(kiln_coll_net *net, kiln_gpu_buffer *buf,
+                                uint64_t byte_off, void *host_dst, size_t bytes) {
+    if (bytes == 0u) return 0;
+    void *ptr = NULL;
+    int r = kiln_gpu_buffer_map(buf, &ptr);
+    if (r == 0 && ptr != NULL) {
+        memcpy(host_dst, (const uint8_t *)ptr + byte_off, bytes);
+        return 0;
+    }
+    /* Fallback for unmappable VRAM_DEVICE buffers (e.g., discrete NVIDIA VRAM). */
+    if (!net->gpu) return r ? r : -ENOTSUP;
+    size_t chunk = (size_t)net->staging_bytes;
+    if (chunk == 0u || chunk > bytes) chunk = bytes;
+    chunk = (chunk + 4095u) & ~4095u;
+    kiln_gpu_buffer *stg = NULL;
+    r = kiln_gpu_buffer_alloc(net->gpu, (uint64_t)chunk, KILN_GPU_HEAP_GTT, &stg);
+    if (r != 0) return r;
+    void *stg_ptr = NULL;
+    r = kiln_gpu_buffer_map(stg, &stg_ptr);
+    if (r != 0 || !stg_ptr) {
+        kiln_gpu_buffer_free(stg);
+        return r ? r : -EIO;
+    }
+    for (size_t off = 0; off < bytes; off += chunk) {
+        size_t n = (bytes - off < chunk) ? (bytes - off) : chunk;
+        r = kiln_gpu_copy(net->gpu, stg, 0ULL, buf, byte_off + (uint64_t)off, (uint64_t)n);
+        if (r != 0) break;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        memcpy((uint8_t *)host_dst + off, stg_ptr, n);
+    }
+    kiln_gpu_buffer_free(stg);
+    return r;
+}
+
+static int net_gpu_write_from_host(kiln_coll_net *net, kiln_gpu_buffer *buf,
+                                   uint64_t byte_off, const void *host_src, size_t bytes) {
+    if (bytes == 0u) return 0;
+    void *ptr = NULL;
+    int r = kiln_gpu_buffer_map(buf, &ptr);
+    if (r == 0 && ptr != NULL) {
+        memcpy((uint8_t *)ptr + byte_off, host_src, bytes);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        return 0;
+    }
+    /* Fallback for unmappable VRAM_DEVICE buffers (e.g., discrete NVIDIA VRAM). */
+    if (!net->gpu) return r ? r : -ENOTSUP;
+    size_t chunk = (size_t)net->staging_bytes;
+    if (chunk == 0u || chunk > bytes) chunk = bytes;
+    chunk = (chunk + 4095u) & ~4095u;
+    kiln_gpu_buffer *stg = NULL;
+    r = kiln_gpu_buffer_alloc(net->gpu, (uint64_t)chunk, KILN_GPU_HEAP_GTT, &stg);
+    if (r != 0) return r;
+    void *stg_ptr = NULL;
+    r = kiln_gpu_buffer_map(stg, &stg_ptr);
+    if (r != 0 || !stg_ptr) {
+        kiln_gpu_buffer_free(stg);
+        return r ? r : -EIO;
+    }
+    for (size_t off = 0; off < bytes; off += chunk) {
+        size_t n = (bytes - off < chunk) ? (bytes - off) : chunk;
+        memcpy(stg_ptr, (const uint8_t *)host_src + off, n);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        r = kiln_gpu_copy(net->gpu, buf, byte_off + (uint64_t)off, stg, 0ULL, (uint64_t)n);
+        if (r != 0) break;
+    }
+    kiln_gpu_buffer_free(stg);
+    return r;
+}
+
+/* Direct GPU-VRAM send (via dmabuf MR) to peer's RDMA recv staging buffer. */
+static int net_rdma_exchange_send_mr(kiln_coll_net *net, uint32_t peer,
+                                     const struct kiln_ibv_mr *send_mr,
+                                     uint64_t send_iova, size_t send_len,
+                                     void *recv_buf, size_t recv_len) {
+    uint64_t deadline = net_now_ms() + net->timeout_ms;
+    size_t s_off = 0, r_off = 0;
+    size_t chunk = (size_t)net->staging_bytes;
+    while (s_off < send_len || r_off < recv_len) {
+        size_t sn = (send_len - s_off < chunk) ? (send_len - s_off) : chunk;
+        size_t rn = (recv_len - r_off < chunk) ? (recv_len - r_off) : chunk;
+
+        struct kiln_ibv_recv_wr rwr, *bad_rwr = NULL;
+        memset(&rwr, 0, sizeof(rwr));
+        rwr.wr_id = 0x2000ULL | (uint64_t)peer;
+        if (kiln_ibv_post_recv(net->qps[peer], &rwr, &bad_rwr) != 0) return -EIO;
+
+        uint8_t ready = 1;
+        int tr;
+        if (net->rank < peer) {
+            tr = sock_send_all(net->peer_fd[peer], &ready, 1, deadline);
+            if (tr == 0) tr = sock_recv_all(net->peer_fd[peer], &ready, 1, deadline);
+        } else {
+            tr = sock_recv_all(net->peer_fd[peer], &ready, 1, deadline);
+            if (tr == 0) tr = sock_send_all(net->peer_fd[peer], &ready, 1, deadline);
+        }
+        if (tr != 0) return tr;
+
+        struct kiln_ibv_sge sge;
+        sge.addr = send_iova + (uint64_t)s_off;
+        sge.length = (uint32_t)sn;
+        sge.lkey = send_mr->lkey;
+
+        struct kiln_ibv_send_wr swr, *bad_swr = NULL;
+        memset(&swr, 0, sizeof(swr));
+        swr.wr_id = 0x1000ULL | (uint64_t)peer;
+        swr.sg_list = sn ? &sge : NULL;
+        swr.num_sge = sn ? 1 : 0;
+        swr.opcode = KILN_IBV_WR_RDMA_WRITE_WITH_IMM;
+        swr.send_flags = KILN_IBV_SEND_SIGNALED;
+        swr.imm_data = htonl((uint32_t)sn);
+        swr.wr.rdma.remote_addr = net->remote_info[peer].remote_addr;
+        swr.wr.rdma.rkey = net->remote_info[peer].rkey;
+
+        if (kiln_ibv_post_send(net->qps[peer], &swr, &bad_swr) != 0) return -EIO;
+
+        int got_send = 0, got_recv = 0;
+        size_t peer_rn = 0;
+        while (!got_send || !got_recv) {
+            struct kiln_ibv_wc wc[4];
+            int nc = kiln_ibv_poll_cq(net->cq, 4, wc);
+            if (nc < 0) return -EIO;
+            for (int i = 0; i < nc; ++i) {
+                if (wc[i].status != KILN_IBV_WC_SUCCESS) return -EIO;
+                if (wc[i].wr_id == (0x1000ULL | (uint64_t)peer)) {
+                    got_send = 1;
+                } else if (wc[i].wr_id == (0x2000ULL | (uint64_t)peer)) {
+                    peer_rn = (size_t)ntohl(wc[i].imm_data);
+                    got_recv = 1;
+                }
+            }
+            if (net_now_ms() >= deadline) return -ETIMEDOUT;
+        }
+        if (peer_rn > rn || peer_rn > chunk) return -EMSGSIZE;
+        if (peer_rn > 0) memcpy((uint8_t *)recv_buf + r_off, net->recv_stg, peer_rn);
+        s_off += sn;
+        r_off += peer_rn;
+    }
+    return 0;
+}
+
+/* Direct GPU-VRAM to peer GPU-VRAM zero-copy RDMA exchange (AllGather phase). */
+static int net_rdma_exchange_gpu_to_gpu(kiln_coll_net *net, uint32_t peer,
+                                        const struct kiln_ibv_mr *local_mr,
+                                        uint64_t local_iova,
+                                        uint64_t remote_iova,
+                                        uint32_t remote_rkey,
+                                        size_t len) {
+    uint64_t deadline = net_now_ms() + net->timeout_ms;
+    size_t off = 0;
+    size_t chunk = (size_t)net->staging_bytes;
+    while (off < len) {
+        size_t sn = (len - off < chunk) ? (len - off) : chunk;
+
+        struct kiln_ibv_recv_wr rwr, *bad_rwr = NULL;
+        memset(&rwr, 0, sizeof(rwr));
+        rwr.wr_id = 0x2000ULL | (uint64_t)peer;
+        if (kiln_ibv_post_recv(net->qps[peer], &rwr, &bad_rwr) != 0) return -EIO;
+
+        uint8_t ready = 1;
+        int tr;
+        if (net->rank < peer) {
+            tr = sock_send_all(net->peer_fd[peer], &ready, 1, deadline);
+            if (tr == 0) tr = sock_recv_all(net->peer_fd[peer], &ready, 1, deadline);
+        } else {
+            tr = sock_recv_all(net->peer_fd[peer], &ready, 1, deadline);
+            if (tr == 0) tr = sock_send_all(net->peer_fd[peer], &ready, 1, deadline);
+        }
+        if (tr != 0) return tr;
+
+        struct kiln_ibv_sge sge;
+        sge.addr = local_iova + (uint64_t)off;
+        sge.length = (uint32_t)sn;
+        sge.lkey = local_mr->lkey;
+
+        struct kiln_ibv_send_wr swr, *bad_swr = NULL;
+        memset(&swr, 0, sizeof(swr));
+        swr.wr_id = 0x1000ULL | (uint64_t)peer;
+        swr.sg_list = &sge;
+        swr.num_sge = 1;
+        swr.opcode = KILN_IBV_WR_RDMA_WRITE_WITH_IMM;
+        swr.send_flags = KILN_IBV_SEND_SIGNALED;
+        swr.imm_data = htonl((uint32_t)sn);
+        swr.wr.rdma.remote_addr = remote_iova + (uint64_t)off;
+        swr.wr.rdma.rkey = remote_rkey;
+
+        if (kiln_ibv_post_send(net->qps[peer], &swr, &bad_swr) != 0) return -EIO;
+
+        int got_send = 0, got_recv = 0;
+        size_t peer_rn = 0;
+        while (!got_send || !got_recv) {
+            struct kiln_ibv_wc wc[4];
+            int nc = kiln_ibv_poll_cq(net->cq, 4, wc);
+            if (nc < 0) return -EIO;
+            for (int i = 0; i < nc; ++i) {
+                if (wc[i].status != KILN_IBV_WC_SUCCESS) return -EIO;
+                if (wc[i].wr_id == (0x1000ULL | (uint64_t)peer)) {
+                    got_send = 1;
+                } else if (wc[i].wr_id == (0x2000ULL | (uint64_t)peer)) {
+                    peer_rn = (size_t)ntohl(wc[i].imm_data);
+                    got_recv = 1;
+                }
+            }
+            if (net_now_ms() >= deadline) return -ETIMEDOUT;
+        }
+        if (peer_rn != sn) return -EMSGSIZE;
+        off += sn;
+    }
+    return 0;
+}
+
+static int net_allreduce_gpudirect(kiln_coll_net *net, kiln_gpu_buffer *buf,
+                                   const struct kiln_ibv_mr *gpu_mr,
+                                   const struct rdma_gpu_mr_desc *peer_descs,
+                                   uint64_t count, enum kiln_coll_op op,
+                                   int is_bf16) {
+    const uint32_t W = net->world_size;
+    const size_t elem_sz = is_bf16 ? sizeof(uint16_t) : sizeof(float);
+    const float scale = (op == KILN_COLL_MEAN) ? (1.0f / (float)W) : 1.0f;
+
+    uint64_t shard = count / W;
+    uint64_t main_cnt = shard * W;
+    if (shard > 0ULL) {
+        size_t shard_bytes = (size_t)shard * elem_sz;
+        uint8_t *gathered = malloc(shard_bytes * (size_t)W);
+        uint8_t *reduced = malloc(shard_bytes);
+        if (!gathered || !reduced) {
+            free(gathered);
+            free(reduced);
+            return -ENOMEM;
+        }
+
+        int r = net_gpu_read_to_host(net, buf, (uint64_t)net->rank * shard_bytes,
+                                     gathered + (size_t)net->rank * shard_bytes,
+                                     shard_bytes);
+        for (uint32_t peer = 0; r == 0 && peer < W; ++peer) {
+            if (peer == net->rank) continue;
+            r = net_rdma_exchange_send_mr(net, peer, gpu_mr,
+                                          (uint64_t)peer * shard_bytes, shard_bytes,
+                                          gathered + (size_t)peer * shard_bytes,
+                                          shard_bytes);
+        }
+        if (r == 0) {
+            if (!is_bf16) {
+                const float *gf = (const float *)gathered;
+                float *rf = (float *)reduced;
+                for (uint64_t i = 0; i < shard; ++i) {
+                    float acc = 0.0f;
+                    for (uint32_t rk = 0; rk < W; ++rk) {
+                        acc += gf[(size_t)rk * (size_t)shard + (size_t)i];
+                    }
+                    rf[i] = acc * scale;
+                }
+            } else {
+                const uint16_t *gb = (const uint16_t *)gathered;
+                uint16_t *rb = (uint16_t *)reduced;
+                for (uint64_t i = 0; i < shard; ++i) {
+                    float acc = 0.0f;
+                    for (uint32_t rk = 0; rk < W; ++rk) {
+                        acc += net_bf16_to_f32(gb[(size_t)rk * (size_t)shard + (size_t)i]);
+                    }
+                    rb[i] = net_f32_to_bf16_rn(acc * scale);
+                }
+            }
+            r = net_gpu_write_from_host(net, buf, (uint64_t)net->rank * shard_bytes,
+                                        reduced, shard_bytes);
+        }
+        free(gathered);
+        free(reduced);
+        if (r != 0) return r;
+
+        /* AllGather: zero-copy GPUDirect RDMA from local GPU VRAM to peer GPU VRAM. */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        for (uint32_t peer = 0; peer < W; ++peer) {
+            if (peer == net->rank) continue;
+            r = net_rdma_exchange_gpu_to_gpu(
+                net, peer, gpu_mr,
+                (uint64_t)net->rank * shard_bytes,
+                peer_descs[peer].iova + (uint64_t)net->rank * shard_bytes,
+                peer_descs[peer].rkey,
+                shard_bytes);
+            if (r != 0) return r;
+        }
+    }
+
+    uint64_t tail = count - main_cnt;
+    if (tail > 0ULL) {
+        size_t tail_bytes = (size_t)tail * elem_sz;
+        uint64_t tail_off = main_cnt * (uint64_t)elem_sz;
+        uint8_t *gathered = malloc(tail_bytes * (size_t)W);
+        uint8_t *reduced = malloc(tail_bytes);
+        if (!gathered || !reduced) {
+            free(gathered);
+            free(reduced);
+            return -ENOMEM;
+        }
+        int r = net_gpu_read_to_host(net, buf, tail_off,
+                                     gathered + (size_t)net->rank * tail_bytes,
+                                     tail_bytes);
+        for (uint32_t peer = 0; r == 0 && peer < W; ++peer) {
+            if (peer == net->rank) continue;
+            r = net_rdma_exchange_send_mr(net, peer, gpu_mr,
+                                          tail_off, tail_bytes,
+                                          gathered + (size_t)peer * tail_bytes,
+                                          tail_bytes);
+        }
+        if (r == 0) {
+            if (!is_bf16) {
+                const float *gf = (const float *)gathered;
+                float *rf = (float *)reduced;
+                for (uint64_t i = 0; i < tail; ++i) {
+                    float acc = 0.0f;
+                    for (uint32_t rk = 0; rk < W; ++rk) {
+                        acc += gf[(size_t)rk * (size_t)tail + (size_t)i];
+                    }
+                    rf[i] = acc * scale;
+                }
+            } else {
+                const uint16_t *gb = (const uint16_t *)gathered;
+                uint16_t *rb = (uint16_t *)reduced;
+                for (uint64_t i = 0; i < tail; ++i) {
+                    float acc = 0.0f;
+                    for (uint32_t rk = 0; rk < W; ++rk) {
+                        acc += net_bf16_to_f32(gb[(size_t)rk * (size_t)tail + (size_t)i]);
+                    }
+                    rb[i] = net_f32_to_bf16_rn(acc * scale);
+                }
+            }
+            r = net_gpu_write_from_host(net, buf, tail_off, reduced, tail_bytes);
+        }
+        free(gathered);
+        free(reduced);
+        if (r != 0) return r;
+    }
+    return 0;
+}
+
+static int net_allreduce_gpu_common(kiln_coll_net *net, kiln_gpu_buffer *buf,
+                                    uint64_t count, enum kiln_coll_op op,
+                                    int is_bf16) {
     if (!net || !buf) return -EINVAL;
-    if (count == 0 || net->world_size == 1u) return 0;
-    if (kiln_gpu_buffer_size(buf) < count * sizeof(float)) return -EINVAL;
+    if (count == 0ULL || net->world_size == 1u) return 0;
+    size_t elem_sz = is_bf16 ? sizeof(uint16_t) : sizeof(float);
+    if (count > UINT64_MAX / (uint64_t)elem_sz) return -EOVERFLOW;
+    uint64_t nbytes = count * (uint64_t)elem_sz;
+    if (kiln_gpu_buffer_size(buf) < nbytes) return -EINVAL;
+
     if (net->gpu) {
         int r = kiln_gpu_flush(net->gpu);
         if (r == 0) r = kiln_gpu_wait_idle(net->gpu, net->timeout_ms);
         if (r != 0) return r;
     }
+
+    /* GPUDirect RDMA fast path: export genuine dma-buf fd and register via
+     * ibv_reg_dmabuf_mr() when RDMA + dmabuf support are active on all ranks. */
+    if (kiln_coll_net_has_dmabuf_rdma(net)) {
+        struct kiln_ibv_mr *gpu_mr = NULL;
+        int dmabuf_fd = -1;
+        if (kiln_gpu_buffer_export_dmabuf(buf, &dmabuf_fd) == 0 && dmabuf_fd >= 0) {
+            int access = KILN_IBV_ACCESS_LOCAL_WRITE |
+                         KILN_IBV_ACCESS_REMOTE_WRITE |
+                         KILN_IBV_ACCESS_REMOTE_READ;
+            gpu_mr = net->ibv.reg_dmabuf_mr(net->pd, 0ULL, (size_t)nbytes, 0ULL,
+                                            dmabuf_fd, access);
+            close(dmabuf_fd);
+            dmabuf_fd = -1;
+        }
+
+        struct rdma_gpu_mr_desc my_desc;
+        memset(&my_desc, 0, sizeof(my_desc));
+        if (gpu_mr) {
+            my_desc.valid = 1u;
+            my_desc.rkey = gpu_mr->rkey;
+            my_desc.iova = 0ULL;
+        }
+        struct rdma_gpu_mr_desc peer_descs[KILN_COLL_NET_MAX_RANKS];
+        memset(peer_descs, 0, sizeof(peer_descs));
+        int ex_rc = net_ctrl_allgather_descs(net, &my_desc, peer_descs);
+        int all_gpu_mr = (ex_rc == 0 && gpu_mr != NULL);
+        if (all_gpu_mr) {
+            for (uint32_t rk = 0; rk < net->world_size; ++rk) {
+                if (!peer_descs[rk].valid) { all_gpu_mr = 0; break; }
+            }
+        }
+        if (all_gpu_mr) {
+            int grc = net_allreduce_gpudirect(net, buf, gpu_mr, peer_descs,
+                                              count, op, is_bf16);
+            net->ibv.dereg_mr(gpu_mr);
+            return grc;
+        }
+        if (gpu_mr) {
+            net->ibv.dereg_mr(gpu_mr);
+        }
+        if (ex_rc != 0) return ex_rc;
+    }
+
+    /* Host-mapped staging fallback (direct map on unified memory/GTT/BAR1, or
+     * kiln_gpu_copy via GTT staging for unmappable VRAM_DEVICE buffers). */
     void *ptr = NULL;
     int r = kiln_gpu_buffer_map(buf, &ptr);
-    if (r != 0 || !ptr) return r ? r : -ENOTSUP;
-    return kiln_coll_net_allreduce_f32(net, ptr, count, op);
+    if (r == 0 && ptr != NULL) {
+        return is_bf16 ? kiln_coll_net_allreduce_bf16(net, ptr, count, op)
+                       : kiln_coll_net_allreduce_f32(net, ptr, count, op);
+    }
+    if (!net->gpu) return r ? r : -ENOTSUP;
+
+    void *host_tmp = malloc((size_t)nbytes);
+    if (!host_tmp) return -ENOMEM;
+    r = net_gpu_read_to_host(net, buf, 0ULL, host_tmp, (size_t)nbytes);
+    if (r == 0) {
+        r = is_bf16 ? kiln_coll_net_allreduce_bf16(net, host_tmp, count, op)
+                    : kiln_coll_net_allreduce_f32(net, host_tmp, count, op);
+    }
+    if (r == 0) {
+        r = net_gpu_write_from_host(net, buf, 0ULL, host_tmp, (size_t)nbytes);
+    }
+    free(host_tmp);
+    return r;
+}
+
+int kiln_coll_net_allreduce_f32_gpu(kiln_coll_net *net, kiln_gpu_buffer *buf,
+                                    uint64_t count, enum kiln_coll_op op) {
+    return net_allreduce_gpu_common(net, buf, count, op, 0);
 }
 
 int kiln_coll_net_allreduce_bf16_gpu(kiln_coll_net *net, kiln_gpu_buffer *buf,
                                      uint64_t count, enum kiln_coll_op op) {
-    if (!net || !buf) return -EINVAL;
-    if (count == 0 || net->world_size == 1u) return 0;
-    if (kiln_gpu_buffer_size(buf) < count * sizeof(uint16_t)) return -EINVAL;
-    if (net->gpu) {
-        int r = kiln_gpu_flush(net->gpu);
-        if (r == 0) r = kiln_gpu_wait_idle(net->gpu, net->timeout_ms);
-        if (r != 0) return r;
-    }
-    void *ptr = NULL;
-    int r = kiln_gpu_buffer_map(buf, &ptr);
-    if (r != 0 || !ptr) return r ? r : -ENOTSUP;
-    return kiln_coll_net_allreduce_bf16(net, ptr, count, op);
+    return net_allreduce_gpu_common(net, buf, count, op, 1);
 }

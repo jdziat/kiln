@@ -270,3 +270,30 @@ Measured on Strix Halo (Radeon 8060S, 128 GB unified LPDDR5X-8000) with `llama-b
 - **Where mid-graph CPU+GPU splitting loses:** We explicitly benchmarked splitting prefill tokens concurrently across the 16 Zen 5 AVX-512 CPU cores and GFX1151 GPU WMMA over coherent GTT. On Qwen3.5-35B-A3B `Q8_0` (`1,216 → 786 t/s`), mid-graph splitting regressed significantly because draining the async GPU queue per layer introduces idle bubbles and both engines contend for the same 256 GB/s LPDDR5X bus while GPU WMMA delivers ~25× higher compute throughput per layer. Keeping compute graphs purely on GPU over zero-copy GTT is strictly faster.
 
 See [Hardware Validation](hardware-validation.md) for the complete device bring-up and test matrix across CTest targets.
+
+## 5. NVIDIA Blackwell (`sm_120`, 2× RTX PRO 6000 Server Edition) Multi-GPU Collectives, Zero-Copy IPC & Idle-GPU Shootout
+
+Measured live on an idle **2× NVIDIA RTX PRO 6000 Blackwell Server Edition** host (`sm_120`, 188 SMs, 96 GiB GDDR7 ECC per GPU, Driver `610.57.04`, PCIe Gen5 ×16 `NODE` topology, zero `libcuda.so`, zero NCCL) against raw CUDA `12.8` P2P ceilings and recorded RTX PRO 6000 PyTorch `2.10.0+cu128` baselines.
+
+### 2× RTX PRO 6000 Blackwell Multi-GPU Collectives, Cross-Process Zero-Copy IPC & 2× DP Training
+
+| Workload (`2× RTX PRO 6000 S`, Pure C11) | Payload / Config | Measured Result | Notes |
+| --- | --- | ---: | --- |
+| **Raw CUDA P2P Bidir ceiling** | `64 MiB` (`cudaMemcpyPeerAsync`) | `38.38 GB/s` / dir (`76.76 GB/s` agg) | Hardware PCIe Gen5 reference |
+| **`kiln_coll_allreduce_f32_p2p` (CE-Push + Local Reduce)** | `16 MiB` (`coll-live`) | **`448.9 µs`** (**`37.38 GB/s`** busbw) | **97.4% of CUDA bidir ceiling** (up `17.0×` from `2.20 GB/s`) |
+| **`kiln_coll_ipc_allreduce_f32` (2-proc cross-GPU VRAM)** | `4 MiB` (`coll-ipc`) | **`21.21 GB/s`** algbw / busbw | Zero-copy NVRM `EXPORT_OBJECTS_TO_FD` (`use_p2p=1`, `use_gpu_reduce=1`) |
+| **`kiln_gpu_buffer_export_dmabuf` (GPUDirect RDMA)** | `VRAM_DEVICE` on both GPUs | **`ok`** (`NV_ESC_EXPORT_TO_DMABUF_FD`) | Genuine Linux `dma-buf` fd + `mlx5_1` HCA detected |
+| **2× DP E2E Training + QAT + RLVR (`ops-train-e2e`)** | 40-step Transformer-MoE+LoRA + 10-step QAT + 8-step RLVR | **`2,575.9 ms`** (loss `4.28 → 0.35`, `12.11×` drop) | **`18/18` params bit-identical** across both Blackwell GPUs |
+
+### Idle-GPU Blackwell Shootout (`kiln-nv-shootout`, Zero `libcuda.so`)
+
+| Model / Benchmark (`RTX PRO 6000 S`, Idle) | Metric | `kiln` (QMDv5 Graph) | PyTorch `2.10+cu128` | Ratio |
+| --- | --- | ---: | ---: | ---: |
+| **CUBIN Disk Cache Startup** | Cold JIT → Warm Hit | `10.79 ms` → **`0.29 ms`** | — | **36.87×** |
+| **Muse-1.5-30B** (52L Dense, Fused BF16 FFN) | `tg128` No-MTP / MTP-3 / MTP-4 | **`28.2`** / **`82.1`** / **`91.2` tok/s** | `27.7` / `79.2` / `87.5` | **1.02×–1.04×** |
+| **Qwen4-35B-A3B** (40L, 256E k=8, BF16) | `tg128` No-MTP / MTP-3 / MTP-4 | **`461.6`** / **`829.1`** / **`491.8` tok/s** | `338.9` / `369.5` / `377.0` | **1.30×–2.24×** |
+| **NemoChonk-95B-A7B** (40L, 512E k=10, BF16) | `tg128` No-MTP / MTP-3 / MTP-4 | **`233.9`** / **`170.4`** / **`156.1` tok/s** | `208.3` / `168.3` / `157.7` | **0.99×–1.12×** |
+| **NemoChonk-95B-A7B** (Native Blackwell MXFP4 BF16-IO) | `pp1024` / MTP-3 / MTP-4 | **`8,947.3`** / **`252.6`** / **`263.3` tok/s** | `5,734.8` / `168.3` / `157.7` (BF16) | **1.50×–1.67×** |
+| **Inkling-2-Mini** (48L, 128E k=8, BF16) | `tg128` No-MTP / MTP-3 / MTP-4 | **`354.3`** / **`306.7`** / **`301.4` tok/s** | `207.2` / `243.3` / `236.1` | **1.26×–1.71×** |
+| **FP8 E4M3 Small-M Decode** (`NV_FAST_FP8_SMALL_M`) | NemoChonk `tg1` / Muse `tg4` | **`12.59 µs`** (**3,000 GB/s**) / **`92.26 µs`** (**1,443 GB/s**) | — | **19/19** verify PASS |
+| **SwiGLU BF16** (`1024×19968`) | 128-bit vectorized | **`20.36 µs`** (**6,025 GB/s**) | `71.53 µs` | **3.51×** |
