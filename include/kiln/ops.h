@@ -1088,6 +1088,237 @@ struct kiln_ops_gdn_hh_bwd_desc {
 int kiln_ops_gdn_householder_bwd(kiln_ops_ctx *ctx,
                                    const struct kiln_ops_gdn_hh_bwd_desc *desc);
 
+/* ---- 9. Extreme Compressed KV-Cache Primitives (Module 7) -------------- *
+ *  A. TurboQuant / PolarQuant + 1-bit QJL (Google Research, ICLR 2026)     *
+ *     Bit-exact with salamander-turboquant-qjl (SplitMix64 signs, FWHT,    *
+ *     Gaussian Lloyd-Max 2/3-bit centroids, 1-bit QJL residual sketch,     *
+ *     and in-kernel DuoAttention streaming/retrieval head dispatch).       *
+ *  B. OSCAR (Together AI, ICLR 2026)                                       *
+ *     Offline Spectral Covariance-Aware Orthogonal Rotation (R_K, R_V) +   *
+ *     clipped 2-bit INT2 KV packing (36 B/vec @ d=128 = 2.25 bpw, 7.1x) +  *
+ *     exact FP16 sink & recent window protection + fused INT2 decode.      *
+ *  C. 2KB Token / KVBits (Bicsi, Dec 2026)                                 *
+ *     Shared cross-layer INT4 latent code (32-elem blocks = 18 B, e.g.     *
+ *     112 blocks = 2,016 B < 2 KB/token across all layers = 64-72x) with   *
+ *     cyclic sector sharding + direct code-space attention (folds W_K into *
+ *     q_code, accumulates z_code, projects W_V^T once; zero BF16 unpack).  */
+
+static inline uint64_t kiln_kv_splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+static inline uint16_t kiln_kv_f32_to_fp16(float f) {
+    uint32_t bits = kiln_opt_f2u(f);
+    uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);
+    uint32_t exp  = (bits >> 23) & 0xffu;
+    uint32_t mant = bits & 0x007fffffu;
+    if (exp == 255u) {
+        return mant == 0u ? (uint16_t)(sign | 0x7c00u)
+                          : (uint16_t)(sign | 0x7e00u | (uint16_t)(mant >> 13));
+    }
+    int32_t nexp = (int32_t)exp - 127 + 15;
+    if (nexp >= 31) return (uint16_t)(sign | 0x7bffu);
+    if (nexp <= 0) {
+        if (nexp < -10) return sign;
+        uint32_t fm = mant | 0x00800000u;
+        uint32_t sh = (uint32_t)(14 - nexp);
+        uint32_t half_lsb = 1u << (sh - 1u);
+        uint32_t rem = fm & ((1u << sh) - 1u);
+        uint32_t res = fm >> sh;
+        if (rem > half_lsb || (rem == half_lsb && (res & 1u))) ++res;
+        return (uint16_t)(sign | (uint16_t)res);
+    }
+    uint32_t rm = mant >> 13;
+    uint32_t rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (rm & 1u))) {
+        if (++rm == 0x0400u) {
+            rm = 0u;
+            if (nexp + 1 >= 31) return (uint16_t)(sign | 0x7bffu);
+            return (uint16_t)(sign | (uint16_t)((nexp + 1) << 10));
+        }
+    }
+    return (uint16_t)(sign | (uint16_t)(nexp << 10) | (uint16_t)rm);
+}
+
+static inline float kiln_kv_fp16_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp  = (h >> 10) & 0x1fu;
+    uint32_t mant = h & 0x03ffu;
+    uint32_t bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            int32_t e = -14;
+            while ((mant & 0x0400u) == 0u) { mant <<= 1; --e; }
+            mant &= 0x03ffu;
+            bits = sign | ((uint32_t)(e + 127) << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    return kiln_opt_u2f(bits);
+}
+
+static inline size_t kiln_kv_tq_qjl_vec_bytes(uint32_t d, uint32_t bits, bool with_qjl) {
+    if ((d != 64u && d != 128u && d != 256u) || (bits != 2u && bits != 3u)) return 0u;
+    size_t idx_b  = (bits == 2u) ? (size_t)(d / 4u) : (size_t)((d * 3u) / 8u);
+    size_t qjl_b  = with_qjl ? (size_t)(d / 8u) : 0u;
+    size_t meta_b = with_qjl ? 4u : 2u;
+    return meta_b + idx_b + qjl_b;
+}
+
+static inline size_t kiln_kv_oscar_vec_bytes(uint32_t d) {
+    if (d == 0u || (d & 3u) != 0u) return 0u;
+    return 4u + (size_t)(d / 4u); /* FP16 scale + FP16 zero + packed INT2 */
+}
+
+static inline size_t kiln_kv_2kb_token_bytes(uint32_t d_lat) {
+    if (d_lat == 0u || (d_lat & 31u) != 0u) return 0u;
+    return (size_t)(d_lat / 32u) * 18u; /* 18 B per 32-elem INT4+FP16 block */
+}
+
+/* Host reference helpers for offline verification & CPU fallback */
+int kiln_kv_tq_qjl_pack_cpu(const float *x, uint32_t d, uint32_t bits, bool with_qjl,
+                            uint64_t rot_seed, uint64_t jl_seed, uint8_t *dst);
+float kiln_kv_tq_qjl_dot_cpu(const float *q, const uint8_t *packed_k, uint32_t d,
+                             uint32_t bits, bool with_qjl,
+                             uint64_t rot_seed, uint64_t jl_seed);
+int kiln_kv_oscar_pack_cpu(const float *x, const float *rot_mat, uint32_t d,
+                           float clip_sigma, uint8_t *dst);
+int kiln_kv_oscar_decode_cpu(const float *q, const uint8_t *k_packed,
+                             const uint8_t *v_packed, const float *rot_k,
+                             const float *rot_v, const uint16_t *k_exact_fp16,
+                             const uint16_t *v_exact_fp16, float *out,
+                             uint32_t n_head_q, uint32_t n_head_kv,
+                             uint32_t n_kv, uint32_t d, float scale,
+                             uint32_t n_sink, uint32_t n_recent);
+int kiln_kv_2kb_encode_cpu(const float *z_lat, uint32_t d_lat, uint8_t *dst);
+int kiln_kv_2kb_decode_cpu(const float *q, const uint8_t *codes_packed,
+                           const float *wk_dec, const float *wv_dec,
+                           const uint16_t *k_exact_fp16,
+                           const uint16_t *v_exact_fp16, float *out,
+                           uint32_t n_head_q, uint32_t n_head_kv,
+                           uint32_t n_kv, uint32_t d_head, uint32_t d_lat,
+                           uint32_t slice_block_off, uint32_t slice_blocks,
+                           float scale, uint32_t n_sink, uint32_t n_recent);
+
+/* A. TurboQuant / PolarQuant + 1-bit QJL GPU Ops (CDNA3) */
+struct kiln_ops_kv_tq_qjl_pack_desc {
+    const kiln_gpu_buffer *src_f32;   /* [n_tokens, n_head_kv, d] F32 */
+    kiln_gpu_buffer *dst_packed;      /* [n_head_kv, n_tokens, vec_bytes] U8 */
+    uint32_t n_tokens;
+    uint32_t n_head_kv;
+    uint32_t d;                       /* 64, 128, or 256 */
+    uint32_t bits;                    /* 2 or 3 */
+    bool with_qjl;
+    uint64_t rot_seed;
+    uint64_t jl_seed;
+};
+
+int kiln_ops_kv_tq_qjl_pack(kiln_ops_ctx *ctx,
+                            const struct kiln_ops_kv_tq_qjl_pack_desc *desc);
+
+struct kiln_ops_kv_tq_qjl_decode_desc {
+    const kiln_gpu_buffer *q_f32;              /* [n_head_q, d] F32 */
+    const kiln_gpu_buffer *k_packed;           /* [n_head_kv, n_kv, k_stride] U8 */
+    const kiln_gpu_buffer *v_packed;           /* [n_head_kv, n_kv, v_stride] U8 (or NULL if v_fp16) */
+    const kiln_gpu_buffer *v_fp16;             /* optional [n_head_kv, n_kv, d] FP16 */
+    const kiln_gpu_buffer *duo_is_streaming;   /* optional [n_head_kv] U8 */
+    kiln_gpu_buffer *out_f32;                  /* [n_head_q, d] F32 */
+    uint32_t n_head_q;
+    uint32_t n_head_kv;
+    uint32_t n_kv;
+    uint32_t d;                                /* 64, 128, or 256 */
+    uint32_t k_bits;                           /* 2 or 3 */
+    uint32_t v_bits;                           /* 2 or 3 */
+    bool k_with_qjl;
+    bool v_with_qjl;
+    float scale;
+    uint64_t rot_seed;
+    uint64_t jl_seed;
+    uint32_t duo_sink_len;
+    uint32_t duo_window_len;
+};
+
+int kiln_ops_kv_tq_qjl_decode(kiln_ops_ctx *ctx,
+                              const struct kiln_ops_kv_tq_qjl_decode_desc *desc);
+
+/* B. OSCAR Covariance-Aware Orthogonal Rotation + INT2 KV GPU Ops (CDNA3) */
+struct kiln_ops_kv_oscar_pack_desc {
+    const kiln_gpu_buffer *src_f32;   /* [n_tokens, n_head_kv, d] F32 */
+    const kiln_gpu_buffer *rot_f32;   /* [n_head_kv, d, d] F32 orthogonal matrix */
+    kiln_gpu_buffer *dst_packed;      /* [n_head_kv, n_tokens, 4 + d/4] U8 */
+    uint32_t n_tokens;
+    uint32_t n_head_kv;
+    uint32_t d;                       /* 64, 128, or 256 */
+    float clip_sigma;                 /* <= 0 uses exact min/max; e.g. 2.15f for Gaussian clip */
+};
+
+int kiln_ops_kv_oscar_pack(kiln_ops_ctx *ctx,
+                           const struct kiln_ops_kv_oscar_pack_desc *desc);
+
+struct kiln_ops_kv_oscar_decode_desc {
+    const kiln_gpu_buffer *q_f32;        /* [n_head_q, d] F32 */
+    const kiln_gpu_buffer *k_packed;     /* [n_head_kv, n_kv, 4 + d/4] U8 */
+    const kiln_gpu_buffer *v_packed;     /* [n_head_kv, n_kv, 4 + d/4] U8 */
+    const kiln_gpu_buffer *rot_k_f32;    /* [n_head_kv, d, d] F32 */
+    const kiln_gpu_buffer *rot_v_f32;    /* [n_head_kv, d, d] F32 */
+    const kiln_gpu_buffer *k_exact_fp16; /* optional [n_head_kv, n_kv, d] FP16 for sink/recent */
+    const kiln_gpu_buffer *v_exact_fp16; /* optional [n_head_kv, n_kv, d] FP16 for sink/recent */
+    kiln_gpu_buffer *out_f32;            /* [n_head_q, d] F32 */
+    uint32_t n_head_q;
+    uint32_t n_head_kv;
+    uint32_t n_kv;
+    uint32_t d;                          /* 64, 128, or 256 */
+    float scale;
+    uint32_t n_sink;                     /* exact FP16 sink prefix tokens */
+    uint32_t n_recent;                   /* exact FP16 recent tail tokens */
+};
+
+int kiln_ops_kv_oscar_decode(kiln_ops_ctx *ctx,
+                             const struct kiln_ops_kv_oscar_decode_desc *desc);
+
+/* C. 2KB Token (Shared Cross-Layer INT4 Code-Space Attention) GPU Ops (CDNA3) */
+struct kiln_ops_kv_2kb_encode_desc {
+    const kiln_gpu_buffer *z_lat_f32;    /* [n_tokens, d_lat] F32 latent projections */
+    kiln_gpu_buffer *dst_codes;          /* [n_tokens, (d_lat/32)*18] U8 packed INT4+FP16 */
+    uint32_t n_tokens;
+    uint32_t d_lat;                      /* multiple of 32 (e.g. 3584 -> 2016 B < 2 KB/tok) */
+};
+
+int kiln_ops_kv_2kb_encode(kiln_ops_ctx *ctx,
+                           const struct kiln_ops_kv_2kb_encode_desc *desc);
+
+struct kiln_ops_kv_2kb_decode_desc {
+    const kiln_gpu_buffer *q_f32;        /* [n_head_q, d_head] F32 */
+    const kiln_gpu_buffer *codes_packed; /* [n_kv, (d_lat/32)*18] U8 shared cross-layer codes */
+    const kiln_gpu_buffer *wk_dec_f32;   /* [n_head_kv, d_slice, d_head] F32 linear K decoder */
+    const kiln_gpu_buffer *wv_dec_f32;   /* [n_head_kv, d_slice, d_head] F32 linear V decoder */
+    const kiln_gpu_buffer *k_exact_fp16; /* optional [n_head_kv, n_kv, d_head] FP16 sink/recent */
+    const kiln_gpu_buffer *v_exact_fp16; /* optional [n_head_kv, n_kv, d_head] FP16 sink/recent */
+    kiln_gpu_buffer *scratch_f32;        /* [n_head_q, 2 * d_slice] F32 (q_code + z_code) */
+    kiln_gpu_buffer *out_f32;            /* [n_head_q, d_head] F32 */
+    uint32_t n_head_q;
+    uint32_t n_head_kv;
+    uint32_t n_kv;
+    uint32_t d_head;                     /* e.g. 64 or 128 */
+    uint32_t d_lat;                      /* total shared latent dim, multiple of 32 */
+    uint32_t slice_block_off;            /* cyclic sector start block for this layer */
+    uint32_t slice_blocks;               /* blocks read by this layer (d_slice = slice_blocks * 32) */
+    float scale;
+    uint32_t n_sink;
+    uint32_t n_recent;
+};
+
+int kiln_ops_kv_2kb_decode(kiln_ops_ctx *ctx,
+                           const struct kiln_ops_kv_2kb_decode_desc *desc);
+
 #ifdef __cplusplus
 }
 #endif

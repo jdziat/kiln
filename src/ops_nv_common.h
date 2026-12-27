@@ -172,6 +172,7 @@ const char *ops_nv_attn_norm_kernel_src(enum kiln_ops_kid kid, char **owned_out)
 const char *ops_nv_opt_kernel_src(enum kiln_ops_kid kid, char **owned_out);
 const char *ops_nv_qat_rlvr_kernel_src(enum kiln_ops_kid kid, char **owned_out);
 const char *ops_nv_v3_advanced_kernel_src(enum kiln_ops_kid kid, char **owned_out);
+const char *ops_nv_kv_compress_kernel_src(enum kiln_ops_kid kid, char **owned_out);
 const char *ops_nv_fast_kernel_src(enum kiln_nv_fast_kid fkid, char **owned_out);
 
 #endif /* KILN_OPS_NV_COMMON_H */
