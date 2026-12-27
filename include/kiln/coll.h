@@ -6,8 +6,9 @@
  * and multi-GPU KFD systems. Uses peer-mapped HBM staging buffers, full-duplex
  * KFD SDMA_XGMI queues, and deterministic rank-order CDNA3 reduction kernels.
  *
- * Pure ISO C11 with zero external runtime dependencies. All functions return
- * zero on success or a negative errno value. */
+ * Pure ISO C11 with zero external runtime dependencies. Functions return
+ * zero on success or a negative errno value, except boolean capability
+ * predicates (*_has_*) which return 1 if available and 0 otherwise. */
 #ifndef KILN_COLL_H
 #define KILN_COLL_H
 

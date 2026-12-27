@@ -109,6 +109,24 @@ static struct nv_global_state g_nv = {
     .host_obj_enum = 0x1000u
 };
 
+static pthread_once_t g_nv_atfork_once = PTHREAD_ONCE_INIT;
+
+static void nv_atfork_prepare(void) {
+    pthread_mutex_lock(&g_nv.mu);
+}
+
+static void nv_atfork_parent(void) {
+    pthread_mutex_unlock(&g_nv.mu);
+}
+
+static void nv_atfork_child(void) {
+    pthread_mutex_unlock(&g_nv.mu);
+}
+
+static void nv_register_atfork(void) {
+    (void)pthread_atfork(nv_atfork_prepare, nv_atfork_parent, nv_atfork_child);
+}
+
 static int nv_debug_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -188,6 +206,7 @@ static uint64_t alloc_uvm_va(uint64_t size, uint64_t align, int force_low) {
 }
 
 static int nv_global_init(void) {
+    (void)pthread_once(&g_nv_atfork_once, nv_register_atfork);
     pid_t pid = getpid();
     pthread_mutex_lock(&g_nv.mu);
     if (g_nv.initialized && g_nv.init_pid == pid) {
@@ -1884,12 +1903,17 @@ int kiln_nv_graph_replay(kiln_nv_gpu *nv, const kiln_nv_graph *g) {
     if (rc) return rc;
 
     /* Guard against back-to-back replays overwriting the tail QMD's release
-     * semaphore payload while the previous replay is still in flight. */
+     * semaphore payload while an earlier replay is still in flight. Drain to
+     * compute_timeline rather than only last_sem_val so interleaved barrier=0
+     * launches on the shared semaphore cannot mask an in-flight graph tail. */
     if (g->replay_state && g->replay_state->last_sem_val > 0u) {
+        uint64_t wait_val = nv->compute_timeline;
+        if (wait_val < g->replay_state->last_sem_val)
+            wait_val = g->replay_state->last_sem_val;
         volatile uint64_t *csem = (volatile uint64_t *)nv->sem_bo->cpu_addr;
-        if (__atomic_load_n(csem, __ATOMIC_ACQUIRE) < g->replay_state->last_sem_val) {
+        if (__atomic_load_n(csem, __ATOMIC_ACQUIRE) < wait_val) {
             nv_ring_kick(nv, &nv->compute_ch);
-            rc = nv_sem_wait64(csem, g->replay_state->last_sem_val, NV_DEFAULT_WAIT_MS);
+            rc = nv_sem_wait64(csem, wait_val, NV_DEFAULT_WAIT_MS);
             if (rc) return rc;
         }
     }
@@ -1920,10 +1944,13 @@ void kiln_nv_graph_destroy(kiln_nv_graph *g) {
     if (g->nv && g->nv->capturing_graph == g) g->nv->capturing_graph = NULL;
     if (g->nv && g->nv->channels_ready && g->nv->sem_bo && g->nv->sem_bo->cpu_addr &&
         g->replay_state && g->replay_state->last_sem_val > 0u) {
+        uint64_t wait_val = g->nv->compute_timeline;
+        if (wait_val < g->replay_state->last_sem_val)
+            wait_val = g->replay_state->last_sem_val;
         volatile uint64_t *csem = (volatile uint64_t *)g->nv->sem_bo->cpu_addr;
-        if (__atomic_load_n(csem, __ATOMIC_ACQUIRE) < g->replay_state->last_sem_val) {
+        if (__atomic_load_n(csem, __ATOMIC_ACQUIRE) < wait_val) {
             nv_ring_kick(g->nv, &g->nv->compute_ch);
-            (void)nv_sem_wait64(csem, g->replay_state->last_sem_val, 2000u);
+            (void)nv_sem_wait64(csem, wait_val, 2000u);
         }
     }
     if (g->gpu_buf) kiln_nv_buffer_free(g->gpu_buf);

@@ -838,6 +838,48 @@ static void cubin_cache_driver_tag(char *out, size_t out_sz) {
     fclose(f);
 }
 
+static void cubin_cache_compiler_tag(char *out, size_t out_sz) {
+    static char cached[64] = {0};
+    if (cached[0] == '\0') {
+        snprintf(cached, sizeof(cached), "none");
+        static const char *const libs[] = {
+            "libnvidia-ptxjitcompiler.so.1",
+            "libnvidia-ptxjitcompiler.so",
+            "/usr/lib/aarch64-linux-gnu/libnvidia-ptxjitcompiler.so.1",
+            "/usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.1",
+            NULL
+        };
+        for (int i = 0; libs[i]; ++i) {
+            void *dl = dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL);
+            if (!dl) continue;
+            typedef int (*get_ver_fn)(unsigned int *, unsigned int *);
+            get_ver_fn fn_ver = NULL;
+            *(void **)(&fn_ver) = dlsym(dl, "nvPTXCompilerGetVersion");
+            unsigned int maj = 0, min = 0;
+            if (fn_ver && fn_ver(&maj, &min) == 0) {
+                snprintf(cached, sizeof(cached), "jit-%u.%u", maj, min);
+                dlclose(dl);
+                break;
+            }
+            dlclose(dl);
+        }
+        if (strcmp(cached, "none") == 0) {
+            static const char *const bins[] = {
+                "/usr/local/cuda/bin/ptxas", "/usr/bin/ptxas", NULL
+            };
+            for (int i = 0; bins[i]; ++i) {
+                struct stat st;
+                if (stat(bins[i], &st) == 0 && S_ISREG(st.st_mode)) {
+                    snprintf(cached, sizeof(cached), "ptxas-%lld-%lld",
+                             (long long)st.st_size, (long long)st.st_mtime);
+                    break;
+                }
+            }
+        }
+    }
+    snprintf(out, out_sz, "%s", cached);
+}
+
 static int cubin_cache_build_paths(const char *ptx, size_t ptx_len, const char *arch,
                                    char *dir_out, size_t dir_sz,
                                    char *path_out, size_t path_sz) {
@@ -858,16 +900,19 @@ static int cubin_cache_build_paths(const char *ptx, size_t ptx_len, const char *
 
     const char *arch_str = (arch && arch[0] != '\0') ? arch : "sm_121";
     char drv_tag[64] = {0};
+    char comp_tag[64] = {0};
     cubin_cache_driver_tag(drv_tag, sizeof(drv_tag));
+    cubin_cache_compiler_tag(comp_tag, sizeof(comp_tag));
 
     uint8_t len_le[8] = {0};
     wr64(len_le, (uint64_t)ptx_len);
 
     struct nv_sha256_ctx ctx;
     nv_sha256_init(&ctx);
-    nv_sha256_update(&ctx, "kiln-cubin-v1", 14u);
+    nv_sha256_update(&ctx, "kiln-cubin-v2", 14u);
     nv_sha256_update(&ctx, arch_str, strlen(arch_str) + 1u);
     nv_sha256_update(&ctx, drv_tag, strlen(drv_tag) + 1u);
+    nv_sha256_update(&ctx, comp_tag, strlen(comp_tag) + 1u);
     nv_sha256_update(&ctx, len_le, sizeof(len_le));
     nv_sha256_update(&ctx, ptx, ptx_len);
 

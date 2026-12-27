@@ -189,8 +189,17 @@ static void bench_cubin_cache(kiln_gpu *gpu) {
 
     printf("\n--- Kiln CUBIN Disk Cache Startup Benchmark ---\n");
 
-    /* 1. Cold JIT compile (KILN_NO_CUBIN_CACHE=1) */
+    /* 1. Cold JIT compile (KILN_NO_CUBIN_CACHE=1): untimed warmup removes
+     * one-time dlopen/JIT init so cold_us is consistent across invocations. */
     (void)setenv("KILN_NO_CUBIN_CACHE", "1", 1);
+    {
+        kiln_gpu_code_object *wco = NULL;
+        if (kiln_gpu_code_object_load(gpu, ptx, ptx_len, &wco) != 0) {
+            printf("  CUBIN Cache bench: cold JIT warmup failed\n");
+            goto restore_env;
+        }
+        kiln_gpu_code_object_free(wco);
+    }
     const int cold_iters = 3;
     double t0 = now_us();
     for (int i = 0; i < cold_iters; ++i) {
