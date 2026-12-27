@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
-/* Live CDNA3 (gfx942) numerical correctness & PM4_IB graph capture suite for
+/* Live CDNA3 (gfx942) & NVIDIA numerical correctness and graph capture suite for
  * libkiln_ops. Every primitive is verified against an exact CPU reference in
- * host RAM. Exits 77 (CTest SKIP) on non-gfx942 hosts. */
+ * host RAM. Exits 77 (CTest SKIP) on hosts without a CDNA3 or NVIDIA GPU. */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -37,9 +37,21 @@ static kiln_gpu_buffer *alloc_upload(kiln_gpu *gpu, const void *src, size_t byte
     kiln_gpu_buffer *b = NULL;
     size_t sz = (bytes + 4095u) & ~4095u;
     if (sz == 0) sz = 4096u;
-    if (kiln_gpu_buffer_alloc(gpu, sz, KILN_GPU_HEAP_VRAM, &b) != 0) return NULL;
+    enum kiln_gpu_heap heap = (kiln_gpu_vendor(gpu) == KILN_GPU_VENDOR_NVIDIA)
+                                  ? KILN_GPU_HEAP_GTT
+                                  : KILN_GPU_HEAP_VRAM;
+    if (kiln_gpu_buffer_alloc(gpu, sz, heap, &b) != 0) return NULL;
     void *m = NULL;
-    if (kiln_gpu_buffer_map(b, &m) != 0) { kiln_gpu_buffer_free(b); return NULL; }
+    if (kiln_gpu_buffer_map(b, &m) != 0 || !m) {
+        kiln_gpu_buffer_free(b);
+        b = NULL;
+        if (heap == KILN_GPU_HEAP_GTT) return NULL;
+        if (kiln_gpu_buffer_alloc(gpu, sz, KILN_GPU_HEAP_GTT, &b) != 0) return NULL;
+        if (kiln_gpu_buffer_map(b, &m) != 0 || !m) {
+            kiln_gpu_buffer_free(b);
+            return NULL;
+        }
+    }
     if (src) memcpy(m, src, bytes);
     else memset(m, 0, sz);
     return b;
@@ -834,23 +846,50 @@ static int test_qat_and_rlvr(kiln_gpu *gpu, kiln_ops_ctx *ctx) {
     return fail;
 }
 
-int main(void) {
-    kiln_gpu *gpu = NULL;
-    if (kiln_gpu_open(NULL, &gpu) != 0) {
-        fprintf(stderr, "SKIP: no AMD GPU present\n");
-        return 77;
+static int gpu_is_supported(kiln_gpu *g, int *out_is_nv, uint32_t *out_sm) {
+    if (!g) return 0;
+    if (kiln_gpu_vendor(g) == KILN_GPU_VENDOR_NVIDIA) {
+        if (out_is_nv) *out_is_nv = 1;
+        if (out_sm) *out_sm = kiln_gpu_sm_version(g);
+        return 1;
     }
     kiln_kfd *kfd = NULL;
-    if (kiln_kfd_open(NULL, kiln_gpu_fd(gpu), &kfd) != 0) {
-        kiln_gpu_close(gpu);
-        fprintf(stderr, "SKIP: /dev/kfd unavailable\n");
-        return 77;
-    }
+    if (kiln_kfd_open(NULL, kiln_gpu_fd(g), &kfd) != 0 || !kfd) return 0;
     uint32_t gfx = kiln_kfd_gfx_version(kfd);
     kiln_kfd_close(kfd);
-    if (gfx != 90402u) {
-        kiln_gpu_close(gpu);
-        fprintf(stderr, "SKIP: ops-live requires gfx942 (CDNA3), found %u\n", gfx);
+    if (gfx != 90402u) return 0;
+    if (out_is_nv) *out_is_nv = 0;
+    if (out_sm) *out_sm = 0u;
+    return 1;
+}
+
+static kiln_gpu *open_supported_gpu(int *out_is_nv, uint32_t *out_sm) {
+    char paths[16][64];
+    uint32_t ngpus = 0;
+    if (kiln_gpu_enumerate(paths, 16u, &ngpus) == 0 && ngpus > 0u) {
+        if (ngpus > 16u) ngpus = 16u;
+        for (uint32_t i = 0; i < ngpus; ++i) {
+            kiln_gpu *g = NULL;
+            if (kiln_gpu_open(paths[i], &g) != 0 || !g) continue;
+            if (gpu_is_supported(g, out_is_nv, out_sm)) return g;
+            kiln_gpu_close(g);
+        }
+        return NULL;
+    }
+    kiln_gpu *g = NULL;
+    if (kiln_gpu_open(NULL, &g) == 0 && g) {
+        if (gpu_is_supported(g, out_is_nv, out_sm)) return g;
+        kiln_gpu_close(g);
+    }
+    return NULL;
+}
+
+int main(void) {
+    int is_nv = 0;
+    uint32_t sm = 0;
+    kiln_gpu *gpu = open_supported_gpu(&is_nv, &sm);
+    if (!gpu) {
+        fprintf(stderr, "SKIP: ops-live requires CDNA3 (gfx942) or NVIDIA GPU\n");
         return 77;
     }
 
@@ -860,7 +899,11 @@ int main(void) {
         return 1;
     }
 
-    printf("Running libkiln_ops live CDNA3 (gfx942) verification suite...\n");
+    if (is_nv) {
+        printf("Running libkiln_ops live NVIDIA (sm_%u) verification suite...\n", sm);
+    } else {
+        printf("Running libkiln_ops live CDNA3 (gfx942) verification suite...\n");
+    }
     int fail = 0;
     fail |= test_gemm_and_moe(gpu, ctx);
     fail |= test_loss_and_rho1(gpu, ctx);
@@ -874,6 +917,10 @@ int main(void) {
         fprintf(stderr, "FAIL: one or more libkiln_ops live tests failed\n");
         return 1;
     }
-    printf("PASS: all libkiln_ops live CDNA3 (gfx942) primitives & PM4_IB graph verified!\n");
+    if (is_nv) {
+        printf("PASS: all libkiln_ops live NVIDIA (sm_%u) primitives & graph verified!\n", sm);
+    } else {
+        printf("PASS: all libkiln_ops live CDNA3 (gfx942) primitives & PM4_IB graph verified!\n");
+    }
     return 0;
 }

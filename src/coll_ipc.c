@@ -643,6 +643,10 @@ struct kiln_coll_ipc {
     int shm_owned_heap; /* 1 when world_size == 1 */
 
     kiln_gpu *gpu;
+    int is_nvidia;
+    kiln_gpu_buffer *nv_bounce;
+    uint64_t nv_bounce_va;
+    void *nv_bounce_cpu;
     kiln_kfd *kfd;
     kiln_kfd_queue *sdma_q;
     kiln_kfd_buffer *peer_staging[KILN_COLL_MAX_RANKS]; /* [rank] is owned */
@@ -833,6 +837,63 @@ static void *ipc_fallback_slot(kiln_coll_ipc *ipc, uint32_t r) {
            (uint64_t)r * ipc->fallback_chunk_bytes;
 }
 
+static int ipc_nv_init_bounce(kiln_coll_ipc *c) {
+    if (!c || !c->is_nvidia || !c->gpu || c->fallback_chunk_bytes == 0ULL) return 0;
+    kiln_gpu_buffer *buf = NULL;
+    int r = kiln_gpu_buffer_alloc(c->gpu, c->fallback_chunk_bytes, KILN_GPU_HEAP_GTT, &buf);
+    if (r != 0) return r;
+    void *cpu = NULL;
+    r = kiln_gpu_buffer_map(buf, &cpu);
+    if (r != 0 || !cpu) {
+        kiln_gpu_buffer_free(buf);
+        return r ? r : -EIO;
+    }
+    c->nv_bounce = buf;
+    c->nv_bounce_va = kiln_gpu_buffer_address(buf);
+    c->nv_bounce_cpu = cpu;
+    return 0;
+}
+
+static int ipc_nv_use_dma(const kiln_coll_ipc *c, uint64_t va, const void *host_ptr) {
+    if (!c || !c->is_nvidia || !c->nv_bounce || va == 0ULL) return 0;
+    if (!host_ptr) return 1;
+    return !kiln_gpu_is_unified_memory(c->gpu);
+}
+
+static int ipc_stage_read(kiln_coll_ipc *c, uint64_t src_va, const void *src_host,
+                          uint64_t byte_off, void *dst_buf, uint64_t bytes,
+                          uint32_t timeout_ms) {
+    if (bytes == 0ULL) return 0;
+    if (ipc_nv_use_dma(c, src_va, src_host)) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        int r = kiln_gpu_copy_va_async(c->gpu, c->nv_bounce_va, src_va + byte_off, bytes);
+        if (r != 0) return r;
+        r = kiln_gpu_wait_idle(c->gpu, timeout_ms ? timeout_ms : 10000u);
+        if (r != 0) return r;
+        if (dst_buf != c->nv_bounce_cpu) memcpy(dst_buf, c->nv_bounce_cpu, (size_t)bytes);
+        return 0;
+    }
+    if (!src_host) return -EINVAL;
+    memcpy(dst_buf, (const unsigned char *)src_host + byte_off, (size_t)bytes);
+    return 0;
+}
+
+static int ipc_stage_write(kiln_coll_ipc *c, uint64_t dst_va, void *dst_host,
+                           uint64_t byte_off, const void *src_buf, uint64_t bytes,
+                           uint32_t timeout_ms) {
+    if (bytes == 0ULL) return 0;
+    if (ipc_nv_use_dma(c, dst_va, dst_host)) {
+        if (src_buf != c->nv_bounce_cpu) memcpy(c->nv_bounce_cpu, src_buf, (size_t)bytes);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        int r = kiln_gpu_copy_va_async(c->gpu, dst_va + byte_off, c->nv_bounce_va, bytes);
+        if (r != 0) return r;
+        return kiln_gpu_wait_idle(c->gpu, timeout_ms ? timeout_ms : 10000u);
+    }
+    if (!dst_host) return -EINVAL;
+    memcpy((unsigned char *)dst_host + byte_off, src_buf, (size_t)bytes);
+    return 0;
+}
+
 int kiln_coll_ipc_barrier(kiln_coll_ipc *ipc, uint32_t timeout_ms) {
     if (!ipc || !ipc->shm) return -EINVAL;
     if (ipc->world_size <= 1u) return 0;
@@ -892,6 +953,7 @@ void kiln_coll_ipc_destroy(kiln_coll_ipc *ipc) {
     if (ipc->co_bf16_vec8) kiln_gpu_code_object_free(ipc->co_bf16_vec8);
     if (ipc->co_copy_u8) kiln_gpu_code_object_free(ipc->co_copy_u8);
     if (ipc->co_gather_multi) kiln_gpu_code_object_free(ipc->co_gather_multi);
+    if (ipc->nv_bounce) kiln_gpu_buffer_free(ipc->nv_bounce);
     if (ipc->sdma_q) kiln_kfd_queue_destroy(ipc->sdma_q);
     for (uint32_t i = 0; i < KILN_COLL_MAX_RANKS; ++i) {
         if (ipc->peer_staging[i]) kiln_kfd_buffer_free(ipc->peer_staging[i]);
@@ -925,9 +987,10 @@ int kiln_coll_ipc_init(kiln_gpu *gpu, uint32_t world_size, uint32_t rank,
     c->staging_bytes = staging_bytes;
     c->fallback_chunk_bytes = fb_chunk;
     c->gpu = gpu;
+    c->is_nvidia = (gpu && kiln_gpu_vendor(gpu) == KILN_GPU_VENDOR_NVIDIA) ? 1 : 0;
 
     int local_dmabuf_fd = -1;
-    if (gpu) {
+    if (gpu && !c->is_nvidia) {
         if (kiln_kfd_open(NULL, kiln_gpu_fd(gpu), &c->kfd) == 0) {
             if (kiln_kfd_buffer_alloc_vram(c->kfd, staging_bytes, &c->peer_staging[rank]) == 0) {
                 c->peer_vas[rank] = kiln_kfd_buffer_address(c->peer_staging[rank]);
@@ -961,6 +1024,7 @@ int kiln_coll_ipc_init(kiln_gpu *gpu, uint32_t world_size, uint32_t rank,
         c->shm->version = COLL_IPC_VERSION;
         c->shm->world_size = 1u;
         c->use_p2p = (c->peer_staging[0] != NULL) ? 1u : 0u;
+        if (c->is_nvidia) (void)ipc_nv_init_bounce(c);
         *out = c;
         return 0;
     }
@@ -1139,8 +1203,13 @@ int kiln_coll_ipc_init(kiln_gpu *gpu, uint32_t world_size, uint32_t rank,
 
     if (shm_fd >= 0) { close(shm_fd); shm_fd = -1; }
 
-    /* Import all peers' HBM staging buffers via KFD DMABUF when available. */
-    uint32_t my_p2p = (c->kfd != NULL && c->peer_staging[rank] != NULL) ? 1u : 0u;
+    /* Allocate NVIDIA pinned GTT bounce staging buffer matching shm fallback chunk. */
+    if (c->is_nvidia) {
+        (void)ipc_nv_init_bounce(c);
+    }
+
+    /* Import all peers' HBM staging buffers via KFD DMABUF when available (AMD). */
+    uint32_t my_p2p = (!c->is_nvidia && c->kfd != NULL && c->peer_staging[rank] != NULL) ? 1u : 0u;
     if (my_p2p) {
         for (uint32_t p = 0u; p < world_size; ++p) {
             if (p == rank) continue;
@@ -1157,7 +1226,7 @@ int kiln_coll_ipc_init(kiln_gpu *gpu, uint32_t world_size, uint32_t rank,
     }
 
     uint32_t my_gpu_reduce = 0u;
-    if (my_p2p && c->gpu && kiln_kfd_gfx_version(c->kfd) == 90402u) {
+    if (my_p2p && !c->is_nvidia && c->gpu && kiln_kfd_gfx_version(c->kfd) == 90402u) {
         char *f32_v4_src = ipc_join_parts(k_ipc_reduce_f32_vec4_parts);
         char *bf16_v8_src = ipc_join_parts(k_ipc_reduce_bf16_vec8_parts);
         if (f32_v4_src && bf16_v8_src &&
@@ -1526,7 +1595,8 @@ int kiln_coll_ipc_allreduce_f32(kiln_coll_ipc *ipc,
         return 0;
     }
 
-    if (!host_ptr) return -EINVAL;
+    int use_dma = ipc_nv_use_dma(ipc, gpu_va, host_ptr);
+    if (!use_dma && !host_ptr) return -EINVAL;
     if (ipc->gpu) {
         int r = kiln_gpu_wait_idle(ipc->gpu, timeout_ms ? timeout_ms : 10000u);
         if (r != 0) return r;
@@ -1535,16 +1605,26 @@ int kiln_coll_ipc_allreduce_f32(kiln_coll_ipc *ipc,
     uint64_t chunk_elems = ipc->fallback_chunk_bytes / sizeof(float);
     for (uint64_t off = 0; off < count; off += chunk_elems) {
         uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
-        memcpy(ipc_fallback_slot(ipc, ipc->rank), buf + off, (size_t)(n * sizeof(float)));
-        int r = kiln_coll_ipc_barrier(ipc, timeout_ms);
+        uint64_t boff = off * sizeof(float);
+        uint64_t nbytes = n * sizeof(float);
+        int r = ipc_stage_read(ipc, gpu_va, host_ptr, boff,
+                               ipc_fallback_slot(ipc, ipc->rank), nbytes, timeout_ms);
+        if (r != 0) return r;
+        r = kiln_coll_ipc_barrier(ipc, timeout_ms);
         if (r != 0) return r;
         const float *slots[KILN_COLL_MAX_RANKS] = {0};
         for (uint32_t k = 0; k < ipc->world_size; ++k)
             slots[k] = (const float *)ipc_fallback_slot(ipc, k);
+        float *dst = use_dma ? (float *)ipc->nv_bounce_cpu : (buf + off);
         for (uint64_t i = 0; i < n; ++i) {
             float acc = 0.0f;
             for (uint32_t k = 0; k < ipc->world_size; ++k) acc += slots[k][i];
-            buf[off + i] = acc * scale;
+            dst[i] = acc * scale;
+        }
+        if (use_dma) {
+            r = ipc_stage_write(ipc, gpu_va, host_ptr, boff,
+                                ipc->nv_bounce_cpu, nbytes, timeout_ms);
+            if (r != 0) return r;
         }
         r = kiln_coll_ipc_barrier(ipc, timeout_ms);
         if (r != 0) return r;
@@ -1671,7 +1751,8 @@ int kiln_coll_ipc_allreduce_bf16(kiln_coll_ipc *ipc,
         return 0;
     }
 
-    if (!host_ptr) return -EINVAL;
+    int use_dma = ipc_nv_use_dma(ipc, gpu_va, host_ptr);
+    if (!use_dma && !host_ptr) return -EINVAL;
     if (ipc->gpu) {
         int r = kiln_gpu_wait_idle(ipc->gpu, timeout_ms ? timeout_ms : 10000u);
         if (r != 0) return r;
@@ -1680,16 +1761,26 @@ int kiln_coll_ipc_allreduce_bf16(kiln_coll_ipc *ipc,
     uint64_t chunk_elems = ipc->fallback_chunk_bytes / sizeof(uint16_t);
     for (uint64_t off = 0; off < count; off += chunk_elems) {
         uint64_t n = (count - off < chunk_elems) ? (count - off) : chunk_elems;
-        memcpy(ipc_fallback_slot(ipc, ipc->rank), buf + off, (size_t)(n * sizeof(uint16_t)));
-        int r = kiln_coll_ipc_barrier(ipc, timeout_ms);
+        uint64_t boff = off * sizeof(uint16_t);
+        uint64_t nbytes = n * sizeof(uint16_t);
+        int r = ipc_stage_read(ipc, gpu_va, host_ptr, boff,
+                               ipc_fallback_slot(ipc, ipc->rank), nbytes, timeout_ms);
+        if (r != 0) return r;
+        r = kiln_coll_ipc_barrier(ipc, timeout_ms);
         if (r != 0) return r;
         const uint16_t *slots[KILN_COLL_MAX_RANKS] = {0};
         for (uint32_t k = 0; k < ipc->world_size; ++k)
             slots[k] = (const uint16_t *)ipc_fallback_slot(ipc, k);
+        uint16_t *dst = use_dma ? (uint16_t *)ipc->nv_bounce_cpu : (buf + off);
         for (uint64_t i = 0; i < n; ++i) {
             float acc = 0.0f;
             for (uint32_t k = 0; k < ipc->world_size; ++k) acc += ipc_bf16_to_f32(slots[k][i]);
-            buf[off + i] = ipc_f32_to_bf16_rn(acc * scale);
+            dst[i] = ipc_f32_to_bf16_rn(acc * scale);
+        }
+        if (use_dma) {
+            r = ipc_stage_write(ipc, gpu_va, host_ptr, boff,
+                                ipc->nv_bounce_cpu, nbytes, timeout_ms);
+            if (r != 0) return r;
         }
         r = kiln_coll_ipc_barrier(ipc, timeout_ms);
         if (r != 0) return r;
@@ -1723,6 +1814,16 @@ int kiln_coll_ipc_reduce_scatter_f32(kiln_coll_ipc *ipc,
                 int r = ipc_gpu_copy_bytes_async(ipc, in_va, out_va, my_cnt * sizeof(float));
                 if (r != 0) return r;
                 return ipc_gpu_sync(ipc, timeout_ms);
+            }
+            return 0;
+        }
+        if (ipc->is_nvidia && in_va != 0ULL && out_va != 0ULL &&
+            (!in_host || !out_host || !kiln_gpu_is_unified_memory(ipc->gpu))) {
+            if (in_va != out_va) {
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                int r = kiln_gpu_copy_va_async(ipc->gpu, out_va, in_va, my_cnt * sizeof(float));
+                if (r != 0) return r;
+                return kiln_gpu_wait_idle(ipc->gpu, timeout_ms ? timeout_ms : 10000u);
             }
             return 0;
         }
@@ -1765,29 +1866,39 @@ int kiln_coll_ipc_reduce_scatter_f32(kiln_coll_ipc *ipc,
         return 0;
     }
 
-    if (!in_host || (my_cnt > 0ULL && !out_host)) return -EINVAL;
+    int in_dma = ipc_nv_use_dma(ipc, in_va, in_host);
+    int out_dma = (my_cnt > 0ULL) && ipc_nv_use_dma(ipc, out_va, out_host);
+    if ((!in_dma && !in_host) || (my_cnt > 0ULL && !out_dma && !out_host)) return -EINVAL;
     if (ipc->gpu) {
         int r = kiln_gpu_wait_idle(ipc->gpu, timeout_ms ? timeout_ms : 10000u);
         if (r != 0) return r;
     }
-    const float *in_f = (const float *)in_host;
     float *out_f = (float *)out_host;
     uint64_t chunk_elems = ipc->fallback_chunk_bytes / sizeof(float);
     for (uint64_t off = 0; off < total_count; off += chunk_elems) {
         uint64_t n = (total_count - off < chunk_elems) ? (total_count - off) : chunk_elems;
-        memcpy(ipc_fallback_slot(ipc, ipc->rank), in_f + off, (size_t)(n * sizeof(float)));
-        int r = kiln_coll_ipc_barrier(ipc, timeout_ms);
+        int r = ipc_stage_read(ipc, in_va, in_host, off * sizeof(float),
+                               ipc_fallback_slot(ipc, ipc->rank), n * sizeof(float), timeout_ms);
+        if (r != 0) return r;
+        r = kiln_coll_ipc_barrier(ipc, timeout_ms);
         if (r != 0) return r;
         uint64_t lo = (my_lo > off) ? my_lo : off;
         uint64_t hi = (my_hi < off + n) ? my_hi : (off + n);
         if (lo < hi) {
+            uint64_t rcnt = hi - lo;
             const float *slots[KILN_COLL_MAX_RANKS] = {0};
             for (uint32_t k = 0; k < ipc->world_size; ++k)
                 slots[k] = (const float *)ipc_fallback_slot(ipc, k) + (lo - off);
-            for (uint64_t i = 0; i < hi - lo; ++i) {
+            float *dst = out_dma ? (float *)ipc->nv_bounce_cpu : (out_f + (lo - my_lo));
+            for (uint64_t i = 0; i < rcnt; ++i) {
                 float acc = 0.0f;
                 for (uint32_t k = 0; k < ipc->world_size; ++k) acc += slots[k][i];
-                out_f[(lo - my_lo) + i] = acc * scale;
+                dst[i] = acc * scale;
+            }
+            if (out_dma) {
+                r = ipc_stage_write(ipc, out_va, out_host, (lo - my_lo) * sizeof(float),
+                                    ipc->nv_bounce_cpu, rcnt * sizeof(float), timeout_ms);
+                if (r != 0) return r;
             }
         }
         r = kiln_coll_ipc_barrier(ipc, timeout_ms);
@@ -1868,17 +1979,19 @@ int kiln_coll_ipc_allgather(kiln_coll_ipc *ipc,
         return 0;
     }
 
-    if (!buf_host) return -EINVAL;
+    int use_dma = ipc_nv_use_dma(ipc, buf_va, buf_host);
+    if (!use_dma && !buf_host) return -EINVAL;
     if (ipc->gpu) {
         int r = kiln_gpu_wait_idle(ipc->gpu, timeout_ms ? timeout_ms : 10000u);
         if (r != 0) return r;
     }
-    unsigned char *buf = (unsigned char *)buf_host;
     uint64_t chunk = ipc->fallback_chunk_bytes;
     for (uint64_t off = 0; off < max_slice; off += chunk) {
         if (off < my_len) {
             uint64_t n = (my_len - off < chunk) ? (my_len - off) : chunk;
-            memcpy(ipc_fallback_slot(ipc, ipc->rank), buf + my_off + off, (size_t)n);
+            int r = ipc_stage_read(ipc, buf_va, buf_host, my_off + off,
+                                   ipc_fallback_slot(ipc, ipc->rank), n, timeout_ms);
+            if (r != 0) return r;
         }
         int r = kiln_coll_ipc_barrier(ipc, timeout_ms);
         if (r != 0) return r;
@@ -1887,7 +2000,9 @@ int kiln_coll_ipc_allgather(kiln_coll_ipc *ipc,
             uint64_t plen = byte_bounds[p + 1u] - byte_bounds[p];
             if (off >= plen) continue;
             uint64_t n = (plen - off < chunk) ? (plen - off) : chunk;
-            memcpy(buf + byte_bounds[p] + off, ipc_fallback_slot(ipc, p), (size_t)n);
+            r = ipc_stage_write(ipc, buf_va, buf_host, byte_bounds[p] + off,
+                                ipc_fallback_slot(ipc, p), n, timeout_ms);
+            if (r != 0) return r;
         }
         r = kiln_coll_ipc_barrier(ipc, timeout_ms);
         if (r != 0) return r;
@@ -1939,6 +2054,16 @@ int kiln_coll_ipc_alltoall_v(kiln_coll_ipc *ipc,
                 int r = ipc_gpu_copy_bytes_async(ipc, send_va, recv_va, send_bytes[0]);
                 if (r != 0) return r;
                 return ipc_gpu_sync(ipc, timeout_ms);
+            }
+            return 0;
+        }
+        if (ipc->is_nvidia && send_va != 0ULL && recv_va != 0ULL &&
+            (!send_host || !recv_host || !kiln_gpu_is_unified_memory(ipc->gpu))) {
+            if (send_va != recv_va) {
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                int r = kiln_gpu_copy_va_async(ipc->gpu, recv_va, send_va, send_bytes[0]);
+                if (r != 0) return r;
+                return kiln_gpu_wait_idle(ipc->gpu, timeout_ms ? timeout_ms : 10000u);
             }
             return 0;
         }
@@ -2072,15 +2197,54 @@ int kiln_coll_ipc_alltoall_v(kiln_coll_ipc *ipc,
         return 0;
     }
 
-    if ((so[W] > 0ULL && !send_host) || (ro[W] > 0ULL && !recv_host)) return -EINVAL;
+    int send_dma = (so[W] > 0ULL) && ipc_nv_use_dma(ipc, send_va, send_host);
+    int recv_dma = (ro[W] > 0ULL) && ipc_nv_use_dma(ipc, recv_va, recv_host);
+    if ((so[W] > 0ULL && !send_dma && !send_host) || (ro[W] > 0ULL && !recv_dma && !recv_host))
+        return -EINVAL;
     if (ipc->gpu) {
         r = kiln_gpu_wait_idle(ipc->gpu, timeout_ms ? timeout_ms : 10000u);
         if (r != 0) return r;
     }
-    const unsigned char *sp = (const unsigned char *)send_host;
-    unsigned char *rp = (unsigned char *)recv_host;
-    if (send_bytes[me] > 0ULL) memcpy(rp + ro[me], sp + so[me], (size_t)send_bytes[me]);
     uint64_t chunk = ipc->fallback_chunk_bytes;
+    if (send_bytes[me] > 0ULL) {
+        if (send_dma && recv_dma) {
+            uint64_t s0 = send_va + so[me];
+            uint64_t r0 = recv_va + ro[me];
+            if (s0 != r0) {
+                if (s0 + send_bytes[me] <= r0 || r0 + send_bytes[me] <= s0) {
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    r = kiln_gpu_copy_va_async(ipc->gpu, r0, s0, send_bytes[me]);
+                    if (r != 0) return r;
+                    r = kiln_gpu_wait_idle(ipc->gpu, timeout_ms ? timeout_ms : 10000u);
+                    if (r != 0) return r;
+                } else {
+                    for (uint64_t off = 0; off < send_bytes[me]; off += chunk) {
+                        uint64_t n = (send_bytes[me] - off < chunk) ? (send_bytes[me] - off) : chunk;
+                        r = ipc_stage_read(ipc, send_va, send_host, so[me] + off,
+                                           ipc->nv_bounce_cpu, n, timeout_ms);
+                        if (r != 0) return r;
+                        r = ipc_stage_write(ipc, recv_va, recv_host, ro[me] + off,
+                                            ipc->nv_bounce_cpu, n, timeout_ms);
+                        if (r != 0) return r;
+                    }
+                }
+            }
+        } else if (send_dma || recv_dma) {
+            for (uint64_t off = 0; off < send_bytes[me]; off += chunk) {
+                uint64_t n = (send_bytes[me] - off < chunk) ? (send_bytes[me] - off) : chunk;
+                r = ipc_stage_read(ipc, send_va, send_host, so[me] + off,
+                                   ipc->nv_bounce_cpu, n, timeout_ms);
+                if (r != 0) return r;
+                r = ipc_stage_write(ipc, recv_va, recv_host, ro[me] + off,
+                                    ipc->nv_bounce_cpu, n, timeout_ms);
+                if (r != 0) return r;
+            }
+        } else {
+            const unsigned char *sp = (const unsigned char *)send_host;
+            unsigned char *rp = (unsigned char *)recv_host;
+            memmove(rp + ro[me], sp + so[me], (size_t)send_bytes[me]);
+        }
+    }
     for (uint32_t step = 1u; step < W; ++step) {
         uint64_t max_len = 0ULL;
         for (uint32_t s = 0; s < W; ++s) {
@@ -2095,13 +2259,17 @@ int kiln_coll_ipc_alltoall_v(kiln_coll_ipc *ipc,
         for (uint64_t off = 0; off < max_len; off += chunk) {
             if (off < slen) {
                 uint64_t n = (slen - off < chunk) ? (slen - off) : chunk;
-                memcpy(ipc_fallback_slot(ipc, me), sp + so[dst] + off, (size_t)n);
+                r = ipc_stage_read(ipc, send_va, send_host, so[dst] + off,
+                                   ipc_fallback_slot(ipc, me), n, timeout_ms);
+                if (r != 0) return r;
             }
             r = kiln_coll_ipc_barrier(ipc, timeout_ms);
             if (r != 0) return r;
             if (off < rlen) {
                 uint64_t n = (rlen - off < chunk) ? (rlen - off) : chunk;
-                memcpy(rp + ro[src] + off, ipc_fallback_slot(ipc, src), (size_t)n);
+                r = ipc_stage_write(ipc, recv_va, recv_host, ro[src] + off,
+                                    ipc_fallback_slot(ipc, src), n, timeout_ms);
+                if (r != 0) return r;
             }
             r = kiln_coll_ipc_barrier(ipc, timeout_ms);
             if (r != 0) return r;

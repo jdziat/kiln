@@ -10,9 +10,11 @@
 #include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -75,6 +77,15 @@ static void wr64(uint8_t *p, uint64_t v) {
 
 static size_t align_up_sz(size_t v, size_t a) {
     return (v + a - 1u) & ~(a - 1u);
+}
+
+/* Return a strictly NUL-terminated string within [tab, tab + tab_sz), or NULL
+ * if off is out of bounds or no NUL terminator exists before tab_sz. */
+static const char *bounded_strtab_get(const char *tab, size_t tab_sz, uint32_t off) {
+    if (!tab || (size_t)off >= tab_sz) return NULL;
+    size_t max_len = tab_sz - (size_t)off;
+    if (memchr(tab + off, '\0', max_len) == NULL) return NULL;
+    return tab + off;
 }
 
 int kiln_nv_is_cubin(const void *data, size_t size) {
@@ -190,10 +201,11 @@ static void parse_nv_info_section(const uint8_t *sec, size_t sec_sz,
             } else if (attr == NV_EIATTR_REGCOUNT && payload_sz >= 8u) {
                 uint32_t sym_idx = rd32(p);
                 uint32_t regs = rd32(p + 4);
-                if (symtab && strtab && (size_t)(sym_idx + 1u) * 24u <= symtab_sz) {
+                if (symtab && strtab && (size_t)sym_idx < symtab_sz / 24u) {
                     uint32_t st_name = rd32(symtab + (size_t)sym_idx * 24u);
-                    if (st_name < strtab_sz) {
-                        int ki = find_or_add_kernel(out, strtab + st_name, kcap);
+                    const char *sym_name = bounded_strtab_get(strtab, strtab_sz, st_name);
+                    if (sym_name && sym_name[0] != '\0') {
+                        int ki = find_or_add_kernel(out, sym_name, kcap);
                         if (ki >= 0) out->kernels[ki].reg_count = regs;
                     }
                 } else if (target_k >= 0) {
@@ -202,10 +214,11 @@ static void parse_nv_info_section(const uint8_t *sec, size_t sec_sz,
             } else if (attr == NV_EIATTR_MIN_STACK_SIZE && payload_sz >= 8u) {
                 uint32_t sym_idx = rd32(p);
                 uint32_t stack = rd32(p + 4);
-                if (symtab && strtab && (size_t)(sym_idx + 1u) * 24u <= symtab_sz) {
+                if (symtab && strtab && (size_t)sym_idx < symtab_sz / 24u) {
                     uint32_t st_name = rd32(symtab + (size_t)sym_idx * 24u);
-                    if (st_name < strtab_sz) {
-                        int ki = find_or_add_kernel(out, strtab + st_name, kcap);
+                    const char *sym_name = bounded_strtab_get(strtab, strtab_sz, st_name);
+                    if (sym_name && sym_name[0] != '\0') {
+                        int ki = find_or_add_kernel(out, sym_name, kcap);
                         if (ki >= 0) out->kernels[ki].local_mem_bytes = stack + 0x240u;
                     }
                 } else if (target_k >= 0) {
@@ -255,6 +268,13 @@ int kiln_nv_cubin_parse(const void *cubin, size_t size,
         }
     }
 
+    if (sh[e_shstrndx].type == NV_SHT_NOBITS ||
+        sh[e_shstrndx].offset > size ||
+        sh[e_shstrndx].size > size - sh[e_shstrndx].offset) {
+        free(sh);
+        return -ENOEXEC;
+    }
+
     const char *shstr = (const char *)(b + sh[e_shstrndx].offset);
     size_t shstr_sz = (size_t)sh[e_shstrndx].size;
     const uint8_t *symtab = NULL;
@@ -263,7 +283,8 @@ int kiln_nv_cubin_parse(const void *cubin, size_t size,
     size_t strtab_sz = 0;
 
     for (uint16_t i = 0; i < e_shnum; ++i) {
-        sh[i].name = (sh[i].name_off < shstr_sz) ? (shstr + sh[i].name_off) : "";
+        const char *sname = bounded_strtab_get(shstr, shstr_sz, sh[i].name_off);
+        sh[i].name = sname ? sname : "";
         if (sh[i].type == NV_SHT_SYMTAB) {
             symtab = b + sh[i].offset;
             symtab_sz = (size_t)sh[i].size;
@@ -344,7 +365,7 @@ int kiln_nv_cubin_parse(const void *cubin, size_t size,
                     }
                 }
             }
-        } else if (strncmp(sh[i].name, ".nv.info", 8) == 0) {
+        } else if (strncmp(sh[i].name, ".nv.info", 8) == 0 && sh[i].type != NV_SHT_NOBITS) {
             parse_nv_info_section(b + sh[i].offset, (size_t)sh[i].size, sh[i].name,
                                   out, &kcap, symtab, symtab_sz, strtab, strtab_sz);
         }
@@ -356,15 +377,15 @@ int kiln_nv_cubin_parse(const void *cubin, size_t size,
         if ((sh[i].type != NV_SHT_REL && sh[i].type != NV_SHT_RELA) || !symtab) continue;
         if (sh[i].info >= e_shnum || !sh[sh[i].info].in_image) continue;
         size_t esz = sh[i].entsize ? (size_t)sh[i].entsize : (sh[i].type == NV_SHT_RELA ? 24u : 16u);
-        if (esz < 16u) continue;
-        for (size_t ro = 0; ro + esz <= sh[i].size; ro += esz) {
+        if (esz < 16u || esz > sh[i].size) continue;
+        for (size_t ro = 0; ro <= sh[i].size - esz; ro += esz) {
             const uint8_t *rp = b + sh[i].offset + ro;
             uint64_t r_off = rd64(rp);
             uint64_t r_info = rd64(rp + 8);
             int64_t r_addend = (sh[i].type == NV_SHT_RELA && esz >= 24u) ? (int64_t)rd64(rp + 16) : 0;
             uint32_t r_type = (uint32_t)(r_info & 0xFFFFFFFFULL);
             uint32_t r_sym = (uint32_t)(r_info >> 32);
-            if ((size_t)(r_sym + 1u) * 24u > symtab_sz) continue;
+            if ((size_t)r_sym >= symtab_sz / 24u) continue;
             const uint8_t *sym = symtab + (size_t)r_sym * 24u;
             uint16_t st_shndx = rd16(sym + 6);
             uint64_t st_val = rd64(sym + 8);
@@ -669,6 +690,288 @@ static char *rewrite_ptx_target(const char *ptx, size_t ptx_len, const char *arc
     return NULL;
 }
 
+/* ---- Compact Pure-ISO-C11 SHA-256 & Persistent On-Disk CUBIN Cache ----- */
+
+struct nv_sha256_ctx {
+    uint32_t state[8];
+    uint64_t total_bytes;
+    uint8_t  buf[64];
+    size_t   buf_len;
+};
+
+static uint32_t sha256_rotr(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static void nv_sha256_transform(uint32_t state[8], const uint8_t block[64]) {
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+        0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+        0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+        0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+        0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+        0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+        0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+        0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+        0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+
+    uint32_t w[64] = {0};
+    for (size_t i = 0; i < 16u; ++i) {
+        w[i] = ((uint32_t)block[i * 4u] << 24) |
+               ((uint32_t)block[i * 4u + 1u] << 16) |
+               ((uint32_t)block[i * 4u + 2u] << 8) |
+               (uint32_t)block[i * 4u + 3u];
+    }
+    for (size_t i = 16u; i < 64u; ++i) {
+        uint32_t s0 = sha256_rotr(w[i - 15u], 7u) ^ sha256_rotr(w[i - 15u], 18u) ^ (w[i - 15u] >> 3);
+        uint32_t s1 = sha256_rotr(w[i - 2u], 17u) ^ sha256_rotr(w[i - 2u], 19u) ^ (w[i - 2u] >> 10);
+        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+    }
+
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+    for (size_t i = 0; i < 64u; ++i) {
+        uint32_t S1 = sha256_rotr(e, 6u) ^ sha256_rotr(e, 11u) ^ sha256_rotr(e, 25u);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t temp1 = h + S1 + ch + k[i] + w[i];
+        uint32_t S0 = sha256_rotr(a, 2u) ^ sha256_rotr(a, 13u) ^ sha256_rotr(a, 22u);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t temp2 = S0 + maj;
+
+        h = g; g = f; f = e; e = d + temp1;
+        d = c; c = b; b = a; a = temp1 + temp2;
+    }
+
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+}
+
+static void nv_sha256_init(struct nv_sha256_ctx *ctx) {
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->state[0] = 0x6a09e667u;
+    ctx->state[1] = 0xbb67ae85u;
+    ctx->state[2] = 0x3c6ef372u;
+    ctx->state[3] = 0xa54ff53au;
+    ctx->state[4] = 0x510e527fu;
+    ctx->state[5] = 0x9b05688cu;
+    ctx->state[6] = 0x1f83d9abu;
+    ctx->state[7] = 0x5be0cd19u;
+}
+
+static void nv_sha256_update(struct nv_sha256_ctx *ctx, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    ctx->total_bytes += (uint64_t)len;
+    if (ctx->buf_len > 0u) {
+        size_t take = 64u - ctx->buf_len;
+        if (take > len) take = len;
+        memcpy(ctx->buf + ctx->buf_len, p, take);
+        ctx->buf_len += take;
+        p += take;
+        len -= take;
+        if (ctx->buf_len == 64u) {
+            nv_sha256_transform(ctx->state, ctx->buf);
+            ctx->buf_len = 0u;
+        }
+    }
+    while (len >= 64u) {
+        nv_sha256_transform(ctx->state, p);
+        p += 64u;
+        len -= 64u;
+    }
+    if (len > 0u) {
+        memcpy(ctx->buf, p, len);
+        ctx->buf_len = len;
+    }
+}
+
+static void nv_sha256_final(struct nv_sha256_ctx *ctx, uint8_t out[32]) {
+    uint64_t bit_len = ctx->total_bytes * 8ULL;
+    ctx->buf[ctx->buf_len++] = 0x80u;
+    if (ctx->buf_len > 56u) {
+        memset(ctx->buf + ctx->buf_len, 0, 64u - ctx->buf_len);
+        nv_sha256_transform(ctx->state, ctx->buf);
+        ctx->buf_len = 0u;
+    }
+    memset(ctx->buf + ctx->buf_len, 0, 56u - ctx->buf_len);
+    for (size_t i = 0; i < 8u; ++i) {
+        ctx->buf[56u + i] = (uint8_t)(bit_len >> (56u - i * 8u));
+    }
+    nv_sha256_transform(ctx->state, ctx->buf);
+    for (size_t i = 0; i < 8u; ++i) {
+        out[i * 4u]      = (uint8_t)(ctx->state[i] >> 24);
+        out[i * 4u + 1u] = (uint8_t)(ctx->state[i] >> 16);
+        out[i * 4u + 2u] = (uint8_t)(ctx->state[i] >> 8);
+        out[i * 4u + 3u] = (uint8_t)(ctx->state[i]);
+    }
+}
+
+static void nv_sha256_hex(const uint8_t digest[32], char hex[65]) {
+    static const char lut[] = "0123456789abcdef";
+    for (size_t i = 0; i < 32u; ++i) {
+        hex[i * 2u]      = lut[(digest[i] >> 4) & 0xFu];
+        hex[i * 2u + 1u] = lut[digest[i] & 0xFu];
+    }
+    hex[64] = '\0';
+}
+
+static void cubin_cache_driver_tag(char *out, size_t out_sz) {
+    snprintf(out, out_sz, "unknown");
+    FILE *f = fopen("/sys/module/nvidia/version", "r");
+    if (!f) return;
+    char line[64] = {0};
+    if (fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        while (len > 0u && (line[len - 1u] == '\n' || line[len - 1u] == '\r' ||
+                            line[len - 1u] == ' ' || line[len - 1u] == '\t')) {
+            line[--len] = '\0';
+        }
+        if (len > 0u) snprintf(out, out_sz, "%s", line);
+    }
+    fclose(f);
+}
+
+static int cubin_cache_build_paths(const char *ptx, size_t ptx_len, const char *arch,
+                                   char *dir_out, size_t dir_sz,
+                                   char *path_out, size_t path_sz) {
+    const char *no_cache = getenv("KILN_NO_CUBIN_CACHE");
+    if (no_cache && strcmp(no_cache, "1") == 0) return 0;
+
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    const char *home = getenv("HOME");
+    int dn = -1;
+    if (xdg && xdg[0] != '\0') {
+        dn = snprintf(dir_out, dir_sz, "%s/kiln/cubin", xdg);
+    } else if (home && home[0] != '\0') {
+        dn = snprintf(dir_out, dir_sz, "%s/.cache/kiln/cubin", home);
+    } else {
+        return 0;
+    }
+    if (dn < 0 || (size_t)dn >= dir_sz) return 0;
+
+    const char *arch_str = (arch && arch[0] != '\0') ? arch : "sm_121";
+    char drv_tag[64] = {0};
+    cubin_cache_driver_tag(drv_tag, sizeof(drv_tag));
+
+    uint8_t len_le[8] = {0};
+    wr64(len_le, (uint64_t)ptx_len);
+
+    struct nv_sha256_ctx ctx;
+    nv_sha256_init(&ctx);
+    nv_sha256_update(&ctx, "kiln-cubin-v1", 14u);
+    nv_sha256_update(&ctx, arch_str, strlen(arch_str) + 1u);
+    nv_sha256_update(&ctx, drv_tag, strlen(drv_tag) + 1u);
+    nv_sha256_update(&ctx, len_le, sizeof(len_le));
+    nv_sha256_update(&ctx, ptx, ptx_len);
+
+    uint8_t digest[32] = {0};
+    char hex[65] = {0};
+    nv_sha256_final(&ctx, digest);
+    nv_sha256_hex(digest, hex);
+
+    int pn = snprintf(path_out, path_sz, "%s/%s.cubin", dir_out, hex);
+    if (pn < 0 || (size_t)pn >= path_sz) return 0;
+    return 1;
+}
+
+static int cubin_cache_mkdir_p(const char *path) {
+    char tmp[1024] = {0};
+    int n = snprintf(tmp, sizeof(tmp), "%s", path);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) return -1;
+    for (char *p = tmp + 1; *p != '\0'; ++p) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+    return 0;
+}
+
+static int cubin_cache_load(const char *cache_path, uint8_t **out_cubin, size_t *out_size) {
+    int fd = open(cache_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+
+    struct stat st;
+    memset(&st, 0, sizeof(st));
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < 64 || st.st_size > (off_t)(256u << 20)) {
+        close(fd);
+        return 0;
+    }
+
+    size_t fsz = (size_t)st.st_size;
+    uint8_t *buf = malloc(fsz);
+    if (!buf) {
+        close(fd);
+        return 0;
+    }
+
+    size_t got = 0;
+    while (got < fsz) {
+        ssize_t r = read(fd, buf + got, fsz - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            close(fd);
+            return 0;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+
+    if (got != fsz || !kiln_nv_is_cubin(buf, fsz)) {
+        free(buf);
+        return 0;
+    }
+
+    *out_cubin = buf;
+    *out_size = fsz;
+    return 1;
+}
+
+static void cubin_cache_store(const char *dir, const char *cache_path,
+                              const uint8_t *cubin, size_t size) {
+    if (!dir || !cache_path || !cubin || size < 64u) return;
+    if (cubin_cache_mkdir_p(dir) != 0) return;
+
+    char tmp_path[1152] = {0};
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.%ld.tmp",
+                      cache_path, (long)getpid());
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) return;
+
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+
+    size_t written = 0;
+    while (written < size) {
+        ssize_t w = write(fd, cubin + written, size - written);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(tmp_path);
+            return;
+        }
+        written += (size_t)w;
+    }
+    if (close(fd) != 0) {
+        unlink(tmp_path);
+        return;
+    }
+    if (rename(tmp_path, cache_path) != 0) {
+        unlink(tmp_path);
+    }
+}
+
 int kiln_nv_ptx_to_cubin(const char *ptx, size_t ptx_len, const char *arch,
                          uint8_t **out_cubin, size_t *out_size,
                          char *err_log, size_t err_log_size) {
@@ -682,9 +985,22 @@ int kiln_nv_ptx_to_cubin(const char *ptx, size_t ptx_len, const char *arch,
     const char *src = rw ? rw : ptx;
     size_t src_len = rw ? rw_len : ptx_len;
 
+    char cache_dir[960] = {0};
+    char cache_path[1088] = {0};
+    int use_cache = cubin_cache_build_paths(src, src_len, arch,
+                                            cache_dir, sizeof(cache_dir),
+                                            cache_path, sizeof(cache_path));
+    if (use_cache && cubin_cache_load(cache_path, out_cubin, out_size)) {
+        free(rw);
+        return 0;
+    }
+
     int rc = ptx_compile_via_lib(src, src_len, arch, out_cubin, out_size, err_log, err_log_size);
     if (rc == -ENOENT || rc == -ENOSYS) {
         rc = ptx_compile_via_ptxas(src, src_len, arch, out_cubin, out_size, err_log, err_log_size);
+    }
+    if (rc == 0 && use_cache && *out_cubin && kiln_nv_is_cubin(*out_cubin, *out_size)) {
+        cubin_cache_store(cache_dir, cache_path, *out_cubin, *out_size);
     }
     free(rw);
     return rc;
