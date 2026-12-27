@@ -112,30 +112,51 @@ static int check_kv_compress_math(void) {
         return 1;
     }
 
-    /* 2. TurboQuant + QJL unbiased inner-product & high correlation on d=128 */
+    /* 2. TurboQuant + QJL unbiased inner-product & high correlation on d=128 (64 pairs) */
     const uint32_t d = 128u;
     float q[128], k[128];
     uint32_t st = 1337u;
-    double exact_dot = 0.0;
-    for (uint32_t i = 0; i < d; ++i) {
-        st = st * 1664525u + 1013904223u;
-        q[i] = ((float)(st >> 8) / 16777216.0f) * 2.0f - 1.0f;
-        st = st * 1664525u + 1013904223u;
-        k[i] = ((float)(st >> 8) / 16777216.0f) * 2.0f - 1.0f;
-        exact_dot += (double)q[i] * (double)k[i];
+    double mean_err = 0.0, sum_x = 0.0, sum_y = 0.0, sum_xx = 0.0, sum_yy = 0.0, sum_xy = 0.0;
+    const uint32_t n_pairs = 64u;
+    for (uint32_t p = 0; p < n_pairs; ++p) {
+        double exact_dot = 0.0;
+        for (uint32_t i = 0; i < d; ++i) {
+            st = st * 1664525u + 1013904223u;
+            q[i] = ((float)(st >> 8) / 16777216.0f) * 2.0f - 1.0f;
+            st = st * 1664525u + 1013904223u;
+            k[i] = ((float)(st >> 8) / 16777216.0f) * 2.0f - 1.0f;
+            exact_dot += (double)q[i] * (double)k[i];
+        }
+        uint8_t pk[128];
+        const uint64_t rseed = 0x12345678ULL + (uint64_t)p * 0x9e3779b9ULL;
+        const uint64_t jseed = 0x9abcdef0ULL + (uint64_t)p * 0x517cc1b7ULL;
+        if (kiln_kv_tq_qjl_pack_cpu(k, d, 3u, true, rseed, jseed, pk) != 0) {
+            fprintf(stderr, "FAIL: TQ+QJL pack failed\n");
+            return 1;
+        }
+        float est_dot = kiln_kv_tq_qjl_dot_cpu(q, pk, d, 3u, true, rseed, jseed);
+        if (!isfinite(est_dot)) {
+            fprintf(stderr, "FAIL: TQ+QJL 3-bit dot non-finite\n");
+            return 1;
+        }
+        mean_err += ((double)est_dot - exact_dot);
+        sum_x  += exact_dot;
+        sum_y  += (double)est_dot;
+        sum_xx += exact_dot * exact_dot;
+        sum_yy += (double)est_dot * (double)est_dot;
+        sum_xy += exact_dot * (double)est_dot;
     }
-    uint8_t pk[128];
-    if (kiln_kv_tq_qjl_pack_cpu(k, d, 3u, true, 0x12345678ULL, 0x9abcdef0ULL, pk) != 0) {
-        fprintf(stderr, "FAIL: TQ+QJL pack failed\n");
-        return 1;
-    }
-    float est_dot = kiln_kv_tq_qjl_dot_cpu(q, pk, d, 3u, true, 0x12345678ULL, 0x9abcdef0ULL);
-    if (!isfinite(est_dot) || fabsf(est_dot - (float)exact_dot) > 1.5f) {
-        fprintf(stderr, "FAIL: TQ+QJL 3-bit dot drift (got %.4f want %.4f)\n", est_dot, (float)exact_dot);
+    mean_err /= (double)n_pairs;
+    const double mx = sum_x / (double)n_pairs, my = sum_y / (double)n_pairs;
+    const double vx = sum_xx / (double)n_pairs - mx * mx;
+    const double vy = sum_yy / (double)n_pairs - my * my;
+    const double corr = (sum_xy / (double)n_pairs - mx * my) / sqrt(vx * vy);
+    if (fabs(mean_err) > 0.20 || corr < 0.98) {
+        fprintf(stderr, "FAIL: TQ+QJL 3-bit bias/corr (mean_err=%.4f corr=%.4f)\n", mean_err, corr);
         return 1;
     }
 
-    /* 3. OSCAR orthogonal rotation + clipped INT2 + exact sink/recent decode */
+    /* 3. OSCAR orthogonal rotation + clipped INT2 + exact sink/recent decode vs FP32 reference */
     float eye[64 * 64];
     memset(eye, 0, sizeof(eye));
     for (uint32_t i = 0; i < 64u; ++i) eye[i * 64u + i] = 1.0f;
@@ -158,17 +179,56 @@ static int check_kv_compress_math(void) {
             return 1;
         }
     }
-    float out_oscar[64];
+    float out_oscar[64], out_osc_ref[64];
+    const float osc_scale = 0.125f;
     if (kiln_kv_oscar_decode_cpu(q, ok_buf, ov_buf, eye, eye, k_ex, v_ex, out_oscar,
-                                 1u, 1u, n_kv, 64u, 0.125f, 2u, 2u) != 0) {
+                                 1u, 1u, n_kv, 64u, osc_scale, 2u, 2u) != 0) {
         fprintf(stderr, "FAIL: OSCAR decode failed\n");
         return 1;
     }
+    /* Compute FP32 reference attention over kv_f / vv_f */
+    float osc_scores[8], osc_smax = -1e30f;
+    for (uint32_t t = 0; t < n_kv; ++t) {
+        double dot = 0.0;
+        for (uint32_t i = 0; i < 64u; ++i) dot += (double)q[i] * (double)kv_f[t * 64u + i];
+        osc_scores[t] = (float)dot * osc_scale;
+        if (osc_scores[t] > osc_smax) osc_smax = osc_scores[t];
+    }
+    double osc_lsum = 0.0;
+    for (uint32_t t = 0; t < n_kv; ++t) { osc_scores[t] = expf(osc_scores[t] - osc_smax); osc_lsum += osc_scores[t]; }
+    double dot_or = 0.0, n_o = 0.0, n_r = 0.0;
     for (uint32_t i = 0; i < 64u; ++i) {
+        double acc = 0.0;
+        for (uint32_t t = 0; t < n_kv; ++t) acc += (double)osc_scores[t] * (double)vv_f[t * 64u + i];
+        out_osc_ref[i] = (float)(acc / osc_lsum);
         if (!isfinite(out_oscar[i])) {
             fprintf(stderr, "FAIL: OSCAR decode produced non-finite output\n");
             return 1;
         }
+        dot_or += (double)out_oscar[i] * (double)out_osc_ref[i];
+        n_o    += (double)out_oscar[i] * (double)out_oscar[i];
+        n_r    += (double)out_osc_ref[i] * (double)out_osc_ref[i];
+    }
+    const double osc_cos = dot_or / sqrt(n_o * n_r);
+    if (osc_cos < 0.92) {
+        fprintf(stderr, "FAIL: OSCAR decode cosine vs FP32 ref too low (%.4f)\n", osc_cos);
+        return 1;
+    }
+    /* Also verify exact sink+recent coverage (n_sink=4, n_recent=4 covers all 8 tokens) */
+    float out_exact[64];
+    if (kiln_kv_oscar_decode_cpu(q, ok_buf, ov_buf, eye, eye, k_ex, v_ex, out_exact,
+                                 1u, 1u, n_kv, 64u, osc_scale, 4u, 4u) != 0) {
+        fprintf(stderr, "FAIL: OSCAR exact sink/recent decode failed\n");
+        return 1;
+    }
+    float max_ex_err = 0.0f;
+    for (uint32_t i = 0; i < 64u; ++i) {
+        float e = fabsf(out_exact[i] - out_osc_ref[i]);
+        if (e > max_ex_err) max_ex_err = e;
+    }
+    if (max_ex_err > 5e-3f) {
+        fprintf(stderr, "FAIL: OSCAR exact sink+recent path drift (max_err=%.4f)\n", max_ex_err);
+        return 1;
     }
 
     /* 4. 2KB Token direct code-space attention matches explicit unpacked K=W_K^T c, V=W_V^T c */
