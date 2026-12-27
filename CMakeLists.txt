@@ -217,6 +217,7 @@ add_executable(kiln-coll-rdma-test tests/coll_rdma.c)
 target_link_libraries(kiln-coll-rdma-test PRIVATE kiln_coll kiln_ops pthread m)
 target_compile_options(kiln-coll-rdma-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME coll-rdma COMMAND kiln-coll-rdma-test)
+set_tests_properties(coll-rdma PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(kiln-ops-train-e2e-test tests/ops_train_e2e.c)
 target_link_libraries(kiln-ops-train-e2e-test PRIVATE kiln_ops kiln_coll kiln_kfd m)

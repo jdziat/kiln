@@ -41,6 +41,15 @@ static float bf16_to_f32(uint16_t b) {
     return f;
 }
 
+static void *xmalloc(size_t n) {
+    void *p = malloc(n ? n : 1u);
+    if (!p) {
+        fprintf(stderr, "ERROR: out of host memory (%zu bytes)\n", n);
+        exit(1);
+    }
+    return p;
+}
+
 static kiln_gpu_buffer *alloc_vram(kiln_gpu *gpu, uint64_t bytes) {
     kiln_gpu_buffer *b = NULL;
     if (bytes < 4096u) bytes = 4096u;
@@ -508,7 +517,7 @@ static void verify_fast_kernels(kiln_gpu *gpu, kiln_ops_ctx *ops) {
                         *L = alloc_vram(gpu, (size_t)Hq * S * 4u);
         kiln_gpu_buffer *stg = NULL;
         (void)kiln_gpu_buffer_alloc(gpu, qn * 2u, KILN_GPU_HEAP_GTT, &stg);
-        uint16_t *hq = malloc(qn * 2u), *hk = malloc(kvn * 2u), *hv = malloc(kvn * 2u);
+        uint16_t *hq = xmalloc(qn * 2u), *hk = xmalloc(kvn * 2u), *hv = xmalloc(kvn * 2u);
         for (size_t i = 0; i < qn; ++i)  hq[i] = f32_to_bf16(((float)((int)((i * 7u) % 13u) - 6)) * 0.125f);
         for (size_t i = 0; i < kvn; ++i) hk[i] = f32_to_bf16(((float)((int)((i * 5u) % 11u) - 5)) * 0.125f);
         for (size_t i = 0; i < kvn; ++i) hv[i] = f32_to_bf16(((float)((int)((i * 3u) % 9u)  - 4)) * 0.25f);
@@ -564,7 +573,7 @@ static void verify_fast_kernels(kiln_gpu *gpu, kiln_ops_ctx *ops) {
                         *PL = alloc_vram(gpu, (size_t)Hq * SK * 4u), *O = alloc_vram(gpu, qn * 4u);
         kiln_gpu_buffer *stg = NULL;
         (void)kiln_gpu_buffer_alloc(gpu, kvn * 4u, KILN_GPU_HEAP_GTT, &stg);
-        float *fq = malloc(qn * 4u), *fk = malloc(kvn * 4u), *fv = malloc(kvn * 4u);
+        float *fq = xmalloc(qn * 4u), *fk = xmalloc(kvn * 4u), *fv = xmalloc(kvn * 4u);
         for (size_t i = 0; i < qn; ++i)  fq[i] = ((float)((int)((i * 7u) % 13u) - 6)) * 0.1f;
         for (size_t i = 0; i < kvn; ++i) fk[i] = ((float)((int)((i * 5u) % 11u) - 5)) * 0.1f;
         for (size_t i = 0; i < kvn; ++i) fv[i] = ((float)((int)((i * 3u) % 9u)  - 4)) * 0.2f;
@@ -615,8 +624,8 @@ static void verify_fast_kernels(kiln_gpu *gpu, kiln_ops_ctx *ops) {
                         *Y = alloc_vram(gpu, (uint64_t)R * C * 2u);
         kiln_gpu_buffer *stg = NULL;
         (void)kiln_gpu_buffer_alloc(gpu, (uint64_t)R * C * 4u, KILN_GPU_HEAP_GTT, &stg);
-        uint16_t *hx = malloc((size_t)R * C * 2u);
-        float *hw = malloc((size_t)C * 4u);
+        uint16_t *hx = xmalloc((size_t)R * C * 2u);
+        float *hw = xmalloc((size_t)C * 4u);
         for (size_t i = 0; i < (size_t)R * C; ++i) hx[i] = f32_to_bf16(((float)((int)(i % 19u) - 9)) * 0.25f);
         for (uint32_t j = 0; j < C; ++j) hw[j] = 0.5f + 0.01f * (float)(j % 100u);
         void *sp = NULL;
@@ -671,7 +680,7 @@ static void verify_fast_kernels(kiln_gpu *gpu, kiln_ops_ctx *ops) {
                         *stok = alloc_vram(gpu, (uint64_t)slots * 4u);
         kiln_gpu_buffer *stg = NULL;
         (void)kiln_gpu_buffer_alloc(gpu, (uint64_t)E * N * K * 2u, KILN_GPU_HEAP_GTT, &stg);
-        uint16_t *hx = malloc((size_t)T * K * 2u), *hw = malloc((size_t)E * N * K * 2u);
+        uint16_t *hx = xmalloc((size_t)T * K * 2u), *hw = xmalloc((size_t)E * N * K * 2u);
         uint32_t uo[9], us[64];
         for (size_t i = 0; i < (size_t)T * K; ++i) hx[i] = f32_to_bf16(((float)((int)((i * 3u) % 11u) - 5)) * 0.125f);
         for (size_t i = 0; i < (size_t)E * N * K; ++i) hw[i] = f32_to_bf16(((float)((int)((i * 7u) % 13u) - 6)) * 0.125f);
@@ -729,9 +738,9 @@ static void verify_fast_kernels(kiln_gpu *gpu, kiln_ops_ctx *ops) {
             0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
             -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
         };
-        float *fx = malloc((size_t)slots * K * 4u);
-        uint8_t *wq = malloc((size_t)E * N * (K / 2u));
-        uint8_t *ws = malloc((size_t)E * N * (K / 32u));
+        float *fx = xmalloc((size_t)slots * K * 4u);
+        uint8_t *wq = xmalloc((size_t)E * N * (K / 2u));
+        uint8_t *ws = xmalloc((size_t)E * N * (K / 32u));
         uint32_t uo[5] = { 0, 24, 48, 72, 96 };
         for (size_t i = 0; i < (size_t)slots * K; ++i) fx[i] = ((float)((int)((i * 3u) % 9u) - 4)) * 0.25f;
         for (size_t i = 0; i < (size_t)E * N * (K / 2u); ++i) wq[i] = (uint8_t)(((i * 5u) & 0xFu) | (((i * 3u + 1u) & 0xFu) << 4));
@@ -786,7 +795,7 @@ static void verify_fast_kernels(kiln_gpu *gpu, kiln_ops_ctx *ops) {
                         *stok = alloc_vram(gpu, (uint64_t)slots * 4u);
         kiln_gpu_buffer *stg = NULL;
         (void)kiln_gpu_buffer_alloc(gpu, (uint64_t)E * N * K * 2u, KILN_GPU_HEAP_GTT, &stg);
-        uint16_t *hx = malloc((size_t)T * K * 2u), *hw = malloc((size_t)E * N * K * 2u);
+        uint16_t *hx = xmalloc((size_t)T * K * 2u), *hw = xmalloc((size_t)E * N * K * 2u);
         uint32_t uo[5] = { 0, 24, 48, 72, 96 }, us[96];
         for (size_t i = 0; i < (size_t)T * K; ++i) hx[i] = f32_to_bf16(((float)((int)((i * 3u) % 11u) - 5)) * 0.125f);
         for (size_t i = 0; i < (size_t)E * N * K; ++i) hw[i] = f32_to_bf16(((float)((int)((i * 7u) % 13u) - 6)) * 0.125f);
@@ -837,7 +846,7 @@ static void verify_fast_kernels(kiln_gpu *gpu, kiln_ops_ctx *ops) {
                         *C = alloc_vram(gpu, (uint64_t)M * N * 2u);
         kiln_gpu_buffer *stg = NULL;
         (void)kiln_gpu_buffer_alloc(gpu, (uint64_t)N * K * 2u, KILN_GPU_HEAP_GTT, &stg);
-        uint16_t *ha = malloc((size_t)M * K * 2u), *hb = malloc((size_t)N * K * 2u);
+        uint16_t *ha = xmalloc((size_t)M * K * 2u), *hb = xmalloc((size_t)N * K * 2u);
         for (size_t i = 0; i < (size_t)M * K; ++i) ha[i] = f32_to_bf16(((float)((int)((i * 5u) % 13u) - 6)) * 0.125f);
         for (size_t i = 0; i < (size_t)N * K; ++i) hb[i] = f32_to_bf16(((float)((int)((i * 7u) % 11u) - 5)) * 0.125f);
         void *sp = NULL;

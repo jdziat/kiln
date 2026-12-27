@@ -842,20 +842,26 @@ static int net_exchange(kiln_coll_net *net, uint32_t peer,
             if (kiln_ibv_post_send(net->qps[peer], &swr, &bad_swr) != 0) return -EIO;
 
             int got_send = 0, got_recv = 0;
+            size_t peer_rn = 0;
             while (!got_send || !got_recv) {
                 struct kiln_ibv_wc wc[4];
                 int nc = kiln_ibv_poll_cq(net->cq, 4, wc);
                 if (nc < 0) return -EIO;
                 for (int i = 0; i < nc; ++i) {
                     if (wc[i].status != KILN_IBV_WC_SUCCESS) return -EIO;
-                    if (wc[i].wr_id == (0x1000ULL | (uint64_t)peer)) got_send = 1;
-                    else if (wc[i].wr_id == (0x2000ULL | (uint64_t)peer)) got_recv = 1;
+                    if (wc[i].wr_id == (0x1000ULL | (uint64_t)peer)) {
+                        got_send = 1;
+                    } else if (wc[i].wr_id == (0x2000ULL | (uint64_t)peer)) {
+                        peer_rn = (size_t)ntohl(wc[i].imm_data);
+                        got_recv = 1;
+                    }
                 }
                 if (net_now_ms() >= deadline) return -ETIMEDOUT;
             }
-            if (rn > 0) memcpy((uint8_t *)recv_buf + r_off, net->recv_stg, rn);
+            if (peer_rn > rn || peer_rn > chunk) return -EMSGSIZE;
+            if (peer_rn > 0) memcpy((uint8_t *)recv_buf + r_off, net->recv_stg, peer_rn);
             s_off += sn;
-            r_off += rn;
+            r_off += peer_rn;
         }
         return 0;
     }

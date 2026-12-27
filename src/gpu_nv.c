@@ -1500,7 +1500,7 @@ static int nv_populate_qmd_and_cbuf0(kiln_nv_gpu *nv, const kiln_nv_code_object 
                                      uint64_t cbuf0_va, void *cbuf0_cpu, uint32_t cbuf0_bytes,
                                      void *qmd_cpu, uint64_t sem_va, uint64_t sem_val) {
     const struct kiln_nv_cubin_kernel *k = &co->cubin.kernels[kernel_index];
-    uint32_t cbuf_stack[1024];
+    uint32_t cbuf_stack[1024] = {0};
     uint32_t *cbuf_dst = (cbuf0_bytes <= sizeof(cbuf_stack)) ? cbuf_stack : (uint32_t *)cbuf0_cpu;
     uint32_t param_off = kiln_nv_cbuf0_init(cbuf_dst, cbuf0_bytes / 4u,
                                             nv->qmd_version, k->cbuf0_param_offset);

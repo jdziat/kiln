@@ -1688,7 +1688,10 @@ int kiln_ops_gemm_bf16(kiln_ops_ctx *ctx, const struct kiln_ops_gemm_desc *d) {
                 uint32_t sk = 3u;
                 uint64_t need = (uint64_t)sk * d->m * d->n * 4u;
                 if (ctx->nv_splitk_cap < need) {
-                    if (ctx->nv_splitk_buf) kiln_gpu_buffer_free(ctx->nv_splitk_buf);
+                    if (ctx->nv_splitk_buf) {
+                        (void)kiln_gpu_wait_idle(ctx->gpu, 30000u);
+                        kiln_gpu_buffer_free(ctx->nv_splitk_buf);
+                    }
                     ctx->nv_splitk_buf = NULL;
                     ctx->nv_splitk_cap = 0;
                     if (kiln_gpu_buffer_alloc(ctx->gpu, need, KILN_GPU_HEAP_VRAM,
@@ -1776,7 +1779,10 @@ int kiln_ops_gemm_fp8(kiln_ops_ctx *ctx,
                 uint32_t sk = 3u;
                 uint64_t need = (uint64_t)sk * m * n * 4u;
                 if (ctx->nv_splitk_cap < need) {
-                    if (ctx->nv_splitk_buf) kiln_gpu_buffer_free(ctx->nv_splitk_buf);
+                    if (ctx->nv_splitk_buf) {
+                        (void)kiln_gpu_wait_idle(ctx->gpu, 30000u);
+                        kiln_gpu_buffer_free(ctx->nv_splitk_buf);
+                    }
                     ctx->nv_splitk_buf = NULL;
                     ctx->nv_splitk_cap = 0;
                     if (kiln_gpu_buffer_alloc(ctx->gpu, need, KILN_GPU_HEAP_VRAM,
