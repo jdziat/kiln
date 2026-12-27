@@ -1441,6 +1441,8 @@ static int net_gpu_read_to_host(kiln_coll_net *net, kiln_gpu_buffer *buf,
         size_t n = (bytes - off < chunk) ? (bytes - off) : chunk;
         r = kiln_gpu_copy(net->gpu, stg, 0ULL, buf, byte_off + (uint64_t)off, (uint64_t)n);
         if (r != 0) break;
+        r = kiln_gpu_wait_idle(net->gpu, net->timeout_ms);
+        if (r != 0) break;
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         memcpy((uint8_t *)host_dst + off, stg_ptr, n);
     }
@@ -1477,6 +1479,8 @@ static int net_gpu_write_from_host(kiln_coll_net *net, kiln_gpu_buffer *buf,
         memcpy(stg_ptr, (const uint8_t *)host_src + off, n);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         r = kiln_gpu_copy(net->gpu, buf, byte_off + (uint64_t)off, stg, 0ULL, (uint64_t)n);
+        if (r != 0) break;
+        r = kiln_gpu_wait_idle(net->gpu, net->timeout_ms);
         if (r != 0) break;
     }
     kiln_gpu_buffer_free(stg);
@@ -1632,13 +1636,14 @@ static int net_allreduce_gpudirect(kiln_coll_net *net, kiln_gpu_buffer *buf,
     const uint32_t W = net->world_size;
     const size_t elem_sz = is_bf16 ? sizeof(uint16_t) : sizeof(float);
     const float scale = (op == KILN_COLL_MEAN) ? (1.0f / (float)W) : 1.0f;
+    const uint64_t local_base_iova = peer_descs[net->rank].iova;
 
     uint64_t shard = count / W;
     uint64_t main_cnt = shard * W;
     if (shard > 0ULL) {
         size_t shard_bytes = (size_t)shard * elem_sz;
-        uint8_t *gathered = malloc(shard_bytes * (size_t)W);
-        uint8_t *reduced = malloc(shard_bytes);
+        void *gathered = malloc(shard_bytes * (size_t)W);
+        void *reduced = malloc(shard_bytes);
         if (!gathered || !reduced) {
             free(gathered);
             free(reduced);
@@ -1646,13 +1651,14 @@ static int net_allreduce_gpudirect(kiln_coll_net *net, kiln_gpu_buffer *buf,
         }
 
         int r = net_gpu_read_to_host(net, buf, (uint64_t)net->rank * shard_bytes,
-                                     gathered + (size_t)net->rank * shard_bytes,
+                                     (uint8_t *)gathered + (size_t)net->rank * shard_bytes,
                                      shard_bytes);
         for (uint32_t peer = 0; r == 0 && peer < W; ++peer) {
             if (peer == net->rank) continue;
             r = net_rdma_exchange_send_mr(net, peer, gpu_mr,
-                                          (uint64_t)peer * shard_bytes, shard_bytes,
-                                          gathered + (size_t)peer * shard_bytes,
+                                          local_base_iova + (uint64_t)peer * shard_bytes,
+                                          shard_bytes,
+                                          (uint8_t *)gathered + (size_t)peer * shard_bytes,
                                           shard_bytes);
         }
         if (r == 0) {
@@ -1690,7 +1696,7 @@ static int net_allreduce_gpudirect(kiln_coll_net *net, kiln_gpu_buffer *buf,
             if (peer == net->rank) continue;
             r = net_rdma_exchange_gpu_to_gpu(
                 net, peer, gpu_mr,
-                (uint64_t)net->rank * shard_bytes,
+                local_base_iova + (uint64_t)net->rank * shard_bytes,
                 peer_descs[peer].iova + (uint64_t)net->rank * shard_bytes,
                 peer_descs[peer].rkey,
                 shard_bytes);
@@ -1702,21 +1708,21 @@ static int net_allreduce_gpudirect(kiln_coll_net *net, kiln_gpu_buffer *buf,
     if (tail > 0ULL) {
         size_t tail_bytes = (size_t)tail * elem_sz;
         uint64_t tail_off = main_cnt * (uint64_t)elem_sz;
-        uint8_t *gathered = malloc(tail_bytes * (size_t)W);
-        uint8_t *reduced = malloc(tail_bytes);
+        void *gathered = malloc(tail_bytes * (size_t)W);
+        void *reduced = malloc(tail_bytes);
         if (!gathered || !reduced) {
             free(gathered);
             free(reduced);
             return -ENOMEM;
         }
         int r = net_gpu_read_to_host(net, buf, tail_off,
-                                     gathered + (size_t)net->rank * tail_bytes,
+                                     (uint8_t *)gathered + (size_t)net->rank * tail_bytes,
                                      tail_bytes);
         for (uint32_t peer = 0; r == 0 && peer < W; ++peer) {
             if (peer == net->rank) continue;
             r = net_rdma_exchange_send_mr(net, peer, gpu_mr,
-                                          tail_off, tail_bytes,
-                                          gathered + (size_t)peer * tail_bytes,
+                                          local_base_iova + tail_off, tail_bytes,
+                                          (uint8_t *)gathered + (size_t)peer * tail_bytes,
                                           tail_bytes);
         }
         if (r == 0) {
@@ -1770,12 +1776,13 @@ static int net_allreduce_gpu_common(kiln_coll_net *net, kiln_gpu_buffer *buf,
      * ibv_reg_dmabuf_mr() when RDMA + dmabuf support are active on all ranks. */
     if (kiln_coll_net_has_dmabuf_rdma(net)) {
         struct kiln_ibv_mr *gpu_mr = NULL;
+        uint64_t req_iova = kiln_gpu_buffer_address(buf);
         int dmabuf_fd = -1;
         if (kiln_gpu_buffer_export_dmabuf(buf, &dmabuf_fd) == 0 && dmabuf_fd >= 0) {
             int access = KILN_IBV_ACCESS_LOCAL_WRITE |
                          KILN_IBV_ACCESS_REMOTE_WRITE |
                          KILN_IBV_ACCESS_REMOTE_READ;
-            gpu_mr = net->ibv.reg_dmabuf_mr(net->pd, 0ULL, (size_t)nbytes, 0ULL,
+            gpu_mr = net->ibv.reg_dmabuf_mr(net->pd, 0ULL, (size_t)nbytes, req_iova,
                                             dmabuf_fd, access);
             close(dmabuf_fd);
             dmabuf_fd = -1;
@@ -1786,7 +1793,7 @@ static int net_allreduce_gpu_common(kiln_coll_net *net, kiln_gpu_buffer *buf,
         if (gpu_mr) {
             my_desc.valid = 1u;
             my_desc.rkey = gpu_mr->rkey;
-            my_desc.iova = 0ULL;
+            my_desc.iova = gpu_mr->addr ? (uint64_t)(uintptr_t)gpu_mr->addr : req_iova;
         }
         struct rdma_gpu_mr_desc peer_descs[KILN_COLL_NET_MAX_RANKS];
         memset(peer_descs, 0, sizeof(peer_descs));

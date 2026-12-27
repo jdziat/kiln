@@ -243,6 +243,9 @@ static int gpu_stage_copy_out(kiln_gpu *gpu, kiln_gpu_buffer *src,
     if (r == 0 && p != NULL) {
         r = kiln_gpu_copy(gpu, stg, 0ULL, src, 0ULL, bytes);
         if (r == 0) {
+            r = kiln_gpu_wait_idle(gpu, 10000u);
+        }
+        if (r == 0) {
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
             memcpy(dst, p, (size_t)bytes);
         }

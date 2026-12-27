@@ -132,6 +132,7 @@ static int gpu_buf_read_u32(kiln_gpu *gpu, kiln_gpu_buffer *buf,
     if (kiln_gpu_buffer_alloc(gpu, bytes, KILN_GPU_HEAP_GTT, &stg) == 0) {
         if (kiln_gpu_buffer_map(stg, &p) == 0 && p != NULL &&
             kiln_gpu_copy(gpu, stg, 0ULL, buf, 0ULL, bytes) == 0) {
+            (void)kiln_gpu_wait_idle(gpu, 10000u);
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
             memcpy(dst, p, (size_t)bytes);
             kiln_gpu_buffer_free(stg);

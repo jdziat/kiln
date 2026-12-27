@@ -1063,9 +1063,10 @@ static void coll_partition_shards(uint64_t n, uint32_t W, uint64_t vec_elems,
 /* Chunked double-buffered pipelined Ring Reduce-Scatter + AllGather for
  * multi-GPU NVIDIA UVM P2P (world_size >= 2, payloads >= 1 MiB).
  *
- * All cross-GPU transfers use Hardware Copy Engine posted P2P writes
- * (src=local VRAM -> dst=peer VRAM), keeping 100% of compute shader loads
- * and stores in local 1.8 TB/s GDDR7 VRAM to avoid slow cross-PCIe SM reads. */
+ * Stage 1 pushes local shards into peer staging via posted Copy Engine P2P
+ * writes (src=local buf -> dst=peer staging), Stage 2 executes 100% local
+ * GDDR7 VRAM reductions on compute_ch, and Stage 3 pulls reduced peer shards
+ * from peer staging into local buffers on copy_ch. */
 static int coll_nv_allreduce_pipelined(kiln_coll_group *g,
                                        kiln_gpu_buffer *const *bufs,
                                        uint64_t count, int is_bf16,

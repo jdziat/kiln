@@ -529,10 +529,18 @@ static int nv_uvm_map_buffer(kiln_nv_gpu *nv, uint64_t va, uint64_t size,
                 KILN_NVOS46_FLAGS_DMA_OFFSET_FIXED_TRUE;
     dma.dmaOffset = va;
     rc = nv_ioctl_iowr(g_nv.fd_ctl, KILN_NV_ESC_RM_MAP_MEMORY_DMA, &dma, sizeof(dma));
-    if (rc || dma.status != KILN_NV_OK) return rc ? rc : -EIO;
+    if (rc || dma.status != KILN_NV_OK) {
+        struct kiln_uvm_free_params uf = { .base = va, .rmStatus = 0, ._pad = 0 };
+        (void)uvm_ioctl(g_nv.fd_uvm, KILN_UVM_FREE, &uf);
+        return rc ? rc : -EIO;
+    }
 
     struct kiln_uvm_map_ext_alloc_params *mp = calloc(1, sizeof(*mp));
-    if (!mp) return -ENOMEM;
+    if (!mp) {
+        struct kiln_uvm_free_params uf = { .base = va, .rmStatus = 0, ._pad = 0 };
+        (void)uvm_ioctl(g_nv.fd_uvm, KILN_UVM_FREE, &uf);
+        return -ENOMEM;
+    }
     mp->base = va;
     mp->length = size;
     mp->rmCtrlFd = g_nv.fd_ctl;
@@ -544,7 +552,12 @@ static int nv_uvm_map_buffer(kiln_nv_gpu *nv, uint64_t va, uint64_t size,
     rc = uvm_ioctl(g_nv.fd_uvm, KILN_UVM_MAP_EXTERNAL_ALLOCATION, mp);
     uint32_t st = mp->rmStatus;
     free(mp);
-    return (rc || st != KILN_NV_OK) ? (rc ? rc : -EIO) : 0;
+    if (rc || st != KILN_NV_OK) {
+        struct kiln_uvm_free_params uf = { .base = va, .rmStatus = 0, ._pad = 0 };
+        (void)uvm_ioctl(g_nv.fd_uvm, KILN_UVM_FREE, &uf);
+        return rc ? rc : -EIO;
+    }
+    return 0;
 }
 
 static int nv_alloc_internal(kiln_nv_gpu *nv, uint64_t size, int host_os_desc,

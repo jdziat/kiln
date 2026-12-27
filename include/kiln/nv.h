@@ -169,6 +169,8 @@ int kiln_nv_get_uuid(const kiln_nv_gpu *nv, uint8_t out_uuid[16]);
 uint32_t kiln_nv_sm_version(const kiln_nv_gpu *nv);
 int kiln_nv_is_unified_memory(const kiln_nv_gpu *nv);
 
+/* Allocate a GPU buffer; out_cpu may be NULL for discrete VRAM until
+ * kiln_nv_buffer_map() lazily establishes a BAR1 CPU mapping on demand. */
 int kiln_nv_buffer_alloc(kiln_nv_gpu *nv, uint64_t size, enum kiln_gpu_heap heap,
                          kiln_nv_buffer **out_buf, uint64_t *out_va, void **out_cpu);
 int kiln_nv_buffer_map(kiln_nv_buffer *buf, void **out_addr);
