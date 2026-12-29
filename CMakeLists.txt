@@ -15,6 +15,145 @@ endif()
 include(cmake/kilnKernel.cmake)
 option(KILN_ENABLE_HANG_RECOVERY_TEST
        "Register the NPU recovery test, which deliberately hangs a hardware queue" OFF)
+
+if(APPLE)
+  enable_language(OBJC)
+
+  add_library(kiln_apple src/gpu_apple.m src/codeobj_apple.c)
+  add_library(kiln::apple ALIAS kiln_apple)
+  set_target_properties(kiln_apple PROPERTIES EXPORT_NAME apple)
+  target_include_directories(kiln_apple PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+  target_compile_features(kiln_apple PUBLIC c_std_11)
+  target_compile_options(kiln_apple PRIVATE -Wall -Wextra -Werror -Wno-deprecated-declarations)
+  target_link_libraries(kiln_apple PUBLIC "-framework Metal" "-framework Foundation" m pthread)
+
+  add_library(kiln_gpu src/gpu_apple_bridge.c)
+  add_library(kiln::gpu ALIAS kiln_gpu)
+  set_target_properties(kiln_gpu PROPERTIES EXPORT_NAME gpu)
+  target_include_directories(kiln_gpu PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+  target_compile_features(kiln_gpu PUBLIC c_std_11)
+  target_compile_options(kiln_gpu PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_link_libraries(kiln_gpu PUBLIC kiln_apple)
+
+  add_library(kiln_asm src/asm.c src/asm_gfx9.c src/asm_gfx12.c src/codeobj.c)
+  add_library(kiln::asm ALIAS kiln_asm)
+  set_target_properties(kiln_asm PROPERTIES EXPORT_NAME asm)
+  target_include_directories(kiln_asm PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+  target_compile_features(kiln_asm PUBLIC c_std_11)
+  target_compile_options(kiln_asm PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+  add_library(kiln_npu_offline
+    src/npu_pdi.c src/npu_asm.c src/npu_cdo.c src/npu_insts.c src/npu_runtime.c
+    src/npu_resources.c src/npu_route_model.c src/npu_route.c src/npu_placed.c
+    src/npu_irgen.c src/npu_pathfinder.c)
+  target_include_directories(kiln_npu_offline PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+  target_compile_features(kiln_npu_offline PUBLIC c_std_11)
+  target_compile_options(kiln_npu_offline PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+  add_library(kiln_ir
+    src/ir.c
+    src/ir_opt.c
+    src/ir_gfx11_hazard.c
+    src/ir_gfx11.c
+    src/ir_gfx9_hazard.c
+    src/ir_gfx9.c
+    src/ir_ptx_validate.c
+    src/ir_ptx.c
+    src/ir_air.c
+    src/codeobj_apple.c
+    src/ir_parse.c
+    src/ir_aie2p.c)
+  add_library(kiln::ir ALIAS kiln_ir)
+  set_target_properties(kiln_ir PROPERTIES EXPORT_NAME ir)
+  target_include_directories(kiln_ir PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+  target_compile_features(kiln_ir PUBLIC c_std_11)
+  target_compile_options(kiln_ir PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_link_libraries(kiln_ir PRIVATE kiln_asm kiln_npu_offline)
+
+  add_executable(kiln-cc tools/kiln_cc.c)
+  target_link_libraries(kiln-cc PRIVATE kiln_ir)
+  target_compile_options(kiln-cc PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+  add_executable(kiln-apple-codeobj-test tests/apple_codeobj.c)
+  target_link_libraries(kiln-apple-codeobj-test PRIVATE kiln_ir)
+  target_compile_options(kiln-apple-codeobj-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME apple-codeobj COMMAND kiln-apple-codeobj-test)
+
+  option(KILN_APPLE_BUILD_METALLIB "Precompile Apple Metal 4 kernels into .metallib" ON)
+  set(KILN_APPLE_HAVE_METAL4 OFF)
+  if(KILN_APPLE_BUILD_METALLIB)
+    execute_process(
+      COMMAND xcrun -sdk macosx --show-sdk-version
+      OUTPUT_VARIABLE KILN_APPLE_SDK_VERSION
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      RESULT_VARIABLE KILN_APPLE_XCRUN_RC
+      ERROR_QUIET)
+    if(KILN_APPLE_XCRUN_RC EQUAL 0 AND KILN_APPLE_SDK_VERSION VERSION_GREATER_EQUAL 26.0)
+      set(KILN_APPLE_HAVE_METAL4 ON)
+    else()
+      message(STATUS "macOS SDK '${KILN_APPLE_SDK_VERSION}' < 26.0 or xcrun unavailable; skipping Metal 4 .metallib targets")
+    endif()
+  endif()
+
+  if(KILN_APPLE_HAVE_METAL4)
+    # Precompile native Apple Silicon Metal 4 kernels into .metallib (no runtime Xcode dependency)
+    set(KILN_APPLE_METAL_SRC ${CMAKE_CURRENT_SOURCE_DIR}/kernels/apple/kiln_apple_kernels.metal)
+    set(KILN_APPLE_AIR_OUT   ${CMAKE_CURRENT_BINARY_DIR}/kiln_apple_kernels.air)
+    set(KILN_APPLE_MLIB_OUT  ${CMAKE_CURRENT_BINARY_DIR}/kiln_apple_kernels.metallib)
+    add_custom_command(
+      OUTPUT ${KILN_APPLE_MLIB_OUT}
+      COMMAND xcrun -sdk macosx metal -std=metal4.0 -O3 -c ${KILN_APPLE_METAL_SRC} -o ${KILN_APPLE_AIR_OUT}
+      COMMAND xcrun -sdk macosx metallib ${KILN_APPLE_AIR_OUT} -o ${KILN_APPLE_MLIB_OUT}
+      DEPENDS ${KILN_APPLE_METAL_SRC}
+      COMMENT "Compiling Metal 4 TensorOps/simdgroup kernels into kiln_apple_kernels.metallib"
+      VERBATIM)
+    add_custom_target(kiln-apple-kernels ALL DEPENDS ${KILN_APPLE_MLIB_OUT})
+
+    add_executable(kiln-apple-live-parity tests/apple_live_parity.c)
+    add_dependencies(kiln-apple-live-parity kiln-apple-kernels)
+    target_link_libraries(kiln-apple-live-parity PRIVATE kiln_gpu kiln_apple kiln_ir m)
+    target_compile_options(kiln-apple-live-parity PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME apple-live-parity COMMAND kiln-apple-live-parity ${KILN_APPLE_MLIB_OUT})
+    set_tests_properties(apple-live-parity PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(kiln-apple-bench tools/kiln_apple_bench.c)
+    add_dependencies(kiln-apple-bench kiln-apple-kernels)
+    target_link_libraries(kiln-apple-bench PRIVATE kiln_apple m)
+    target_compile_options(kiln-apple-bench PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+    install(FILES ${KILN_APPLE_MLIB_OUT} DESTINATION ${CMAKE_INSTALL_DATADIR}/kiln)
+  endif()
+
+  install(TARGETS kiln_apple kiln_gpu kiln_ir kiln_asm kiln_npu_offline
+          EXPORT kilnTargets
+          ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+          LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+  install(TARGETS kiln-cc EXPORT kilnTargets RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  install(EXPORT kilnTargets NAMESPACE kiln:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/kiln)
+  configure_package_config_file(cmake/kilnConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/kilnConfig.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/kiln)
+  write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/kilnConfigVersion.cmake
+    VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/kilnConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/kilnConfigVersion.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/kiln)
+  configure_file(cmake/kiln.pc.in ${CMAKE_CURRENT_BINARY_DIR}/kiln.pc @ONLY)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/kiln.pc
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+else()
+
 add_library(kiln_npu src/npu.c src/npu_pdi.c src/npu_asm.c src/npu_cdo.c src/npu_insts.c src/npu_runtime.c
             src/npu_resources.c src/npu_route_model.c src/npu_route.c src/npu_placed.c src/npu_irgen.c src/npu_pathfinder.c)
 add_library(kiln::npu ALIAS kiln_npu)
@@ -40,6 +179,8 @@ add_library(kiln_ir
             src/ir_gfx9.c
             src/ir_ptx_validate.c
             src/ir_ptx.c
+            src/ir_air.c
+            src/codeobj_apple.c
             src/ir_parse.c
             src/ir_aie2p.c)
 add_library(kiln::ir ALIAS kiln_ir)
@@ -72,6 +213,11 @@ add_executable(kiln-ir-ptx-validate-test tests/ir_ptx_validate.c)
 target_link_libraries(kiln-ir-ptx-validate-test PRIVATE kiln_ir)
 target_compile_options(kiln-ir-ptx-validate-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME ir-ptx-validate COMMAND kiln-ir-ptx-validate-test)
+
+add_executable(kiln-apple-codeobj-test tests/apple_codeobj.c)
+target_link_libraries(kiln-apple-codeobj-test PRIVATE kiln_ir)
+target_compile_options(kiln-apple-codeobj-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME apple-codeobj COMMAND kiln-apple-codeobj-test)
 
 add_executable(kiln-ir-compile-test tests/ir_compile.c)
 target_link_libraries(kiln-ir-compile-test PRIVATE kiln_ir kiln_npu)
@@ -942,3 +1088,4 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/kiln.pc
 
 set_tests_properties(npu-gemm npu-passthrough npu-rmsnorm npu-softmax npu-chained npu-layer-chain npu-attention-chain npu-attention-full PROPERTIES
   ENVIRONMENT "KILN_TEST_FIXTURES_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures;KILN_TEST_GENERATED_DIR=${KILN_GENERATED_FIXTURES};KILN_TEST_REQUIRE_GENERATED=1")
+endif()
