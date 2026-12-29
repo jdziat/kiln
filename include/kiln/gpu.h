@@ -16,6 +16,7 @@ typedef struct kiln_gpu_buffer kiln_gpu_buffer;
 enum kiln_gpu_vendor {
     KILN_GPU_VENDOR_UNKNOWN = 0,
     KILN_GPU_VENDOR_AMD     = 0x1002,
+    KILN_GPU_VENDOR_APPLE   = 0x106B,
     KILN_GPU_VENDOR_NVIDIA  = 0x10DE
 };
 

@@ -417,8 +417,22 @@ int kiln_ir_compile_source_ptx(const char *source, const char *target,
                                unsigned char **out_co, size_t *out_co_size,
                                char **out_asm, struct kiln_ir_diag *diag);
 
+/* ---- Layer 1 (Apple Silicon / Metal 4): LLVM-AIR 2.8 Backend ------------ */
+
+int kiln_ir_emit_air(const kiln_ir_module *mod, const char *target,
+                     char **out_air_ll, struct kiln_ir_diag *diag);
+
+int kiln_ir_compile_air(const kiln_ir_module *mod, const char *target,
+                        unsigned char **out_metallib, size_t *out_size,
+                        char **out_air_ll, struct kiln_ir_diag *diag);
+
+int kiln_ir_compile_source_air(const char *source, const char *target,
+                               unsigned char **out_metallib, size_t *out_size,
+                               char **out_air_ll, struct kiln_ir_diag *diag);
+
 /* Unified GPU target dispatch: routes gfx908/gfx90a/gfx942/gfx950 to the
  * wave64 CDNA backend, sm_* targets to the NVIDIA Blackwell PTX backend,
+ * air* / metal* / apple* targets to the Apple Silicon LLVM-AIR backend,
  * and gfx11* / gfx12* targets to the wave32 RDNA backend. */
 int kiln_ir_emit_gpu_asm(const kiln_ir_module *mod, const char *target,
                            char **out_asm, struct kiln_ir_diag *diag);
