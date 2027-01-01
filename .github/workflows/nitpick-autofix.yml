@@ -49,7 +49,7 @@ jobs:
 
       - name: Autofix published findings
         # yamllint disable-line rule:line-length
-        uses: nitpick-oss/nitpick@2811ebd9373b13fb72ac1e130eb83ac93bce7322  # v3.16.0
+        uses: nitpick-oss/nitpick@08b5811a3b638fff3985d25182e0b9d4bef522ba  # v3.27.0
         with:
           version: v3.16.0
           command: autofix
