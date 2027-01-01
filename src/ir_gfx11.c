@@ -1535,14 +1535,14 @@ static void emit_kernel_body(struct gfx11_emit_ctx *c) {
                 push_vmcnt(c, dst.reg, dst.reg);
                 ir_sb_printf(sb, "  global_atomic_add_u32 v%u, v[%u:%u], v%u, off %s\n",
                              dst.reg, c->v_tmp0, c->v_tmp1, vv,
-                             c->is_gfx12 ? "th:TH_ATOMIC_RETURN" : "glc");
+                             c->is_gfx12 ? "th:TH_ATOMIC_RETURN scope:SCOPE_DEV" : "glc");
             } else {
                 emit_global_byte_offset(c, in->b, 4u, c->v_tmp0);
                 uint16_t vv = ensure_vgpr(c, in->c, c->v_tmp1);
                 push_vmcnt(c, dst.reg, dst.reg);
                 ir_sb_printf(sb, "  global_atomic_add_u32 v%u, v%u, v%u, s[%u:%u] %s\n",
                              dst.reg, c->v_tmp0, vv, ploc.reg, (unsigned)(ploc.reg + 1u),
-                             c->is_gfx12 ? "th:TH_ATOMIC_RETURN" : "glc");
+                             c->is_gfx12 ? "th:TH_ATOMIC_RETURN scope:SCOPE_DEV" : "glc");
             }
             c->vscnt_dirty = 1;
             break;
