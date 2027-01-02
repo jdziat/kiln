@@ -409,15 +409,16 @@ static int enc_vop1(const char *m, const struct operand *o, int n, uint32_t w[3]
      * v128..v255. Reject >= v128 on 16-bit operands so callers use _e64. */
     {
         int dst16 = 0, src16 = 0;
-        if (!strcmp(m, "v_cvt_f32_f16_e32") || !strcmp(m, "v_cvt_i32_i16_e32") ||
-            !strcmp(m, "v_cvt_u32_u16_e32")) {
+        if (!strcmp(m, "v_cvt_f32_f16_e32") || !strcmp(m, "v_cvt_f32_bf16_e32") ||
+            !strcmp(m, "v_cvt_i32_i16_e32") || !strcmp(m, "v_cvt_u32_u16_e32")) {
             src16 = 1;
-        } else if (!strcmp(m, "v_cvt_f16_f32_e32")) {
+        } else if (!strcmp(m, "v_cvt_f16_f32_e32") || !strcmp(m, "v_cvt_bf16_f32_e32")) {
             dst16 = 1;
         } else if (strcmp(m, "v_cvt_pkrtz_f16_f32_e32") &&
                    strcmp(m, "v_mov_b16_e32") &&
-                   (strstr(m, "_f16_e32") || strstr(m, "_i16_e32") ||
-                    strstr(m, "_u16_e32") || strstr(m, "_b16_e32"))) {
+                   (strstr(m, "_f16_e32") || strstr(m, "_bf16_e32") ||
+                    strstr(m, "_i16_e32") || strstr(m, "_u16_e32") ||
+                    strstr(m, "_b16_e32"))) {
             dst16 = 1;
             src16 = 1;
         }
@@ -486,8 +487,10 @@ static int enc_vop2(const char *m, const struct operand *o, int n, uint32_t w[3]
     if (o[2].kind != OP_VGPR) return reject("vsrc1 must be a VGPR");
     vsrc1 = o[2].value;
     /* GFX11 True16 VOP2: 16-bit VGPR operands only address v0..v127. */
-    if (strstr(m, "_f16_e32") && strcmp(m, "v_cvt_pk_rtz_f16_f32_e32") &&
-        strcmp(m, "v_dot2acc_f32_f16_e32")) {
+    if ((strstr(m, "_f16_e32") || strstr(m, "_bf16_e32")) &&
+        strcmp(m, "v_cvt_pk_rtz_f16_f32_e32") &&
+        strcmp(m, "v_dot2acc_f32_f16_e32") &&
+        strcmp(m, "v_dot2acc_f32_bf16_e32")) {
         if (o[0].value >= 128u || src0 >= 384u || vsrc1 >= 128u)
             return reject("GFX11 True16 VOP2 operands must be v0..v127 (use _e64)");
     }
@@ -524,8 +527,9 @@ static int enc_vopc(const char *m, const struct operand *o, int n, uint32_t w[3]
     if (o[idx + 1].kind != OP_VGPR && o[idx + 1].kind != OP_VPAIR) return reject("vsrc1 must be a VGPR");
     vsrc1 = o[idx + 1].value;
     /* GFX11 True16 VOPC: 16-bit compare operands only address v0..v127. */
-    if (strstr(m, "_f16_e32") || strstr(m, "_i16_e32") || strstr(m, "_u16_e32")) {
-        int is_class = strstr(m, "_class_f16_e32") != NULL;
+    if (strstr(m, "_f16_e32") || strstr(m, "_bf16_e32") ||
+        strstr(m, "_i16_e32") || strstr(m, "_u16_e32")) {
+        int is_class = strstr(m, "_class_f16_e32") != NULL || strstr(m, "_class_bf16_e32") != NULL;
         if (src0 >= 384u || (!is_class && vsrc1 >= 128u))
             return reject("GFX11 True16 VOPC operands must be v0..v127 (use _e64)");
     }
@@ -1476,31 +1480,30 @@ const char *kiln_asm_last_error(void) {
  *   w0 = (0x32 << 26) | (opX << 22) | (opY << 17) | (vsrcX1 << 9) | srcX0
  *   w1 = (vdstX << 24) | ((vdstY >> 1) << 17) | (vsrcY1 << 9) | srcY0
  *   w2 = optional 32-bit literal (shared when both use the same literal). */
-static int vopd_opcode(const char *m, int *is_unary, int *has_lit_k, int *is_fmac) {
-    static const struct { const char *name; int op; int unary; int lit_k; int fmac; } tbl[] = {
-        { "v_dual_fmac_f32",          0, 0, 0, 1 },
-        { "v_dual_fmaak_f32",         1, 0, 1, 0 },
-        { "v_dual_fmamk_f32",         2, 0, 2, 0 },
-        { "v_dual_mul_f32",           3, 0, 0, 0 },
-        { "v_dual_add_f32",           4, 0, 0, 0 },
-        { "v_dual_sub_f32",           5, 0, 0, 0 },
-        { "v_dual_subrev_f32",        6, 0, 0, 0 },
-        { "v_dual_mul_dx9_zero_f32",  7, 0, 0, 0 },
-        { "v_dual_mov_b32",           8, 1, 0, 0 },
-        { "v_dual_cndmask_b32",       9, 0, 0, 0 },
-        { "v_dual_max_f32",          10, 0, 0, 0 },
-        { "v_dual_min_f32",          11, 0, 0, 0 },
-        { "v_dual_dot2acc_f32_f16",  12, 0, 0, 1 },
-        { "v_dual_add_nc_u32",       13, 0, 0, 0 },
-        { "v_dual_lshlrev_b32",      14, 0, 0, 0 },
-        { "v_dual_and_b32",          15, 0, 0, 0 },
-        { "v_dual_dot2acc_f32_bf16", 16, 0, 0, 1 },
+static int vopd_opcode(const char *m, int *is_unary, int *has_lit_k) {
+    static const struct { const char *name; int op; int unary; int lit_k; } tbl[] = {
+        { "v_dual_fmac_f32",          0, 0, 0 },
+        { "v_dual_fmaak_f32",         1, 0, 1 },
+        { "v_dual_fmamk_f32",         2, 0, 2 },
+        { "v_dual_mul_f32",           3, 0, 0 },
+        { "v_dual_add_f32",           4, 0, 0 },
+        { "v_dual_sub_f32",           5, 0, 0 },
+        { "v_dual_subrev_f32",        6, 0, 0 },
+        { "v_dual_mul_dx9_zero_f32",  7, 0, 0 },
+        { "v_dual_mov_b32",           8, 1, 0 },
+        { "v_dual_cndmask_b32",       9, 0, 0 },
+        { "v_dual_max_f32",          10, 0, 0 },
+        { "v_dual_min_f32",          11, 0, 0 },
+        { "v_dual_dot2acc_f32_f16",  12, 0, 0 },
+        { "v_dual_add_nc_u32",       13, 0, 0 },
+        { "v_dual_lshlrev_b32",      14, 0, 0 },
+        { "v_dual_and_b32",          15, 0, 0 },
+        { "v_dual_dot2acc_f32_bf16", 16, 0, 0 },
     };
     for (size_t i = 0; i < sizeof(tbl) / sizeof(*tbl); ++i) {
         if (!strcmp(m, tbl[i].name)) {
             *is_unary  = tbl[i].unary;
             *has_lit_k = tbl[i].lit_k;
-            *is_fmac   = tbl[i].fmac;
             return tbl[i].op;
         }
     }
@@ -1517,10 +1520,9 @@ static int parse_vopd_half(const char *half_txt, int is_y,
     size_t mn = 0;
     while (*p && *p != ' ' && *p != '\t' && mn + 1 < sizeof(mnem)) mnem[mn++] = *p++;
     mnem[mn] = 0;
-    int is_unary = 0, lit_k = 0, is_fmac = 0;
-    int op = vopd_opcode(mnem, &is_unary, &lit_k, &is_fmac);
+    int is_unary = 0, lit_k = 0;
+    int op = vopd_opcode(mnem, &is_unary, &lit_k);
     if (op < 0 || (!is_y && op > 15)) return reject("unknown VOPD mnemonic");
-    (void)is_fmac;
 
     struct operand ops[MAX_OPERANDS];
     int nops = 0;

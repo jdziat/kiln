@@ -183,6 +183,8 @@ static const char *const strict_rejects[] = {
     "v_dual_mov_b32 v0, 0x12345678 :: v_dual_mov_b32 v1, 0x87654321",
     "v_dual_fmac_f32 v0, v[4:5], v8 :: v_dual_fmac_f32 v1, v5, v9",
     "v_dual_add_f32 v0, s[0:1], v4 :: v_dual_add_f32 v1, s0, v5",
+    "v_mov_b16_e32 v0.l, v128.l",
+    "v_mov_b16_e32 v128.h, v0.l",
 };
 
 static const struct asm_case vopd_cases[] = {
