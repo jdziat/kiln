@@ -170,6 +170,36 @@ static const char *const strict_rejects[] = {
     "v_mov_b32_dpp v0, v1 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf row_shr:2",
     "v_pk_add_f32_dpp v0, v1, v2 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf",
     "v_mov_b32_sdwa v0, v1 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD",
+    /* GFX11 True16 >= v128 rejects (must use _e64) */
+    "v_cvt_f32_f16_e32 v0, v184",
+    "v_cvt_f16_f32_e32 v128, v0",
+    "v_add_f16_e32 v0, v1, v128",
+    "v_cmp_lt_f16_e32 vcc_lo, v128, v0",
+    /* GFX11 VOPD parity, bank, SGPR, and literal rejects */
+    "v_dual_fmac_f32 v0, v4, v8 :: v_dual_fmac_f32 v2, v5, v9",
+    "v_dual_fmac_f32 v0, v4, v8 :: v_dual_fmac_f32 v1, v8, v9",
+    "v_dual_fmac_f32 v0, v4, v8 :: v_dual_fmac_f32 v1, v5, v12",
+    "v_dual_add_f32 v0, s1, v4 :: v_dual_add_f32 v1, s2, v5",
+    "v_dual_mov_b32 v0, 0x12345678 :: v_dual_mov_b32 v1, 0x87654321",
+    "v_dual_fmac_f32 v0, v[4:5], v8 :: v_dual_fmac_f32 v1, v5, v9",
+    "v_dual_add_f32 v0, s[0:1], v4 :: v_dual_add_f32 v1, s0, v5",
+    "v_mov_b16_e32 v0.l, v128.l",
+    "v_mov_b16_e32 v128.h, v0.l",
+};
+
+static const struct asm_case vopd_cases[] = {
+    { "v_dual_fmac_f32 v0, v4, v8 :: v_dual_fmac_f32 v1, v5, v9",
+      2, { 0xC8001104u, 0x00001305u, 0 } },
+    { "v_dual_add_f32 v2, s4, v6 :: v_dual_mul_f32 v3, s4, v7",
+      2, { 0xC9060C04u, 0x02020E04u, 0 } },
+    { "v_dual_mov_b32 v10, 0x12345678 :: v_dual_add_nc_u32 v11, 1, v5",
+      3, { 0xCA1A00FFu, 0x0A0A0A81u, 0x12345678u } },
+    { "v_cvt_f32_f16_e64 v0, v184",
+      2, { 0xD58B0000u, 0x000001B8u, 0 } },
+    { "v_mov_b16_e32 v0.h, v1.h",
+      1, { 0x7F003981u, 0, 0 } },
+    { "v_mov_b16_e32 v127.h, v3.l",
+      1, { 0x7FFE3903u, 0, 0 } },
 };
 
 static int reject_all(const char *const *bad, size_t count) {
@@ -211,6 +241,7 @@ int main(void) {
     failures += check(asm_cases, sizeof(asm_cases) / sizeof(asm_cases[0]), "hand-written");
     failures += check(kernel_cases, sizeof(kernel_cases) / sizeof(kernel_cases[0]), "compiled-kernel");
     failures += check(dpp_cases, sizeof(dpp_cases) / sizeof(dpp_cases[0]), "DPP");
+    failures += check(vopd_cases, sizeof(vopd_cases) / sizeof(vopd_cases[0]), "VOPD+True16");
     failures += check_assemble();
     return failures ? 1 : 0;
 }

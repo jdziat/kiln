@@ -405,6 +405,28 @@ static int enc_vop1(const char *m, const struct operand *o, int n, uint32_t w[3]
     uint32_t src0 = 0, lit = 0;
     int need_lit = 0;
     if (n == 2) { int r = vop_src(&o[1], &src0, &lit); if (r < 0) return r; need_lit = r; }
+    /* GFX11 True16 VOP1: bit 7 of a 16-bit VGPR operand selects .h instead of
+     * v128..v255. Reject >= v128 on 16-bit operands so callers use _e64. */
+    {
+        int dst16 = 0, src16 = 0;
+        if (!strcmp(m, "v_cvt_f32_f16_e32") || !strcmp(m, "v_cvt_f32_bf16_e32") ||
+            !strcmp(m, "v_cvt_i32_i16_e32") || !strcmp(m, "v_cvt_u32_u16_e32")) {
+            src16 = 1;
+        } else if (!strcmp(m, "v_cvt_f16_f32_e32") || !strcmp(m, "v_cvt_bf16_f32_e32")) {
+            dst16 = 1;
+        } else if (strcmp(m, "v_cvt_pkrtz_f16_f32_e32") &&
+                   strcmp(m, "v_mov_b16_e32") &&
+                   (strstr(m, "_f16_e32") || strstr(m, "_bf16_e32") ||
+                    strstr(m, "_i16_e32") || strstr(m, "_u16_e32") ||
+                    strstr(m, "_b16_e32"))) {
+            dst16 = 1;
+            src16 = 1;
+        }
+        if (dst16 && o[0].value >= 128u)
+            return reject("GFX11 True16 VOP1 destination must be v0..v127 (use _e64)");
+        if (src16 && n == 2 && src0 >= 384u)
+            return reject("GFX11 True16 VOP1 source must be v0..v127 (use _e64)");
+    }
     w[0] = vop1(op, o[0].value, src0);
     if (need_lit) { w[1] = lit; return 2; }
     return 1;
@@ -464,6 +486,14 @@ static int enc_vop2(const char *m, const struct operand *o, int n, uint32_t w[3]
     if (need_lit < 0) return need_lit;
     if (o[2].kind != OP_VGPR) return reject("vsrc1 must be a VGPR");
     vsrc1 = o[2].value;
+    /* GFX11 True16 VOP2: 16-bit VGPR operands only address v0..v127. */
+    if ((strstr(m, "_f16_e32") || strstr(m, "_bf16_e32")) &&
+        strcmp(m, "v_cvt_pk_rtz_f16_f32_e32") &&
+        strcmp(m, "v_dot2acc_f32_f16_e32") &&
+        strcmp(m, "v_dot2acc_f32_bf16_e32")) {
+        if (o[0].value >= 128u || src0 >= 384u || vsrc1 >= 128u)
+            return reject("GFX11 True16 VOP2 operands must be v0..v127 (use _e64)");
+    }
     w[0] = vop2(op, o[0].value, src0, vsrc1);
     if (need_lit) { w[1] = lit; return 2; }
     return 1;
@@ -496,6 +526,13 @@ static int enc_vopc(const char *m, const struct operand *o, int n, uint32_t w[3]
     if (need_lit < 0) return need_lit;
     if (o[idx + 1].kind != OP_VGPR && o[idx + 1].kind != OP_VPAIR) return reject("vsrc1 must be a VGPR");
     vsrc1 = o[idx + 1].value;
+    /* GFX11 True16 VOPC: 16-bit compare operands only address v0..v127. */
+    if (strstr(m, "_f16_e32") || strstr(m, "_bf16_e32") ||
+        strstr(m, "_i16_e32") || strstr(m, "_u16_e32")) {
+        int is_class = strstr(m, "_class_f16_e32") != NULL || strstr(m, "_class_bf16_e32") != NULL;
+        if (src0 >= 384u || (!is_class && vsrc1 >= 128u))
+            return reject("GFX11 True16 VOPC operands must be v0..v127 (use _e64)");
+    }
     w[0] = vopc(op, src0, vsrc1);
     if (need_lit) { w[1] = lit; return 2; }
     return 1;
@@ -1438,6 +1475,146 @@ const char *kiln_asm_last_error(void) {
     return last_reason ? last_reason : "invalid instruction";
 }
 
+/* GFX11 VOPD dual-issue encoder: "<opX> ops :: <opY> ops".
+ * Encoding:
+ *   w0 = (0x32 << 26) | (opX << 22) | (opY << 17) | (vsrcX1 << 9) | srcX0
+ *   w1 = (vdstX << 24) | ((vdstY >> 1) << 17) | (vsrcY1 << 9) | srcY0
+ *   w2 = optional 32-bit literal (shared when both use the same literal). */
+static int vopd_opcode(const char *m, int *is_unary, int *has_lit_k) {
+    static const struct { const char *name; int op; int unary; int lit_k; } tbl[] = {
+        { "v_dual_fmac_f32",          0, 0, 0 },
+        { "v_dual_fmaak_f32",         1, 0, 1 },
+        { "v_dual_fmamk_f32",         2, 0, 2 },
+        { "v_dual_mul_f32",           3, 0, 0 },
+        { "v_dual_add_f32",           4, 0, 0 },
+        { "v_dual_sub_f32",           5, 0, 0 },
+        { "v_dual_subrev_f32",        6, 0, 0 },
+        { "v_dual_mul_dx9_zero_f32",  7, 0, 0 },
+        { "v_dual_mov_b32",           8, 1, 0 },
+        { "v_dual_cndmask_b32",       9, 0, 0 },
+        { "v_dual_max_f32",          10, 0, 0 },
+        { "v_dual_min_f32",          11, 0, 0 },
+        { "v_dual_dot2acc_f32_f16",  12, 0, 0 },
+        { "v_dual_add_nc_u32",       13, 0, 0 },
+        { "v_dual_lshlrev_b32",      14, 0, 0 },
+        { "v_dual_and_b32",          15, 0, 0 },
+        { "v_dual_dot2acc_f32_bf16", 16, 0, 0 },
+    };
+    for (size_t i = 0; i < sizeof(tbl) / sizeof(*tbl); ++i) {
+        if (!strcmp(m, tbl[i].name)) {
+            *is_unary  = tbl[i].unary;
+            *has_lit_k = tbl[i].lit_k;
+            return tbl[i].op;
+        }
+    }
+    return -1;
+}
+
+static int parse_vopd_half(const char *half_txt, int is_y,
+                           uint32_t *op_out, uint32_t *vdst_out,
+                           uint32_t *src0_out, uint32_t *vsrc1_out,
+                           int *has_vsrc1_out, int *need_lit_out, uint32_t *lit_out) {
+    const char *p = half_txt;
+    while (*p == ' ' || *p == '\t') ++p;
+    char mnem[64];
+    size_t mn = 0;
+    while (*p && *p != ' ' && *p != '\t' && mn + 1 < sizeof(mnem)) mnem[mn++] = *p++;
+    mnem[mn] = 0;
+    int is_unary = 0, lit_k = 0;
+    int op = vopd_opcode(mnem, &is_unary, &lit_k);
+    if (op < 0 || (!is_y && op > 15)) return reject("unknown VOPD mnemonic");
+
+    struct operand ops[MAX_OPERANDS];
+    int nops = 0;
+    const char *q = p;
+    while (nops < MAX_OPERANDS) {
+        char tok[192];
+        const char *save = q;
+        if (next_token(&q, tok, sizeof(tok))) { q = save; break; }
+        int pr = parse_operand(tok, &ops[nops]);
+        if (pr) return pr;
+        ++nops;
+    }
+
+    int want = is_unary ? 2 : (lit_k ? 4 : (op == 9 ? 4 : 3));
+    if (nops != want) return reject("wrong number of operands for VOPD");
+    if (ops[0].kind != OP_VGPR || ops[0].value > 255) return reject("VOPD destination must be a VGPR");
+    *vdst_out = ops[0].value;
+    *op_out   = (uint32_t)op;
+
+    if (ops[1].kind == OP_VPAIR || ops[1].kind == OP_SPAIR)
+        return reject("VOPD src0 must be a single register or constant");
+    uint32_t s0 = 0, s0_lit = 0;
+    int s0_need = vop_src(&ops[1], &s0, &s0_lit);
+    if (s0_need < 0) return s0_need;
+    *src0_out     = s0;
+    *need_lit_out = s0_need;
+    *lit_out      = s0_lit;
+
+    if (is_unary) {
+        *vsrc1_out     = 0;
+        *has_vsrc1_out = 0;
+    } else if (lit_k) {
+        const struct operand *kop = &ops[lit_k == 2 ? 2 : 3];
+        const struct operand *vop = &ops[lit_k == 2 ? 3 : 2];
+        if (kop->kind != OP_LITERAL) return reject("VOPD fmaak/fmamk K must be a constant");
+        if (vop->kind != OP_VGPR || vop->value > 255) return reject("VOPD vsrc1 must be a VGPR");
+        if (*need_lit_out && *lit_out != kop->value) return reject("VOPD allows only one unique literal");
+        *need_lit_out  = 1;
+        *lit_out       = kop->value;
+        *vsrc1_out     = vop->value;
+        *has_vsrc1_out = 1;
+    } else {
+        if (ops[2].kind != OP_VGPR || ops[2].value > 255) return reject("VOPD vsrc1 must be a VGPR");
+        if (op == 9) {
+            uint32_t mask = 0;
+            if (sgpr_code(&ops[3], &mask) || mask != 106) return reject("v_dual_cndmask_b32 mask must be vcc_lo");
+        }
+        *vsrc1_out     = ops[2].value;
+        *has_vsrc1_out = 1;
+    }
+    return 0;
+}
+
+static int enc_vopd(const char *line, uint32_t w[3]) {
+    const char *sep = strstr(line, "::");
+    if (!sep) return 0;
+    char left[MAX_LINE], right[MAX_LINE];
+    size_t llen = (size_t)(sep - line);
+    if (llen >= sizeof(left) || strlen(sep + 2) >= sizeof(right)) return reject("VOPD line too long");
+    memcpy(left, line, llen);
+    left[llen] = 0;
+    snprintf(right, sizeof(right), "%s", sep + 2);
+
+    uint32_t opX, dstX, srcX0, vsrcX1, litX = 0;
+    uint32_t opY, dstY, srcY0, vsrcY1, litY = 0;
+    int has_v1X = 0, need_litX = 0, has_v1Y = 0, need_litY = 0;
+    int r = parse_vopd_half(left, 0, &opX, &dstX, &srcX0, &vsrcX1, &has_v1X, &need_litX, &litX);
+    if (r) return r;
+    r = parse_vopd_half(right, 1, &opY, &dstY, &srcY0, &vsrcY1, &has_v1Y, &need_litY, &litY);
+    if (r) return r;
+
+    if ((dstX & 1u) == (dstY & 1u))
+        return reject("VOPD destinations must have opposite parity");
+    if (srcX0 >= 256u && srcY0 >= 256u && ((srcX0 - 256u) & 3u) == ((srcY0 - 256u) & 3u))
+        return reject("VOPD src0 VGPRs must use different banks");
+    if (has_v1X && has_v1Y && (vsrcX1 & 3u) == (vsrcY1 & 3u))
+        return reject("VOPD vsrc1 VGPRs must use different banks");
+    if (need_litX && need_litY && litX != litY)
+        return reject("VOPD allows only one unique literal");
+    int sgprX = (srcX0 < 128u), sgprY = (srcY0 < 128u);
+    if (sgprX && sgprY && srcX0 != srcY0)
+        return reject("VOPD allows at most one unique SGPR");
+
+    w[0] = (0x32u << 26) | (opX << 22) | (opY << 17) | (vsrcX1 << 9) | srcX0;
+    w[1] = (dstX << 24) | ((dstY >> 1) << 17) | (vsrcY1 << 9) | srcY0;
+    if (need_litX || need_litY) {
+        w[2] = need_litX ? litX : litY;
+        return 3;
+    }
+    return 2;
+}
+
 static int encode_line(const char *text, uint32_t words[3]) {
     char line[MAX_LINE];
     last_reason = NULL;
@@ -1445,6 +1622,7 @@ static int encode_line(const char *text, uint32_t words[3]) {
     snprintf(line, sizeof(line), "%s", text);
     char *p = line;
     while (*p == ' ' || *p == '\t') ++p;
+    if (strstr(p, "::")) return enc_vopd(p, words);
 
     char mnem[64];
     size_t mn = 0;
