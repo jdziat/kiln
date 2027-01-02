@@ -1540,6 +1540,8 @@ static int parse_vopd_half(const char *half_txt, int is_y,
     *vdst_out = ops[0].value;
     *op_out   = (uint32_t)op;
 
+    if (ops[1].kind == OP_VPAIR || ops[1].kind == OP_SPAIR)
+        return reject("VOPD src0 must be a single register or constant");
     uint32_t s0 = 0, s0_lit = 0;
     int s0_need = vop_src(&ops[1], &s0, &s0_lit);
     if (s0_need < 0) return s0_need;

@@ -181,6 +181,8 @@ static const char *const strict_rejects[] = {
     "v_dual_fmac_f32 v0, v4, v8 :: v_dual_fmac_f32 v1, v5, v12",
     "v_dual_add_f32 v0, s1, v4 :: v_dual_add_f32 v1, s2, v5",
     "v_dual_mov_b32 v0, 0x12345678 :: v_dual_mov_b32 v1, 0x87654321",
+    "v_dual_fmac_f32 v0, v[4:5], v8 :: v_dual_fmac_f32 v1, v5, v9",
+    "v_dual_add_f32 v0, s[0:1], v4 :: v_dual_add_f32 v1, s0, v5",
 };
 
 static const struct asm_case vopd_cases[] = {
@@ -192,6 +194,10 @@ static const struct asm_case vopd_cases[] = {
       3, { 0xCA1A00FFu, 0x0A0A0A81u, 0x12345678u } },
     { "v_cvt_f32_f16_e64 v0, v184",
       2, { 0xD58B0000u, 0x000001B8u, 0 } },
+    { "v_mov_b16_e32 v0.h, v1.h",
+      1, { 0x7F003981u, 0, 0 } },
+    { "v_mov_b16_e32 v127.h, v3.l",
+      1, { 0x7FFE3903u, 0, 0 } },
 };
 
 static int reject_all(const char *const *bad, size_t count) {
